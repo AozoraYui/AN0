@@ -126,7 +126,7 @@ function unavailableResult(reason = 'review_unavailable', categories = []) {
     return { allowed: false, decision: 'review', status: 'unavailable', confidence: 0, categories, reasonCode: reason }
 }
 
-export async function reviewContentForSubmission({ client, text = '', imageParts = [], contextMessages = [], requestId = '', stage = 'content_safety', signal } = {}) {
+export async function reviewContentForSubmission({ client, text = '', imageParts = [], contextMessages = [], requestId = '', stage = 'content_safety', signal, suppressErrorDetails = false } = {}) {
     if (!Array.isArray(imageParts)) return unavailableResult('invalid_image_input')
     const suppliedImages = imageParts
         .filter(part => part?.inline_data || part?.image_url || part?.type === 'image')
@@ -180,6 +180,7 @@ export async function reviewContentForSubmission({ client, text = '', imageParts
                 maxAttempts: configuredIntentModels.length,
                 maxTokens: 512,
                 retryOnEmptyResponse: true,
+                suppressErrorDetails,
                 responseFormat: { type: 'json_object' }
             })
         } else {
@@ -190,6 +191,7 @@ export async function reviewContentForSubmission({ client, text = '', imageParts
                 maxAttempts: 1,
                 maxTokens: 512,
                 retryOnEmptyResponse: true,
+                suppressErrorDetails,
                 responseFormat: { type: 'json_object' }
             })
         }
@@ -240,7 +242,7 @@ export async function reviewContentForSubmission({ client, text = '', imageParts
         }
     } catch (error) {
         if (signal?.aborted || error?.name === 'AbortError' || error?.code === 'AGENT_CANCELLED') throw error
-        logger.warn(`[AI-Plugin] 内容审核无法完成：审核调用失败 request=${requestId || 'unknown'} stage=${stage}, error=${String(error?.message || error).slice(0, 240)}`)
+        logger.warn(`[AI-Plugin] 内容审核无法完成：审核调用失败 request=${requestId || 'unknown'} stage=${stage}${suppressErrorDetails ? '，错误详情已隐藏' : `, error=${String(error?.message || error).slice(0, 240)}`}`)
         return unavailableResult('review_request_failed')
     }
 }

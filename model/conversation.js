@@ -6,11 +6,13 @@ import { AIDatabase } from '../utils/database.js'
 import { getTodayDateStr, ensureDir } from '../utils/common.js'
 
 const historySaveQueues = new Map()
+const dirtyHistoryCaches = new Set()
+const historyCacheVersions = new Map()
 
 export class ConversationManager {
-    constructor() {
-        this.db = new AIDatabase()
-        this._initPromise = this._initialize()
+    constructor({ db, skipMigration = false } = {}) {
+        this.db = db || new AIDatabase()
+        this._initPromise = skipMigration ? this.db.waitForReady() : this._initialize()
     }
 
     async _initialize() {
@@ -239,13 +241,16 @@ export class ConversationManager {
     async getUserHistory(userId) {
         const redisKey = `ai-plugin:history:${userId}`
         const cacheExpire = Config.REDIS_CACHE_EXPIRE_SECONDS
+        const key = String(userId)
+        const version = historyCacheVersions.get(key) || 0
+        const cacheIsCurrent = () => !dirtyHistoryCaches.has(key) && (historyCacheVersions.get(key) || 0) === version
 
         try {
-            const historyJson = await redis.get(redisKey)
+            const historyJson = cacheIsCurrent() ? await redis.get(redisKey) : null
             if (historyJson) {
                 await redis.expire(redisKey, cacheExpire)
                 const data = JSON.parse(historyJson)
-                if (Array.isArray(data)) return data
+                if (Array.isArray(data) && cacheIsCurrent()) return data
             }
         } catch (error) {
             logger.error(`[AI-Plugin] 从Redis读取用户 ${userId} 的历史失败:`, error)
@@ -255,7 +260,7 @@ export class ConversationManager {
             const history = await this.db.getConversationHistory(userId)
             if (history.length > 0) {
                 const historyToCache = this.cloneHistoryForSaving(history)
-                await redis.set(redisKey, JSON.stringify(historyToCache), { EX: cacheExpire })
+                if (cacheIsCurrent()) await redis.set(redisKey, JSON.stringify(historyToCache), { EX: cacheExpire })
                 logger.debug(`[AI-Plugin] 已从 SQLite 恢复并缓存用户 ${userId} 的记忆`)
                 return history
             }
@@ -308,6 +313,38 @@ export class ConversationManager {
             if (historySaveQueues.get(key) === tracked) historySaveQueues.delete(key)
         })
         historySaveQueues.set(key, tracked)
+        tracked.catch(() => {})
+        return current
+    }
+
+    async appendUserHistory(userId, turns) {
+        const key = String(userId || '')
+        if (!key) throw new TypeError('A memory owner is required')
+        const previous = historySaveQueues.get(key) || Promise.resolve()
+        const current = previous.catch(() => {}).then(async () => {
+            const today = getTodayDateStr()
+            const rows = this.cloneHistoryForSaving(turns).map(turn => ({ ...turn, date_str: turn.date_str || today }))
+            await this.db.appendConversationTurns(key, rows)
+            historyCacheVersions.set(key, (historyCacheVersions.get(key) || 0) + 1)
+            // A Redis outage must not hold the mobile authorization lease indefinitely.
+            // Bypass an obsolete cache until a later invalidation succeeds.
+            dirtyHistoryCaches.add(key)
+            let timer
+            try {
+                await Promise.race([
+                    Promise.resolve().then(() => redis.del(`ai-plugin:history:${key}`)),
+                    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Redis invalidation timeout')), 1000) })
+                ])
+                dirtyHistoryCaches.delete(key)
+            } catch (error) { logger.warn(`[AI-Plugin] 追加记忆后清理缓存失败: ${error.message}`) }
+            finally { clearTimeout(timer) }
+        })
+        const tracked = current.finally(() => {
+            if (historySaveQueues.get(key) === tracked) historySaveQueues.delete(key)
+        })
+        historySaveQueues.set(key, tracked)
+        // The caller receives the rejection; the queue's cleanup promise must also be handled.
+        tracked.catch(() => {})
         return current
     }
 

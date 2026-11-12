@@ -1,0 +1,363 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { promisify } from 'node:util'
+import { randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual, createHash } from 'node:crypto'
+import sqlite3 from 'sqlite3'
+import { EventEmitter } from 'node:events'
+import { digestMobileSecret } from './mobile_ws_security.js'
+
+const scrypt = promisify(scryptCallback)
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
+const PAIRING_TTL_MS = 5 * 60 * 1000
+const DUMMY_SALT = Buffer.from('ai-plugin-mobile-account-dummy-salt')
+const hashToken = token => createHash('sha256').update(token).digest('hex')
+
+export class MobileAccountError extends Error {
+    constructor(code, message) { super(message); this.code = code }
+}
+function fail(code, message) { throw new MobileAccountError(code, message) }
+function usernameOf(value) {
+    if (typeof value !== 'string' || !/^[a-z0-9_.-]{3,32}$/i.test(value.trim())) {
+        fail('invalid_username', '用户名须为 3-32 位字母、数字或 ._-')
+    }
+    return value.trim().toLowerCase()
+}
+function passwordOf(value) {
+    if (typeof value !== 'string' || Array.from(value).length < 10 || Array.from(value).length > 128 || Buffer.byteLength(value) > 512) {
+        fail('invalid_password', '密码须为 10-128 个字符，最多 512 字节')
+    }
+    return value
+}
+function qqOf(value) {
+    if (typeof value !== 'string' || !/^\d{5,12}$/.test(value)) fail('invalid_qq', 'QQ 号格式无效')
+    return value
+}
+const deviceOf = value => typeof value === 'string' ? value.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80) : ''
+const validToken = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value)
+const publicAccount = row => row ? { id: row.account_id, username: row.username, qqUserId: row.qq_user_id || '' } : null
+
+export const MOBILE_ACCOUNT_DB_FILE = path.join(process.cwd(), 'plugins', 'AI-Plugin', 'data', 'mobile_client_db', 'account.db')
+export const mobileMemoryUserId = account => account.qqUserId || `mobile_${account.id}`
+
+export class MobileAccountStore extends EventEmitter {
+    constructor({ dbPath = MOBILE_ACCOUNT_DB_FILE, clock = () => Date.now() } = {}) {
+        super()
+        this.pendingOperations = 0
+        this.dbPath = path.resolve(dbPath)
+        this.clock = clock
+        this.queue = Promise.resolve()
+        this.closing = false
+        fs.mkdirSync(path.dirname(this.dbPath), { recursive: true, mode: 0o700 })
+        fs.chmodSync(path.dirname(this.dbPath), 0o700)
+        let opened, failed
+        this._opened = new Promise((resolve, reject) => { opened = resolve; failed = reject })
+        this.db = new sqlite3.Database(this.dbPath, error => error ? failed(error) : opened())
+        this._ready = this._initialize()
+        // Startup failures are surfaced by waitForReady, and their file handles are closed.
+        this._ready.catch(() => { void this.close().catch(() => {}) })
+    }
+    async _initialize() {
+        await this._opened
+        this.db.configure('busyTimeout', 5000)
+        await this._exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;')
+        await this._exec(`
+            CREATE TABLE IF NOT EXISTS mobile_server_access (
+                id INTEGER PRIMARY KEY CHECK (id = 1), token_hash TEXT NOT NULL,
+                version INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mobile_chat_usage (
+                day TEXT NOT NULL, owner TEXT NOT NULL, attempts INTEGER NOT NULL,
+                PRIMARY KEY (day, owner)
+            );
+            CREATE TABLE IF NOT EXISTS mobile_accounts (
+                account_id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_salt TEXT NOT NULL, password_hash TEXT NOT NULL,
+                password_kdf TEXT NOT NULL DEFAULT 'scrypt-v2',
+                created_at INTEGER NOT NULL, disabled_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS mobile_account_sessions (
+                session_id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES mobile_accounts(account_id) ON DELETE CASCADE,
+                token_hash TEXT NOT NULL UNIQUE, token_version INTEGER NOT NULL DEFAULT 1,
+                device_name TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL, revoked_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_mobile_sessions_account ON mobile_account_sessions(account_id, revoked_at, expires_at);
+            CREATE TABLE IF NOT EXISTS mobile_qq_links (
+                account_id TEXT PRIMARY KEY REFERENCES mobile_accounts(account_id) ON DELETE CASCADE,
+                qq_user_id TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mobile_qq_pairing_tokens (
+                token_hash TEXT PRIMARY KEY, qq_user_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_mobile_pairing_expiry ON mobile_qq_pairing_tokens(expires_at, used_at);
+        `)
+        const columns = await this._all('PRAGMA table_info(mobile_account_sessions)')
+        if (!columns.some(row => row.name === 'token_version')) {
+            await this._exec('ALTER TABLE mobile_account_sessions ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1')
+        }
+        const accountColumns = await this._all('PRAGMA table_info(mobile_accounts)')
+        if (!accountColumns.some(row => row.name === 'password_kdf')) {
+            await this._exec("ALTER TABLE mobile_accounts ADD COLUMN password_kdf TEXT NOT NULL DEFAULT 'scrypt-v1'")
+        }
+        for (const suffix of ['', '-wal', '-shm']) {
+            if (fs.existsSync(this.dbPath + suffix)) fs.chmodSync(this.dbPath + suffix, 0o600)
+        }
+    }
+    async waitForReady() { await this._ready }
+    _run(sql, args = []) {
+        return new Promise((resolve, reject) => this.db.run(sql, args, function(error) {
+            error ? reject(error) : resolve({ changes: this.changes, lastID: this.lastID })
+        }))
+    }
+    _get(sql, args = []) { return new Promise((resolve, reject) => this.db.get(sql, args, (err, row) => err ? reject(err) : resolve(row || null))) }
+    _all(sql, args = []) { return new Promise((resolve, reject) => this.db.all(sql, args, (err, rows) => err ? reject(err) : resolve(rows || []))) }
+    _exec(sql) { return new Promise((resolve, reject) => this.db.exec(sql, err => err ? reject(err) : resolve())) }
+    // Every public operation reserves the same queue, including reads and authorization leases.
+    // No unrelated SQL can accidentally run inside another operation's transaction.
+    _op(callback) {
+        if (this.closing) return Promise.reject(new Error('Account store is closing'))
+        if (this.pendingOperations >= 32) return Promise.reject(new MobileAccountError('server_busy', '账户服务繁忙，请稍后重试'))
+        this.pendingOperations++
+        const pending = this.queue.then(async () => { await this._ready; return callback() })
+            .finally(() => { this.pendingOperations-- })
+        this.queue = pending.catch(() => {})
+        return pending
+    }
+    async _transaction(callback) {
+        await this._exec('BEGIN IMMEDIATE')
+        try {
+            const result = await callback()
+            await this._exec('COMMIT')
+            return result
+        } catch (error) {
+            await this._exec('ROLLBACK').catch(() => {})
+            throw error
+        }
+    }
+    async _digest(password, salt, kdf = 'scrypt-v2') {
+        // Both versions use 16 MiB; v2 raises CPU cost without increasing the
+        // Yunzai process's memory footprint per password verification.
+        if (!['scrypt-v1', 'scrypt-v2'].includes(kdf)) throw new Error('Unknown password KDF')
+        return Buffer.from(await scrypt(password, salt, 64, { N: 16384, r: 8, p: kdf === 'scrypt-v2' ? 5 : 1, maxmem: 64 * 1024 * 1024 }))
+    }
+    async _passwordMatches(row, password) {
+        let valid = true
+        try { passwordOf(password) } catch { valid = false }
+        const actual = await this._digest(valid ? password : '', row ? Buffer.from(row.password_salt, 'hex') : DUMMY_SALT, row?.password_kdf || 'scrypt-v2')
+        const expected = row ? Buffer.from(row.password_hash, 'hex') : Buffer.alloc(64)
+        return actual.length === expected.length && timingSafeEqual(actual, expected) && valid && Boolean(row)
+    }
+    async _issueSession(accountId, deviceName) {
+        const now = this.clock()
+        // Keep a bounded number of device sessions per account, removing old revoked/expired rows.
+        await this._run('DELETE FROM mobile_account_sessions WHERE account_id = ? AND (revoked_at IS NOT NULL OR expires_at <= ?)', [accountId, now])
+        await this._run(`UPDATE mobile_account_sessions SET revoked_at = ? WHERE session_id IN (
+            SELECT session_id FROM mobile_account_sessions WHERE account_id = ? AND revoked_at IS NULL
+            ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 9
+        )`, [now, accountId])
+        const sessionId = randomUUID(), token = randomBytes(32).toString('base64url'), expiresAt = now + SESSION_TTL_MS
+        await this._run(`INSERT INTO mobile_account_sessions
+            (session_id, account_id, token_hash, device_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
+        [sessionId, accountId, hashToken(token), deviceOf(deviceName), now, expiresAt])
+        return { sessionId, token, expiresAt, tokenVersion: 1 }
+    }
+    async _session(sessionId) {
+        const row = await this._get(`SELECT s.*, a.username, a.disabled_at, l.qq_user_id
+            FROM mobile_account_sessions s JOIN mobile_accounts a ON a.account_id = s.account_id
+            LEFT JOIN mobile_qq_links l ON l.account_id = a.account_id WHERE s.session_id = ?`, [sessionId])
+        if (!row || row.revoked_at !== null || row.disabled_at !== null || row.expires_at <= this.clock()) return null
+        return { sessionId: row.session_id, tokenVersion: row.token_version, expiresAt: row.expires_at, account: publicAccount(row) }
+    }
+    async _requireSession(sessionId, tokenVersion) {
+        const session = await this._session(sessionId)
+        if (!session || (tokenVersion !== undefined && session.tokenVersion !== tokenVersion)) fail('session_expired', '会话已失效，请重新登录')
+        return session
+    }
+    register(username, password, deviceName = '') {
+        return this._op(async () => {
+            username = usernameOf(username); password = passwordOf(password)
+            const salt = randomBytes(16), digest = await this._digest(password, salt), accountId = randomUUID()
+            try {
+                return await this._transaction(async () => {
+                    await this._run(`INSERT INTO mobile_accounts (account_id, username, password_salt, password_hash, created_at, password_kdf)
+                        VALUES (?, ?, ?, ?, ?, 'scrypt-v2')`, [accountId, username, salt.toString('hex'), digest.toString('hex'), this.clock()])
+                    return { account: { id: accountId, username, qqUserId: '' }, ...await this._issueSession(accountId, deviceName) }
+                })
+            } catch (error) {
+                if (error.code === 'SQLITE_CONSTRAINT') fail('username_taken', '用户名已被使用')
+                throw error
+            }
+        })
+    }
+    login(username, password, deviceName = '') {
+        return this._op(async () => {
+            try { username = usernameOf(username) } catch { username = '' }
+            const row = await this._get(`SELECT a.*, l.qq_user_id FROM mobile_accounts a
+                LEFT JOIN mobile_qq_links l ON l.account_id = a.account_id WHERE a.username = ?`, [username])
+            if (!await this._passwordMatches(row, password) || row.disabled_at !== null) fail('authentication_failed', '用户名或密码错误')
+            return this._transaction(async () => {
+                if (row.password_kdf !== 'scrypt-v2') {
+                    const salt = randomBytes(16), digest = await this._digest(password, salt)
+                    await this._run("UPDATE mobile_accounts SET password_salt = ?, password_hash = ?, password_kdf = 'scrypt-v2' WHERE account_id = ?",
+                        [salt.toString('hex'), digest.toString('hex'), row.account_id])
+                }
+                return { account: publicAccount(row), ...await this._issueSession(row.account_id, deviceName) }
+            })
+        })
+    }
+    resumeSession(token, deviceName = '') {
+        return this._op(() => this._transaction(async () => {
+            if (!validToken(token)) return null
+            const row = await this._get('SELECT session_id FROM mobile_account_sessions WHERE token_hash = ?', [hashToken(token)])
+            const current = row && await this._session(row.session_id)
+            if (!current) return null
+            const next = randomBytes(32).toString('base64url'), expiresAt = this.clock() + SESSION_TTL_MS
+            await this._run(`UPDATE mobile_account_sessions SET token_hash = ?, token_version = token_version + 1,
+                expires_at = ?, device_name = CASE WHEN ? = '' THEN device_name ELSE ? END WHERE session_id = ?`,
+            [hashToken(next), expiresAt, deviceOf(deviceName), deviceOf(deviceName), current.sessionId])
+            return { ...current, token: next, tokenVersion: current.tokenVersion + 1, expiresAt }
+        }))
+    }
+    async _replaceServerAccessKey() {
+        const token = randomBytes(32).toString('base64url')
+        const result = await this._transaction(async () => {
+            const row = await this._get('SELECT version FROM mobile_server_access WHERE id = 1')
+            const version = (row?.version || 0) + 1, updatedAt = this.clock(), tokenHash = digestMobileSecret(token)
+            await this._run(`INSERT INTO mobile_server_access (id, token_hash, version, updated_at) VALUES (1, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET token_hash = excluded.token_hash, version = excluded.version, updated_at = excluded.updated_at`,
+            [tokenHash, version, updatedAt])
+            return { tokenHash, version, updatedAt }
+        })
+        // Publish only after commit; never include the plaintext in an event.
+        this.emit('server-access-changed', result)
+        return { ...result, token }
+    }
+    ensureServerAccessKey() {
+        return this._op(async () => {
+            const row = await this._get('SELECT token_hash, version, updated_at FROM mobile_server_access WHERE id = 1')
+            if (!row) return this._replaceServerAccessKey()
+            if (!/^[a-f0-9]{64}$/.test(row.token_hash) || !Number.isSafeInteger(row.version) || row.version < 1) throw new Error('Invalid mobile server access key record')
+            return { tokenHash: row.token_hash, version: row.version, updatedAt: row.updated_at }
+        })
+    }
+    rotateServerAccessKey() { return this._op(() => this._replaceServerAccessKey()) }
+    reserveChatQuota(sessionId, tokenVersion, expectedQq, { accountLimit, serverLimit }) {
+        return this._op(() => this._transaction(async () => {
+            const session = await this._requireSession(sessionId, tokenVersion)
+            if (session.account.qqUserId !== expectedQq) fail('account_changed', '绑定状态已变化，请重新发送')
+            if (![accountLimit, serverLimit].every(value => Number.isSafeInteger(value) && value > 0)) throw new TypeError('Invalid chat quota')
+            const day = new Date(this.clock()).toISOString().slice(0, 10), owner = `account:${session.account.id}`
+            const account = await this._get('SELECT attempts FROM mobile_chat_usage WHERE day = ? AND owner = ?', [day, owner])
+            const server = await this._get("SELECT attempts FROM mobile_chat_usage WHERE day = ? AND owner = 'server'", [day])
+            if ((account?.attempts || 0) >= accountLimit) fail('account_daily_limit', '今日对话次数已达上限')
+            if ((server?.attempts || 0) >= serverLimit) fail('server_daily_limit', '服务器今日对话次数已达上限')
+            for (const id of [owner, 'server']) {
+                await this._run(`INSERT INTO mobile_chat_usage (day, owner, attempts) VALUES (?, ?, 1)
+                    ON CONFLICT(day, owner) DO UPDATE SET attempts = attempts + 1`, [day, id])
+            }
+            // Counts only, never message text. Retain one week of quota accounting.
+            const oldest = new Date(this.clock() - 7 * 86400000).toISOString().slice(0, 10)
+            await this._run('DELETE FROM mobile_chat_usage WHERE day < ?', [oldest])
+        }))
+    }
+    getSession(sessionId) { return this._op(() => this._session(sessionId)) }
+    // Serialize authorization with binding/revocation through completion of a short memory commit.
+    // Callbacks must not call another public account-store method (that would acquire this queue twice).
+    withSession(sessionId, tokenVersion, expectedQq, callback) {
+        return this._op(async () => {
+            const session = await this._session(sessionId)
+            if (!session || session.tokenVersion !== tokenVersion) fail('session_expired', '会话已失效，请重新登录')
+            if (session.account.qqUserId !== expectedQq) fail('account_changed', '绑定状态已变化，请重新发送')
+            return callback(session)
+        })
+    }
+    logout(sessionId, tokenVersion) {
+        return this._op(async () => {
+            await this._requireSession(sessionId, tokenVersion)
+            return (await this._run('UPDATE mobile_account_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL', [this.clock(), sessionId])).changes > 0
+        })
+    }
+    listSessions(sessionId, tokenVersion) {
+        return this._op(async () => {
+            const session = await this._requireSession(sessionId, tokenVersion)
+            return (await this._all(`SELECT session_id, device_name, created_at, expires_at FROM mobile_account_sessions
+                WHERE account_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at DESC`, [session.account.id, this.clock()]))
+                .map(row => ({ sessionId: row.session_id, deviceName: row.device_name, createdAt: row.created_at, expiresAt: row.expires_at, current: row.session_id === sessionId }))
+        })
+    }
+    revokeSession(sessionId, targetId, tokenVersion) {
+        return this._op(async () => {
+            const session = await this._requireSession(sessionId, tokenVersion)
+            return (await this._run(`UPDATE mobile_account_sessions SET revoked_at = ?
+                WHERE session_id = ? AND account_id = ? AND revoked_at IS NULL`, [this.clock(), targetId, session.account.id])).changes > 0
+        })
+    }
+    changePassword(sessionId, currentPassword, newPassword, tokenVersion) {
+        return this._op(() => this._transaction(async () => {
+            const session = await this._requireSession(sessionId, tokenVersion)
+            passwordOf(newPassword)
+            const row = await this._get('SELECT * FROM mobile_accounts WHERE account_id = ?', [session.account.id])
+            if (!await this._passwordMatches(row, currentPassword)) fail('authentication_failed', '当前密码错误')
+            const salt = randomBytes(16), digest = await this._digest(newPassword, salt)
+            await this._run("UPDATE mobile_accounts SET password_salt = ?, password_hash = ?, password_kdf = 'scrypt-v2' WHERE account_id = ?", [salt.toString('hex'), digest.toString('hex'), session.account.id])
+            await this._run('UPDATE mobile_account_sessions SET revoked_at = ? WHERE account_id = ?', [this.clock(), session.account.id])
+            return { account: session.account, ...await this._issueSession(session.account.id, '') }
+        }))
+    }
+    createPairingToken(qqUserId) {
+        return this._op(() => this._transaction(async () => {
+            const qq = qqOf(qqUserId), now = this.clock(), token = randomBytes(32).toString('base64url')
+            if (await this._get('SELECT account_id FROM mobile_qq_links WHERE qq_user_id = ?', [qq])) fail('qq_already_bound', '该 QQ 已绑定账号，请先解除旧绑定')
+            // Issuing a replacement invalidates every previous code for this QQ.
+            await this._run('DELETE FROM mobile_qq_pairing_tokens WHERE qq_user_id = ? OR expires_at <= ? OR used_at IS NOT NULL', [qq, now])
+            await this._run('INSERT INTO mobile_qq_pairing_tokens (token_hash, qq_user_id, created_at, expires_at) VALUES (?, ?, ?, ?)', [hashToken(token), qq, now, now + PAIRING_TTL_MS])
+            return { token, qqUserId: qq, expiresAt: now + PAIRING_TTL_MS }
+        }))
+    }
+    bindQq(sessionId, token, qqUserId, tokenVersion) {
+        return this._op(() => this._transaction(async () => {
+            const session = await this._requireSession(sessionId, tokenVersion)
+            if (session.account.qqUserId) fail('already_bound', '当前账号已有 QQ 绑定')
+            const pairing = validToken(token) && await this._get(`SELECT qq_user_id FROM mobile_qq_pairing_tokens
+                WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`, [hashToken(token), this.clock()])
+            if (!pairing || qqOf(qqUserId) !== pairing.qq_user_id) fail('invalid_pairing_token', '绑定码无效、已过期或不属于该 QQ')
+            if (await this._get('SELECT account_id FROM mobile_qq_links WHERE qq_user_id = ?', [pairing.qq_user_id])) fail('qq_already_bound', '该 QQ 已绑定账号')
+            await this._run('INSERT INTO mobile_qq_links (account_id, qq_user_id, created_at) VALUES (?, ?, ?)', [session.account.id, pairing.qq_user_id, this.clock()])
+            await this._run('UPDATE mobile_qq_pairing_tokens SET used_at = ? WHERE token_hash = ?', [this.clock(), hashToken(token)])
+            return { ...session.account, qqUserId: pairing.qq_user_id }
+        }))
+    }
+    getAccountForQq(qqUserId) {
+        return this._op(async () => publicAccount(await this._get(`SELECT a.account_id, a.username, l.qq_user_id FROM mobile_qq_links l
+            JOIN mobile_accounts a ON a.account_id = l.account_id WHERE l.qq_user_id = ?`, [qqOf(qqUserId)])))
+    }
+    unbindQqByAdmin(qqUserId) {
+        return this._op(() => this._transaction(async () => {
+            const qq = qqOf(qqUserId), row = await this._get('SELECT account_id FROM mobile_qq_links WHERE qq_user_id = ?', [qq])
+            await this._run('DELETE FROM mobile_qq_pairing_tokens WHERE qq_user_id = ?', [qq])
+            if (!row) return false
+            await this._run('DELETE FROM mobile_qq_links WHERE qq_user_id = ?', [qq])
+            await this._run('UPDATE mobile_account_sessions SET revoked_at = ? WHERE account_id = ?', [this.clock(), row.account_id])
+            return true
+        }))
+    }
+    close() {
+        if (this.closePromise) return this.closePromise
+        this.closing = true
+        this.closePromise = (async () => {
+            await this.queue
+            await this._ready.catch(() => {})
+            if (!await this._opened.then(() => true, () => false)) return
+            await new Promise((resolve, reject) => this.db.close(err => err ? reject(err) : resolve()))
+        })()
+        return this.closePromise
+    }
+}
+
+export function getMobileAccountStore() {
+    const key = Symbol.for('ai-plugin.mobile-account-store')
+    if (!globalThis[key] || globalThis[key].closing) globalThis[key] = new MobileAccountStore()
+    return globalThis[key]
+}

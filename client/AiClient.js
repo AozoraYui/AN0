@@ -264,7 +264,7 @@ export class AiClient {
             if (!result.success
                 && requestOptions.retryOnEmptyResponse === true
                 && !emptyResponseRetried
-                && /AI返回了空消息/.test(String(result.error || ''))) {
+                && /AI返回了空消息/.test(String(result.internalError || result.error || ''))) {
                 emptyResponseRetried = true
                 const retryPayload = {
                     ...payload,
@@ -287,11 +287,11 @@ export class AiClient {
                 logger.info(`[AI-Plugin] 意图分析成功${traceSuffix}: ${provider.name}/${modelConfig.model_id}, 耗时 ${elapsed}s`)
                 return result
             }
-            const failure = this._classifyRequestError(result.error)
+            const failure = this._classifyRequestError(result.internalError || result.error)
             this._recordModelFail(statusKey, failure)
             this._recordProviderFail(provider.id, failure)
             this.scheduleModelStatusSave()
-            logger.warn(`[AI-Plugin] 意图分析失败${traceSuffix}: ${provider.name}/${modelConfig.model_id}, 耗时 ${elapsed}s, 错误: ${result.error}`)
+            logger.warn(`[AI-Plugin] 意图分析失败${traceSuffix}: ${provider.name}/${modelConfig.model_id}, 耗时 ${elapsed}s${requestOptions.suppressErrorDetails ? '，错误详情已隐藏' : `, 错误: ${result.error}`}`)
         }
         return null
     }
@@ -373,7 +373,7 @@ export class AiClient {
             this._recordModelSuccess(statusKey, elapsedMs)
             this._recordProviderSuccess(provider.id)
         } else {
-            const failure = this._classifyRequestError(result.error)
+            const failure = this._classifyRequestError(result.internalError || result.error)
             this._recordModelFail(statusKey, failure)
             this._recordProviderFail(provider.id, failure)
             result.failure = failure
@@ -1578,15 +1578,23 @@ export class AiClient {
                 }
                 // 当错误信息为空或极短时，打印原始响应以便排查
                 if (!result.error || result.error.length < 5) {
-                    logger.warn(`[AI-Plugin] 模型 [${provider.name} - ${modelId}] 返回空错误，原始响应: ${responseText.slice(0, 500)}`)
+                    logger.warn(requestOptions.suppressErrorDetails
+                        ? `[AI-Plugin] 模型 [${provider.name} - ${modelId}] 返回空错误，响应详情已隐藏`
+                        : `[AI-Plugin] 模型 [${provider.name} - ${modelId}] 返回空错误，原始响应: ${responseText.slice(0, 500)}`)
                 }
-                const errorText = String(result.error || '').trim() || `上游返回了无有效内容的响应：${responseText.slice(0, 500)}`
+                const errorText = String(result.error || '').trim() || (requestOptions.suppressErrorDetails
+                    ? '上游返回了无有效内容的响应'
+                    : `上游返回了无有效内容的响应：${responseText.slice(0, 500)}`)
                 throw new Error(`API业务错误: ${errorText}`)
             }
         } catch (err) {
             const errorText = this._formatRequestError(err)
-            logger.error(`[AI-Plugin] 模型${traceSuffix} [${provider.name} - ${modelId}] 请求失败: ${errorText}`)
-            return { success: false, error: errorText }
+            logger.error(`[AI-Plugin] 模型${traceSuffix} [${provider.name} - ${modelId}] 请求失败: ${requestOptions.suppressErrorDetails ? '上游错误详情已隐藏' : errorText}`)
+            return {
+                success: false,
+                error: requestOptions.suppressErrorDetails ? '模型请求失败' : errorText,
+                ...(requestOptions.suppressErrorDetails ? { internalError: errorText } : {})
+            }
         }
     }
 
@@ -1821,24 +1829,28 @@ export class AiClient {
 
                 if (result.cancelled || requestOptions.signal?.aborted) return result
 
-                const failure = this._classifyRequestError(result.error)
+                const failure = this._classifyRequestError(result.internalError || result.error)
                 if (failure.scope === 'provider' && this._prioritizeProviderFallback(poolToTry, provider.id)) {
                     logger.info(`[AI-Plugin] ${provider.name}(${modelId}) ${failure.reason || '供应商级失败'}，优先尝试其他供应商候选`)
                 }
                 this._recordModelFail(statusKey)
                 this._recordProviderFail(provider.id, failure)
                 this.scheduleModelStatusSave()
-                logger.debug(`[AI-Plugin] 请求失败${traceSuffix}: ${provider.name} (${modelId})，耗时 ${elapsed}s，得分:${score?.toFixed(2)}, 错误: ${result.error}`)
-                lastError += `[${provider.name}-${modelId}]: ${result.error}\n`
+                logger.debug(`[AI-Plugin] 请求失败${traceSuffix}: ${provider.name} (${modelId})，耗时 ${elapsed}s，得分:${score?.toFixed(2)}${requestOptions.suppressErrorDetails ? '，错误详情已隐藏' : `, 错误: ${result.error}`}`)
+                lastError += requestOptions.suppressErrorDetails
+                    ? `[${provider.name}-${modelId}]: 上游调用失败\n`
+                    : `[${provider.name}-${modelId}]: ${result.error}\n`
             }
 
             const remainingCandidates = Math.max(0, candidateCount - attempt)
             const attemptSummary = remainingCandidates > 0
                 ? `本轮已尝试 ${attempt}/${candidateCount} 个候选模型，受 MODEL_MAX_ATTEMPTS=${maxAttempts} 限制，仍有 ${remainingCandidates} 个候选未尝试。`
                 : `本轮已尝试全部 ${attempt} 个候选模型。`
-            const errorMessage = `模型组 [${modelGroupKey}] 容灾失败：${attemptSummary}\n具体错误:\n${lastError.trim() || '没有可用的健康供应商，已避免继续重试。'}`
+            const errorMessage = requestOptions.suppressErrorDetails
+                ? `模型组 [${modelGroupKey}] 容灾失败：${attemptSummary}；上游错误详情已隐藏。`
+                : `模型组 [${modelGroupKey}] 容灾失败：${attemptSummary}\n具体错误:\n${lastError.trim() || '没有可用的健康供应商，已避免继续重试。'}`
             logger.error(`[AI-Plugin] ${errorMessage}`)
-            return { success: false, error: `${errorMessage}` }
+            return { success: false, error: errorMessage }
         } else {
             if (modelGroupKey !== 'flash') {
                 lastError = `模型组 [${modelGroupKey}] 中没有可用的 [${taskTypeName}] 模型。请检查 models_config.yaml 配置或使用其他指令。`

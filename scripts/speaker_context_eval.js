@@ -23,7 +23,7 @@ assert.equal(formatSpeakerAwareHistoryTurn({
     role: 'user',
     parts: [{ text: '我今天吃了拉面' }],
     meta: aliceMeta
-}), 'Alice(QQ 10001): 我今天吃了拉面')
+}), 'Alice(QQ 10001): 我今天吃了拉面 [来源：QQ 群聊]')
 
 const historyText = buildHistoryText([
     { role: 'user', parts: [{ text: '我今天吃了拉面' }], meta: aliceMeta },
@@ -39,7 +39,7 @@ assert.doesNotMatch(historyText, /^用户:/m)
 const modelHistory = toModelHistory([
     { role: 'user', parts: [{ text: '测试' }], meta: aliceMeta, date_str: '2026-10-20' }
 ])
-assert.deepEqual(modelHistory, [{ role: 'user', parts: [{ text: '测试' }] }])
+assert.deepEqual(modelHistory, [{ role: 'user', parts: [{ text: '【历史对话来源：QQ 群聊】' }, { text: '测试' }] }])
 
 const legacyMemory = [
     '【畅聊模式记录】以下内容来自群聊畅聊模式',
@@ -78,6 +78,14 @@ assert.equal(vectorDocs[0].metadata.speaker_user_id, '10001')
 assert.equal(vectorDocs[0].metadata.speaker_name, 'Alice')
 assert.equal(vectorDocs[0].metadata.scope, 'group')
 assert.match(vectorDocs[0].text, /说话人: Alice\(QQ 10001\)/)
+
+const mobileDocs = buildHistoryRowVectorDocs({
+    id: 3, user_id: '10001', role: 'user', parts: [{ text: '移动端记忆' }],
+    meta: buildSpeakerMeta({ userId: '10001', nickname: 'Alice', scope: 'private', source: 'mobile_chat' })
+})
+assert.equal(mobileDocs[0].metadata.source, 'user_history')
+assert.equal(mobileDocs[0].metadata.channel, '移动客户端')
+assert.match(mobileDocs[0].text, /聊天渠道: 移动客户端/)
 
 const modelVectorDocs = buildHistoryRowVectorDocs({
     id: 2,

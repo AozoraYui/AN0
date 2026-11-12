@@ -103,9 +103,11 @@ function appendLimitClause(query, params, limit, defaultLimit, maxLimit = Infini
 }
 
 export class AIDatabase {
-    constructor() {
-        migrateLegacyDatabase()
-        this.db = new sqlite3.Database(DB_FILE)
+    constructor({ dbPath = DB_FILE } = {}) {
+        if (dbPath === DB_FILE) migrateLegacyDatabase()
+        else fs.mkdirSync(path.dirname(dbPath), { recursive: true })
+        this.db = new sqlite3.Database(dbPath)
+        this.db.configure('busyTimeout', 5000)
         this.db.run('PRAGMA journal_mode = WAL')
         this.db.run('PRAGMA foreign_keys = ON')
         this.db.run('PRAGMA wal_autocheckpoint = 1000')
@@ -539,6 +541,27 @@ export class AIDatabase {
                 }
             })
         })
+    }
+
+    // A single INSERT makes the user/model pair atomic without opening a transaction
+    // that could capture unrelated writes on this shared SQLite connection.
+    async appendConversationTurns(userId, turns) {
+        await this.waitForReady()
+        if (!Array.isArray(turns) || turns.length === 0) return
+        if (turns.length > 32) throw new RangeError('Too many conversation turns in one append')
+        const rows = turns.map(turn => ({
+            user_id: String(userId), role: turn.role,
+            parts: turn.parts, meta: turn.meta || {},
+            date_str: turn.date_str || new Date().toISOString().split('T')[0]
+        }))
+        const args = rows.flatMap(row => [row.user_id, row.role, JSON.stringify(row.parts), JSON.stringify(row.meta), row.date_str])
+        const placeholders = rows.map(() => '(?, ?, ?, ?, ?)').join(', ')
+        const lastID = await new Promise((resolve, reject) => {
+            this.db.run(`INSERT INTO user_histories (user_id, role, parts, meta, date_str) VALUES ${placeholders}`, args, function(error) {
+                error ? reject(error) : resolve(this.lastID)
+            })
+        })
+        queueHistoryRowsVectorIndex(rows.map((row, index) => ({ ...row, id: lastID - rows.length + index + 1 })))
     }
 
     saveConversationEntry(userId, role, parts, dateStr, meta = {}) {

@@ -14,7 +14,7 @@ import { buildGroupAliasMemoryText, captureGroupMemberAliases, extractMentionedU
 import { buildGroupContextImageSummary, formatGroupContextImageSummary, isExpiredGroupContextImageUrl, isGroupContextImageQuestion, shouldReadGroupContextImages } from '../utils/group_context_images.js'
 import { buildLocalImageInputContext } from '../utils/local_image_input.js'
 import { buildAvatarImageInputContext } from '../utils/avatar_input.js'
-import { loadUserMemoryContext, stripMediaPartsFromHistory } from '../utils/memory_context.js'
+import { loadUserMemoryContext, compactConversationHistory, stripMediaPartsFromHistory } from '../utils/memory_context.js'
 import { detectToolIntentFamilies, extractUrlsFromText, filterToolCallsByIntent, hasExplicitDrawIntent, hasExplicitFileSendIntent, hasExplicitGroupChatDigestIntent, hasExplicitMemorySearchIntent, hasExplicitUserProfileUpdateIntent, inferAutonomousUserProfileUpdate, parseGroupChatDigestRequest, parseMemorySearchRequest, parseNamedGroupChatContextRequest, parseRecentGroupChatFollowupRequest, parseWebSearchRequest, parseWorkspaceSurveyRequest, selectToolCandidates, shouldSemanticallyValidateToolCandidates } from '../utils/tool_intent.js'
 import { resolveGroupOperatorRole, toolRegistry } from '../tools/index.js'
 import { relayImagesToVision } from '../tools/vision_relay.js'
@@ -2370,20 +2370,13 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
             })
             logger.info(`[AI-Plugin] [畅聊] Agent任务已收尾: ${fastAgentTask.taskId}, status=${fastAgentTask.status}`)
         }
-        await this.saveFastChatToPersonalHistory(e, normalized, replyText, memoryContext?.history)
+        await this.saveFastChatToPersonalHistory(e, normalized, replyText)
 
     }
 
-    async saveFastChatToPersonalHistory(e, normalized, replyText, existingHistory = null) {
+    async saveFastChatToPersonalHistory(e, normalized, replyText) {
         const userId = String(normalized.userId)
         try {
-            const history = Array.isArray(existingHistory)
-                ? existingHistory
-                : (await this.conversationManager.getUserHistoryWithCheckpoint(userId)).history
-            const strippedHistory = stripMediaPartsFromHistory(history)
-            if (strippedHistory.removed > 0) {
-                logger.info(`[AI-Plugin] [畅聊] 已从同步历史移除 ${strippedHistory.removed} 个历史图片/媒体输入，避免重复消耗多模态 token`)
-            }
             const groupName = e.group_name || e.group?.name || e.sender?.group_name || `群 ${normalized.groupId}`
             const memoryText = [
                 '【畅聊模式记录】以下内容来自群聊畅聊模式，已同步到个人对话记忆，供后续普通 #c 对话延续上下文。',
@@ -2395,7 +2388,6 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
             ].filter(Boolean).join('\n')
 
             const updatedHistory = [
-                ...strippedHistory.history,
                 {
                     role: 'user',
                     parts: [{ text: memoryText }],
@@ -2419,7 +2411,7 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
                     })
                 }
             ]
-            await this.conversationManager.saveUserHistory(userId, updatedHistory)
+            await this.conversationManager.appendUserHistory(userId, compactConversationHistory(updatedHistory))
             logger.info(`[AI-Plugin] [畅聊] 已同步畅聊记录到用户 ${userId} 的普通对话记忆`)
 
             const summaryCounter = await this.conversationManager.advanceAutoSummaryCounter(userId)

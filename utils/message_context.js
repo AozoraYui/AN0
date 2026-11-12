@@ -339,5 +339,5 @@ export function buildEnvironmentHint(e = {}) {
     } else {
         environmentText = prompts?.environment?.private_chat || '【当前聊天环境】这是与用户的私聊对话，属于安全环境。可以正常交流。'
     }
-    return `${environmentText}\n${selfProfileRule}`
+    return `【当前会话来源：QQ】\n${environmentText}\n${selfProfileRule}`
 }

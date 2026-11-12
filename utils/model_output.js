@@ -20,12 +20,12 @@ function stripInternalTags(text) {
     return result
 }
 
-function stripInternalSections(text) {
+function stripInternalSections(text, { preserveMarkdown = false } = {}) {
     const lines = String(text || '').split('\n')
     const firstContentIndex = lines.findIndex(line => line.trim())
     if (firstContentIndex < 0) return ''
 
-    if (lines[firstContentIndex].trim().startsWith('>')) {
+    if (!preserveMarkdown && lines[firstContentIndex].trim().startsWith('>')) {
         let index = firstContentIndex
         while (index < lines.length && (!lines[index].trim() || lines[index].trim().startsWith('>'))) index++
         lines.splice(firstContentIndex, index - firstContentIndex)
@@ -35,10 +35,30 @@ function stripInternalSections(text) {
     let inInternalSection = false
     let inInternalFence = false
     let stripNextFinalLabel = false
+    let contentFence = null
     for (const line of lines) {
         const trimmed = line.trim()
+        // Markdown examples may contain words such as "Analysis:". Only treat
+        // those as internal headings outside an ordinary fenced code block.
+        if (preserveMarkdown && !inInternalSection && !inInternalFence) {
+            if (contentFence) {
+                output.push(line)
+                const closing = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/)
+                if (closing && closing[1][0] === contentFence[0] && closing[1].length >= contentFence.length) contentFence = null
+                continue
+            }
+            const opening = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/)
+            if (opening) {
+                if (/^(?:thinking|analysis|reasoning)\s*$/i.test(opening[2].trim())) inInternalFence = opening[1]
+                else { contentFence = opening[1]; output.push(line) }
+                continue
+            }
+        }
         if (inInternalFence) {
-            if (/^\x60{3}\s*$/.test(trimmed)) {
+            const closing = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/)
+            if (preserveMarkdown
+                ? closing && closing[1][0] === inInternalFence[0] && closing[1].length >= inInternalFence.length
+                : /^\x60{3}\s*$/.test(trimmed)) {
                 inInternalFence = false
                 stripNextFinalLabel = true
             }
@@ -70,19 +90,24 @@ function stripInternalSections(text) {
         output.push(line)
     }
 
-    return output.join('\n').trim()
+    return preserveMarkdown ? output.join('\n') : output.join('\n').trim()
 }
 
-export function sanitizeModelOutput(text) {
-    let result = String(text || '').trim()
-    if (!result) return ''
+export function sanitizeModelOutput(text, options = {}) {
+    // Preserve Markdown indentation and hard line breaks, trimming only blank
+    // boundary lines. QQ keeps its existing whitespace/quote cleanup behavior.
+    const trim = value => options.preserveMarkdown
+        ? value.replace(/^(?:[ \t]*\r?\n)+/, '').replace(/(?:\r?\n[ \t]*)+$/, '')
+        : value.trim()
+    let result = trim(String(text || ''))
+    if (!result.trim()) return ''
     result = stripInternalTags(result)
-    result = stripInternalSections(result)
-    return result.trim()
+    result = stripInternalSections(result, options)
+    return result.trim() ? trim(result) : ''
 }
 
-export function sanitizeUserFacingOutput(text) {
-    return sanitizeModelOutput(text, { userFacing: true })
+export function sanitizeUserFacingOutput(text, options = {}) {
+    return sanitizeModelOutput(text, options)
 }
 
 export function sanitizePlainTextOutput(text) {

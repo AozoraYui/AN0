@@ -83,7 +83,7 @@ export function getTurnSpeakerLabel(turn = {}, options = {}) {
     if (meta) {
         return meta.speaker_is_bot
             ? (options.aiName || meta.speaker_name || 'AI')
-            : `${meta.speaker_name}${meta.speaker_user_id ? `(QQ ${meta.speaker_user_id})` : ''}`
+            : `${meta.speaker_name}${/^\d{5,12}$/.test(meta.speaker_user_id) ? `(QQ ${meta.speaker_user_id})` : ''}`
     }
     if (turn?.role === 'model') return options.aiName || 'AI'
     const fallbackUserId = asText(options.defaultUserId)
@@ -93,14 +93,24 @@ export function getTurnSpeakerLabel(turn = {}, options = {}) {
 export function formatSpeakerAwareHistoryTurn(turn = {}, options = {}) {
     const text = getTurnText(turn)
     if (!text) return ''
-    return `${getTurnSpeakerLabel(turn, options)}: ${text}`
+    const source = getTurnChannelLabel(turn)
+    return `${getTurnSpeakerLabel(turn, options)}: ${text}${source ? ` [来源：${source}]` : ''}`
+}
+
+export function getTurnChannelLabel(turn = {}) {
+    const source = turn?.meta?.source
+    if (source === 'mobile_chat') return '移动客户端'
+    if (['direct', 'direct_chat', 'fast_chat'].includes(source)) {
+        return turn?.meta?.scope === 'group' ? 'QQ 群聊' : 'QQ 私聊'
+    }
+    return ''
 }
 
 export function toModelHistoryTurn(turn = {}) {
-    return {
-        role: turn?.role === 'model' ? 'model' : 'user',
-        parts: Array.isArray(turn?.parts) ? turn.parts : []
-    }
+    const source = getTurnChannelLabel(turn)
+    const parts = Array.isArray(turn?.parts) ? turn.parts.map(part => ({ ...part })) : []
+    if (source) parts.unshift({ text: `【历史对话来源：${source}】` })
+    return { role: turn?.role === 'model' ? 'model' : 'user', parts }
 }
 
 export function toModelHistory(history = []) {

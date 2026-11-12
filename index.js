@@ -2,6 +2,7 @@ import { pluginLogger as logger } from './utils/plugin_logger.js'
 import fs from 'node:fs'
 import { Config, HISTORY_DIR } from './utils/config.js'
 import { AiClient } from './client/AiClient.js'
+import { startMobileWsServer } from './utils/mobile_ws.js'
 import { ConversationManager } from './model/conversation.js'
 import { AIScheduler } from './utils/scheduler.js'
 import { vectorMemory } from './utils/vector_memory.js'
@@ -95,6 +96,8 @@ for (let i in files) {
         }
     }
 }
+
+void startMobileWsServer(global.AIPluginClient)
 
 logger.info('AI-Plugin加载成功')
 logger.info(`当前版本${Config.version}`)

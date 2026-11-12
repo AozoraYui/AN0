@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Config } from './config.js'
-import { buildSpeakerMeta, getTurnSpeakerLabel, getTurnText, normalizeTurnMeta } from './speaker_context.js'
+import { buildSpeakerMeta, getTurnChannelLabel, getTurnSpeakerLabel, getTurnText, normalizeTurnMeta } from './speaker_context.js'
 import { ensureDir, formatDBTimestampToBeijing, getDBTimestamp, getTodayDateStr } from './common.js'
 import { vectorDB } from './vector_db.js'
 
@@ -322,10 +322,12 @@ export function buildHistoryRowVectorDocs(row = {}) {
         speaker_name: speaker.speaker_name,
         speaker_is_bot: speaker.speaker_is_bot,
         scope: speaker.scope || 'private',
-        source: speaker.source || 'user_history'
+        source: speaker.source || 'user_history',
+        channel: getTurnChannelLabel(row)
     }, [
         `说话人: ${getTurnSpeakerLabel({ ...row, meta: speaker }, { aiName: Config.AI_NAME, defaultUserId: userId })}`,
-        `日期: ${dateStr}`
+        `日期: ${dateStr}`,
+        getTurnChannelLabel(row) ? `聊天渠道: ${getTurnChannelLabel(row)}` : ''
     ])
 }
 

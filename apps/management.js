@@ -5,6 +5,7 @@ import yaml from 'yaml'
 import { Config, MODELS_CONFIG_FILE } from '../utils/config.js'
 import { getAccessConfig, saveAccessConfig } from '../utils/access.js'
 import { vectorMemory } from '../utils/vector_memory.js'
+import { handleMobileAccountCommand } from '../utils/mobile_account_admin.js'
 
 function saveRuntimeSwitch(key, value) {
     const fileContent = fs.readFileSync(MODELS_CONFIG_FILE, 'utf8')
@@ -49,6 +50,7 @@ export class ManagementHandler extends plugin {
             event: 'message',
             priority: 1140,
             rule: [
+                { reg: /^#ai移动端(?:(绑定码|绑定状态|解绑)\s+\d{5,12}|重置接入码|状态)$/i, fnc: 'mobileAccountAdmin', permission: 'master' },
                 { reg: /^#ai模型列表$/i, fnc: 'listModels', permission: 'master' },
                 { reg: /^#ai模型测试(?:\s+(.+))?$/i, fnc: 'testModel', permission: 'master' },
                 { reg: /^#ai(禁用|启用)\s*(.+)$/i, fnc: 'toggleModelDisabledState', permission: 'master' },
@@ -68,6 +70,10 @@ export class ManagementHandler extends plugin {
         })
         this.client = global.AIPluginClient
         this.conversationManager = global.AIPluginConversationManager
+    }
+
+    async mobileAccountAdmin(e) {
+        return handleMobileAccountCommand(e)
     }
 
     async toggleModelDisabledState(e) {

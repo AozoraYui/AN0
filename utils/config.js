@@ -165,6 +165,22 @@ function buildPersonaPrimer(aiName, prompts) {
     ]
 }
 
+// Older installations keep the stock QQ formatting rules in ai_prompt.yaml.
+// Scope those known clauses for mobile without rewriting the saved persona or
+// changing the QQ primer. Preserve every other customized instruction.
+function buildMobilePersonaPrimer(primer) {
+    if (!Array.isArray(primer)) return []
+    return primer.map(turn => ({
+        ...turn,
+        parts: (turn.parts || []).map(part => ({
+            ...part,
+            ...(typeof part.text === 'string' ? { text: part.text
+                .replaceAll('【重要格式要求 - 最高优先级】', '【QQ 渠道格式要求 - 仅 QQ 生效】')
+                .replaceAll('我会一直用纯文本回答哦，绝对不会使用任何Markdown格式！', '我会按当前渠道的格式要求回复。') } : {})
+        }))
+    }))
+}
+
 function parseImageLimit(val, defaultValue) {
     if (val === null || val === undefined || val === '') return defaultValue
     if (val === Infinity) return Infinity
@@ -209,6 +225,8 @@ export function expandPrompt(template, vars = {}) {
 export const PRESETS_FILE = path.join(DATA_DIR, 'draw_presets.yaml')
 export const ACCESS_CONTROL_FILE = path.join(DATA_DIR, 'access_control.yaml')
 export const MODELS_CONFIG_FILE = path.join(DATA_DIR, 'models_config.yaml')
+export const MOBILE_WS_CONFIG_FILE = path.join(DATA_DIR, 'mobile_ws.yaml')
+export const MOBILE_WS_TEMPLATE_FILE = path.join(TEMPLATE_DIR, 'mobile_ws.yaml')
 export const MODEL_STATUS_FILE = path.join(DATA_DIR, 'model_status.json')
 export const DISABLED_MODELS_FILE = path.join(DATA_DIR, 'disabled_models.json')
 export const SUMMARY_CACHE_DIR = path.join(DATA_DIR, 'summary_cache')
@@ -365,6 +383,7 @@ export const Config = {
         return config.personaPrimer ?? buildPersonaPrimer(aiName, prompts)
     },
     set personaPrimer(val) { config.personaPrimer = val },
+    get mobilePersonaPrimer() { return buildMobilePersonaPrimer(this.personaPrimer) },
     get AI_NAME() { return config.AI_NAME ?? loadedAIName ?? '诺亚' },
     set AI_NAME(val) { config.AI_NAME = val },
     get DEFAULT_MODEL_GROUP() { return global.AIPluginClient?.defaultModelGroup ?? config.DEFAULT_MODEL_GROUP ?? defaultConfig.DEFAULT_MODEL_GROUP },

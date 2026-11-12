@@ -1,0 +1,44 @@
+# 移动客户端账户/WebSocket 服务。默认关闭；修改后重启云崽。
+# AI 回复保留 Markdown 源文本，由移动端渲染；QQ 渠道继续使用纯文本。
+# 仅监听 127.0.0.1，Android 远程访问请通过同机 HTTPS/WSS 反向代理。
+enabled: false
+port: 8700
+path: /ai-plugin/mobile
+
+# 协议 v3：握手必须携带 Authorization: Bearer <服务器接入码>。
+# 首次启用时自动生成接入码，只在控制台显示一次；账户库只保存摘要。
+# 主人发送 #ai移动端重置接入码 可重新生成，旧接入码和旧连接立即失效。
+# 用户在 Android 中按服务器填写接入码，不要硬编码进 APK，也不要放 URL。
+# 通过握手后仍需独立账号注册/登录或会话 token 认证。
+# 账户库：plugins/AI-Plugin/data/mobile_client_db/account.db，与记忆库独立。
+# 创建所需账号后可关闭注册；现有账号仍可登录。
+registration_enabled: true
+
+# 同机 WSS 代理覆盖 X-Forwarded-For 为单个真实 IP、X-Forwarded-Proto 为 https 后开启。
+# 开启后缺失、不合规的代理头会被拒绝；不要透传客户端自报的这些请求头。
+trust_proxy: false
+model_group: flash
+max_connections: 8
+max_unauthenticated_connections: 2
+max_connections_per_ip: 4
+max_connections_per_account: 3
+max_handshakes_per_minute: 30
+max_message_bytes: 32768
+max_text_chars: 12000
+max_output_chars: 24000
+# 最近历史条数；摘要和档案另外加载，0 仅关闭最近历史上下文。
+context_messages: 12
+max_requests_per_minute: 20
+max_auth_per_minute: 20
+# 按 UTC 自然日统计，保存在 account.db，重连/重启不重置。
+# 通过校验并取得额度即计次；审核拦截、模型失败或取消仍计次。
+# 一次对话可能调用审核、语义检索及生成模型，次数并非 token/费用的精确上限。
+max_requests_per_day: 200
+max_server_requests_per_day: 2000
+auth_timeout_seconds: 30
+request_timeout_seconds: 120
+max_tokens: 2048
+
+# Android 原生客户端不需发送 Origin。存在 Origin 时必须命中精确白名单。
+# 浏览器原生 WebSocket 无法设置 Authorization；仅配置 Origin 不足以接入本协议。
+allowed_origins: []

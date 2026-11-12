@@ -4306,7 +4306,6 @@ ${visualDescription}`
                     const cleanHistoryText = historyUserMessage || (allImages.length > 0 ? '【用户发送了图片】' : '')
                     const historyUserTurnParts = cleanHistoryText ? [{ text: cleanHistoryText }] : []
                     const compactedHistory = compactConversationHistory([
-                        ...history,
                         {
                             role: 'user',
                             parts: historyUserTurnParts,
@@ -4325,8 +4324,7 @@ ${visualDescription}`
                             })
                         }
                     ])
-                    const updatedHistory = compactedHistory
-                    await this.conversationManager.saveUserHistory(userId, updatedHistory)
+                    await this.conversationManager.appendUserHistory(userId, compactedHistory)
 
                     const summaryCounter = await this.conversationManager.advanceAutoSummaryCounter(userId)
                     if (summaryCounter.disabled) {

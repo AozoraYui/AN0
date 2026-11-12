@@ -1,0 +1,292 @@
+# 移动客户端 WebSocket / 账户协议 v3
+
+本服务由 AI-Plugin 自己提供，与云崽的其他 WebSocket 服务相互独立。默认关闭，插件监听 `127.0.0.1:8700`，路径为 `/ai-plugin/mobile`。协议 v3 在 HTTP Upgrade 阶段强制校验服务器接入码，通过后仍需独立账户和设备会话认证。不读取旧版的 `AI_PLUGIN_MOBILE_WS_TOKEN`，不兼容 v1/v2 客户端。
+
+## 启用与访问地址
+
+1. 编辑云崽下的 `plugins/AI-Plugin/config/mobile_ws.yaml`，设置 `enabled: true`。首次加载插件会从 `config_template/mobile_ws.yaml` 复制默认配置。
+2. 确认 `model_group` 对应的对话模型可用，然后重启云崽。首次成功启动时，控制台显示一条 43 位服务器接入码，请保存；后续重启不会再次显示明文。遗失或泄露时由机器人主人发送 `#ai移动端重置接入码`，从控制台取得新码。
+3. 同机测试可使用 `ws://127.0.0.1:8700/ai-plugin/mobile`。Android 远程访问需要同机反向代理提供 WSS；客户端填写的是代理对外的 IP/域名及 TLS 端口，常见为 `443`，路径保持一致。插件的 `8700` 是回环地址端口，直接从手机连接 `ws://服务器IP:8700` 不会连通。
+4. Android 服务器设置需保存 WSS 地址（含路径）和接入码，在握手中设置 `Authorization: Bearer <接入码>`。不要把接入码放入 URL、聊天消息或硬编码进 APK；公网客户端必须验证 TLS 证书，使用 IP 时证书也需要匹配该 IP。
+5. 创建所需账户后可设置 `registration_enabled: false`，重启后关闭注册，不影响已有账号登录。
+
+Nginx HTTPS 站点内示例（证书、域名和站点的 `listen 443 ssl` 按实际环境配置）：
+
+```nginx
+location = /ai-plugin/mobile {
+    proxy_pass http://127.0.0.1:8700/ai-plugin/mobile;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header Authorization $http_authorization;
+    # 覆盖为客户端实际 IP，不要透传客户端自报的地址。
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 900s;
+}
+```
+
+配合上面的代理头设置 `trust_proxy: true`，握手、认证、注册及绑定的 IP 限流才能区分真实用户。此模式只接受实际来自回环地址、`X-Forwarded-Proto: https`、且 `X-Forwarded-For` 为单个合法 IP 的连接；缺失或带有地址链时返回 403。该示例适用于 Nginx 直接终止 TLS 的单层代理。如果有 CDN/多层代理，需要先正确配置可信代理并把最终可信地址覆盖为单个 IP，不能直接转发客户端自报的这些头。默认 `false` 忽略代理头，同一代理后的用户共享 IP 限额。
+
+HTTP 握手示意（客户端的 WebSocket 库生成 Upgrade 所需其他头）：
+
+```http
+GET /ai-plugin/mobile HTTP/1.1
+Authorization: Bearer <43-character-server-access-key>
+```
+
+无接入码、格式错误或接入码不匹配时，在分配 WebSocket 和执行密码校验前返回 **401**；路径、Origin 或代理头不合法返回 **403**；握手过频返回 **429**（`Retry-After: 60`）；连接额度满返回 **503**。客户端不要对这些错误无限立即重连。
+
+原生 Android WebSocket 库需支持自定义握手头。原生客户端不用发送 `Origin`，有该头时必须精确匹配 `allowed_origins`。浏览器原生 WebSocket API 不能设置 `Authorization`，所以普通网页不能仅靠 Origin 白名单接入；当前协议面向原生客户端。URL 查询参数、二进制帧和协议未声明字段都会被拒绝。
+
+三种凭据用途独立：
+
+| 凭据 | 用途 | 来源与保管 |
+| --- | --- | --- |
+| 服务器接入码 | 允许建立 WebSocket | 服务器控制台生成，用户按服务器配置；不代替账号登录 |
+| 账号会话 token | 认证某个账号、某台设备 | 登录/续期返回，客户端安全保存；只有它授权访问账号与记忆 |
+| QQ 一次性绑定码 | 证明有权绑定指定 QQ | 主人生成、控制台复制；5 分钟、限用一次 |
+
+接入码重置会立即中断所有旧连接和正在生成的任务，旧接入码无法重新握手；账号与设备会话保留，更新接入码后可用原有账号会话续期。控制台输出可能被 systemd、PM2、容器等收集为日志，访问这些日志也需要妥善控制。普通插件日志、QQ 回复、`server.hello` 和状态查询不会显示凭据明文。接入码泄露后应重置，并检查设备会话与绑定状态。
+
+## 连接与账号
+
+全部消息为 JSON 文本帧。服务端连接后主动发送：
+
+```json
+{
+  "type":"server.hello","protocol":3,"registration_enabled":true,
+  "authentication":["account.login","account.session","account.register"],
+  "limits":{"max_text_chars":12000,"auth_timeout_seconds":30,"request_timeout_seconds":120},
+  "features":{"text_chat":true,"markdown":true,"qq_binding":true,"streaming":false,"history_pagination":false,"request_id_required":true}
+}
+```
+
+默认须在连接后 30 秒内完成账号认证，心跳不会延长此期限。同一连接连续 3 次凭据错误会关闭。`chat.send` 必须携带 `request_id`（1–64 位 ASCII 字母、数字、下划线或连字符），`chat.cancel` 使用目标请求 ID；其他请求也建议携带，响应尽可能原样带回。服务端按账号记录已受理的聊天 ID，在本次进程内保留 30 分钟、覆盖重连；重复发送返回 `duplicate_request_id`，不重放结果。不提供跨重启的幂等保证。账号操作失败返回 `error`；聊天失败返回 `chat.error`，均包含 `code`，可附带便于展示的 `message`。
+
+注册后自动登录：
+
+```json
+{"type":"account.register","username":"alice","password":"your-long-password","device_name":"Android phone","request_id":"register-1"}
+```
+
+密码登录（每次登录创建独立的设备会话）：
+
+```json
+{"type":"account.login","username":"alice","password":"your-long-password","device_name":"Android phone","request_id":"login-1"}
+```
+
+用户名为 3–32 位 ASCII 字母、数字或 `._-`，不区分大小写。密码为 10–128 个 Unicode 字符、最多 512 个 UTF-8 字节；设备名最多保留 80 个字符。
+
+注册、登录、会话续期和修改密码成功均返回同一结构：
+
+```json
+{
+  "type":"account.authenticated",
+  "protocol":3,
+  "request_id":"login-1",
+  "account":{"id":"account-uuid","username":"alice","qq_user_id":null},
+  "memory":{"shared_with_qq":false},
+  "session":{"id":"session-uuid","token":"43-character-base64url-secret","expires_at":1797081600000}
+}
+```
+
+`expires_at` 为 Unix 毫秒时间戳。设备会话有效期为 30 天，每个账户最多保留 10 个有效设备会话；超过后撤销最早的会话。客户端使用 Android Keystore 等安全存储持久保存 token，不必保存登录密码。
+
+断线重连时用本设备 token 认证：
+
+```json
+{"type":"account.session","token":"saved-session-token","device_name":"Android phone","request_id":"resume-1"}
+```
+
+**每次成功续期都会轮换 token，并延长 30 天。必须保存返回的新 token；旧 token 立即失效。** 会话 ID 保持不变，旧连接若正使用该会话会被关闭。多个设备应分别使用密码登录获得独立会话。续期响应丢失时可用密码重新登录。
+
+已经认证的连接不能再次调用注册/登录/续期；需要另建连接。获取当前账户与绑定状态：
+
+```json
+{"type":"account.info","request_id":"info-1"}
+```
+
+返回 `account.info`，包含 `account` 和 `memory`。
+
+## QQ 绑定与共享记忆
+
+1. 在移动端注册或登录。未绑定时也可以聊天，记忆归属于该移动账户，使用内部的 `mobile_<account UUID>` 身份保存。
+2. 在 QQ 中由机器人主人发送 `#ai移动端绑定码 123456789`。
+3. **一次性绑定码只输出到服务器控制台，不发到 QQ 回复，也不送给 AI。** 5 分钟过期，重新生成会作废该 QQ 的旧码。
+4. 登录后的移动端同时提交 QQ 和绑定码：
+
+```json
+{"type":"account.bind_qq","qq":"123456789","token":"console-pairing-token","request_id":"bind-1"}
+```
+
+成功：
+
+```json
+{
+  "type":"account.bound",
+  "request_id":"bind-1",
+  "account":{"id":"account-uuid","username":"alice","qq_user_id":"123456789"},
+  "memory":{"shared_with_qq":true}
+}
+```
+
+QQ 字段必须是字符串，不能只凭 QQ 号绑定。绑定码只能成功消费一次；一个账户最多绑定一个 QQ，一个 QQ 最多绑定一个账户。
+
+绑定后，每轮移动端对话读取该 QQ 现有的个人历史、记忆摘要和档案，新对话也追加到同一份 QQ 记忆中。QQ 普通聊天和畅聊保存也改为追加本轮消息，避免两端同时保存时覆盖对方的新记录。当前会话和历史记录都向模型标明来自 QQ 或移动客户端；摘要及向量记忆保留来源信息。若插件已启用向量记忆，移动端也会自动检索当前已验证身份有权访问的个人记忆，不取得主人或跨用户查询权限。
+
+绑定前的移动独立记忆保留在原身份下，**不会自动合并到 QQ 记忆**。解绑后重新登录，移动账号重新使用原来的独立记忆。QQ 原始记忆不会因为解绑被删除。绑定发生时，同账号正在生成的聊天被取消，其他在线设备收到 `account.changed`。
+
+主人命令：
+
+| 命令 | 行为 |
+| --- | --- |
+| `#ai移动端绑定码 QQ号` | 在服务器控制台生成一次性绑定码 |
+| `#ai移动端绑定状态 QQ号` | 查看绑定账号 |
+| `#ai移动端解绑 QQ号` | 作废未使用的绑定码、解除绑定、撤销该账号全部设备会话 |
+
+已经绑定的 QQ 须先由主人解绑再换绑。解绑、设备撤销、改密和 token 轮换后，旧会话不能继续读取或保存 QQ 记忆；正在生成的响应也会重新检查授权。token 持有人拥有对应会话权限，应仅在本人设备中使用。
+
+## 对话、取消与心跳
+
+```json
+{"type":"chat.send","request_id":"chat-1","text":"继续聊上次的话题"}
+```
+
+先返回：
+
+```json
+{"type":"chat.started","request_id":"chat-1"}
+```
+
+完成时先将用户和 AI 两条消息作为同一批追加到 SQLite，再返回：
+
+```json
+{"type":"chat.done","request_id":"chat-1","text":"## 回复标题\n\n**AI 的最终回复**","format":"markdown","saved":true}
+```
+
+`server.hello.features.markdown: true` 声明 Markdown 输出能力，`chat.done.format: "markdown"` 表示 `text` 是 Markdown 源文本，由客户端解析和渲染。JSON 中的 `\n` 会在解析后成为真正的换行，不要再次转义，也不要把整段答复包成代码块。移动端可支持标题、加粗、斜体、列表、引用、表格、链接和带语言标记的代码块；普通文字也能作为 Markdown 显示。错误、绑定和状态提示的 `message` 字段按普通文字展示。
+
+移动端提示词明确允许 Markdown，QQ 的纯文本限制只在 QQ 渠道生效。已有 `ai_prompt.yaml` 中旧模板的 QQ 格式要求会在构造移动端人设时限定作用范围，无需重写已有配置；其他自定义人设继续保留。共享记忆保留移动端的 Markdown 源文本及来源标记，当前回复格式由当前渠道决定，不随历史消息的来源变化。
+
+客户端将 Markdown 视为展示内容，不执行其中的 HTML、JavaScript 或其他脚本。渲染层关闭原始 HTML，链接仅接受 `http`/`https`；代码块始终作为可复制的文本。此接口当前没有图片/附件传输，Markdown 图片的自动联网加载暂不作为首版能力。渲染可能被长度上限截断的 Markdown 时，也应保持界面可用。
+
+审核阻止生成时返回 `chat.blocked`，带 `request_id` 和可展示的 `message`。失败返回 `chat.error`。被阻止、生成失败、输出不可发送、或者在生成阶段成功取消的请求不会追加记忆。每轮使用已有的内容安全审核，审核不确定或不可用时也不继续生成。
+
+取消正在审核或生成的请求：
+
+```json
+{"type":"chat.cancel","request_id":"chat-1"}
+```
+
+成功返回 `chat.cancelled`。已经进入记忆提交阶段时返回 `chat.error` / `request_already_finishing`；已保存的消息不能再通过取消撤回。若连接恰在提交后断开，服务端可能已保存但客户端尚未收到 `chat.done`。同一 ID 在 30 分钟内会被拒绝，无法用它查询之前的结果；改用新 ID 会作为另一轮对话处理，因此断线后的未知结果应交由用户确认，避免自动重复扣额度或写入记忆。目前没有请求结果查询/历史分页接口。已占用的请求 ID 在取消、失败或额度拒绝后也需换新 ID 重试。
+
+应用心跳（传输层也每 30 秒发送 WebSocket ping）：
+
+```json
+{"type":"ping","id":"heartbeat-1"}
+```
+
+返回 `{"type":"pong","id":"heartbeat-1"}`。无活动请求且 15 分钟没有客户端消息的连接被关闭。
+
+## 设备会话与改密
+
+查看当前账号有效设备会话：
+
+```json
+{"type":"account.sessions","request_id":"sessions-1"}
+```
+
+返回 `account.sessions` / `sessions` 数组，条目包含 `id`、`device_name`、`created_at`、`expires_at`、`current`，不返回任何设备 token。
+
+撤销某个属于自己的设备会话：
+
+```json
+{"type":"account.revoke_session","session_id":"target-session-uuid","request_id":"revoke-1"}
+```
+
+返回 `account.session_revoked`。被撤销的在线连接收到 `account.invalidated` 并关闭。无权撤销其他账户的会话。
+
+退出当前设备：
+
+```json
+{"type":"account.logout","request_id":"logout-1"}
+```
+
+返回 `account.logged_out`，撤销当前会话并正常关闭连接。客户端删除本地 token。
+
+修改密码（须提供当前密码）：
+
+```json
+{"type":"account.change_password","current_password":"old-long-password","new_password":"new-long-password","request_id":"password-1"}
+```
+
+成功撤销所有旧会话，再返回一个新的 `account.authenticated` 给当前设备。客户端替换本地 token，其余设备须重新登录。暂未提供忘记密码恢复/管理员重置接口。
+
+## 数据、限制与错误码
+
+账户库固定为云崽目录下的 `plugins/AI-Plugin/data/mobile_client_db/account.db`，与原有 `data/database/ai_plugin.db` 记忆库分开。账户库保存加盐 scrypt 密码摘要、服务器接入码/设备 token/QQ 绑定码的 SHA-256 摘要、QQ 绑定和每日对话计数，不保存密码或 token 明文，不保存聊天内容。新密码使用 scrypt `N=16384,r=8,p=5`；旧账号数据库会自动迁移，旧密码摘要在成功登录时升级。目录权限 `0700`、数据库权限 `0600`；使用 SQLite WAL，备份运行中的数据库应使用 SQLite 备份方式，或停机后完整处理 WAL 状态。
+
+默认资源限制：
+
+| 项目 | 默认值/行为 |
+| --- | --- |
+| 全部连接 / 未登录连接 | 8 / 2 |
+| 单 IP / 单账号在线连接 | 4 / 3；同一会话续期会替换旧连接 |
+| 握手 | 每 IP 每分钟 30 次，全服务每分钟 240 次；错误接入码也计次 |
+| 账号认证 | 每 IP 每分钟 20 次、每用户名每分钟 10 次、全服务每分钟 120 次；最多同时处理 2 个认证任务 |
+| 注册 | 额外限制每 IP 每小时 5 次 |
+| QQ 绑定 / 修改密码 | 每账号每分钟 5 次；绑定另限每 IP 每分钟 10 次 |
+| 聊天 | 每账号每分钟 20 次；每个记忆身份同时一个移动端请求 |
+| 每日对话额度 | 每账号 200 次、全服务 2000 次，按 UTC 自然日统计 |
+| 待完成底层调用 | 最多 `max_connections` 个；取消但尚未结束的调用仍占名额 |
+| 帧与队列 | 每连接每分钟 180 个数据/控制帧；等待处理最多 8 个消息；不启用压缩 |
+| 消息 | 每帧 32 KiB、输入 12,000 个 UTF-16 字符、输出最多 24,000 字符与 `max_tokens: 2048` |
+| 上下文 | 最近 12 条历史、合计约 16,000 字符；摘要、档案、语义检索另有限长 |
+| 超时 | 账号认证 30 秒、对话 120 秒；无请求且 15 分钟没有客户端消息时关闭 |
+
+以上可配置项见 `config_template/mobile_ws.yaml`。每日额度保存在账户库，重连、重启、QQ 绑定状态变化都不会重置；额度检查与占用在同一个事务内，拒绝不会部分扣减。通过参数/并发/频率校验并取得额度后即计一次，后续审核拦截、取消或模型失败仍计次，防止反复取消消耗模型资源。只保留最近约一周的每日计数。其他短期限流、重复请求 ID 记录保存在进程内，重启清空。每日次数限制不是 token 或费用精确预算：一次请求可涉及审核、语义检索、生成及记忆总结。
+
+大流量攻击仍需要上游代理、网络防火墙等处理。对外使用 WSS，避免公开原始 8700 端口，按需关闭注册；这些部署措施与插件内的认证和限流配合使用。
+
+主人可在 QQ 中发送 `#ai移动端状态` 查看协议、接入码版本、连接数、任务数和安全拦截计数，不会显示任何凭据。`#ai移动端重置接入码` 生成新入口凭据，只在服务器控制台显示。
+
+常见错误码：
+
+| 错误码 | 客户端处理 |
+| --- | --- |
+| `authentication_required` | 先注册/登录/续期 |
+| `authentication_failed` | 检查密码，或改用密码登录获取新会话 |
+| `session_expired`、`session_revoked` | 删除失效 token，重新登录 |
+| `registration_disabled` | 当前服务器关闭注册 |
+| `username_taken`、`invalid_username`、`invalid_password` | 展示账号输入错误 |
+| `invalid_pairing_token` | 检查 QQ、绑定码和有效期 |
+| `already_bound`、`qq_already_bound` | 由主人检查旧绑定 |
+| `account_changed` | 刷新绑定状态，再发送新请求 |
+| `unsupported_fields`、`unsupported_message` | 检查协议版本与字段 |
+| `rate_limited`、`server_busy` | 稍后重试，避免立即重连循环 |
+| `server_access_rotated` | 更新服务器接入码，再建立连接并认证账号 |
+| `account_connection_limit` | 关闭其他设备连接后重试；此次登录产生的会话已撤销 |
+| `authentication_timeout` | 在新连接的认证期限内完成登录 |
+| `request_id_required`、`invalid_request_id` | 生成合法请求 ID |
+| `duplicate_request_id` | 已受理过该 ID；不自动重复提交，不提供结果重放 |
+| `account_daily_limit`、`server_daily_limit` | 当天额度已用完，等 UTC 次日或联系管理员调整配置 |
+| `busy` | 等当前账号请求完成 |
+| `request_timeout`、`generation_failed` | 提示用户稍后重试 |
+| `unsafe_model_output`、`empty_model_output` | 本轮没有可发送回复 |
+| `memory_save_failed` | 未确认保存成功，提示用户检查服务状态 |
+
+当前使用 JSON 文本帧，AI 回复支持 Markdown，采用非流式接口，不开放 QQ 管理、工具执行、模型参数或客户端自报历史/用户身份。后续移动端可补历史分页与断线结果恢复、跨重启的请求幂等、流式回复、媒体输入、账户恢复与注销。绑定前后的独立记忆合并需要明确的迁移策略，当前不自动执行。
+
+## 回归测试
+
+```sh
+node scripts/mobile_account_eval.js
+node scripts/mobile_memory_eval.js
+node scripts/mobile_ws_eval.js
+node scripts/mobile_ws_security_eval.js
+npm test
+```
+
+新增测试使用临时账户/记忆库和本地假模型，不读取线上记忆，也不请求真实 AI 服务。
