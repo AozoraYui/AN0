@@ -8,6 +8,7 @@ import { parseGroupSendRequest } from '../utils/tool_intent.js'
 import { formatPendingActionHint, formatPendingTtl, savePendingAction } from '../utils/pending_actions.js'
 import { scoreSymbolicGroupNameMatch } from '../utils/group_match.js'
 import { toolRegistry } from './registry.js'
+import { getAdapterId, isQQOfficialBot, isSupportedPlatformId } from '../utils/platform_compat.js'
 
 const DEFAULT_PREFIX = '【主人转达】'
 const MAX_MESSAGE_LENGTH = 1000
@@ -143,7 +144,14 @@ export function parseGroupSendDisambiguationSelection(record = {}, instruction =
 }
 
 export async function fetchLiveGroups(bot) {
-    if (!bot?.sendApi) return { groups: [], error: '当前适配器不支持 get_group_list。' }
+    if (!bot?.sendApi) {
+        // 官方适配器缓存的是已见过的群，不保证完整；仅用于候选展示，不冒充完整群列表。
+        if (isQQOfficialBot(bot) && bot.gl?.values) {
+            const groups = [...bot.gl.values()].map(group => normalizeGroup({ ...group, source: 'official-cache' })).filter(Boolean)
+            return { groups, error: groups.length ? '官方机器人仅提供已缓存的群列表（未必完整）。' : '官方机器人尚无可用的群缓存。' }
+        }
+        return { groups: [], error: '当前适配器不支持 get_group_list。' }
+    }
     try {
         const res = await bot.sendApi('get_group_list', {})
         const rawGroups = Array.isArray(res)
@@ -219,12 +227,12 @@ export async function resolveTargetGroup(args = {}, event = {}, options = {}) {
     const target = cleanTargetText(args.target || args.group_name || args.group || '')
 
     const liveResult = await fetchLiveGroups(bot)
-    const capturedGroups = await getCapturedGroups(/^\d+$/.test(directGroupId || target) ? (directGroupId || target) : '')
+    const capturedGroups = await getCapturedGroups(isSupportedPlatformId(directGroupId || target) ? (directGroupId || target) : '')
     const groups = mergeGroups(liveResult.groups, capturedGroups)
 
     if (directGroupId) {
-        if (!/^\d{5,15}$/.test(directGroupId)) {
-            return { ok: false, error: '群号格式不正确，请提供纯数字 QQ 群号。', candidates: groups.slice(0, 8), liveError: liveResult.error }
+        if (!isSupportedPlatformId(directGroupId)) {
+            return { ok: false, error: '群号/OpenID 格式不正确。', candidates: groups.slice(0, 8), liveError: liveResult.error }
         }
         const exact = groups.find(group => group.groupId === directGroupId) || { groupId: directGroupId, groupName: '', source: 'direct' }
         return { ok: true, group: exact, candidates: [exact], liveError: liveResult.error }
@@ -386,18 +394,18 @@ function normalizeMessage(raw) {
 }
 
 async function sendGroupText(bot, groupId, text) {
-    const numericGroupId = Number(groupId)
-    if (!Number.isSafeInteger(numericGroupId) || numericGroupId <= 0) {
-        throw new Error('群号格式不正确，无法发送群消息。')
+    const normalizedGroupId = String(groupId || '').trim()
+    if (!isSupportedPlatformId(normalizedGroupId)) {
+        throw new Error('群号/OpenID 格式不正确，无法发送群消息。')
     }
-    const group = bot?.pickGroup ? bot.pickGroup(numericGroupId) : null
+    const group = bot?.pickGroup ? bot.pickGroup(getAdapterId({ bot }, normalizedGroupId)) : null
     if (group?.sendMsg) {
         await group.sendMsg(text)
         return 'pickGroup.sendMsg'
     }
     if (bot?.sendApi) {
         await bot.sendApi('send_group_msg', {
-            group_id: numericGroupId,
+            group_id: /^\d+$/.test(normalizedGroupId) ? Number(normalizedGroupId) : normalizedGroupId,
             message: text
         })
         return 'sendApi(send_group_msg)'

@@ -15,6 +15,8 @@ import { buildAvatarImageInputContext } from '../utils/avatar_input.js'
 import { buildAutoSemanticMemoryContext, compactConversationHistory, loadUserMemoryContext } from '../utils/memory_context.js'
 import { buildEnvironmentHint, buildParticipantIdentityHint, expandForwardMsg, expandInlineContent, extractCardInfo, isThirdPartySubjectQuery, resolvePrivateMemorySubject, shouldLoadPrivateMemoryContext, shouldPrioritizeCurrentMultimodalTurn } from '../utils/message_context.js'
 import { buildEventSpeakerMeta, buildSpeakerMeta, toModelHistory } from '../utils/speaker_context.js'
+import { resolveMemoryUserId } from '../utils/qq_official_identity.js'
+import { isQQOfficialBot } from '../utils/platform_compat.js'
 import { collectQQFaceImageUrls, describeQQFaceSegment, formatQQFaceSegments } from '../utils/qq_face.js'
 import { detectToolIntentFamilies, extractUrlsFromText, filterToolCallsByIntent, getPrimaryUserInstruction, hasExplicitDrawIntent, hasExplicitFileSendIntent, hasExplicitGroupChatContextIntent, hasGroupChatContextQuestion, hasStrongGroupChatContextQuestion, hasExplicitHumanizeIntent, hasExplicitLocalFileReadIntent, hasExplicitUserProfileHistoryExtractionIntent, hasExplicitUserProfileUpdateIntent, hasExplicitWebFetchIntent, hasNegatedDrawIntent, hasSemanticValidationFamily, inferAutonomousUserProfileUpdate, isContinuationToolInstruction, parseExplicitLocalFileReadRequest, parseGroupChatDigestRequest, parseGroupLeaveRequest, parseGroupSendRequest, parseMemorySearchRequest, parseNamedGroupChatContextRequest, parsePluginUpdateRequest, parseQQUserLookupRequest, parseRecentGroupChatFollowupRequest, parseWebSearchRequest, parseWorkspaceSurveyRequest, selectToolCandidates, shouldSemanticallyValidateToolCandidates } from '../utils/tool_intent.js'
 import { claimPendingAction, clearPendingAction, loadPendingAction, parseStandalonePendingCommand, parseStrictPendingDecision, releasePendingActionClaim } from '../utils/pending_actions.js'
@@ -2068,8 +2070,9 @@ export class ChatHandler extends plugin {
                 logger.info(`[AI-Plugin] 当前消息检测到 @ 成员: ${mentionedUserIds.join(', ')}`)
             }
             const identityQueryText = originalUserMessage || userMessage
-            const thirdPartyFocusedQuery = isThirdPartySubjectQuery(identityQueryText, e.user_id, mentionedUserIds)
-            const privateMemorySubject = resolvePrivateMemorySubject(e.user_id, mentionedUserIds, {
+            const memoryUserId = await resolveMemoryUserId(e)
+            const thirdPartyFocusedQuery = isThirdPartySubjectQuery(identityQueryText, memoryUserId, mentionedUserIds)
+            const privateMemorySubject = resolvePrivateMemorySubject(memoryUserId, mentionedUserIds, {
                 thirdPartyFocused: thirdPartyFocusedQuery,
                 isMaster: e.isMaster === true
             })
@@ -2177,8 +2180,8 @@ export class ChatHandler extends plugin {
 
 
             const isSingleMode = e._singleMode === true
-            const userId = e.user_id
-            const memorySubjectUserId = privateMemorySubject.userId || userId
+            const userId = memoryUserId
+            const memorySubjectUserId = privateMemorySubject.userId || memoryUserId
             const memorySubjectLabel = targetSubjectUserId ? `被 @ 成员 QQ ${targetSubjectUserId} 的` : '当前用户'
             const prioritizeCurrentMultimodalTurn = shouldPrioritizeCurrentMultimodalTurn(originalUserMessage || userMessage, {
                 hasDirectImages: allImages.length > 0
@@ -3106,7 +3109,7 @@ ${visualDescription}`
                                     logger.warn(`[AI-Plugin] group_chat_context 图片预读失败: ${err.message}`)
                                 }
                             }
-                                    userMessage = userMessage + '\n\n【重要指令】以上为畅聊模式捕获的公开聊天流水或跨群个人消息查询结果。每行“昵称(QQ): 内容”是说话人归属的唯一依据；禁止把 A 的发言、行为或偏好归给 B 或当前发言者；无法确认时标注“说话人不确定”。请严格基于这些记录回答用户关于“之前聊了什么/发生了什么/前情提要/别的群刚说了什么”的问题；如果记录里包含图片且下面提供了“群聊上下文图片预读摘要”，可以结合摘要回答；如果没有摘要，就只能说明有图片元信息，不能编造图片内容。记录不足时要明确说明只能看到已捕获的部分，并遵守工具结果中的范围与隐私提示。' + formattedResult + imageSummaryBlock
+                                    userMessage = userMessage + '\n\n【重要指令】以上为畅聊模式捕获的公开聊天流水或跨群个人消息查询结果。每行“昵称(平台用户 ID): 内容”是说话人归属的唯一依据；禁止把 A 的发言、行为或偏好归给 B 或当前发言者；无法确认时标注“说话人不确定”。请严格基于这些记录回答用户关于“之前聊了什么/发生了什么/前情提要/别的群刚说了什么”的问题；如果记录里包含图片且下面提供了“群聊上下文图片预读摘要”，可以结合摘要回答；如果没有摘要，就只能说明有图片元信息，不能编造图片内容。记录不足时要明确说明只能看到已捕获的部分，并遵守工具结果中的范围与隐私提示。' + formattedResult + imageSummaryBlock
                             logger.info(`[AI-Plugin] ${call.name} 完成，结果已注入`)
                         } else if (call.name === 'group_chat_digest') {
                             groupChatContextToolUsed = true
@@ -3601,7 +3604,7 @@ ${visualDescription}`
                         this.conversationManager.db,
                         currentToolInstruction || originalUserMessage || userMessage,
                         {
-                            actorUserId: userId,
+                            actorUserId: memoryUserId,
                             userId: targetSubjectUserId || '',
                             currentGroupId: e.group_id,
                             isMaster: e.isMaster === true,
@@ -3786,6 +3789,13 @@ ${visualDescription}`
             })
 
             let contents = [...Config.personaPrimer]
+            if (isQQOfficialBot(e)) {
+                contents.push({
+                    role: 'user',
+                    parts: [{ text: '【当前会话来源】本轮对话来自 QQ 官方机器人。请按当前会话渠道理解用户消息；不要将其误称为普通 OneBot/手机客户端消息。' }]
+                })
+                contents.push({ role: 'model', parts: [{ text: '明白，我会按 QQ 官方机器人渠道处理当前对话。' }] })
+            }
 
             // 添加当前服务器时间（放在最前面，确保不被旧记忆干扰）
             const timeStr = getBeijingTimeStr()
@@ -3801,7 +3811,7 @@ ${visualDescription}`
             if (incrementalCheckpoint) {
                 contents.push({
                     "role": "user",
-                    "parts": [{ "text": `【${memorySubjectLabel}记忆总结】以下内容明确归属于 ${targetSubjectUserId ? `QQ ${targetSubjectUserId}` : `当前发言者 QQ ${userId}`}，不得套用到其他成员：\n${incrementalCheckpoint}` }]
+                    "parts": [{ "text": `【${memorySubjectLabel}记忆总结】以下内容明确归属于 ${targetSubjectUserId ? `QQ ${targetSubjectUserId}` : `当前发言者 ${/^\d{5,12}$/.test(String(userId)) ? `QQ ${userId}` : `平台 ID ${userId}`}`}，不得套用到其他成员：\n${incrementalCheckpoint}` }]
                 })
                 contents.push({
                     "role": "model",
@@ -3811,7 +3821,7 @@ ${visualDescription}`
             if (userProfileText) {
                 contents.push({
                     "role": "user",
-                    "parts": [{ "text": `【${memorySubjectLabel}个人档案】这是从历次全量/增量总结中维护出的稳定画像，明确归属于 ${targetSubjectUserId ? `QQ ${targetSubjectUserId}` : `当前发言者 QQ ${userId}`}。可以回答请求涉及的非敏感印象和字段，但不要展示完整档案，不要顺带展开无关字段，也不要透露精确住址、联系方式、账号凭据等高敏感信息：\n${userProfileText}` }]
+                    "parts": [{ "text": `【${memorySubjectLabel}个人档案】这是从历次全量/增量总结中维护出的稳定画像，明确归属于 ${targetSubjectUserId ? `QQ ${targetSubjectUserId}` : `当前发言者 ${/^\d{5,12}$/.test(String(userId)) ? `QQ ${userId}` : `平台 ID ${userId}`}`}。可以回答请求涉及的非敏感印象和字段，但不要展示完整档案，不要顺带展开无关字段，也不要透露精确住址、联系方式、账号凭据等高敏感信息：\n${userProfileText}` }]
                 })
                 contents.push({
                     "role": "model",
@@ -4309,7 +4319,7 @@ ${visualDescription}`
                         {
                             role: 'user',
                             parts: historyUserTurnParts,
-                            meta: buildEventSpeakerMeta(e, { source: 'direct_chat' })
+                            meta: buildEventSpeakerMeta(e, { userId: memoryUserId, source: isQQOfficialBot(e) ? 'qq_official_bot' : 'direct_chat' })
                         },
                         {
                             role: 'model',
@@ -4319,14 +4329,14 @@ ${visualDescription}`
                                 nickname: Config.AI_NAME,
                                 isBot: true,
                                 scope: e.group_id ? 'group' : 'private',
-                                source: 'direct_chat',
+                                source: isQQOfficialBot(e) ? 'qq_official_bot' : 'direct_chat',
                                 groupId: e.group_id || ''
                             })
                         }
                     ])
-                    await this.conversationManager.appendUserHistory(userId, compactedHistory)
+                    await this.conversationManager.appendUserHistory(memoryUserId, compactedHistory)
 
-                    const summaryCounter = await this.conversationManager.advanceAutoSummaryCounter(userId)
+                    const summaryCounter = await this.conversationManager.advanceAutoSummaryCounter(memoryUserId)
                     if (summaryCounter.disabled) {
                         logger.debug(`[AI-Plugin] 自动增量总结已关闭: AUTO_SUMMARY_THRESHOLD=${Config.AUTO_SUMMARY_THRESHOLD}`)
                     } else if (!summaryCounter.error) {
@@ -4337,9 +4347,9 @@ ${visualDescription}`
                         logger.info(`[AI-Plugin] 用户 ${userId} 距上次增量总结已达 ${summaryCounter.count} 轮，自动触发增量总结`)
                         const todayStr = getTodayDateStr()
                         try {
-                            await this.conversationManager.createIncrementalCheckpoint(userId, todayStr, 0, modelGroupKey)
-                            await this.conversationManager.resetAutoSummaryCounter(userId)
-                            logger.info(`[AI-Plugin] 用户 ${userId} 增量总结完成，自动总结计数已重置，保留对话历史`)
+                            await this.conversationManager.createIncrementalCheckpoint(memoryUserId, todayStr, 0, modelGroupKey)
+                            await this.conversationManager.resetAutoSummaryCounter(memoryUserId)
+                            logger.info(`[AI-Plugin] 用户 ${memoryUserId} 增量总结完成，自动总结计数已重置，保留对话历史`)
                         } catch (summaryErr) {
                             logger.error(`[AI-Plugin] 自动增量总结失败:`, summaryErr)
                         }

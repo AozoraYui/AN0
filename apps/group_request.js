@@ -1,6 +1,7 @@
 import { pluginLogger as logger } from '../utils/plugin_logger.js'
 import plugin from '../../../lib/plugins/plugin.js'
 import { GROUP_REQUEST_KEY, GROUP_REQUEST_TTL_SECONDS } from '../tools/group_admin.js'
+import { pickEventGroup } from '../utils/platform_compat.js'
 
 /**
  * 入群申请监听
@@ -8,65 +9,87 @@ import { GROUP_REQUEST_KEY, GROUP_REQUEST_TTL_SECONDS } from '../tools/group_adm
  * 供 AI 的 group_request_list / group_request_handle 工具读取与处理。
  * 仅做记录，不自动同意或拒绝。
  */
+async function captureGroupRequest(e, { officialBot = false } = {}) {
+    try {
+        const isSupportedRequest = officialBot
+            ? e.notice_type === 'group' && e.sub_type === 'join_request'
+            : e.request_type === 'group' && e.sub_type === 'add'
+        const requestId = String(e.join_request_id || e.flag || '').trim()
+        if (!isSupportedRequest || !e.group_id || !e.user_id || !requestId) return false
+        if (typeof redis === 'undefined' || !redis.set) return false
+
+        const client = global.AIPluginClient
+        if (!client || client.enableGroupAdmin === false) return false
+
+        let nickname = e.nickname || e.username || ''
+        if (!nickname) {
+            try {
+                const info = await (e.bot ?? Bot).pickUser?.(e.user_id)?.getInfo?.()
+                nickname = info?.nickname || ''
+            } catch { /* 忽略 */ }
+        }
+
+        const record = {
+            user_id: String(e.user_id),
+            group_id: String(e.group_id),
+            flag: requestId,
+            sub_type: officialBot ? 'official_join_request' : e.sub_type,
+            source: officialBot ? 'qq_official_bot' : 'onebot',
+            comment: e.comment || e.verify_info || e.apply_source || '',
+            nickname: nickname || '',
+            time: Date.now()
+        }
+        await redis.set(GROUP_REQUEST_KEY(record.group_id, record.user_id, requestId), JSON.stringify(record), { EX: GROUP_REQUEST_TTL_SECONDS })
+        logger.info(`[AI-Plugin] 已记录${officialBot ? '官方机器人' : ''}入群申请：群 ${record.group_id} 用户 ${record.user_id}`)
+
+        try {
+            const group = pickEventGroup(e)
+            const who = `${record.nickname || '未知用户'}(${record.user_id})`
+            const comment = record.comment ? `\n申请信息：${record.comment}` : ''
+            if (group?.sendMsg) {
+                const instruction = officialBot
+                    ? '该适配器暂不支持在聊天中自动审批，请前往 QQ 开放平台处理。'
+                    : '你可以直接回复「同意申请」或「拒绝申请」；有多条申请时请带上用户 ID 或昵称。'
+                await group.sendMsg(`收到入群申请：${who}${comment}\n${instruction}`)
+                logger.info(`[AI-Plugin] 已发送入群申请提示：群 ${record.group_id} 用户 ${record.user_id}`)
+            } else {
+                logger.warn(`[AI-Plugin] 无法发送入群申请提示：未取得群对象，群 ${record.group_id}`)
+            }
+        } catch (noticeErr) {
+            logger.warn(`[AI-Plugin] 发送入群申请提示失败: ${noticeErr.message}`)
+        }
+    } catch (err) {
+        logger.error('[AI-Plugin] 记录入群申请失败:', err)
+    }
+    return false
+}
+
 export class AIGroupRequest extends plugin {
     constructor() {
         super({
             name: '[AI插件]AI入群申请监听',
-            dsc: '记录加群申请供 AI 审核',
+            dsc: '记录入群申请供 AI 审核',
             event: 'request.group.add',
             priority: 5000
         })
     }
 
     async accept(e) {
-        try {
-            // 仅处理加群申请
-            if (e.request_type !== 'group' || e.sub_type !== 'add') return false
-            if (!e.group_id || !e.user_id || !e.flag) return false
-            if (typeof redis === 'undefined' || !redis.set) return false
+        return captureGroupRequest(e)
+    }
+}
 
-            // 仅在「AI插件已开启群管理功能」时记录，避免无谓占用 redis
-            const client = global.AIPluginClient
-            if (!client || client.enableGroupAdmin === false) return false
+export class AIOfficialBotGroupRequest extends plugin {
+    constructor() {
+        super({
+            name: '[AI插件]AI官方机器人入群申请监听',
+            dsc: '记录官方机器人入群申请',
+            event: 'notice.group.join_request',
+            priority: 5000
+        })
+    }
 
-            let nickname = e.nickname
-            if (!nickname) {
-                try {
-                    const info = await (e.bot ?? Bot).pickUser?.(e.user_id)?.getInfo?.()
-                    nickname = info?.nickname || ''
-                } catch { /* 忽略 */ }
-            }
-
-            const record = {
-                user_id: e.user_id,
-                group_id: e.group_id,
-                flag: e.flag,
-                sub_type: e.sub_type,
-                comment: e.comment || '',
-                nickname: nickname || '',
-                time: Date.now()
-            }
-            // 申请记录保留 24 小时；实际是否仍可处理由协议端最终决定。
-            await redis.set(GROUP_REQUEST_KEY(e.group_id, e.user_id, e.flag), JSON.stringify(record), { EX: GROUP_REQUEST_TTL_SECONDS })
-            logger.info(`[AI-Plugin] 已记录加群申请：群 ${e.group_id} 用户 ${e.user_id}`)
-
-            try {
-                const group = e.group || e.bot?.pickGroup?.(Number(e.group_id)) || (typeof Bot !== 'undefined' ? Bot.pickGroup?.(Number(e.group_id)) : null)
-                const who = `${record.nickname || '未知用户'}(${record.user_id})`
-                const comment = record.comment ? `\n申请留言：${record.comment}` : ''
-                if (group?.sendMsg) {
-                    await group.sendMsg(`收到加群申请：${who}${comment}\n你可以直接回复「同意申请」或「拒绝申请」；有多条申请时请带上 QQ 号或昵称。`)
-                    logger.info(`[AI-Plugin] 已发送加群申请提示：群 ${e.group_id} 用户 ${e.user_id}`)
-                } else {
-                    logger.warn(`[AI-Plugin] 无法发送加群申请提示：未取得群对象，群 ${e.group_id}`)
-                }
-            } catch (noticeErr) {
-                logger.warn(`[AI-Plugin] 发送加群申请提示失败: ${noticeErr.message}`)
-            }
-        } catch (err) {
-            logger.error('[AI-Plugin] 记录加群申请失败:', err)
-        }
-        // 不拦截事件，交还给其他插件继续处理
-        return false
+    async accept(e) {
+        return captureGroupRequest(e, { officialBot: true })
     }
 }

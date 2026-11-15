@@ -6,6 +6,8 @@ import { Config, MODELS_CONFIG_FILE } from '../utils/config.js'
 import { getAccessConfig, saveAccessConfig } from '../utils/access.js'
 import { vectorMemory } from '../utils/vector_memory.js'
 import { handleMobileAccountCommand } from '../utils/mobile_account_admin.js'
+import { isSupportedPlatformId } from '../utils/platform_compat.js'
+import { handleQQOfficialIdentityCommand } from '../utils/qq_official_identity.js'
 
 function saveRuntimeSwitch(key, value) {
     const fileContent = fs.readFileSync(MODELS_CONFIG_FILE, 'utf8')
@@ -51,14 +53,15 @@ export class ManagementHandler extends plugin {
             priority: 1140,
             rule: [
                 { reg: /^#ai移动端(?:(绑定码|绑定状态|解绑)\s+\d{5,12}|(管理员移除)\s+[0-9a-f-]{36}|管理员列表|重置接入码|状态)$/i, fnc: 'mobileAccountAdmin', permission: 'master' },
+                { reg: /^#ai官方(?:绑定码|绑定\s+[A-Za-z0-9_-]{32}|解绑)$/i, fnc: 'qqOfficialIdentity' },
+                { reg: /^#ai官方解绑QQ\s+\d{5,12}$/i, fnc: 'qqOfficialIdentity', permission: 'master' },
                 { reg: /^#ai模型列表$/i, fnc: 'listModels', permission: 'master' },
                 { reg: /^#ai模型测试(?:\s+(.+))?$/i, fnc: 'testModel', permission: 'master' },
                 { reg: /^#ai(禁用|启用)\s*(.+)$/i, fnc: 'toggleModelDisabledState', permission: 'master' },
                 { reg: /^#ai权限模式\s*(whitelist|blacklist)$/i, fnc: 'switchAccessMode', permission: 'master' },
-                { reg: /^#ai权限(添加|删除)\s*(白名单群|黑名单群|白名单用户|黑名单用户)\s*(\d+)$/i, fnc: 'modifyAccess', permission: 'master' },
-                { reg: /^#ai权限(添加|删除)\s*(白名单群|黑名单群|白名单用户|黑名单用户)\s*$/i, fnc: 'modifyAccess', permission: 'master' },
+                { reg: /^#ai权限(添加|删除)\s*(白名单群|黑名单群|白名单用户|黑名单用户)(?:\s+([A-Za-z0-9:_\uF03A_-]+))?$/i, fnc: 'modifyAccess', permission: 'master' },
                 { reg: /^#ai权限列表$/i, fnc: 'listAccessControl', permission: 'master' },
-                { reg: /^#ai信任群(添加|删除)\s*(\d+)$/i, fnc: 'modifyTrustedGroup', permission: 'master' },
+                { reg: /^#ai信任群(添加|删除)\s+([A-Za-z0-9:_\uF03A_-]+)$/i, fnc: 'modifyTrustedGroup', permission: 'master' },
                 { reg: /^#ai信任群列表$/i, fnc: 'listTrustedGroups', permission: 'master' },
                 { reg: /^#?ai(开启|关闭)群管理$/i, fnc: 'switchGroupAdmin', permission: 'master' },
                 { reg: /^#?ai(开启|关闭)代发$/i, fnc: 'switchGroupSend', permission: 'master' },
@@ -74,6 +77,10 @@ export class ManagementHandler extends plugin {
 
     async mobileAccountAdmin(e) {
         return handleMobileAccountCommand(e)
+    }
+
+    async qqOfficialIdentity(e) {
+        return handleQQOfficialIdentityCommand(e)
     }
 
     async toggleModelDisabledState(e) {
@@ -107,9 +114,9 @@ export class ManagementHandler extends plugin {
     }
 
     async modifyAccess(e) {
-        const textMatch = e.msg.match(/^#ai权限(添加|删除)\s*(白名单群|黑名单群|白名单用户|黑名单用户)\s*(\d+)$/i)
+        const textMatch = e.msg.match(/^#ai权限(添加|删除)\s*(白名单群|黑名单群|白名单用户|黑名单用户)(?:\s+([A-Za-z0-9:_\uF03A_-]+))?$/i)
         let action, typeKeyword, id
-        if (!textMatch) {
+        if (!textMatch || !textMatch[3]) {
             const atMatch = e.msg.match(/^#ai权限(添加|删除)\s*(白名单群|黑名单群|白名单用户|黑名单用户)\s*$/i)
             if (!atMatch) return
             const atSeg = e.message?.find(m => m.type === 'at')
@@ -124,9 +131,9 @@ export class ManagementHandler extends plugin {
         }
 
         // 输入验证
-        if (!/^\d{5,15}$/.test(id)) {
+        if (!isSupportedPlatformId(id)) {
             const entityType = typeKeyword.includes('群') ? '群号' : '用户ID'
-            return e.reply(`❌ ${entityType}格式不正确，请输入有效的${entityType}`)
+            return e.reply(`❌ ${entityType}格式不正确，请输入有效的${entityType}（支持 QQ 号或官方机器人 OpenID）`)
         }
 
         let targetListKey
@@ -561,15 +568,15 @@ export class ManagementHandler extends plugin {
     }
 
     async modifyTrustedGroup(e) {
-        const match = e.msg.match(/^#ai信任群(添加|删除)\s*(\d+)$/i)
+        const match = e.msg.match(/^#ai信任群(添加|删除)\s+([A-Za-z0-9:_\uF03A_-]+)$/i)
         if (!match) return
 
         const action = match[1]
         const groupId = match[2]
 
         // 输入验证
-        if (!/^\d{5,15}$/.test(groupId)) {
-            return e.reply(`❌ 群号格式不正确，请输入有效的群号`)
+        if (!isSupportedPlatformId(groupId)) {
+            return e.reply(`❌ 群号格式不正确，请输入有效的群号或官方机器人群 OpenID`)
         }
 
         let trustedGroups = Config.trustedGroups

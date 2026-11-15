@@ -1,0 +1,106 @@
+/**
+ * Platform compatibility helpers shared by protocol-specific integrations.
+ * Keep platform IDs as opaque strings: QQ OpenIDs are not QQ numbers.
+ */
+export function normalizePlatformId(value) {
+    return String(value ?? '').trim()
+}
+
+export function isSupportedPlatformId(value) {
+    const id = normalizePlatformId(value)
+    if (/^\d{5,15}$/.test(id)) return true
+    if (/^[a-f\d]{32}$/i.test(id)) return true
+    if (/^\d{5,15}[:_\uF03A-][a-f\d]{32}$/i.test(id)) return true
+    if (/^qg_[a-z\d_-]{1,120}$/i.test(id)) return true
+    return false
+}
+
+export function isQQOfficialBot(botOrEvent) {
+    const bot = botOrEvent?.bot || botOrEvent
+    const adapter = bot?.adapter
+    return String(adapter?.id || adapter?.name || '').toLowerCase() === 'qqbot'
+        && Boolean(bot?.sdk || botOrEvent?.bot?.sdk)
+}
+
+export function getAdapterId(event = {}, value) {
+    const id = normalizePlatformId(value)
+    if (!id) return id
+    if (!isQQOfficialBot(event) && /^\d+$/.test(id)) {
+        const numeric = Number(id)
+        if (Number.isSafeInteger(numeric)) return numeric
+    }
+    return id
+}
+
+export function pickEventGroup(event = {}) {
+    if (event.group) return event.group
+    const groupId = normalizePlatformId(event.group_id)
+    if (!groupId || typeof event.bot?.pickGroup !== 'function') return null
+    try {
+        // Official bot IDs are opaque strings; OneBot keeps its historical numeric behavior.
+        return event.bot.pickGroup(getAdapterId(event, groupId))
+    } catch {
+        return null
+    }
+}
+
+export function pickGroupMember(group, event = {}, userId) {
+    const id = normalizePlatformId(userId)
+    if (!id) return null
+    try {
+        if (typeof group?.pickMember === 'function') return group.pickMember(getAdapterId(event, id))
+        const groupId = normalizePlatformId(event.group_id)
+        if (groupId && typeof event.bot?.pickMember === 'function') return event.bot.pickMember(getAdapterId(event, groupId), getAdapterId(event, id))
+    } catch {
+        // The caller can fall back to an adapter API if one exists.
+    }
+    return null
+}
+
+export function getBotEntries(botRegistry = globalThis.Bot) {
+    if (!botRegistry || typeof botRegistry !== 'object') return []
+    const ids = Array.isArray(botRegistry.uin)
+        ? botRegistry.uin
+        : Object.keys(botRegistry).filter(key => botRegistry[key]?.adapter)
+    return [...new Set(ids.map(String))]
+        .map(id => [id, botRegistry[id]])
+        .filter(([, bot]) => bot && typeof bot === 'object')
+}
+
+export function findCachedBotAvatar(userId, botRegistry = globalThis.Bot) {
+    const id = normalizePlatformId(userId)
+    if (!id) return ''
+    for (const [botId, bot] of getBotEntries(botRegistry)) {
+        const candidates = new Set([id])
+        const adapter = bot.adapter
+        try {
+            const rawId = typeof adapter?.rawId === 'function' ? adapter.rawId(id) : id
+            if (rawId) candidates.add(String(rawId))
+            if (typeof adapter?.makeId === 'function' && rawId) candidates.add(String(adapter.makeId(botId, rawId)))
+        } catch {
+            // Continue with exact IDs already available.
+        }
+
+        for (const key of candidates) {
+            const avatar = bot.fl?.get?.(key)?.avatar
+            if (isHttpUrl(avatar)) return avatar
+        }
+        for (const memberMap of bot.gml?.values?.() || []) {
+            if (!memberMap?.get) continue
+            for (const key of candidates) {
+                const avatar = memberMap.get(key)?.avatar
+                if (isHttpUrl(avatar)) return avatar
+            }
+        }
+    }
+    return ''
+}
+
+function isHttpUrl(value) {
+    try {
+        const url = new URL(String(value || ''))
+        return url.protocol === 'https:' || url.protocol === 'http:'
+    } catch {
+        return false
+    }
+}

@@ -5,10 +5,12 @@ import { randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual, cre
 import sqlite3 from 'sqlite3'
 import { EventEmitter } from 'node:events'
 import { digestMobileSecret } from './mobile_ws_security.js'
+import { isSupportedPlatformId } from './platform_compat.js'
 
 const scrypt = promisify(scryptCallback)
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const PAIRING_TTL_MS = 5 * 60 * 1000
+const OFFICIAL_BOT_PAIRING_TTL_MS = 5 * 60 * 1000
 const DUMMY_SALT = Buffer.from('ai-plugin-mobile-account-dummy-salt')
 const hashToken = token => createHash('sha256').update(token).digest('hex')
 
@@ -92,6 +94,16 @@ export class MobileAccountStore extends EventEmitter {
                 created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_mobile_pairing_expiry ON mobile_qq_pairing_tokens(expires_at, used_at);
+            CREATE TABLE IF NOT EXISTS qq_official_identity_links (
+                bot_id TEXT NOT NULL, open_id TEXT NOT NULL, qq_user_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+                PRIMARY KEY (bot_id, open_id), UNIQUE (bot_id, qq_user_id)
+            );
+            CREATE TABLE IF NOT EXISTS qq_official_identity_tokens (
+                token_hash TEXT PRIMARY KEY, qq_user_id TEXT NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_qq_official_identity_tokens_expiry
+                ON qq_official_identity_tokens(expires_at, used_at);
         `)
         const columns = await this._all('PRAGMA table_info(mobile_account_sessions)')
         if (!columns.some(row => row.name === 'token_version')) {
@@ -341,6 +353,65 @@ export class MobileAccountStore extends EventEmitter {
             await this._run('DELETE FROM mobile_qq_links WHERE qq_user_id = ?', [qq])
             await this._run('UPDATE mobile_account_sessions SET revoked_at = ? WHERE account_id = ?', [this.clock(), row.account_id])
             return true
+        }))
+    }
+    createQQOfficialIdentityToken(qqUserId) {
+        return this._op(() => this._transaction(async () => {
+            const qq = qqOf(qqUserId), now = this.clock()
+            const token = randomBytes(24).toString('base64url')
+            await this._run('DELETE FROM qq_official_identity_tokens WHERE qq_user_id = ? OR expires_at <= ? OR used_at IS NOT NULL', [qq, now])
+            await this._run(`INSERT INTO qq_official_identity_tokens (token_hash, qq_user_id, created_at, expires_at)
+                VALUES (?, ?, ?, ?)`, [hashToken(token), qq, now, now + OFFICIAL_BOT_PAIRING_TTL_MS])
+            return { token, qqUserId: qq, expiresAt: now + OFFICIAL_BOT_PAIRING_TTL_MS }
+        }))
+    }
+    bindQQOfficialOpenId(botId, openId, token) {
+        return this._op(() => this._transaction(async () => {
+            const botIdValue = String(botId ?? '').trim(), openIdValue = String(openId ?? '').trim()
+            if (!/^[A-Za-z0-9_-]{1,128}$/.test(botIdValue)) fail('invalid_bot_id', '官方机器人标识无效')
+            if (!isSupportedPlatformId(openIdValue) || /^\d{5,15}$/.test(openIdValue)) {
+                fail('invalid_openid', '官方机器人用户 ID 格式无效')
+            }
+            const pairing = typeof token === 'string' && /^[A-Za-z0-9_-]{32}$/.test(token)
+                ? await this._get(`SELECT qq_user_id FROM qq_official_identity_tokens
+                    WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`, [hashToken(token), this.clock()])
+                : null
+            if (!pairing) fail('invalid_pairing_token', '绑定码无效、已过期或已使用')
+            if (await this._get('SELECT qq_user_id FROM qq_official_identity_links WHERE bot_id = ? AND open_id = ?', [botIdValue, openIdValue])) {
+                fail('openid_already_linked', '当前官方机器人身份已绑定 QQ')
+            }
+            if (await this._get('SELECT open_id FROM qq_official_identity_links WHERE bot_id = ? AND qq_user_id = ?', [botIdValue, pairing.qq_user_id])) {
+                fail('qq_already_linked', '该 QQ 已绑定当前官方机器人')
+            }
+            await this._run('INSERT INTO qq_official_identity_links (bot_id, open_id, qq_user_id, created_at) VALUES (?, ?, ?, ?)',
+                [botIdValue, openIdValue, pairing.qq_user_id, this.clock()])
+            await this._run('UPDATE qq_official_identity_tokens SET used_at = ? WHERE token_hash = ?',
+                [this.clock(), hashToken(token)])
+            return { qqUserId: pairing.qq_user_id }
+        }))
+    }
+    getQQForOfficialOpenId(botId, openId) {
+        return this._op(async () => {
+            const botIdValue = String(botId ?? '').trim(), openIdValue = String(openId ?? '').trim()
+            if (!/^[A-Za-z0-9_-]{1,128}$/.test(botIdValue) || !isSupportedPlatformId(openIdValue) || /^\d{5,15}$/.test(openIdValue)) return ''
+            const row = await this._get('SELECT qq_user_id FROM qq_official_identity_links WHERE bot_id = ? AND open_id = ?', [botIdValue, openIdValue])
+            return row?.qq_user_id || ''
+        })
+    }
+    unbindQQOfficialOpenId(botId, openId) {
+        return this._op(() => this._transaction(async () => {
+            const botIdValue = String(botId ?? '').trim(), openIdValue = String(openId ?? '').trim()
+            if (!/^[A-Za-z0-9_-]{1,128}$/.test(botIdValue) || !isSupportedPlatformId(openIdValue) || /^\d{5,15}$/.test(openIdValue)) return false
+            const result = await this._run('DELETE FROM qq_official_identity_links WHERE bot_id = ? AND open_id = ?', [botIdValue, openIdValue])
+            return result.changes > 0
+        }))
+    }
+    unbindQQOfficialIdentityByQq(qqUserId) {
+        return this._op(() => this._transaction(async () => {
+            const qq = qqOf(qqUserId)
+            await this._run('DELETE FROM qq_official_identity_tokens WHERE qq_user_id = ?', [qq])
+            const result = await this._run('DELETE FROM qq_official_identity_links WHERE qq_user_id = ?', [qq])
+            return result.changes > 0
         }))
     }
     close() {

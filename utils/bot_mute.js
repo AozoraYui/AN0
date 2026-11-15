@@ -1,3 +1,5 @@
+import { getAdapterId, pickEventGroup, pickGroupMember } from './platform_compat.js'
+
 const BOT_MUTE_CACHE_TTL_MS = 3000
 const botMuteCache = new Map()
 
@@ -43,9 +45,9 @@ function cacheState(key, state, now = Date.now()) {
 }
 
 async function resolveMemberInfo(event, botUin) {
-    const group = event?.group
+    const group = pickEventGroup(event)
     try {
-        const member = group?.pickMember?.(Number(botUin))
+        const member = pickGroupMember(group, event, botUin)
         if (member) {
             const info = member.info || (member.getInfo ? await member.getInfo() : null)
             if (info) return info
@@ -57,8 +59,8 @@ async function resolveMemberInfo(event, botUin) {
     if (!event?.bot?.sendApi || !event.group_id) return null
     try {
         const response = await event.bot.sendApi('get_group_member_info', {
-            group_id: Number(event.group_id),
-            user_id: Number(botUin),
+            group_id: getAdapterId(event, event.group_id),
+            user_id: getAdapterId(event, botUin),
             no_cache: false
         })
         return response?.data || response || null

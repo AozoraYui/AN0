@@ -17,7 +17,7 @@ export class AIGroupIncrease extends plugin {
 
     async accept(e) {
         try {
-            if (e.notice_type !== 'group_increase' || !e.group_id || !e.user_id) return false
+            if (!['group', 'group_increase'].includes(e.notice_type) || e.sub_type !== 'increase' || !e.group_id || !e.user_id) return false
             if (typeof redis === 'undefined' || !redis.set) return false
 
             const joinTime = Number(e.time) > 0 ? Number(e.time) : Math.floor(Date.now() / 1000)

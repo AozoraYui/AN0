@@ -1,3 +1,4 @@
+import { pickEventGroup } from '../utils/platform_compat.js'
 import { pluginLogger as logger } from '../utils/plugin_logger.js'
 /**
  * 群文件工具
@@ -89,7 +90,7 @@ async function listLayer(event, folderId) {
 // 为上传者名字缺失（或仅为 QQ 号）的文件补全可读昵称
 // 优先用群名片，其次昵称；查不到则保留 QQ 号
 async function fillUploaderNames(event, files) {
-    const group = event.group || (event.bot?.pickGroup && event.group_id ? event.bot.pickGroup(Number(event.group_id)) : null)
+    const group = pickEventGroup(event)
     if (!group) return
     const cache = new Map()
     for (const f of files) {

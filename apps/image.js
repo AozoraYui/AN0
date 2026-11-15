@@ -141,12 +141,14 @@ export class ImageHandler extends plugin {
                 atSegments = atSegments.slice(1)
             }
             for (const atSeg of atSegments) {
-                allImages.push(await getAvatarUrl(atSeg.qq || atSeg.data?.qq))
+                const avatar = await getAvatarUrl(atSeg.qq || atSeg.data?.qq)
+                if (avatar) allImages.push(avatar)
                 throwIfCancelled()
             }
 
             if (allImages.length === 0 && !isCustomCommand && !hasReply) {
-                allImages.push(await getAvatarUrl(e.user_id))
+                const avatar = await getAvatarUrl(e.user_id)
+                if (avatar) allImages.push(avatar)
                 throwIfCancelled()
             }
 

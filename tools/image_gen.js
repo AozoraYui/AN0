@@ -134,7 +134,7 @@ async function collectReferenceImages(event, signal) {
     if (hasReply && atSegments.length > 0) atSegments = atSegments.slice(1)
     for (const atSeg of atSegments) {
         throwIfAgentExecutionCancelled(signal)
-        try { images.push(await getAvatarUrl(atSeg.qq || atSeg.data?.qq)) } catch { /* ignore */ }
+        try { const avatar = await getAvatarUrl(atSeg.qq || atSeg.data?.qq); if (avatar) images.push(avatar) } catch { /* ignore */ }
         throwIfAgentExecutionCancelled(signal)
     }
     if (images.length > 0) {
@@ -311,7 +311,7 @@ export const imageGenTool = {
         }
         // 纯预设且无图时，默认用发送者头像作为参考（与 #draw 行为一致）
         if (refImages.length === 0 && characterImages.length === 0 && preset && !prompt && !hasReply) {
-            try { refImages.push(await getAvatarUrl(event.user_id)) } catch { /* ignore */ }
+            try { const avatar = await getAvatarUrl(event.user_id); if (avatar) refImages.push(avatar) } catch { /* ignore */ }
             throwIfCancelled()
         }
 

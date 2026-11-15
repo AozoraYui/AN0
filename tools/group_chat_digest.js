@@ -7,6 +7,8 @@ import { pluginLogger as logger } from '../utils/plugin_logger.js'
 import { toolRegistry } from './registry.js'
 import { formatDBTimestampToBeijing, getBeijingTimeStr } from '../utils/common.js'
 import { Config } from '../utils/config.js'
+import { fetchLiveGroups } from './group_send.js'
+import { isSupportedPlatformId } from '../utils/platform_compat.js'
 
 const DEFAULT_HOURS = 12
 const DEFAULT_RECENT_DAYS = 3
@@ -226,16 +228,12 @@ function inferScope(args = {}, instruction = '', context = {}) {
 async function resolveTargetGroupId(event, target) {
     const value = sanitizeText(target)
     if (!value) return { groupId: '', note: '' }
-    if (/^\d{5,15}$/.test(value)) return { groupId: value, note: '' }
-    const bot = event?.bot
-    if (!bot?.sendApi) return { groupId: '', note: '当前适配器不支持实时群列表，无法按群名解析。' }
+    if (isSupportedPlatformId(value)) return { groupId: value, note: '' }
+    const liveResult = await fetchLiveGroups(event?.bot)
+    if (!liveResult.groups.length) return { groupId: '', note: liveResult.error || '当前适配器没有可用群列表，无法按群名解析。' }
     try {
-        const res = await bot.sendApi('get_group_list', {})
-        const groups = Array.isArray(res)
-            ? res
-            : (Array.isArray(res?.data) ? res.data : (Array.isArray(res?.groups) ? res.groups : []))
         const lower = value.toLowerCase()
-        const matches = groups
+        const matches = liveResult.groups
             .map(group => ({
                 groupId: String(group.group_id ?? group.groupId ?? group.id ?? ''),
                 groupName: String(group.group_name || group.groupName || group.name || '')
@@ -244,7 +242,7 @@ async function resolveTargetGroupId(event, target) {
             .slice(0, 6)
         if (matches.length === 1) {
             const group = matches[0]
-            return { groupId: group.groupId, note: `已将「${value}」解析为群「${group.groupName || '群名未知'}」(${group.groupId})。` }
+            return { groupId: group.groupId, note: `已将「${value}」解析为群「${group.groupName || '群名未知'}」(${group.groupId})。${liveResult.error ? ` 注意：${liveResult.error}` : ''}` }
         }
         if (matches.length > 1) {
             return { groupId: '', note: `群名「${value}」匹配到多个群：${matches.map(group => `${group.groupName || '群名未知'}(${group.groupId})`).join('、')}。请指定群号。` }

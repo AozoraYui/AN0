@@ -31,6 +31,7 @@ function replyFailed(response) {
 }
 
 function captureAllowed(e) {
+    if (e?._aiPluginSensitiveIdentityMessage === true || isQQOfficialIdentityControlMessage(e?.msg)) return false
     const accessConfig = getAccessConfig()
     const userId = String(e?.user_id || '')
     const groupId = String(e?.group_id || '')
@@ -196,7 +197,9 @@ export class OutboundMessageCapture extends plugin {
             }
 
             try {
-                await persistOutboundMessage(e, outgoingMessage, response)
+                if (e._aiPluginSensitiveIdentityMessage !== true && !isQQOfficialIdentityControlMessage(e.msg)) {
+                    await persistOutboundMessage(e, outgoingMessage, response)
+                }
             } catch (err) {
                 logger.warn(`[AI-Plugin] 出站群消息记录失败: ${err.message}`)
             }

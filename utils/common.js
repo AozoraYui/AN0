@@ -9,6 +9,7 @@ import { HttpsProxyAgent } from 'https-proxy-agent'
 import { Config, expandPrompt } from './config.js'
 import { hydrateCachedForwardMessage } from './outbound_message.js'
 import { formatSpeakerAwareHistoryTurn, SPEAKER_ATTRIBUTION_RULE } from './speaker_context.js'
+import { findCachedBotAvatar, isQQOfficialBot } from './platform_compat.js'
 
 const AI_ERROR_PATTERNS = [
     'AI Studio 过滤了你的请求内容',
@@ -101,7 +102,7 @@ export async function readResponseBodyTextLimited(response, maxBytes = DEFAULT_M
 }
 
 export async function setMsgEmojiLike(e, emojiID) {
-    if (e.isPrivate) return
+    if (e.isPrivate || isQQOfficialBot(e)) return
     if (!e || !e.bot || !e.message_id || emojiID === undefined || emojiID === null) {
         logger.warn(`[AI-Plugin] [setMsgEmojiLike] 调用失败：缺少必要参数`)
         return
@@ -493,7 +494,11 @@ export async function generateDailySummary(client, userId, dateDir, dayHistory, 
 }
 
 export async function getAvatarUrl(qq) {
-    return `https://q1.qlogo.cn/g?b=qq&nk=${qq}&s=640`
+    const id = String(qq ?? '').trim()
+    if (!id) return ''
+    if (/^\d{5,15}$/.test(id)) return `https://q1.qlogo.cn/g?b=qq&nk=${encodeURIComponent(id)}&s=640`
+    // QQ 官方机器人使用 OpenID，不能拼成 QQ 头像地址；优先复用事件缓存的成员头像。
+    return findCachedBotAvatar(id)
 }
 
 export async function takeSourceMsg(e, { img } = {}) {

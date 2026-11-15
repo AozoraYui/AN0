@@ -4,6 +4,8 @@ globalThis.logger = { debug() {}, info() {}, warn() {}, error() {} }
 
 const {
     buildSpeakerMeta,
+    buildEventSpeakerMeta,
+    getTurnChannelLabel,
     formatSpeakerAwareHistoryTurn,
     SPEAKER_ATTRIBUTION_RULE,
     stripLegacyGroupContextMemory,
@@ -24,6 +26,13 @@ assert.equal(formatSpeakerAwareHistoryTurn({
     parts: [{ text: '我今天吃了拉面' }],
     meta: aliceMeta
 }), 'Alice(QQ 10001): 我今天吃了拉面 [来源：QQ 群聊]')
+const officialBotMeta = buildEventSpeakerMeta({ user_id: 'A12B3C4D00112233445566778899AABB' }, {
+    userId: '10001', nickname: 'Alice', scope: 'private', source: 'qq_official_bot'
+})
+assert.equal(officialBotMeta.speaker_user_id, '10001')
+assert.equal(getTurnChannelLabel({ meta: officialBotMeta }), 'QQ 官方机器人私聊')
+assert.equal(formatSpeakerAwareHistoryTurn({ role: 'user', parts: [{ text: '官方机器人发来的对话' }], meta: officialBotMeta }),
+    'Alice(QQ 10001): 官方机器人发来的对话 [来源：QQ 官方机器人私聊]')
 
 const historyText = buildHistoryText([
     { role: 'user', parts: [{ text: '我今天吃了拉面' }], meta: aliceMeta },

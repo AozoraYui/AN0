@@ -7,6 +7,7 @@ import { pluginLogger as logger } from '../utils/plugin_logger.js'
 import { toolRegistry } from './registry.js'
 import { formatDBTimestampToBeijing } from '../utils/common.js'
 import { scoreSymbolicGroupNameMatch } from '../utils/group_match.js'
+import { fetchLiveGroups } from './group_send.js'
 
 function normalizeLimit(limit) {
     const n = Number(limit)
@@ -77,7 +78,7 @@ function escapeRegex(text) {
 function shouldResolveQueryAsGroupName(query, contextText) {
     const value = String(query || '').trim()
     if (!value || value.length < 2) return false
-    if (/^\d{5,}$/.test(value)) return true
+    if (/^\d{5,15}$/.test(value) || /^[a-f\d]{32}$/i.test(value)) return true
 
     const text = String(contextText || '').trim()
     if (!text) return true
@@ -102,17 +103,8 @@ async function resolveQueryAsGroupName(event, query) {
 }
 
 async function fetchLiveGroupList(event) {
-    const bot = event?.bot
-    if (!bot?.sendApi) return { groups: [], error: '当前适配器不支持 sendApi。' }
-    try {
-        const res = await bot.sendApi('get_group_list', {})
-        const rawGroups = Array.isArray(res)
-            ? res
-            : (Array.isArray(res?.data) ? res.data : (Array.isArray(res?.groups) ? res.groups : []))
-        return { groups: rawGroups.map(normalizeLiveGroup).filter(Boolean), error: '' }
-    } catch (err) {
-        return { groups: [], error: err.message || String(err) }
-    }
+    const result = await fetchLiveGroups(event?.bot)
+    return { groups: (result.groups || []).map(normalizeLiveGroup).filter(Boolean), error: result.error || '' }
 }
 
 function mergeGroupLists(liveGroups = [], capturedGroups = []) {

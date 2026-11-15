@@ -128,7 +128,7 @@ export async function buildAvatarImageInputContext(event = {}, text = '', option
 
     for (const target of pickedTargets) {
         const url = await getAvatarUrl(target.userId)
-        const imagePart = await processImageForAI(url)
+        const imagePart = url ? await processImageForAI(url) : null
         if (imagePart) {
             imageParts.push(imagePart)
             attachedTargets.push({ ...target, url })

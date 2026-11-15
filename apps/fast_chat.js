@@ -9,6 +9,8 @@ import { estimatePayloadSizeBytes, processImagesInBatches, trimInlineImagesToPay
 import { formatRecentGroupContentSafetyContext, getContentSafetyBlockMessage, reviewContentForSubmission } from '../utils/content_safety.js'
 import { buildEnvironmentHint, buildParticipantIdentityHint, expandForwardMsg, expandInlineContent, extractCardInfo, isThirdPartySubjectQuery, resolvePrivateMemorySubject } from '../utils/message_context.js'
 import { buildEventSpeakerMeta, buildSpeakerMeta } from '../utils/speaker_context.js'
+import { resolveMemoryUserId } from '../utils/qq_official_identity.js'
+import { isQQOfficialBot } from '../utils/platform_compat.js'
 import { describeQQFaceSegment } from '../utils/qq_face.js'
 import { buildGroupAliasMemoryText, captureGroupMemberAliases, extractMentionedUserIds } from '../utils/group_alias.js'
 import { buildGroupContextImageSummary, formatGroupContextImageSummary, isExpiredGroupContextImageUrl, isGroupContextImageQuestion, shouldReadGroupContextImages } from '../utils/group_context_images.js'
@@ -625,7 +627,7 @@ function buildFastChatImageSummaryPrompt(normalized, batchIndex, totalBatches, s
 
 这是第 ${batchIndex}/${totalBatches} 批，原计划对应本轮第 ${startIndex + 1}-${startIndex + requestedCount} 张图片；本批实际附带 ${processedCount} 张可处理图片，请只按实际看到的图片顺序描述。
 
-【当前触发消息】
+【当前触发消息】${isQQOfficialBot(e) ? '（QQ 官方机器人群聊）' : ''}
 ${normalized.nickname}(${normalized.userId}): ${triggerText}`
 }
 
@@ -1340,8 +1342,9 @@ export class FastChatHandler extends plugin {
         const contextText = formatGroupContext(logs, { maxChars: FAST_CHAT_REPLY_CONTEXT_MAX_CHARS })
         const mentionedUserIds = extractMentionedUserIds(e.message || [], { botUserId: getBotUin(e) })
         const identityQueryText = normalized.instructionText || normalized.currentText || normalized.normalizedText
-        const thirdPartyFocusedQuery = isThirdPartySubjectQuery(identityQueryText, normalized.userId, mentionedUserIds)
-        const privateMemorySubject = resolvePrivateMemorySubject(normalized.userId, mentionedUserIds, {
+        const memoryUserId = await resolveMemoryUserId(e)
+        const thirdPartyFocusedQuery = isThirdPartySubjectQuery(identityQueryText, memoryUserId, mentionedUserIds)
+        const privateMemorySubject = resolvePrivateMemorySubject(memoryUserId, mentionedUserIds, {
             thirdPartyFocused: thirdPartyFocusedQuery,
             isMaster: e.isMaster === true
         })
@@ -1369,7 +1372,7 @@ export class FastChatHandler extends plugin {
         let userProfileText = ''
         let semanticMemoryContext = ''
         const semanticQueryText = normalized.instructionText || normalized.currentText || normalized.normalizedText
-        const memorySubjectUserId = privateMemorySubject.userId || normalized.userId
+        const memorySubjectUserId = privateMemorySubject.userId || memoryUserId
         const memorySubjectLabel = targetSubjectUserId ? `被 @ 成员 QQ ${targetSubjectUserId}` : '触发者'
         const allowPrivateMemoryContext = privateMemorySubject.allowed && !isPureImageTrigger
         if (isPureImageTrigger && privateMemorySubject.allowed) {
@@ -1389,7 +1392,7 @@ export class FastChatHandler extends plugin {
                 includeSemantic: this.client.enableVectorMemory && !hasExplicitMemorySearchIntent(semanticQueryText),
                 semanticQuery: semanticQueryText,
                 semanticOptions: {
-                    actorUserId: normalized.userId,
+                    actorUserId: memoryUserId,
                     userId: targetSubjectUserId || '',
                     currentGroupId: normalized.groupId,
                     isMaster: e.isMaster === true,
@@ -2083,7 +2086,7 @@ export class FastChatHandler extends plugin {
 - 个人档案来自历次全量/增量总结维护出的稳定画像。可以回答请求涉及的非敏感印象和字段，但不要展示完整档案，不要展开无关字段或高敏感信息。
 - 如果存在“本轮参与者身份边界”，必须严格区分当前发言者和被 @ 的成员。只能把档案、摘要和检索结果用于其明确标注的归属用户；主人查询被 @ 成员时，可使用系统明确提供的目标资料回答非敏感印象，但不得泄露高敏感字段。
 - “语义相关记忆”来自本地向量检索，只是和当前消息相关的旧线索，不等于当前群正在发生的事；命中不足时要说明不确定。
-- 最近群聊流水每行以“昵称(QQ): 内容”标识说话人；不得把某人的发言、行为或偏好归给当前触发者或另一名成员。个人记忆和个人档案只属于标题明确标注的用户。
+- 最近群聊流水每行以“昵称(平台用户 ID): 内容”标识说话人；不得把某人的发言、行为或偏好归给当前触发者或另一名成员。个人记忆和个人档案只属于标题明确标注的用户。
 - 不要编造没有出现在上下文里的事实。
 - 如果上下文不足，就坦诚说不太确定。
 ${isPureImageTrigger ? getPureImageReplyPolicy() : ''}
@@ -2096,7 +2099,7 @@ ${compactNote ? `【上下文分段整理说明】\n以下部分资料因过长�
 【最近群聊上下文】
 ${ctx.contextText || '暂无'}
 
-${ctx.participantIdentityHint ? `${ctx.participantIdentityHint}\n\n` : ''}${ctx.imageReadNotesText ? `【本轮读图策略】\n${ctx.imageReadNotesText}\n\n` : ''}${ctx.imageSummaryText ? `【本轮分批读图摘要】\n${ctx.imageSummaryText}\n\n` : ''}${ctx.localImageNoteText ? `${ctx.localImageNoteText}\n\n` : ''}${ctx.avatarImageNoteText ? `${ctx.avatarImageNoteText}\n\n` : ''}${ctx.groupAliasMemoryText ? `${ctx.groupAliasMemoryText}\n\n` : ''}${ctx.personalMemory ? `【${ctx.memorySubjectLabel}个人记忆摘要】\n${ctx.personalMemory}\n\n` : ''}${ctx.userProfileText ? `【${ctx.memorySubjectLabel}个人档案】\n${ctx.userProfileText}\n\n` : ''}${ctx.semanticMemoryContext ? `${ctx.semanticMemoryContext}\n\n` : ''}${ctx.toolContextText ? `【本轮工具结果】${ctx.toolContextText}\n\n` : ''}【当前触发消息】
+${ctx.participantIdentityHint ? `${ctx.participantIdentityHint}\n\n` : ''}${ctx.imageReadNotesText ? `【本轮读图策略】\n${ctx.imageReadNotesText}\n\n` : ''}${ctx.imageSummaryText ? `【本轮分批读图摘要】\n${ctx.imageSummaryText}\n\n` : ''}${ctx.localImageNoteText ? `${ctx.localImageNoteText}\n\n` : ''}${ctx.avatarImageNoteText ? `${ctx.avatarImageNoteText}\n\n` : ''}${ctx.groupAliasMemoryText ? `${ctx.groupAliasMemoryText}\n\n` : ''}${ctx.personalMemory ? `【${ctx.memorySubjectLabel}个人记忆摘要】\n${ctx.personalMemory}\n\n` : ''}${ctx.userProfileText ? `【${ctx.memorySubjectLabel}个人档案】\n${ctx.userProfileText}\n\n` : ''}${ctx.semanticMemoryContext ? `${ctx.semanticMemoryContext}\n\n` : ''}${ctx.toolContextText ? `【本轮工具结果】${ctx.toolContextText}\n\n` : ''}【当前触发消息】${isQQOfficialBot(e) ? '（QQ 官方机器人群聊）' : ''}
 ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCaptureText ? `\n\n${truncateMiddleText(normalized.aliasCaptureText, 2000)}` : ''}`
 
         const buildContents = (promptText) => [
@@ -2370,12 +2373,12 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
             })
             logger.info(`[AI-Plugin] [畅聊] Agent任务已收尾: ${fastAgentTask.taskId}, status=${fastAgentTask.status}`)
         }
-        await this.saveFastChatToPersonalHistory(e, normalized, replyText)
+        await this.saveFastChatToPersonalHistory(e, { ...normalized, memoryUserId }, replyText)
 
     }
 
     async saveFastChatToPersonalHistory(e, normalized, replyText) {
-        const userId = String(normalized.userId)
+        const userId = String(normalized.memoryUserId || normalized.userId)
         try {
             const groupName = e.group_name || e.group?.name || e.sender?.group_name || `群 ${normalized.groupId}`
             const memoryText = [
@@ -2395,7 +2398,7 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
                         userId,
                         nickname: normalized.nickname,
                         scope: 'group',
-                        source: 'fast_chat'
+                        source: isQQOfficialBot(e) ? 'qq_official_bot' : 'fast_chat'
                     })
                 },
                 {
@@ -2406,7 +2409,7 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
                         nickname: Config.AI_NAME,
                         isBot: true,
                         scope: 'group',
-                        source: 'fast_chat',
+                        source: isQQOfficialBot(e) ? 'qq_official_bot' : 'fast_chat',
                         groupId: normalized.groupId
                     })
                 }

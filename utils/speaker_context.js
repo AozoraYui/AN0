@@ -1,7 +1,7 @@
 const LEGACY_GROUP_CONTEXT_START = '当时最近群聊上下文：'
 const LEGACY_GROUP_CONTEXT_END = '注意：这是一段群聊公开上下文记录'
 
-export const SPEAKER_ATTRIBUTION_RULE = '【说话人归属规则】输入中的每条事实必须保留原始说话人；说话人由“昵称(QQ)”或明确标注的 user_id 确定。禁止把 A 的发言、行为或偏好归到 B；无法确定说话人时必须标注“不确定”，不得猜测。'
+export const SPEAKER_ATTRIBUTION_RULE = '【说话人归属规则】输入中的每条事实必须保留原始说话人；说话人由昵称、平台用户 ID 或明确标注的 user_id 确定。禁止把 A 的发言、行为或偏好归到 B；无法确定说话人时必须标注“不确定”，不得猜测。'
 
 function asText(value = '') {
     return String(value ?? '').trim()
@@ -35,7 +35,7 @@ export function buildEventSpeakerMeta(event = {}, options = {}) {
         || options.nickname
         || ''
     return buildSpeakerMeta({
-        userId: event?.user_id || options.userId || '',
+        userId: options.userId || event?.user_id || '',
         nickname,
         isBot: options.isBot === true,
         scope: options.scope || (event?.group_id ? 'group' : 'private'),
@@ -83,11 +83,11 @@ export function getTurnSpeakerLabel(turn = {}, options = {}) {
     if (meta) {
         return meta.speaker_is_bot
             ? (options.aiName || meta.speaker_name || 'AI')
-            : `${meta.speaker_name}${/^\d{5,12}$/.test(meta.speaker_user_id) ? `(QQ ${meta.speaker_user_id})` : ''}`
+            : `${meta.speaker_name}${/^\d{5,12}$/.test(meta.speaker_user_id) ? `(QQ ${meta.speaker_user_id})` : (/^[a-f\d]{32}$/i.test(meta.speaker_user_id) ? `(OpenID ${meta.speaker_user_id})` : '')}`
     }
     if (turn?.role === 'model') return options.aiName || 'AI'
     const fallbackUserId = asText(options.defaultUserId)
-    return fallbackUserId ? `用户(QQ ${fallbackUserId})` : '用户(说话人未知)'
+    return fallbackUserId ? `用户(${/^\d{5,12}$/.test(fallbackUserId) ? `QQ ${fallbackUserId}` : (/^[a-f\d]{32}$/i.test(fallbackUserId) ? `OpenID ${fallbackUserId}` : fallbackUserId)})` : '用户(说话人未知)'
 }
 
 export function formatSpeakerAwareHistoryTurn(turn = {}, options = {}) {
@@ -100,6 +100,7 @@ export function formatSpeakerAwareHistoryTurn(turn = {}, options = {}) {
 export function getTurnChannelLabel(turn = {}) {
     const source = turn?.meta?.source
     if (source === 'mobile_chat') return '移动客户端'
+    if (source === 'qq_official_bot') return turn?.meta?.scope === 'group' ? 'QQ 官方机器人群聊' : 'QQ 官方机器人私聊'
     if (['direct', 'direct_chat', 'fast_chat'].includes(source)) {
         return turn?.meta?.scope === 'group' ? 'QQ 群聊' : 'QQ 私聊'
     }

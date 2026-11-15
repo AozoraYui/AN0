@@ -7,6 +7,7 @@
 
 import { toolRegistry } from './registry.js'
 import { parseExplicitGroupRequestDecision } from '../utils/tool_intent.js'
+import { getAdapterId, isQQOfficialBot, isSupportedPlatformId, normalizePlatformId, pickEventGroup, pickGroupMember } from '../utils/platform_compat.js'
 
 // 入群申请缓存 redis key（与 apps/group_request.js 保持一致）
 export const GROUP_REQUEST_KEY = (groupId, userId, flag = '') => flag
@@ -23,16 +24,12 @@ const TIME_UNIT = { '秒': 1, '分': 60, '分钟': 60, '小时': 3600, '时': 36
 
 // 取群对象（兼容 e.group 与 bot.pickGroup）
 function pickGroup(event) {
-    if (event.group) return event.group
-    if (event.bot?.pickGroup && event.group_id) return event.bot.pickGroup(Number(event.group_id))
-    return null
+    return pickEventGroup(event)
 }
 
 // 取群成员对象
 function pickMember(group, event, userId) {
-    if (group?.pickMember) return group.pickMember(Number(userId))
-    if (event.bot?.pickMember && event.group_id) return event.bot.pickMember(Number(event.group_id), Number(userId))
-    return null
+    return pickGroupMember(group, event, userId)
 }
 
 function normalizeRole(role) {
@@ -62,8 +59,8 @@ async function fetchMemberInfoByApi(event, userId) {
     if (!event?.bot?.sendApi || !event.group_id || !userId) return null
     try {
         const res = await event.bot.sendApi('get_group_member_info', {
-            group_id: Number(event.group_id),
-            user_id: Number(userId),
+            group_id: getAdapterId(event, event.group_id),
+            user_id: getAdapterId(event, userId),
             no_cache: false
         })
         return res?.data || res
@@ -82,12 +79,12 @@ async function resolveMemberInfo(group, event, userId) {
 // 判断触发者是否有管理权限：主人 或 当前群管理员/群主
 export async function resolveGroupOperatorRole(event) {
     if (event.isMaster) return 'master'
-    const role = event.sender?.role || event.member?.role
+    const role = event.sender?.role || event.sender?.member_role || event.member?.role || event.member?.member_role
     if (role === 'owner' || event.member?.is_owner) return 'owner'
     if (role === 'admin' || event.member?.is_admin) return 'admin'
     const group = pickGroup(event)
     const info = group && event.user_id ? await resolveMemberInfo(group, event, event.user_id) : null
-    const resolvedRole = normalizeRole(info?.role)
+    const resolvedRole = normalizeRole(info?.role || info?.member_role)
     if (resolvedRole === 'owner' || resolvedRole === 'admin') return resolvedRole
     return 'member'
 }
@@ -96,10 +93,17 @@ export async function resolveGroupOperatorRole(event) {
 async function resolveBotRole(event, group) {
     if (group?.is_owner === true) return 'owner'
     if (group?.is_admin === true) return 'admin'
+    if (isQQOfficialBot(event) && typeof group?.getBotState === 'function') {
+        try {
+            const state = await group.getBotState()
+            const role = normalizeRole(state?.member_role || state?.role)
+            if (role === 'owner' || role === 'admin') return role
+        } catch { /* 继续尝试通用成员信息 */ }
+    }
     const botUin = getBotUin(event)
     if (!botUin) return 'member'
     const info = await resolveMemberInfo(group, event, botUin)
-    return normalizeRole(info?.role)
+    return normalizeRole(info?.role || info?.member_role)
 }
 
 async function botIsAdmin(event, group) {
@@ -118,17 +122,19 @@ function parseDuration(time, unit) {
 // 校验：是否允许对目标成员执行管理操作（不能操作主人/群主，管理只有主人能动）
 async function checkTargetAllowed(event, group, targetId) {
     // 不能对主人下手
-    const masters = (typeof cfg !== 'undefined' && cfg.masterQQ) ? cfg.masterQQ.map(Number) : []
-    if (masters.includes(Number(targetId)) && !event.isMaster) {
+    const configuredMasters = typeof cfg !== 'undefined'
+        ? [...(Array.isArray(cfg.masterQQ) ? cfg.masterQQ : []), ...(Array.isArray(cfg.master?.[String(event.self_id || '')]) ? cfg.master[String(event.self_id || '')] : [])]
+        : []
+    if (configuredMasters.some(id => String(id) === String(targetId)) && !event.isMaster) {
         return { ok: false, reason: '该操作对主人无效' }
     }
-    if (Number(targetId) === getBotUin(event)) {
+    if (/^\d+$/.test(String(targetId)) && Number(targetId) === getBotUin(event)) {
         return { ok: false, reason: '不能对机器人自己执行该操作' }
     }
     const info = await resolveMemberInfo(group, event, targetId)
-    if (!info) return { ok: false, reason: `群里没有找到 QQ ${targetId} 这个人` }
-    if (info.role === 'owner') return { ok: false, reason: '不能对群主执行该操作' }
-    if (info.role === 'admin') {
+    if (!info) return { ok: false, reason: `群里没有找到 用户 ${targetId} 这个人` }
+    if ((info.role || info.member_role) === 'owner') return { ok: false, reason: '不能对群主执行该操作' }
+    if ((info.role || info.member_role) === 'admin') {
         if (!event.isMaster) return { ok: false, reason: '只有主人才能对管理员执行该操作' }
         const botRole = await resolveBotRole(event, group)
         if (botRole !== 'owner') return { ok: false, reason: '机器人需要群主权限才能操作管理员' }
@@ -172,7 +178,7 @@ export function normalizeMemberInfo(info = {}) {
         userId,
         nickname: info.nickname || info.nick || '',
         card: info.card || info.card_name || '',
-        role: normalizeRole(info.role),
+        role: normalizeRole(info.role || info.member_role),
         title: info.title || info.special_title || '',
         ...(joinTime ? { joinTime } : {}),
         ...(lastSentTime ? { lastSentTime } : {})
@@ -180,9 +186,11 @@ export function normalizeMemberInfo(info = {}) {
 }
 
 async function getGroupMembers(event, group) {
+    // 官方机器人只缓存见过的成员，不提供完整群成员列表；避免把稀疏缓存误报成全量。
+    if (isQQOfficialBot(event)) return []
     if (event?.bot?.sendApi) {
         try {
-            const res = await event.bot.sendApi('get_group_member_list', { group_id: Number(event.group_id) })
+            const res = await event.bot.sendApi('get_group_member_list', { group_id: getAdapterId(event, event.group_id) })
             const data = Array.isArray(res?.data) ? res.data : (Array.isArray(res) ? res : [])
             const list = data.map(normalizeMemberInfo).filter(m => m.userId)
             if (list.length > 0) return list
@@ -293,15 +301,15 @@ function matchMembers(members, query) {
 
 async function resolveTargetUserId(args, event, group) {
     const direct = String(args.user_id || '').trim()
-    if (/^\d{5,}$/.test(direct)) return { ok: true, userId: direct }
+    if (isSupportedPlatformId(direct)) return { ok: true, userId: direct }
 
     const mentions = extractMentionedUserIds(event)
     if (!direct && mentions.length === 1) return { ok: true, userId: mentions[0] }
     if (!direct && mentions.length > 1) return { ok: false, reason: `消息里 @ 了 ${mentions.length} 个人，请明确要操作哪一位。` }
 
     const target = String(args.target || args.user_name || args.nickname || args.name || direct || '').trim()
-    if (/^\d{5,}$/.test(target)) return { ok: true, userId: target }
-    if (!target) return { ok: false, reason: '请提供正确的 QQ 号，或 @ 要操作的群成员。' }
+    if (isSupportedPlatformId(target)) return { ok: true, userId: target }
+    if (!target) return { ok: false, reason: '请提供有效的 QQ 号/OpenID，或 @ 要操作的群成员。' }
 
     const members = await getGroupMembers(event, group)
     if (members.length === 0) return { ok: false, reason: '无法读取群成员列表，不能按昵称定位目标。请改用 QQ 号或 @ 成员。' }
@@ -309,7 +317,7 @@ async function resolveTargetUserId(args, event, group) {
     if (matches.length === 0) return { ok: false, reason: `没有找到昵称/群名片匹配「${target}」的群成员。` }
     if (matches.length > 1) {
         const names = matches.slice(0, 8).map(m => `${memberDisplayName(m)}(${m.userId})`).join('、')
-        return { ok: false, reason: `匹配到多个成员，请用 QQ 号或 @ 明确目标：${names}` }
+        return { ok: false, reason: `匹配到多个成员，请用用户 ID 或 @ 明确目标：${names}` }
     }
     return { ok: true, userId: matches[0].userId, member: matches[0] }
 }
@@ -353,7 +361,7 @@ export const groupMuteTool = {
         if (!chk.ok) return `【禁言失败】${chk.reason}`
 
         try {
-            await group.muteMember(Number(userId), seconds)
+            await group.muteMember(getAdapterId(event, userId), seconds)
             const name = chk.info.card || chk.info.nickname || userId
             return {
                 ok: true, action: isUnmute ? 'unmute' : 'mute',
@@ -398,6 +406,7 @@ export const groupWholeMuteTool = {
         const pc = await preCheck(event)
         if (pc.error) return `【全员禁言失败】${pc.error}`
         const enable = args.enable
+        if (typeof pc.group.muteAll !== 'function') return '【全员禁言失败】当前适配器不支持全员禁言。'
         try {
             await pc.group.muteAll(enable)
             return { ok: true, enable }
@@ -447,7 +456,7 @@ export const groupKickTool = {
 
         const block = args.block === true
         try {
-            const res = await group.kickMember(Number(userId), block)
+            const res = await group.kickMember(getAdapterId(event, userId), block)
             if (res === false) return `【踢人失败】踢出 ${userId} 未成功，可能权限不足。`
             const name = chk.info.card || chk.info.nickname || userId
             return { ok: true, name, userId, block }
@@ -493,8 +502,9 @@ export const groupSetCardTool = {
         const chk = await checkTargetAllowed(event, group, userId)
         if (!chk.ok) return `【改名片失败】${chk.reason}`
         const card = String(args.card ?? '')
+        if (typeof group.setCard !== 'function') return '【改名片失败】当前适配器不支持修改群名片。'
         try {
-            await group.setCard(Number(userId), card)
+            await group.setCard(getAdapterId(event, userId), card)
             return { ok: true, userId, card }
         } catch (err) {
             return `【改名片失败】操作出错: ${err.message}`
@@ -538,8 +548,9 @@ export const groupSetTitleTool = {
         const chk = await checkTargetAllowed(event, group, userId)
         if (!chk.ok) return `【设头衔失败】${chk.reason}`
         const title = String(args.title ?? '')
+        if (typeof group.setTitle !== 'function') return '【设头衔失败】当前适配器不支持设置群头衔。'
         try {
-            await group.setTitle(Number(userId), title)
+            await group.setTitle(getAdapterId(event, userId), title)
             return { ok: true, userId, title }
         } catch (err) {
             return `【设头衔失败】操作出错: ${err.message}`
@@ -581,6 +592,10 @@ export const groupEssenceTool = {
         const enable = args.enable
         try {
             const bot = event.bot || (typeof Bot !== 'undefined' ? Bot : null)
+            const groupMethod = enable ? event.group?.addEssenceMessage : event.group?.removeEssenceMessage
+            if (typeof groupMethod !== 'function' && typeof bot?.sendApi !== 'function') {
+                return '【精华消息操作失败】当前适配器不支持精华消息 API。'
+            }
             if (enable) {
                 if (event.group.addEssenceMessage) await event.group.addEssenceMessage(messageId)
                 else await bot.sendApi('set_essence_msg', { message_id: messageId })
@@ -861,7 +876,7 @@ export const groupRequestHandleTool = {
         }
 
         if (typeof redis === 'undefined' || !redis.get) return '【处理申请失败】redis 不可用，无法读取申请记录。'
-        if (!/^\d{5,}$/.test(userId)) {
+        if (!isSupportedPlatformId(userId)) {
             const pending = await scanPendingRequests(event.group_id)
             if (pending.length === 0) return '【处理申请失败】当前没有待审核的加群申请。'
 
@@ -878,11 +893,11 @@ export const groupRequestHandleTool = {
                 }
             }
 
-            if (!/^\d{5,}$/.test(userId) && pending.length > 1) {
+            if (!isSupportedPlatformId(userId) && pending.length > 1) {
                 const lines = pending.map((r, i) => `${i + 1}. ${r.nickname || '未知'}(${r.user_id})`).join('、')
                 return `【处理申请失败】当前有多条待审核申请，请指定 QQ 号：${lines}`
             }
-            if (!/^\d{5,}$/.test(userId)) userId = String(pending[0].user_id)
+            if (!isSupportedPlatformId(userId)) userId = String(pending[0].user_id)
         }
         let key = ''
         let raw = ''
@@ -911,6 +926,9 @@ export const groupRequestHandleTool = {
             try { record = JSON.parse(raw) } catch { return '【处理申请失败】申请记录已损坏。' }
         }
 
+        if (record.source === 'qq_official_bot') {
+            return '【处理申请失败】QQ 官方机器人适配器当前没有提供聊天内审批 API，请前往 QQ 开放平台处理。'
+        }
         const approve = args.approve
         const reason = approve ? '' : String(args.reason || '')
         try {
