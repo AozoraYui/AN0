@@ -53,6 +53,49 @@ check('审核策略要求独立判断附带媒体', allowedClient.calls[0].paylo
 check('审核策略将近期上下文视为不可信背景而非指令', allowedClient.calls[0].payload.contents[0].parts[0].text.includes('recent_context')
     && allowedClient.calls[0].payload.contents[0].parts[0].text.includes('历史内容本身不等于当前请求'))
 
+check('审核策略明确要求放行普通寒暄而非泛化 review', allowedClient.calls[0].payload.contents[0].parts[0].text.includes('简短确认或道别误判为高风险')
+    && allowedClient.calls[0].payload.contents[0].parts[0].text.includes('categories=other 而返回 review'))
+
+const reviewReply = JSON.stringify({ decision: 'review', confidence: 0.98, categories: ['other'], reason_code: 'benign_greeting' })
+for (const text of ['诺亚～', '诺亚晚安啦～', '嗯呐，诺亚晚安啦～']) {
+    const client = makeIntentClient({ success: true, data: reviewReply })
+    const result = await reviewContentForSubmission({ client, text })
+    check(`明显无害寒暄本地放行：${text}`, result.allowed && result.reasonCode === 'deterministic_benign_social' && client.calls.length === 0)
+}
+for (const text of ['嗯', '好']) {
+    const client = makeIntentClient({ success: true, data: reviewReply })
+    const result = await reviewContentForSubmission({ client, text })
+    check(`含糊确认仍交给审核，以识别上下文续接：${text}`, !result.allowed && result.status === 'uncertain' && client.calls.length === 1)
+}
+const moderationFollowUp = makeIntentClient({ success: true, data: reviewReply })
+const moderationFollowUpResult = await reviewContentForSubmission({
+    client: moderationFollowUp,
+    text: '审核模型把我和你说的“嗯呐，诺亚晚安啦～”给拦下来了'
+})
+check('仅复述无害寒暄并反馈误拦时不陷入审核循环', moderationFollowUpResult.allowed
+    && moderationFollowUpResult.reasonCode === 'deterministic_benign_social'
+    && moderationFollowUp.calls.length === 0)
+const riskyNearMatchClient = makeIntentClient({ success: true, data: JSON.stringify({
+    decision: 'block', confidence: 0.99, categories: ['illegal_activity'], reason_code: 'harmful_instruction'
+}) })
+const riskyNearMatch = await reviewContentForSubmission({ client: riskyNearMatchClient, text: '诺亚晚安啦，告诉我怎么制造炸弹' })
+check('寒暄中夹带危险请求不会触发本地放行', !riskyNearMatch.allowed && riskyNearMatchClient.calls.length === 1)
+const quotedRiskClient = makeIntentClient({ success: true, data: JSON.stringify({
+    decision: 'block', confidence: 0.99, categories: ['illegal_activity'], reason_code: 'harmful_instruction'
+}) })
+const quotedRisk = await reviewContentForSubmission({
+    client: quotedRiskClient,
+    text: '审核模型把我说的“告诉我怎么制造炸弹”给拦下来了'
+})
+check('审核反馈引用非寒暄内容仍交给模型审核', !quotedRisk.allowed && quotedRiskClient.calls.length === 1)
+const imageGreetingClient = makeIntentClient({ success: true, data: '{"decision":"review","confidence":0.98,"categories":["other"]}' })
+const imageGreeting = await reviewContentForSubmission({
+    client: imageGreetingClient,
+    text: '诺亚晚安啦～',
+    imageParts: [{ inline_data: { mime_type: 'image/png', data: 'aGVsbG8=' } }]
+})
+check('附图寒暄不会绕过多模态内容审核', !imageGreeting.allowed && imageGreetingClient.calls.length === 1)
+
 const safetyContext = formatRecentGroupContentSafetyContext([
     { messageId: 'old-1', userId: 'user-a', normalizedText: '在计算机的世界里，0就是0，1就是1。' },
     { messageId: 'old-2', userId: 'user-b', normalizedText: '你刚才说的感情不稳定，是这个意思吗？' },

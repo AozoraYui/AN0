@@ -253,7 +253,7 @@ function formatFetchError(err) {
 
 function isTransientRequestError(err) {
     const text = formatFetchError(err).toLowerCase()
-    return /fetch failed|socket|connect|connection|econn|etimedout|timeout|aborted|terminated|reset|refused|broken pipe|network|und_err|other side closed/.test(text)
+    return /fetch failed|socket|connect|connection|econn|etimedout|timeout|aborted|terminated|reset|refused|broken pipe|network|und_err|other side closed|http 5\d{2}/.test(text)
 }
 
 function chunkArray(items, size) {
@@ -270,6 +270,7 @@ export class VectorDBClient {
         this.initPromise = null
         this.lastError = ''
         this.writeQueue = Promise.resolve()
+        this.recoveryPromise = null
     }
 
     get enabled() {
@@ -551,7 +552,15 @@ export class VectorDBClient {
         return run
     }
 
-    async recoverAfterRequestFailure(err) {
+    recoverAfterRequestFailure(err) {
+        if (this.recoveryPromise) return this.recoveryPromise
+        this.recoveryPromise = this._recoverAfterRequestFailure(err).finally(() => {
+            this.recoveryPromise = null
+        })
+        return this.recoveryPromise
+    }
+
+    async _recoverAfterRequestFailure(err) {
         this.isReady = false
         this.lastError = formatFetchError(err)
         const health = await this.probeHealth()
@@ -634,18 +643,36 @@ export class VectorDBClient {
         if (!ready) return []
         const text = sanitizeVectorString(query, { trim: true })
         if (!text) return []
-        try {
-            const data = await postJson(`${this.serverUrl}/search`, {
-                query: text,
-                limit,
-                where: options.where ? sanitizeMetadata(options.where) : undefined
-            }, 60000)
-            return Array.isArray(data?.results) ? data.results : []
-        } catch (err) {
-            this.lastError = formatFetchError(err)
-            logger.warn(`[AI-Plugin] 向量记忆检索失败: ${this.lastError}`)
-            return []
+        const body = {
+            query: text,
+            limit,
+            where: options.where ? sanitizeMetadata(options.where) : undefined
         }
+        let lastError = null
+        for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+                const data = await postJson(`${this.serverUrl}/search`, body, 60000)
+                this.lastError = ''
+                return Array.isArray(data?.results) ? data.results : []
+            } catch (err) {
+                lastError = err
+                this.lastError = formatFetchError(err)
+                if (!isTransientRequestError(err) || attempt === 2) break
+                logger.warn(`[AI-Plugin] 向量记忆检索连接异常，检查服务后重试 ${attempt + 1}/2: ${this.lastError}`)
+                const health = await this.probeHealth()
+                if (!health.compatible || !health.ready) {
+                    // Do not make a normal chat wait for model startup; recover in the background.
+                    void this.recoverAfterRequestFailure(err).catch(recoveryError => {
+                        logger.warn(`[AI-Plugin] 向量记忆后台恢复失败: ${formatFetchError(recoveryError)}`)
+                    })
+                    break
+                }
+                await sleep(200 * (attempt + 1))
+            }
+        }
+        this.lastError = formatFetchError(lastError)
+        logger.warn(`[AI-Plugin] 向量记忆检索失败（有限重试后仍未恢复）: ${this.lastError}`)
+        return []
     }
 
     async stats() {
