@@ -23,6 +23,7 @@ try {
     await store.waitForReady()
 
     assert.equal(isQQOfficialIdentityControlMessage('#ai官方绑定码'), true)
+    assert.equal(isQQOfficialIdentityControlMessage('#ai官方申请绑定956753394'), true)
     assert.equal(isQQOfficialIdentityControlMessage(`#ai官方绑定 ${'a'.repeat(32)}`), true)
     assert.equal(isQQOfficialIdentityControlMessage('#ai普通聊天内容'), false)
 
@@ -95,7 +96,7 @@ try {
         bot: officialBot, user_id: userId, message_type: 'private', isPrivate: true, msg,
         async reply(text) { this.replyText = text }, ...extra
     })
-    const application = makeOfficialEvent(otherOpenId, '#ai官方申请绑定 135792468')
+    const application = makeOfficialEvent(otherOpenId, '#ai官方申请绑定135792468')
     assert.equal(await handleQQOfficialIdentityCommand(application, { store }), true)
     assert.match(application.replyText, /绑定申请已提交/)
     assert.match(application.replyText, /无法验证你填写的 QQ 号/)

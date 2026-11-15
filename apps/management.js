@@ -53,7 +53,7 @@ export class ManagementHandler extends plugin {
             priority: 1140,
             rule: [
                 { reg: /^#ai移动端(?:(绑定码|绑定状态|解绑)\s+\d{5,12}|(管理员移除)\s+[0-9a-f-]{36}|管理员列表|重置接入码|状态)$/i, fnc: 'mobileAccountAdmin', permission: 'master' },
-                { reg: /^#ai官方(?:申请绑定\s+\d{5,12}|绑定码|绑定\s+[A-Za-z0-9_-]{32}|解绑)$/i, fnc: 'qqOfficialIdentity' },
+                { reg: /^#ai官方(?:申请绑定\s*\d{5,12}|绑定码|绑定\s+[A-Za-z0-9_-]{32}|解绑)$/i, fnc: 'qqOfficialIdentity' },
                 { reg: /^#ai官方绑定申请列表(?:\s+[1-9]\d{0,2})?$/i, fnc: 'qqOfficialIdentity', permission: 'master' },
                 { reg: /^#ai官方批准绑定\s+[a-f0-9]{12}\s+\d{5,12}$/i, fnc: 'qqOfficialIdentity', permission: 'master' },
                 { reg: /^#ai官方拒绝绑定\s+[a-f0-9]{12}$/i, fnc: 'qqOfficialIdentity', permission: 'master' },

@@ -67,7 +67,7 @@ export async function resolveMemoryUserId(event = {}, { store } = {}) {
 export async function handleQQOfficialIdentityCommand(event, { store } = {}) {
     const text = String(event?.msg || '').trim()
     const issue = /^#ai官方绑定码$/i.test(text)
-    const apply = text.match(/^#ai官方申请绑定\s+(\d{5,12})$/i)
+    const apply = text.match(/^#ai官方申请绑定\s*(\d{5,12})$/i)
     const requestList = text.match(/^#ai官方绑定申请列表(?:\s+([1-9]\d{0,2}))?$/i)
     const approve = text.match(/^#ai官方批准绑定\s+([a-f0-9]{12})\s+(\d{5,12})$/i)
     const reject = text.match(/^#ai官方拒绝绑定\s+([a-f0-9]{12})$/i)

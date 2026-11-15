@@ -3,6 +3,7 @@ import plugin from '../../../lib/plugins/plugin.js'
 import { Config } from '../utils/config.js'
 import { getAccessConfig } from '../utils/access.js'
 import { getDBTimestamp } from '../utils/common.js'
+import { isQQOfficialIdentityControlMessage } from '../utils/qq_official_identity.js'
 import { extractMessageIds, normalizeOutboundMessage, rememberOutboundForwardMessage } from '../utils/outbound_message.js'
 
 const REPLY_WRAPPED = Symbol('aiPluginOutboundReplyWrapped')
