@@ -10,7 +10,6 @@ import { toolRegistry } from '../tools/index.js'
 import { normalizeModelConfigDocuments, resolveModelReference } from '../utils/model_config.js'
 import { APPLICATION_SECURITY_INSTRUCTION } from '../utils/prompt_security.js'
 
-const MAX_INTENT_ATTEMPTS = 3
 const EMPTY_INTENT_RETRY_INSTRUCTION = '上次输出为空或不是有效 JSON。请重新判断并直接返回完整 JSON 对象；若无法确定是否安全，decision 必须为 review。'
 const RETRY_BACKOFF_BASE_MS = 150
 const RETRY_BACKOFF_MAX_MS = 1200
@@ -248,10 +247,13 @@ export class AiClient {
         if (intentModels.length === 0) return null
         const traceSuffix = getRequestTraceSuffix(requestOptions)
 
+        const requestedMaxAttempts = Number(requestOptions.maxAttempts)
+        const maxAttempts = Number.isInteger(requestedMaxAttempts) && requestedMaxAttempts > 0
+            ? Math.min(requestedMaxAttempts, intentModels.length)
+            : intentModels.length
         let attempts = 0
         let emptyResponseRetried = false
         for (const modelConfig of intentModels) {
-            const maxAttempts = Math.max(1, Math.min(MAX_INTENT_ATTEMPTS, Number(requestOptions.maxAttempts) || MAX_INTENT_ATTEMPTS))
             if (attempts >= maxAttempts) break
             const provider = this.modelsConfig.find(p => p.id === modelConfig.provider_id)
             if (!provider) {

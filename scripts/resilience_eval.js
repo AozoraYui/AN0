@@ -62,6 +62,44 @@ async function testQuickIntentRequestForwardsStructuredOutputOptions() {
     assert.deepEqual(capturedRequestOptions.responseFormat, responseFormat)
 }
 
+async function testQuickIntentRequestTriesAllConfiguredModels() {
+    const models = Array.from({ length: 5 }, (_, index) => ({
+        id: `intent-model-${index + 1}`,
+        model_id: `intent-model-${index + 1}`,
+        provider_id: `intent-provider-${index + 1}`,
+        multimodal: true
+    }))
+    const client = Object.create(AiClient.prototype)
+    client.modelsConfig = models.map((modelConfig, index) => ({
+        id: modelConfig.provider_id,
+        name: `Intent Provider ${index + 1}`
+    }))
+    Object.defineProperty(client, 'webSearchIntentModels', { value: models })
+    client._recordModelSuccess = () => {}
+    client._recordModelFail = () => {}
+    client._recordProviderSuccess = () => {}
+    client._recordProviderFail = () => {}
+    client._classifyRequestError = () => ({ scope: 'model', reason: 'test_failure' })
+    client.scheduleModelStatusSave = () => {}
+    const attemptedModels = []
+    client.attemptRequest = async (_type, _payload, _provider, modelId) => {
+        attemptedModels.push(modelId)
+        return attemptedModels.length === models.length
+            ? { success: true, data: '{"decision":"allow"}' }
+            : { success: false, error: 'test model failure' }
+    }
+
+    const result = await client.quickIntentRequest({ contents: [] })
+
+    assert.equal(result.success, true)
+    assert.deepEqual(attemptedModels, models.map(modelConfig => modelConfig.model_id))
+
+    attemptedModels.length = 0
+    const limitedResult = await client.quickIntentRequest({ contents: [] }, { maxAttempts: 2 })
+    assert.equal(limitedResult, null)
+    assert.deepEqual(attemptedModels, models.slice(0, 2).map(modelConfig => modelConfig.model_id))
+}
+
 async function testQuickIntentRequestRetriesOneEmptyResponse() {
     const client = Object.create(AiClient.prototype)
     client.modelsConfig = [{ id: 'review-provider', name: 'Review Provider' }]
@@ -748,6 +786,7 @@ async function testAnimatedImageEndpointOptionsAndMime() {
 
 await testUsageTrackingIsolatedPerConcurrentRequest()
 await testQuickIntentRequestForwardsStructuredOutputOptions()
+await testQuickIntentRequestTriesAllConfiguredModels()
 await testQuickIntentRequestRetriesOneEmptyResponse()
 testWhitespaceChatResponseIsRejected()
 testChatReasoningIsNotExposedInParsedOutput()
@@ -770,4 +809,4 @@ await testMultimodalVisionRelayDependsOnConfiguration()
 await testVisionRelayAutoDiscoversUnlistedChatFallback()
 await testAttemptRequestPassesCancellationSignal()
 await testAnimatedImageEndpointOptionsAndMime()
-console.log('Resilience eval: 20 passed, 0 failed')
+console.log('Resilience eval: 21 passed, 0 failed')

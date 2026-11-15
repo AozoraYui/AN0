@@ -153,14 +153,14 @@ const imageAllowed = await reviewContentForSubmission({
 check('图片审核要求多模态意图模型', imageAllowed.allowed && imageClient.calls[0].requestOptions.requireMultimodal === true)
 
 const fallbackIntentClient = makeIntentClient({ success: true, data: '{"decision":"allow","confidence":0.95,"categories":[]}' }, {
-    models: [{ multimodal: true }, { multimodal: true }, { multimodal: false }]
+    models: [{ multimodal: true }, { multimodal: true }, { multimodal: false }, { multimodal: true }, { multimodal: true }]
 })
 await reviewContentForSubmission({
     client: fallbackIntentClient,
     text: '讨论图片审核是否正常',
     imageParts: [{ inline_data: { mime_type: 'image/png', data: 'aGVsbG8=' } }]
 })
-check('审核故障转移次数覆盖配置的候选模型', fallbackIntentClient.calls[0].requestOptions.maxAttempts === 3)
+check('审核故障转移次数覆盖全部五个配置候选模型', fallbackIntentClient.calls[0].requestOptions.maxAttempts === 5)
 check('图片审核故障转移仍要求多模态能力', fallbackIntentClient.calls[0].requestOptions.requireMultimodal === true)
 
 const invalidImageListClient = makeIntentClient({ success: true, data: '{"decision":"allow","confidence":0.99,"categories":[]}' })
