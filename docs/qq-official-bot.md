@@ -6,8 +6,8 @@ AI-Plugin 可与 TRSS-Yunzai 的 `qq-official-bot-plugin` 一起运行。需要�
 
 - 官方适配器派发的 `message.private` / `message.group` 事件可进入 AI-Plugin 现有消息处理流程，并通过适配器提供的 `e.reply()` 返回文本或消息段。
 - 用户和群 ID 使用 OpenID，不是 QQ 号。插件会将这些 ID 当作不透明字符串处理，不会尝试从 OpenID 反推出 QQ 号。默认情况下，官方机器人上的记忆与 OneBot/普通 QQ 号的历史记忆分开。
-- 如需本人合并个人记忆，可先在已有普通 QQ/OneBot 的私聊里发送 `#ai官方绑定码`，再在本人控制的 QQ 官方机器人私聊里发送 `#ai官方绑定 <绑定码>`。绑定码 5 分钟有效、仅能使用一次；解除关联可在官方机器人私聊发送 `#ai官方解绑`；丢失该官方机器人私聊入口时，Yunzai 主人可在私聊发送 `#ai官方解绑QQ <QQ号>` 管理解绑。绑定映射按机器人 ID + OpenID 隔离，保存在移动端账户 SQLite（`data/mobile_client_db/account.db`），不会写入记忆数据库。绑定后个人记忆共享，但消息元数据仍保留“QQ 官方机器人”来源。切勿把绑定码发到群聊或交给他人。
-- 绑定只证明使用者能同时访问该普通 QQ 私聊和官方机器人私聊；不改变 `isMaster`、白名单或其他权限判断。主人权限仍以 Yunzai 事件上的 `isMaster` 为准。按官方适配器当前 ID 格式，将对应 OpenID 配置在 TRSS-Yunzai 的 `config/other.yaml` 主人配置中；如果适配器启用了 ID 前缀，配置值必须与事件里的完整 ID 一致。
+- 旧版双端绑定仍可用：已有普通 QQ/OneBot 私聊发送 `#ai官方绑定码`，再到 QQ 官方机器人私聊发送 `#ai官方绑定 <绑定码>`；绑定码 5 分钟有效、仅能使用一次。普通 QQ/OneBot 不可用时，可在官方机器人私聊发送 `#ai官方申请绑定 <QQ号>`。Yunzai 主人在私聊中用 `#ai官方绑定申请列表 [页码]` 查看（每页 10 条），再通过 `#ai官方批准绑定 <申请编号> <QQ号>` 或 `#ai官方拒绝绑定 <申请编号>` 处理；申请 2 小时后过期；申请被处理或过期后，其申请记录会删除，审批通过前不共享记忆。QQ 号是申请人自报，OpenID 无法反查 QQ，也无法证明 QQ 归属；管理员批准只是接受该声明，不能视为平台验证。不要仅凭申请内容就将高敏感记忆或权限授予申请者。解除关联可在官方机器人私聊发送 `#ai官方解绑`；Yunzai 主人也可私聊 `#ai官方解绑QQ <QQ号>` 管理解绑。绑定映射按机器人 ID + OpenID 隔离，保存在移动端账户 SQLite（`data/mobile_client_db/account.db`），不会写入记忆数据库。绑定后个人记忆共享，但消息元数据仍保留“QQ 官方机器人”来源；绑定不赋予主人或其他额外权限。
+- 旧版双端绑定只证明使用者能同时访问普通 QQ 私聊和官方机器人私聊；官方机器人申请审批流程则仅记录管理员对用户自报 QQ 号的接受，不证明账号归属。两种绑定都不改变 `isMaster`、白名单或其他权限判断。主人权限仍以 Yunzai 事件上的 `isMaster` 为准。按官方适配器当前 ID 格式，将对应 OpenID 配置在 TRSS-Yunzai 的 `config/other.yaml` 主人配置中；如果适配器启用了 ID 前缀，配置值必须与事件里的完整 ID 一致。
 - AI-Plugin 的 `#ai权限添加/删除白名单用户|黑名单用户`、群权限和 `#ai信任群添加/删除` 命令支持纯数字 QQ ID、32 位 OpenID，以及官方适配器的常见带前缀 ID。
 
 ## 支持范围与降级
@@ -20,4 +20,4 @@ AI-Plugin 可与 TRSS-Yunzai 的 `qq-official-bot-plugin` 一起运行。需要�
 
 ## 验证
 
-仓库提供 `npm test` 中的 `scripts/qq_official_bot_eval.js` 与 `scripts/qq_official_identity_eval.js`，覆盖适配器能力、跨私聊绑定、过期/单次使用、身份解析与解绑。真实 QQ 平台权限、机器人上线和消息投递仍需在部署环境验证。
+仓库提供 `npm test` 中的 `scripts/qq_official_bot_eval.js` 与 `scripts/qq_official_identity_eval.js`，覆盖适配器能力、跨私聊绑定、官方申请与主人审批、过期/单次使用、身份解析与解绑。真实 QQ 平台权限、机器人上线和消息投递仍需在部署环境验证。

@@ -11,6 +11,8 @@ const scrypt = promisify(scryptCallback)
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const PAIRING_TTL_MS = 5 * 60 * 1000
 const OFFICIAL_BOT_PAIRING_TTL_MS = 5 * 60 * 1000
+const OFFICIAL_IDENTITY_REQUEST_TTL_MS = 2 * 60 * 60 * 1000
+const MAX_PENDING_OFFICIAL_IDENTITY_REQUESTS = 1000
 const DUMMY_SALT = Buffer.from('ai-plugin-mobile-account-dummy-salt')
 const hashToken = token => createHash('sha256').update(token).digest('hex')
 
@@ -49,6 +51,7 @@ export class MobileAccountStore extends EventEmitter {
         this.clock = clock
         this.queue = Promise.resolve()
         this.closing = false
+        this.identityRequestCleanupTimer = null
         fs.mkdirSync(path.dirname(this.dbPath), { recursive: true, mode: 0o700 })
         fs.chmodSync(path.dirname(this.dbPath), 0o700)
         let opened, failed
@@ -104,6 +107,16 @@ export class MobileAccountStore extends EventEmitter {
             );
             CREATE INDEX IF NOT EXISTS idx_qq_official_identity_tokens_expiry
                 ON qq_official_identity_tokens(expires_at, used_at);
+            CREATE TABLE IF NOT EXISTS qq_official_identity_requests (
+                request_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, open_id TEXT NOT NULL,
+                qq_user_id TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_qq_official_requests_openid
+                ON qq_official_identity_requests(bot_id, open_id);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_qq_official_requests_qq
+                ON qq_official_identity_requests(bot_id, qq_user_id);
+            CREATE INDEX IF NOT EXISTS idx_qq_official_requests_expiry
+                ON qq_official_identity_requests(expires_at, created_at);
         `)
         const columns = await this._all('PRAGMA table_info(mobile_account_sessions)')
         if (!columns.some(row => row.name === 'token_version')) {
@@ -113,9 +126,17 @@ export class MobileAccountStore extends EventEmitter {
         if (!accountColumns.some(row => row.name === 'password_kdf')) {
             await this._exec("ALTER TABLE mobile_accounts ADD COLUMN password_kdf TEXT NOT NULL DEFAULT 'scrypt-v1'")
         }
+        await this._expireQQOfficialIdentityRequests()
         for (const suffix of ['', '-wal', '-shm']) {
             if (fs.existsSync(this.dbPath + suffix)) fs.chmodSync(this.dbPath + suffix, 0o600)
         }
+        this.identityRequestCleanupTimer = setInterval(() => {
+            void this._op(() => this._expireQQOfficialIdentityRequests()).catch(() => {})
+        }, 15 * 60 * 1000)
+        this.identityRequestCleanupTimer.unref?.()
+    }
+    async _expireQQOfficialIdentityRequests(now = this.clock()) {
+        await this._run('DELETE FROM qq_official_identity_requests WHERE expires_at <= ?', [now])
     }
     async waitForReady() { await this._ready }
     _run(sql, args = []) {
@@ -365,6 +386,94 @@ export class MobileAccountStore extends EventEmitter {
             return { token, qqUserId: qq, expiresAt: now + OFFICIAL_BOT_PAIRING_TTL_MS }
         }))
     }
+    createQQOfficialIdentityRequest(botId, openId, qqUserId) {
+        return this._op(() => this._transaction(async () => {
+            const botIdValue = String(botId ?? '').trim(), openIdValue = String(openId ?? '').trim()
+            const qq = qqOf(qqUserId), now = this.clock()
+            if (!/^[A-Za-z0-9_-]{1,128}$/.test(botIdValue)) fail('invalid_bot_id', '官方机器人标识无效')
+            if (!isSupportedPlatformId(openIdValue) || /^\d{5,15}$/.test(openIdValue)) {
+                fail('invalid_openid', '官方机器人用户 ID 格式无效')
+            }
+            await this._expireQQOfficialIdentityRequests(now)
+            if (await this._get('SELECT 1 FROM qq_official_identity_links WHERE bot_id = ? AND (open_id = ? OR qq_user_id = ?)', [botIdValue, openIdValue, qq])) {
+                fail('identity_already_linked', '当前官方机器人身份或该 QQ 已经绑定，请联系管理员处理')
+            }
+            const pending = await this._get(`SELECT request_id, open_id, qq_user_id, expires_at FROM qq_official_identity_requests
+                WHERE bot_id = ? AND (open_id = ? OR qq_user_id = ?)`, [botIdValue, openIdValue, qq])
+            if (pending) {
+                if (pending.open_id === openIdValue && pending.qq_user_id === qq) {
+                    return { requestId: pending.request_id, qqUserId: qq, expiresAt: pending.expires_at, existing: true }
+                }
+                fail('identity_request_pending', '该官方机器人身份或 QQ 号已有待审核申请，请等待管理员处理或联系管理员')
+            }
+            const pendingCount = await this._get('SELECT COUNT(*) AS count FROM qq_official_identity_requests')
+            if ((pendingCount?.count || 0) >= MAX_PENDING_OFFICIAL_IDENTITY_REQUESTS) {
+                fail('identity_request_capacity', '待审核申请数量已达上限，请稍后再试或联系管理员')
+            }
+            const expiresAt = now + OFFICIAL_IDENTITY_REQUEST_TTL_MS
+            let requestId
+            for (let attempt = 0; attempt < 3; attempt++) {
+                requestId = randomBytes(6).toString('hex')
+                if (!await this._get('SELECT 1 FROM qq_official_identity_requests WHERE request_id = ?', [requestId])) break
+                requestId = ''
+            }
+            if (!requestId) throw new Error('Unable to allocate official identity request ID')
+            await this._run(`INSERT INTO qq_official_identity_requests
+                (request_id, bot_id, open_id, qq_user_id, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?)`, [requestId, botIdValue, openIdValue, qq, now, expiresAt])
+            return { requestId, qqUserId: qq, expiresAt, existing: false }
+        }))
+    }
+    listPendingQQOfficialIdentityRequests(limit = 10, offset = 0) {
+        return this._op(() => this._transaction(async () => {
+            const now = this.clock()
+            await this._expireQQOfficialIdentityRequests(now)
+            const safeLimit = Number.isInteger(limit) ? Math.max(1, Math.min(limit, 50)) : 10
+            const safeOffset = Number.isInteger(offset) ? Math.max(0, Math.min(offset, 10_000)) : 0
+            const rows = await this._all(`SELECT request_id, bot_id, open_id, qq_user_id, created_at, expires_at
+                FROM qq_official_identity_requests WHERE expires_at > ?
+                ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?`, [now, safeLimit + 1, safeOffset])
+            return { requests: rows.slice(0, safeLimit), hasMore: rows.length > safeLimit }
+        }))
+    }
+    approveQQOfficialIdentityRequest(requestId, expectedQqUserId) {
+        return this._op(() => this._transaction(async () => {
+            const id = String(requestId ?? '').trim().toLowerCase(), expectedQq = qqOf(expectedQqUserId)
+            const now = this.clock()
+            if (!/^[a-f0-9]{12}$/.test(id)) fail('invalid_request_id', '申请编号格式无效')
+            const request = await this._get('SELECT * FROM qq_official_identity_requests WHERE request_id = ?', [id])
+            if (!request) fail('request_not_pending', '申请不存在、已过期或已处理')
+            if (request.expires_at <= now) {
+                await this._run('DELETE FROM qq_official_identity_requests WHERE request_id = ?', [id])
+                return { expired: true }
+            }
+            if (request.qq_user_id !== expectedQq) fail('request_qq_mismatch', '申请编号对应的 QQ 号与确认的 QQ 号不一致，未执行绑定')
+            if (await this._get('SELECT 1 FROM qq_official_identity_links WHERE bot_id = ? AND (open_id = ? OR qq_user_id = ?)',
+                [request.bot_id, request.open_id, request.qq_user_id])) {
+                fail('identity_already_linked', '该官方机器人身份或 QQ 已绑定其他身份，未执行绑定')
+            }
+            await this._run(`INSERT INTO qq_official_identity_links (bot_id, open_id, qq_user_id, created_at)
+                VALUES (?, ?, ?, ?)`, [request.bot_id, request.open_id, request.qq_user_id, now])
+            const result = await this._run(`DELETE FROM qq_official_identity_requests
+                WHERE request_id = ? AND expires_at > ?`, [id, now])
+            if (result.changes !== 1) fail('request_not_pending', '申请状态已变化，请刷新列表后重试')
+            return { requestId: id, botId: request.bot_id, openId: request.open_id, qqUserId: request.qq_user_id }
+        }))
+    }
+    rejectQQOfficialIdentityRequest(requestId) {
+        return this._op(() => this._transaction(async () => {
+            const id = String(requestId ?? '').trim().toLowerCase()
+            const now = this.clock()
+            if (!/^[a-f0-9]{12}$/.test(id)) fail('invalid_request_id', '申请编号格式无效')
+            const result = await this._run('DELETE FROM qq_official_identity_requests WHERE request_id = ? AND expires_at > ?', [id, now])
+            if (result.changes !== 1) {
+                const expired = await this._run('DELETE FROM qq_official_identity_requests WHERE request_id = ? AND expires_at <= ?', [id, now])
+                if (expired.changes === 1) return { expired: true }
+                fail('request_not_pending', '申请不存在、已过期或已处理')
+            }
+            return true
+        }))
+    }
     bindQQOfficialOpenId(botId, openId, token) {
         return this._op(() => this._transaction(async () => {
             const botIdValue = String(botId ?? '').trim(), openIdValue = String(openId ?? '').trim()
@@ -417,6 +526,8 @@ export class MobileAccountStore extends EventEmitter {
     close() {
         if (this.closePromise) return this.closePromise
         this.closing = true
+        clearInterval(this.identityRequestCleanupTimer)
+        this.identityRequestCleanupTimer = null
         this.closePromise = (async () => {
             await this.queue
             await this._ready.catch(() => {})

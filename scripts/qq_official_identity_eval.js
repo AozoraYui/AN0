@@ -91,6 +91,120 @@ try {
     now += 5 * 60 * 1000
     await assert.rejects(store.bindQQOfficialOpenId('official-bot-001', otherOpenId, expiring.token), error => error.code === 'invalid_pairing_token')
 
+    const makeOfficialEvent = (userId, msg, extra = {}) => ({
+        bot: officialBot, user_id: userId, message_type: 'private', isPrivate: true, msg,
+        async reply(text) { this.replyText = text }, ...extra
+    })
+    const application = makeOfficialEvent(otherOpenId, '#ai官方申请绑定 135792468')
+    assert.equal(await handleQQOfficialIdentityCommand(application, { store }), true)
+    assert.match(application.replyText, /绑定申请已提交/)
+    assert.match(application.replyText, /无法验证你填写的 QQ 号/)
+    assert.equal(application._aiPluginSensitiveIdentityMessage, true)
+    const requestId = application.replyText.match(/编号：([a-f0-9]{12})/)?.[1]
+    assert.ok(requestId)
+    assert.equal(await store.getQQForOfficialOpenId('official-bot-001', otherOpenId), '')
+
+    const repeatedApplication = makeOfficialEvent(otherOpenId, '#ai官方申请绑定 135792468')
+    await handleQQOfficialIdentityCommand(repeatedApplication, { store })
+    assert.match(repeatedApplication.replyText, /已在审核中/)
+    assert.equal(repeatedApplication.replyText.match(/编号：([a-f0-9]{12})/)?.[1], requestId)
+
+    const conflictingRequest = await store.createQQOfficialIdentityRequest('official-bot-001', otherOpenId, '246813579')
+        .then(() => null, error => error)
+    assert.equal(conflictingRequest?.code, 'identity_request_pending')
+    const claimedQqDifferentOpenId = 'F12B3C4D00112233445566778899AABB'
+    const qqAlreadyPending = await store.createQQOfficialIdentityRequest('official-bot-001', claimedQqDifferentOpenId, '135792468')
+        .then(() => null, error => error)
+    assert.equal(qqAlreadyPending?.code, 'identity_request_pending')
+
+    const deniedReview = makeOfficialEvent('123456789', '#ai官方绑定申请列表', { isMaster: false })
+    await handleQQOfficialIdentityCommand(deniedReview, { store })
+    assert.match(deniedReview.replyText, /只有 Yunzai 主人/)
+    assert.equal(deniedReview._aiPluginSensitiveIdentityMessage, true)
+
+    const officialMasterReview = makeOfficialEvent('A12B3C4D00112233445566778899AABB', '#ai官方绑定申请列表', { isMaster: true })
+    await handleQQOfficialIdentityCommand(officialMasterReview, { store })
+    assert.match(officialMasterReview.replyText, /待审核申请/)
+    assert.match(officialMasterReview.replyText, new RegExp(requestId))
+
+    for (let i = 0; i < 9; i++) {
+        await store.createQQOfficialIdentityRequest('official-bot-001', `9${String(i + 1).padStart(31, '0')}`, String(770000000 + i))
+    }
+    const secondPendingOpenId = '912B3C4D00112233445566778899AABB'
+    const secondPending = await store.createQQOfficialIdentityRequest('official-bot-001', secondPendingOpenId, '998877665')
+    const firstPage = await store.listPendingQQOfficialIdentityRequests(10, 0)
+    const secondPage = await store.listPendingQQOfficialIdentityRequests(10, 10)
+    assert.equal(firstPage.requests[0].request_id, requestId)
+    assert.equal(firstPage.requests.length, 10)
+    assert.equal(firstPage.hasMore, true)
+    assert.equal(secondPage.requests[0].request_id, secondPending.requestId)
+    assert.equal(secondPage.hasMore, false)
+
+    const owner = {
+        user_id: '123456789', message_type: 'private', isPrivate: true, isMaster: true,
+        msg: '#ai官方绑定申请列表', async reply(text) { this.replyText = text }
+    }
+    await handleQQOfficialIdentityCommand(owner, { store })
+    assert.match(owner.replyText, new RegExp(requestId))
+    assert.match(owner.replyText, /135792468/)
+    assert.match(owner.replyText, /非平台验证/)
+    assert.doesNotMatch(owner.replyText, new RegExp(otherOpenId))
+    const ownerSecondPage = { ...owner, msg: '#ai官方绑定申请列表 2', replyText: '' }
+    await handleQQOfficialIdentityCommand(ownerSecondPage, { store })
+    assert.match(ownerSecondPage.replyText, new RegExp(secondPending.requestId))
+
+    const wrongQqApproval = { ...owner, msg: `#ai官方批准绑定 ${requestId} 135792469`, replyText: '' }
+    await handleQQOfficialIdentityCommand(wrongQqApproval, { store })
+    assert.match(wrongQqApproval.replyText, /与确认的 QQ 号不一致/)
+    assert.equal(await store.getQQForOfficialOpenId('official-bot-001', otherOpenId), '')
+
+    const approveRequest = { ...owner, msg: `#ai官方批准绑定 ${requestId} 135792468`, replyText: '' }
+    await handleQQOfficialIdentityCommand(approveRequest, { store })
+    assert.match(approveRequest.replyText, /已批准申请/)
+    assert.match(approveRequest.replyText, /不会获得 Yunzai 主人/)
+    assert.equal(await store.getQQForOfficialOpenId('official-bot-001', otherOpenId), '135792468')
+    const approvedAudit = await store._get('SELECT request_id FROM qq_official_identity_requests WHERE request_id = ?', [requestId])
+    assert.equal(approvedAudit, null, 'approved request PII is deleted after creating the link')
+    assert.equal(await resolveMemoryUserId(makeOfficialEvent(otherOpenId, 'hello'), { store }), '135792468')
+    const duplicateApproval = { ...approveRequest, replyText: '' }
+    await handleQQOfficialIdentityCommand(duplicateApproval, { store })
+    assert.match(duplicateApproval.replyText, /申请不存在、已过期或已处理/)
+
+    const rejectedOpenId = 'C12B3C4D00112233445566778899AABB'
+    const rejectRequest = await store.createQQOfficialIdentityRequest('official-bot-001', rejectedOpenId, '112233445')
+    const rejectCommand = { ...owner, msg: `#ai官方拒绝绑定 ${rejectRequest.requestId}`, replyText: '' }
+    await handleQQOfficialIdentityCommand(rejectCommand, { store })
+    assert.match(rejectCommand.replyText, /已拒绝/)
+    assert.equal(await store.getQQForOfficialOpenId('official-bot-001', rejectedOpenId), '')
+    const rejectedAudit = await store._get('SELECT request_id FROM qq_official_identity_requests WHERE request_id = ?', [rejectRequest.requestId])
+    assert.equal(rejectedAudit, null, 'rejected request PII is deleted')
+    await assert.rejects(store.approveQQOfficialIdentityRequest(rejectRequest.requestId, '112233445', owner.user_id), error => error.code === 'request_not_pending')
+
+    const expiringRequestOpenId = 'E12B3C4D00112233445566778899AABB'
+    const expiringRequest = await store.createQQOfficialIdentityRequest('official-bot-001', expiringRequestOpenId, '556677889')
+    now = expiringRequest.expiresAt
+    assert.deepEqual(await store.approveQQOfficialIdentityRequest(expiringRequest.requestId, '556677889'), { expired: true })
+    assert.equal(await store.getQQForOfficialOpenId('official-bot-001', expiringRequestOpenId), '')
+    const expiredAudit = await store._get('SELECT request_id FROM qq_official_identity_requests WHERE request_id = ?', [expiringRequest.requestId])
+    assert.equal(expiredAudit, null, 'expired request PII is deleted')
+    const afterExpiry = await store.createQQOfficialIdentityRequest('official-bot-001', expiringRequestOpenId, '556677889')
+    assert.notEqual(afterExpiry.requestId, expiringRequest.requestId)
+
+    const nonOfficialApplication = {
+        bot: oneBot, user_id: '123456789', message_type: 'private', isPrivate: true,
+        msg: '#ai官方申请绑定 135792468', async reply(text) { this.replyText = text }
+    }
+    await handleQQOfficialIdentityCommand(nonOfficialApplication, { store })
+    assert.match(nonOfficialApplication.replyText, /请在 QQ 官方机器人私聊/)
+
+    const groupApplication = {
+        bot: officialBot, user_id: otherOpenId, group_id: 'C12B3C4D00112233445566778899AABB',
+        message_type: 'group', msg: '#ai官方申请绑定 135792468',
+        async reply(text) { this.replyText = text }
+    }
+    await handleQQOfficialIdentityCommand(groupApplication, { store })
+    assert.match(groupApplication.replyText, /私聊/)
+
     const officialGroup = {
         bot: officialBot, user_id: otherOpenId, group_id: 'C12B3C4D00112233445566778899AABB',
         message_type: 'group', msg: `#ai官方绑定 ${'x'.repeat(32)}`,
@@ -99,7 +213,7 @@ try {
     assert.equal(await handleQQOfficialIdentityCommand(officialGroup, { store }), true)
     assert.match(officialGroup.replyText, /私聊/)
 
-    console.log('qq_official_identity_eval: passed (private pairing, one-time expiry, identity resolution, unbind, sensitive-command detection)')
+    console.log('qq_official_identity_eval: passed (private pairing, official application and owner approval, expiry, identity resolution, unbind, sensitive-command detection)')
 } finally {
     await store.close()
     await fs.rm(dir, { recursive: true, force: true })
