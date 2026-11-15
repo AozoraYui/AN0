@@ -1,5 +1,5 @@
 import { createServer } from 'node:http'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import yaml from 'yaml'
@@ -26,6 +26,8 @@ const FIELDS = {
     'account.revoke_session': ['session_id'],
     'account.logout': [],
     'account.change_password': ['current_password', 'new_password'],
+    'admin.enrollment.request': [],
+    'admin.enrollment.confirm': ['code'],
     'chat.send': ['text'],
     'chat.cancel': []
 }
@@ -34,6 +36,11 @@ function integer(value, fallback, min, max) {
     return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.floor(n))) : fallback
 }
 function normalizeConfig(raw = {}) {
+    const rawAdminIds = raw.admin_account_ids ?? raw.adminAccountIds
+    if (rawAdminIds !== undefined && !Array.isArray(rawAdminIds)) throw new Error('admin_account_ids 必须是数组')
+    if (Array.isArray(rawAdminIds) && (rawAdminIds.length > 256 || rawAdminIds.some(id => typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)))) {
+        throw new Error('admin_account_ids 中存在无效账户 ID')
+    }
     const route = raw.path ?? '/ai-plugin/mobile'
     if (typeof route !== 'string' || !route.startsWith('/') || route.startsWith('//') || /[?#\s]/.test(route) || route.length > 128) throw new Error('移动端 WebSocket path 无效')
     const modelGroup = String(raw.modelGroup ?? raw.model_group ?? 'flash').toLowerCase()
@@ -59,7 +66,8 @@ function normalizeConfig(raw = {}) {
         requestTimeoutSeconds: integer(raw.request_timeout_seconds ?? raw.requestTimeoutSeconds, 120, 5, 300),
         maxTokens: integer(raw.max_tokens ?? raw.maxTokens, 2048, 128, 4096),
         allowedOrigins: Array.isArray(raw.allowed_origins ?? raw.allowedOrigins)
-            ? (raw.allowed_origins ?? raw.allowedOrigins).filter(origin => typeof origin === 'string' && origin.length <= 300) : []
+            ? (raw.allowed_origins ?? raw.allowedOrigins).filter(origin => typeof origin === 'string' && origin.length <= 300) : [],
+        adminAccountIds: [...new Set((rawAdminIds || []).map(id => id.toLowerCase()))]
     }
 }
 function loadConfig() {
@@ -82,7 +90,10 @@ function close(socket, code = 1008, reason = 'policy violation') {
         try { socket.close(code, reason) } catch { socket.terminate() }
     }
 }
-function accountPayload(account) { return { id: account.id, username: account.username, qq_user_id: account.qqUserId || null } }
+function accountPayload(account, adminAccountIds = new Set()) {
+    return { id: account.id, username: account.username, qq_user_id: account.qqUserId || null, role: adminAccountIds.has(account.id) ? 'admin' : 'user' }
+}
+function adminCodeDigest(value) { return createHash('sha256').update(String(value)).digest() }
 function memoryPayload(account) { return { shared_with_qq: Boolean(account.qqUserId) } }
 function extractText(value) {
     if (typeof value === 'string') return value
@@ -111,7 +122,7 @@ function boundedHistory(history, maxMessages, maxChars = 16000) {
 }
 
 export class MobileWsServer {
-    constructor({ client, config = {}, host = BIND_HOST, accountStore, conversationManager, stdout = process.stdout } = {}) {
+    constructor({ client, config = {}, configFile = MOBILE_WS_CONFIG_FILE, host = BIND_HOST, accountStore, conversationManager, stdout = process.stdout } = {}) {
         if (!client || typeof client.makeRequest !== 'function') throw new TypeError('MobileWsServer requires an AI client')
         if (host !== BIND_HOST) throw new Error('移动端 WebSocket 服务只允许绑定 127.0.0.1')
         this.stdout = stdout
@@ -123,6 +134,9 @@ export class MobileWsServer {
         this.authOperations = 0
         this.client = client
         this.config = normalizeConfig(config)
+        this.configFile = path.resolve(configFile)
+        this.adminAccountIds = new Set(this.config.adminAccountIds)
+        this.adminChallenges = new Map()
         this.host = host
         this.accountStore = accountStore
         this.conversationManager = conversationManager
@@ -148,8 +162,10 @@ export class MobileWsServer {
         const { WebSocketServer } = await import('ws')
         const initialKey = await this.accountStore.ensureServerAccessKey()
         this.accessKey = initialKey
+        this.adminAccountIds = new Set(this.config.adminAccountIds)
         this.onAccessKeyChanged = key => {
             this.accessKey = key
+            this.adminChallenges.clear()
             for (const socket of this.connections) this._invalidateSocket(socket, 'server_access_rotated')
             this._audit('access_rotated')
         }
@@ -226,6 +242,7 @@ export class MobileWsServer {
             connections: this.connections.size, authenticated: [...this.connectionStates.values()].filter(state => state.session).length,
             requests: this.inFlight.size, pendingModelCalls: this.pendingSubmissions.size,
             accessKeyVersion: this.accessKey?.version || null, registrationEnabled: this.config.registrationEnabled,
+            adminAccounts: this.adminAccountIds.size,
             security: { ...this.securityCounters } }
     }
     async _authOperation(callback) {
@@ -285,13 +302,67 @@ export class MobileWsServer {
         socket.on('close', () => {
             clearTimeout(state.authTimer)
             for (const task of state.activeRequests.values()) task.controller.abort()
+            if (state.session) {
+                const challenge = this.adminChallenges.get(state.session.account.id)
+                if (challenge?.sessionId === state.session.sessionId) this.adminChallenges.delete(state.session.account.id)
+            }
             this.connections.delete(socket); this.connectionStates.delete(socket)
         })
         socket.on('error', () => {})
         send(socket, { type: 'server.hello', protocol: MOBILE_WS_PROTOCOL, registration_enabled: this.config.registrationEnabled,
             authentication: ['account.login', 'account.session', ...(this.config.registrationEnabled ? ['account.register'] : [])],
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds },
-            features: { text_chat: true, markdown: true, qq_binding: true, streaming: false, history_pagination: false, request_id_required: true } })
+            features: { text_chat: true, markdown: true, qq_binding: true, admin_enrollment: true, admin_tools: false, streaming: false, history_pagination: false, request_id_required: true } })
+    }
+    _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
+    isAdminAccount(accountId) { return this.adminAccountIds.has(String(accountId || '').toLowerCase()) }
+    getAdminAccountIds() { return [...this.adminAccountIds].sort() }
+    _writeAdminAccountIds(ids) {
+        const next = [...new Set(ids.map(id => String(id).toLowerCase()))].sort()
+        const parent = path.dirname(this.configFile)
+        fs.mkdirSync(parent, { recursive: true, mode: 0o700 })
+        let document, mode = 0o600
+        if (fs.existsSync(this.configFile)) {
+            const stat = fs.lstatSync(this.configFile)
+            if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('移动端配置文件类型无效')
+            mode = 0o600
+            document = yaml.parseDocument(fs.readFileSync(this.configFile, 'utf8'))
+            if (document.errors.length) throw new Error('移动端配置 YAML 无效')
+            const parsed = document.toJS() || {}
+            const current = parsed.admin_account_ids
+            if (current !== undefined && !Array.isArray(current)) throw new Error('admin_account_ids 必须是数组')
+            if (Array.isArray(current) && current.some(id => typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id))) {
+                throw new Error('admin_account_ids 中存在无效账户 ID')
+            }
+        } else document = yaml.parseDocument('')
+        document.set('admin_account_ids', next)
+        const temp = `${this.configFile}.${process.pid}.${randomUUID()}.tmp`
+        let fd
+        try {
+            fd = fs.openSync(temp, 'wx', mode)
+            fs.writeFileSync(fd, document.toString(), 'utf8')
+            fs.fsyncSync(fd)
+            fs.closeSync(fd); fd = undefined
+            fs.renameSync(temp, this.configFile)
+            try { const dirFd = fs.openSync(parent, 'r'); fs.fsyncSync(dirFd); fs.closeSync(dirFd) } catch {}
+        } catch (error) {
+            if (fd !== undefined) try { fs.closeSync(fd) } catch {}
+            try { fs.unlinkSync(temp) } catch {}
+            throw error
+        }
+        this.adminAccountIds = new Set(next)
+        this.config.adminAccountIds = next
+        return next
+    }
+    async removeAdminAccount(accountId) {
+        const id = String(accountId || '').toLowerCase()
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) throw new MobileAccountError('invalid_account_id', '移动端账户 ID 格式无效')
+        if (!this.adminAccountIds.has(id)) return false
+        this._writeAdminAccountIds([...this.adminAccountIds].filter(item => item !== id))
+        this.adminChallenges.delete(id)
+        this.invalidateSessions({ accountId: id })
+        this._audit('admin_revoked')
+        return true
     }
     _error(socket, message, code, text) {
         send(socket, { type: message.type?.startsWith('chat.') ? 'chat.error' : 'error', code,
@@ -314,6 +385,10 @@ export class MobileWsServer {
         close(socket, 1008, code)
     }
     invalidateSessions({ accountId, sessionId, except } = {}) {
+        if (accountId) this.adminChallenges.delete(String(accountId).toLowerCase())
+        else if (sessionId) {
+            for (const [id, challenge] of this.adminChallenges) if (challenge.sessionId === sessionId) this.adminChallenges.delete(id)
+        }
         for (const [socket, state] of this.connectionStates) {
             if (socket !== except && state.session && ((accountId && state.session.account.id === accountId) || (sessionId && state.session.sessionId === sessionId))) this._invalidateSocket(socket, 'session_revoked')
         }
@@ -332,7 +407,7 @@ export class MobileWsServer {
     }
     _authReply(socket, message, result) {
         send(socket, { type: 'account.authenticated', protocol: MOBILE_WS_PROTOCOL, ...(message.request_id ? { request_id: message.request_id } : {}),
-            account: accountPayload(result.account), memory: memoryPayload(result.account),
+            account: this._accountPayload(result.account), memory: memoryPayload(result.account),
             session: { id: result.sessionId, token: result.token, expires_at: result.expiresAt } })
     }
     async _handleFrame(socket, state, data, binary) {
@@ -374,7 +449,9 @@ export class MobileWsServer {
             const reply = payload => send(socket, { ...payload, ...(message.request_id ? { request_id: message.request_id } : {}) })
             switch (message.type) {
                 case 'chat.send': await this._startChat(socket, state, message, { ...session, account: { ...session.account } }); return
-                case 'account.info': reply({ type: 'account.info', account: accountPayload(session.account), memory: memoryPayload(session.account) }); return
+                case 'admin.enrollment.request': this._requestAdminEnrollment(socket, state, session, message); return
+                case 'admin.enrollment.confirm': this._confirmAdminEnrollment(socket, state, session, message); return
+                case 'account.info': reply({ type: 'account.info', account: this._accountPayload(session.account), memory: memoryPayload(session.account) }); return
                 case 'account.sessions': {
                     const sessions = await this.accountStore.listSessions(session.sessionId, session.tokenVersion)
                     reply({ type: 'account.sessions', sessions: sessions.map(item => ({ id: item.sessionId, device_name: item.deviceName, created_at: item.createdAt, expires_at: item.expiresAt, current: item.current })) }); return
@@ -398,9 +475,9 @@ export class MobileWsServer {
                         for (const [requestId, task] of current.activeRequests) {
                             task.controller.abort(); send(other, { type: 'chat.error', request_id: requestId, code: 'account_changed' })
                         }
-                        if (other !== socket) send(other, { type: 'account.changed', account: accountPayload(account), memory: memoryPayload(account) })
+                        if (other !== socket) send(other, { type: 'account.changed', account: this._accountPayload(account), memory: memoryPayload(account) })
                     }
-                    reply({ type: 'account.bound', account: accountPayload(account), memory: memoryPayload(account) }); return
+                    reply({ type: 'account.bound', account: this._accountPayload(account), memory: memoryPayload(account) }); return
                 }
                 case 'account.change_password': {
                     if (!this._limit('password-change', session.account.id, 5)) { this._error(socket, message, 'rate_limited'); return }
@@ -420,6 +497,58 @@ export class MobileWsServer {
             }
             else this._error(socket, message, 'internal_error', '请求处理失败，请稍后重试')
         }
+    }
+    _requestAdminEnrollment(socket, state, session, message) {
+        if (!message.request_id) { this._error(socket, message, 'request_id_required'); return }
+        const accountId = session.account.id.toLowerCase(), reply = payload => send(socket, { ...payload, request_id: message.request_id })
+        if (this.isAdminAccount(accountId)) { reply({ type: 'admin.enrollment.already_admin', account: this._accountPayload(session.account) }); return }
+        const now = Date.now(), pending = this.adminChallenges.get(accountId)
+        if (pending?.expiresAt > now) { reply({ type: 'admin.enrollment.pending', expires_at: pending.expiresAt }); return }
+        if (pending) this.adminChallenges.delete(accountId)
+        for (const [id, challenge] of this.adminChallenges) if (challenge.expiresAt <= now) this.adminChallenges.delete(id)
+        if (this.adminChallenges.size >= 256 || !this._limit('admin-enrollment-account', accountId, 1, 5 * 60000)
+            || !this._limit('admin-enrollment-global', 'all', 5, 5 * 60000)) {
+            this._error(socket, message, this.adminChallenges.size >= 256 ? 'server_busy' : 'rate_limited'); return
+        }
+        const code = randomBytes(9).toString('base64url'), expiresAt = now + 5 * 60000
+        this.adminChallenges.set(accountId, { accountId, sessionId: session.sessionId, digest: adminCodeDigest(code), expiresAt, attempts: 0 })
+        try {
+            writeMobileConsoleSecret(this.stdout, `移动端管理员授权码（账号 ${accountId}，5 分钟有效，一次性）：`, code)
+        } catch {
+            this.adminChallenges.delete(accountId)
+            this._error(socket, message, 'admin_enrollment_unavailable'); return
+        }
+        this._audit('admin_enrollment_requested')
+        reply({ type: 'admin.enrollment.pending', expires_at: expiresAt })
+    }
+    _confirmAdminEnrollment(socket, state, session, message) {
+        if (!message.request_id) { this._error(socket, message, 'request_id_required'); return }
+        const accountId = session.account.id.toLowerCase(), reply = payload => send(socket, { ...payload, request_id: message.request_id })
+        if (this.isAdminAccount(accountId)) { reply({ type: 'admin.enrollment.already_admin', account: this._accountPayload(session.account) }); return }
+        if (!this._limit('admin-enrollment-confirm', accountId, 5, 5 * 60000)) { this._error(socket, message, 'rate_limited'); return }
+        const challenge = this.adminChallenges.get(accountId), now = Date.now()
+        if (!challenge || challenge.sessionId !== session.sessionId) { this._error(socket, message, 'invalid_admin_challenge'); return }
+        if (challenge.expiresAt <= now) { this.adminChallenges.delete(accountId); this._error(socket, message, 'admin_challenge_expired'); return }
+        const supplied = adminCodeDigest(message.code || '')
+        if (!/^[A-Za-z0-9_-]{12}$/.test(message.code || '') || !timingSafeEqual(supplied, challenge.digest)) {
+            challenge.attempts++
+            this._audit('admin_enrollment_invalid_code')
+            if (challenge.attempts >= 5) this.adminChallenges.delete(accountId)
+            this._error(socket, message, challenge.attempts >= 5 ? 'admin_challenge_locked' : 'invalid_admin_code')
+            return
+        }
+        this.adminChallenges.delete(accountId)
+        try { this._writeAdminAccountIds([...this.adminAccountIds, accountId]) }
+        catch {
+            this._error(socket, message, 'admin_config_write_failed', '管理员身份未保存，请检查移动端配置文件权限和 YAML 格式')
+            return
+        }
+        this._audit('admin_enrollment_granted')
+        const account = this._accountPayload(session.account)
+        for (const [other, current] of this.connectionStates) {
+            if (current.session?.account.id === accountId) send(other, { type: 'account.role_changed', account })
+        }
+        reply({ type: 'admin.enrollment.completed', account })
     }
     async _startChat(socket, state, message, session) {
         if (!message.request_id) { this._error(socket, message, 'request_id_required'); return }
@@ -577,6 +706,7 @@ export class MobileWsServer {
             for (const socket of this.rawConnections) socket.destroy()
             if (this.wsServer) await new Promise(resolve => this.wsServer.close(resolve))
             if (this.httpServer?.listening) await new Promise(resolve => this.httpServer.close(resolve))
+            this.adminChallenges.clear()
             this.connections.clear(); this.connectionStates.clear(); this.started = false
             if (this.shutdownKey && globalThis[this.shutdownKey] === this) delete globalThis[this.shutdownKey]
         })()

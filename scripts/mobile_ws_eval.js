@@ -4,6 +4,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import WebSocket from 'ws'
+import yaml from 'yaml'
 
 const cwd = process.cwd(), dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-mobile-ws-'))
 process.chdir(dir)
@@ -72,17 +73,28 @@ function fakeClient() {
 }
 async function fixture(config = {}) {
     const id = String(++fixtureNumber), folder = path.join(dir, id)
+    const configFile = path.join(folder, 'plugins', 'AI-Plugin', 'config', 'mobile_ws.yaml')
+    await fs.mkdir(path.dirname(configFile), { recursive: true })
+    await fs.writeFile(configFile, '# Keep operator comments and unrelated settings.\nenabled: true\nadmin_account_ids: []\noperator_note: preserved\n')
     const store = new MobileAccountStore({ dbPath: path.join(folder, 'account.db') })
     const db = new AIDatabase({ dbPath: path.join(folder, 'memory.db') })
-    const manager = new ConversationManager({ db, skipMigration: true }), ai = fakeClient()
+    const manager = new ConversationManager({ db, skipMigration: true }), ai = fakeClient(), output = []
     const access = await store.ensureServerAccessKey()
-    const server = new MobileWsServer({ client: ai.client, accountStore: store, conversationManager: manager,
-        config: { enabled: true, port: 0, max_auth_per_minute: 120, max_connections_per_ip: 64, max_unauthenticated_connections: 8, ...config } })
-    await server.start()
-    const url = `ws://127.0.0.1:${server.httpServer.address().port}/ai-plugin/mobile`, wires = []
-    return { store, db, manager, ai, server, url, accessToken: access.token,
+    const resolved = { enabled: true, port: 0, max_auth_per_minute: 120, max_connections_per_ip: 64, max_unauthenticated_connections: 8, ...config }
+    const wires = []
+    let server
+    async function restart() {
+        await server?.close()
+        const persisted = yaml.parse(await fs.readFile(configFile, 'utf8')) || {}
+        server = new MobileWsServer({ client: ai.client, accountStore: store, conversationManager: manager, configFile,
+            stdout: { write(text) { output.push(text); return true } }, config: { ...resolved, admin_account_ids: persisted.admin_account_ids || [] } })
+        await server.start()
+    }
+    await restart()
+    const getUrl = () => `ws://127.0.0.1:${server.httpServer.address().port}/ai-plugin/mobile`
+    return { store, db, manager, ai, output, configFile, get server() { return server }, get url() { return getUrl() }, accessToken: access.token, restart,
         async connect(options = {}) {
-            const wire = await new Wire(url, { ...options, headers: { Authorization: `Bearer ${access.token}`, ...options.headers } }).open()
+            const wire = await new Wire(getUrl(), { ...options, headers: { Authorization: `Bearer ${access.token}`, ...options.headers } }).open()
             wires.push(wire); return wire
         },
         async cleanup() {
@@ -273,6 +285,54 @@ try {
         assert.ok(bob.session.token)
     } finally { await f.cleanup() }
 
+    const adminFixture = await fixture()
+    try {
+        const phone = await adminFixture.connect()
+        const hello = await phone.wait('server.hello')
+        assert.equal(hello.features.admin_enrollment, true)
+        assert.equal(hello.features.admin_tools, false)
+        const auth = await register(phone, 'admincandidate')
+        assert.equal(auth.account.role, 'user')
+        const pending = await phone.request({ type: 'admin.enrollment.request', request_id: 'admin-request' }, 'admin.enrollment.pending')
+        assert.ok(pending.expires_at > Date.now())
+        assert.equal(pending.code, undefined)
+        assert.equal(pending.token, undefined)
+        const output = adminFixture.output.join('')
+        assert.match(output, new RegExp(`管理员授权码（账号 ${auth.account.id}，5 分钟有效，一次性）：\\n[A-Za-z0-9_-]{12}\\n`))
+        const code = output.match(/管理员授权码（账号 [0-9a-f-]{36}，5 分钟有效，一次性）：\n([A-Za-z0-9_-]{12})\n/)?.[1]
+        assert.ok(code)
+        const otherDevice = await adminFixture.connect()
+        await otherDevice.request({ type: 'account.login', username: 'admincandidate', password, request_id: 'admin-other-device' }, 'account.authenticated')
+        assert.equal((await otherDevice.request({ type: 'admin.enrollment.confirm', code, request_id: 'admin-other-session' }, 'error')).code, 'invalid_admin_challenge')
+        assert.equal((await phone.request({ type: 'admin.enrollment.confirm', code: 'invalid-code', request_id: 'admin-wrong' }, 'error')).code, 'invalid_admin_code')
+        const granted = await phone.request({ type: 'admin.enrollment.confirm', code, request_id: 'admin-confirm' }, 'admin.enrollment.completed')
+        assert.equal(granted.account.id, auth.account.id)
+        assert.equal(granted.account.role, 'admin')
+        assert.equal(adminFixture.server.isAdminAccount(auth.account.id), true)
+        const configText = await fs.readFile(adminFixture.configFile, 'utf8')
+        const persistedConfig = yaml.parse(configText)
+        assert.deepEqual(persistedConfig.admin_account_ids, [auth.account.id])
+        assert.equal(persistedConfig.operator_note, 'preserved')
+        assert.match(configText, /# Keep operator comments and unrelated settings\./)
+        assert.equal((await phone.request({ type: 'account.info', request_id: 'admin-info' }, 'account.info')).account.role, 'admin')
+        await adminFixture.restart()
+        assert.equal(adminFixture.server.isAdminAccount(auth.account.id), true)
+        const relogin = await adminFixture.connect()
+        const user = await relogin.request({ type: 'account.login', username: 'admincandidate', password, request_id: 'admin-relogin' }, 'account.authenticated')
+        assert.equal(user.account.role, 'admin')
+        const revoked = relogin.wait('account.invalidated')
+        const replies = []
+        await handleMobileAccountCommand({ isMaster: true, msg: `#ai移动端管理员移除 ${auth.account.id}`, async reply(text) { replies.push(text) } }, { server: adminFixture.server })
+        await revoked
+        assert.match(replies[0], /在线会话已撤销/)
+        assert.equal(adminFixture.server.isAdminAccount(auth.account.id), false)
+        const afterRemoval = yaml.parse(await fs.readFile(adminFixture.configFile, 'utf8'))
+        assert.deepEqual(afterRemoval.admin_account_ids, [])
+        const deniedReplies = []
+        await handleMobileAccountCommand({ isMaster: false, msg: `#ai移动端管理员移除 ${auth.account.id}`, async reply(text) { deniedReplies.push(text) } }, { server: adminFixture.server })
+        assert.deepEqual(deniedReplies, [])
+    } finally { await adminFixture.cleanup() }
+
     const limited = await fixture({ max_requests_per_minute: 1 })
     try {
         const phone = await limited.connect(), auth = await register(phone, 'limited')
@@ -309,7 +369,7 @@ try {
         assert.equal((await stopping.db.getConversationHistory(`mobile_${auth.account.id}`)).length, 0)
         await assert.rejects(stopping.server.start(), /已关闭/)
     } finally { await stopping.cleanup() }
-    console.log('mobile_ws_eval: passed (accounts, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, revoke, cancel, rate limits, transport)')
+    console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {
     process.chdir(cwd)
     await fs.rm(dir, { recursive: true, force: true })

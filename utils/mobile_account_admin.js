@@ -4,16 +4,26 @@ import { writeMobileConsoleSecret } from './mobile_ws_security.js'
 // Kept separate from Yunzai's plugin class so the authorization/secret boundary is testable.
 export async function handleMobileAccountCommand(event, { store, server, stdout = process.stdout } = {}) {
     if (event?.isMaster !== true) return false
-    const match = String(event.msg || '').match(/^#ai移动端(?:(绑定码|绑定状态|解绑)\s+(\d{5,12})|(重置接入码|状态))$/i)
+    const match = String(event.msg || '').match(/^#ai移动端(?:(绑定码|绑定状态|解绑)\s+(\d{5,12})|(重置接入码|状态|管理员列表)|(管理员移除)\s+([0-9a-f-]{36}))$/i)
     if (!match) return false
-    const action = match[1] || match[3], qq = match[2]
+    const action = match[1] || match[3] || match[4], qq = match[2], accountId = match[5]
     try {
         store ||= getMobileAccountStore()
         server ||= globalThis[Symbol.for('ai-plugin.mobile-ws-server')]
-        if (action === '状态') {
+        if (action === '管理员列表') {
+            const ids = server?.getAdminAccountIds?.()
+            if (!ids) await event.reply('移动端 WebSocket 服务未运行，无法读取当前管理员列表。')
+            else await event.reply(ids.length ? `移动端管理员账户 ID：\n${ids.join('\n')}` : '当前没有移动端管理员。普通账号保持最小权限。')
+        } else if (action === '管理员移除') {
+            if (!server?.removeAdminAccount) await event.reply('移动端 WebSocket 服务未运行，无法修改管理员列表。')
+            else {
+                const removed = await server.removeAdminAccount(accountId)
+                await event.reply(removed ? `已移除移动端管理员 ${accountId}，其在线会话已撤销。` : `账户 ${accountId} 当前不在移动端管理员列表中。`)
+            }
+        } else if (action === '状态') {
             const status = server?.getStatus()
             if (!status?.started) await event.reply('移动端 WebSocket 当前未启动。')
-            else await event.reply(`移动端协议 v${status.protocol}；接入码版本 ${status.accessKeyVersion}；注册${status.registrationEnabled ? '开启' : '关闭'}。\n连接 ${status.connections}（已登录 ${status.authenticated}）；对话任务 ${status.requests}，待完成模型调用 ${status.pendingModelCalls}。\n安全拦截累计：${JSON.stringify(status.security)}`)
+            else await event.reply(`移动端协议 v${status.protocol}；接入码版本 ${status.accessKeyVersion}；注册${status.registrationEnabled ? '开启' : '关闭'}；管理员 ${status.adminAccounts ?? 0} 个。\n连接 ${status.connections}（已登录 ${status.authenticated}）；对话任务 ${status.requests}，待完成模型调用 ${status.pendingModelCalls}。\n安全拦截累计：${JSON.stringify(status.security)}`)
         } else if (action === '重置接入码') {
             const key = await store.rotateServerAccessKey()
             writeMobileConsoleSecret(stdout, '移动端服务器接入码已重置（旧接入码失效，请在客户端更新）：', key.token)

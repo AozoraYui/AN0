@@ -14,6 +14,11 @@ path: /ai-plugin/mobile
 # 创建所需账号后可关闭注册；现有账号仍可登录。
 registration_enabled: true
 
+# 仅列入此处的移动账号拥有管理员身份；空列表表示没有移动端管理员。
+# 账号须先登录后在客户端申请，服务器控制台输出一次性授权码，完成确认后自动写入。
+# 保存稳定的 account.id（UUID），不要填写用户名或 QQ 号。普通账号保持最小权限。
+admin_account_ids: []
+
 # 同机 WSS 代理覆盖 X-Forwarded-For 为单个真实 IP、X-Forwarded-Proto 为 https 后开启。
 # 开启后缺失、不合规的代理头会被拒绝；不要透传客户端自报的这些请求头。
 trust_proxy: false

@@ -59,7 +59,7 @@ Authorization: Bearer <43-character-server-access-key>
   "type":"server.hello","protocol":3,"registration_enabled":true,
   "authentication":["account.login","account.session","account.register"],
   "limits":{"max_text_chars":12000,"auth_timeout_seconds":30,"request_timeout_seconds":120},
-  "features":{"text_chat":true,"markdown":true,"qq_binding":true,"streaming":false,"history_pagination":false,"request_id_required":true}
+  "features":{"text_chat":true,"markdown":true,"qq_binding":true,"admin_enrollment":true,"admin_tools":false,"streaming":false,"history_pagination":false,"request_id_required":true}
 }
 ```
 
@@ -86,13 +86,41 @@ Authorization: Bearer <43-character-server-access-key>
   "type":"account.authenticated",
   "protocol":3,
   "request_id":"login-1",
-  "account":{"id":"account-uuid","username":"alice","qq_user_id":null},
+  "account":{"id":"account-uuid","username":"alice","qq_user_id":null,"role":"user"},
   "memory":{"shared_with_qq":false},
   "session":{"id":"session-uuid","token":"43-character-base64url-secret","expires_at":1797081600000}
 }
 ```
 
 `expires_at` 为 Unix 毫秒时间戳。设备会话有效期为 30 天，每个账户最多保留 10 个有效设备会话；超过后撤销最早的会话。客户端使用 Android Keystore 等安全存储持久保存 token，不必保存登录密码。
+
+`account.role` 为 `user` 或 `admin`，由服务端配置决定，不接受客户端自报身份。
+
+## 移动端管理员授权（服务端协议）
+
+登录后的账户可以发起管理员授权申请。申请与确认必须由同一个有效登录会话完成；申请不会直接授予权限。
+
+```json
+{"type":"admin.enrollment.request","request_id":"admin-enroll-1"}
+```
+
+服务端只在插件控制台输出随机一次性授权码，移动端响应不包含授权码：
+
+```json
+{"type":"admin.enrollment.pending","request_id":"admin-enroll-1","expires_at":1797081600000}
+```
+
+将控制台中的码提交回同一登录会话：
+
+```json
+{"type":"admin.enrollment.confirm","code":"粘贴控制台授权码","request_id":"admin-enroll-2"}
+```
+
+成功返回 `admin.enrollment.completed`，账户角色变为 `admin`；服务端会把 UUID 形式的 `account.id` 追加到 `plugins/AI-Plugin/config/mobile_ws.yaml` 的 `admin_account_ids`，以原子替换方式保存并保留其他 YAML 设置。管理员身份在后续认证、`account.info` 中返回；服务重启后仍有效。授权码随机生成、5 分钟过期、每账户 5 分钟最多申请一次、每服务 5 分钟最多 5 次；单个挑战最多允许 5 次错误提交。挑战只保存在内存中，服务重启、会话失效或接入码重置后作废。配置文件里的管理员 ID 是唯一授权来源。QQ 绑定不会自动授予管理员身份。主人可以通过 `#ai移动端管理员列表` 查看 ID，或用 `#ai移动端管理员移除 账户ID` 撤销；撤销会立即关闭该账户的现有设备会话。也可手动编辑 `admin_account_ids`，编辑后重启插件使配置重新加载。
+
+**当前阶段只完成管理员身份认证与配置持久化，尚未向移动端开放任何管理工具或额外数据访问。** 普通 `user` 账号只能使用现有的自助账户操作和个人对话/记忆能力；管理员身份本身也不会让模型自动获得工具调用能力。后续每项管理接口必须在服务端逐请求按管理员 ID 授权，再按能力做白名单和高风险确认；不能把客户端传来的角色字段或提示词作为权限判断。
+
+授权码只在控制台输出，但 systemd、PM2 或容器可能采集 stdout；请像 QQ 绑定码一样保护这些日志。
 
 断线重连时用本设备 token 认证：
 

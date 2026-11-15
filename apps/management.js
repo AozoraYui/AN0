@@ -50,7 +50,7 @@ export class ManagementHandler extends plugin {
             event: 'message',
             priority: 1140,
             rule: [
-                { reg: /^#ai移动端(?:(绑定码|绑定状态|解绑)\s+\d{5,12}|重置接入码|状态)$/i, fnc: 'mobileAccountAdmin', permission: 'master' },
+                { reg: /^#ai移动端(?:(绑定码|绑定状态|解绑)\s+\d{5,12}|(管理员移除)\s+[0-9a-f-]{36}|管理员列表|重置接入码|状态)$/i, fnc: 'mobileAccountAdmin', permission: 'master' },
                 { reg: /^#ai模型列表$/i, fnc: 'listModels', permission: 'master' },
                 { reg: /^#ai模型测试(?:\s+(.+))?$/i, fnc: 'testModel', permission: 'master' },
                 { reg: /^#ai(禁用|启用)\s*(.+)$/i, fnc: 'toggleModelDisabledState', permission: 'master' },
