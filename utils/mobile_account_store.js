@@ -376,6 +376,46 @@ export class MobileAccountStore extends EventEmitter {
             return true
         }))
     }
+    async _getVerifiedIdentityMapForQQ(qqUserId) {
+        const qq = qqOf(qqUserId)
+        const mobileAccount = await this._get(`SELECT a.account_id FROM mobile_qq_links l
+            JOIN mobile_accounts a ON a.account_id = l.account_id WHERE l.qq_user_id = ?`, [qq])
+        const officialIdentities = await this._all(`SELECT bot_id, open_id FROM qq_official_identity_links
+            WHERE qq_user_id = ? ORDER BY bot_id, open_id`, [qq])
+        const identities = [
+            { platform: 'qq', user_id: qq },
+            ...officialIdentities.map(identity => ({
+                platform: 'qq_official_bot', bot_id: identity.bot_id, open_id: identity.open_id
+            })),
+            ...(mobileAccount ? [{ platform: 'mobile_client', account_id: mobileAccount.account_id }] : [])
+        ]
+        return { canonical_user_id: `qq:${qq}`, verified_identities: identities }
+    }
+    getVerifiedIdentityMapForQQ(qqUserId) {
+        return this._op(() => this._getVerifiedIdentityMapForQQ(qqUserId))
+    }
+    getVerifiedIdentityMapForOfficialOpenId(botId, openId) {
+        const bot = String(botId ?? '').trim(), id = String(openId ?? '').trim()
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(bot) || !isSupportedPlatformId(id) || /^\d{5,15}$/.test(id)) return Promise.resolve(null)
+        return this._op(async () => {
+            const row = await this._get('SELECT qq_user_id FROM qq_official_identity_links WHERE bot_id = ? AND open_id = ?', [bot, id])
+            return row ? this._getVerifiedIdentityMapForQQ(row.qq_user_id) : null
+        })
+    }
+    getVerifiedIdentityMapForMobileAccount(accountId) {
+        const id = String(accountId ?? '').trim().toLowerCase()
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) return Promise.resolve(null)
+        return this._op(async () => {
+            const row = await this._get(`SELECT l.qq_user_id FROM mobile_accounts a
+                LEFT JOIN mobile_qq_links l ON l.account_id = a.account_id WHERE a.account_id = ?`, [id])
+            if (!row) return null
+            if (row.qq_user_id) return this._getVerifiedIdentityMapForQQ(row.qq_user_id)
+            return {
+                canonical_user_id: `mobile_${id}`,
+                verified_identities: [{ platform: 'mobile_client', account_id: id }]
+            }
+        })
+    }
     createQQOfficialIdentityToken(qqUserId) {
         return this._op(() => this._transaction(async () => {
             const qq = qqOf(qqUserId), now = this.clock()

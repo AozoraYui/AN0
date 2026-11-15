@@ -16,6 +16,7 @@ import { buildAutoSemanticMemoryContext, compactConversationHistory, loadUserMem
 import { buildEnvironmentHint, buildParticipantIdentityHint, expandForwardMsg, expandInlineContent, extractCardInfo, isThirdPartySubjectQuery, resolvePrivateMemorySubject, shouldLoadPrivateMemoryContext, shouldPrioritizeCurrentMultimodalTurn } from '../utils/message_context.js'
 import { buildEventSpeakerMeta, buildSpeakerMeta, toModelHistory } from '../utils/speaker_context.js'
 import { resolveMemoryUserId } from '../utils/qq_official_identity.js'
+import { buildEventIdentityContext } from '../utils/identity_roster.js'
 import { isQQOfficialBot } from '../utils/platform_compat.js'
 import { collectQQFaceImageUrls, describeQQFaceSegment, formatQQFaceSegments } from '../utils/qq_face.js'
 import { detectToolIntentFamilies, extractUrlsFromText, filterToolCallsByIntent, getPrimaryUserInstruction, hasExplicitDrawIntent, hasExplicitFileSendIntent, hasExplicitGroupChatContextIntent, hasGroupChatContextQuestion, hasStrongGroupChatContextQuestion, hasExplicitHumanizeIntent, hasExplicitLocalFileReadIntent, hasExplicitUserProfileHistoryExtractionIntent, hasExplicitUserProfileUpdateIntent, hasExplicitWebFetchIntent, hasNegatedDrawIntent, hasSemanticValidationFamily, inferAutonomousUserProfileUpdate, isContinuationToolInstruction, parseExplicitLocalFileReadRequest, parseGroupChatDigestRequest, parseGroupLeaveRequest, parseGroupSendRequest, parseMemorySearchRequest, parseNamedGroupChatContextRequest, parsePluginUpdateRequest, parseQQUserLookupRequest, parseRecentGroupChatFollowupRequest, parseWebSearchRequest, parseWorkspaceSurveyRequest, selectToolCandidates, shouldSemanticallyValidateToolCandidates } from '../utils/tool_intent.js'
@@ -2071,6 +2072,7 @@ export class ChatHandler extends plugin {
             }
             const identityQueryText = originalUserMessage || userMessage
             const memoryUserId = await resolveMemoryUserId(e)
+            const identityContext = await buildEventIdentityContext(e)
             const thirdPartyFocusedQuery = isThirdPartySubjectQuery(identityQueryText, memoryUserId, mentionedUserIds)
             const privateMemorySubject = resolvePrivateMemorySubject(memoryUserId, mentionedUserIds, {
                 thirdPartyFocused: thirdPartyFocusedQuery,
@@ -3795,6 +3797,10 @@ ${visualDescription}`
                     parts: [{ text: '【当前会话来源】本轮对话来自 QQ 官方机器人。请按当前会话渠道理解用户消息；不要将其误称为普通 OneBot/手机客户端消息。' }]
                 })
                 contents.push({ role: 'model', parts: [{ text: '明白，我会按 QQ 官方机器人渠道处理当前对话。' }] })
+            }
+            if (identityContext) {
+                contents.push({ role: 'user', parts: [{ text: identityContext }] })
+                contents.push({ role: 'model', parts: [{ text: '我会只依据服务端明确验证的身份关联理解当前用户，不从相似昵称或聊天内容推断跨平台身份。' }] })
             }
 
             // 添加当前服务器时间（放在最前面，确保不被旧记忆干扰）

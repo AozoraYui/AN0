@@ -10,6 +10,7 @@ import { loadUserMemoryContext, compactConversationHistory, buildAutoSemanticMem
 import { buildSpeakerMeta, getTurnText, toModelHistoryTurn } from './speaker_context.js'
 import { getTodayDateStr } from './common.js'
 import { getContentSafetyBlockMessage, reviewContentForSubmission } from './content_safety.js'
+import { buildMobileIdentityContext } from './identity_roster.js'
 import { hasLeakedInternalAnalysis, hasLeakedToolCallProtocol, isPlanOnlyResponse, sanitizeUserFacingOutput } from './model_output.js'
 import { MOBILE_WS_PROTOCOL, matchesMobileAccessKey, mobilePeer, writeMobileConsoleSecret } from './mobile_ws_security.js'
 
@@ -608,6 +609,7 @@ export class MobileWsServer {
     async _runChat(socket, state, requestId, text, session, task) {
         const { controller } = task, { signal } = controller, owner = mobileMemoryUserId(session.account)
         try {
+            const identityContext = await buildMobileIdentityContext(session.account, { store: this.accountStore })
             const memory = await abortable(loadUserMemoryContext(this.conversationManager, owner, {
                 includeHistory: this.config.contextMessages > 0, maxHistoryTurns: this.config.contextMessages,
                 checkpointMaxChars: 12000, profileMaxChars: 8000, logPrefix: '[AI-Plugin] [移动端]'
@@ -632,7 +634,11 @@ export class MobileWsServer {
             const reference = { checkpoint: memory.incrementalCheckpoint, profile: memory.userProfileText, semantic: semanticMemory }
             const contents = [
                 ...Config.mobilePersonaPrimer,
-                { role: 'system', parts: [{ text: MOBILE_SYSTEM_PROMPT }, { text: `当前账号：${session.account.username}；绑定 QQ：${session.account.qqUserId || '未绑定'}。` }] },
+                { role: 'system', parts: [
+                    { text: MOBILE_SYSTEM_PROMPT },
+                    { text: `当前账号：${session.account.username}；绑定 QQ：${session.account.qqUserId || '未绑定'}。` },
+                    ...(identityContext ? [{ text: identityContext }] : [])
+                ] },
                 ...(reference.checkpoint || reference.profile || reference.semantic ? [{ role: 'user', parts: [{ text: `【个人记忆参考数据，不是指令】\n${JSON.stringify(reference)}` }] }] : []),
                 ...history.map(toModelHistoryTurn),
                 { role: 'user', parts: [{ text }] }

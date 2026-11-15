@@ -157,6 +157,12 @@ try {
         const request = f.ai.calls.filter(call => call.options.stage === 'mobile_chat').at(-1)
         const contents = JSON.stringify(request.payload.contents)
         assert.match(contents, /当前会话来源：移动客户端/)
+        const identityPrompt = request.payload.contents[0].parts.find(part => part.text?.startsWith('【服务端身份映射】'))?.text
+        assert.ok(identityPrompt)
+        const identityMap = JSON.parse(identityPrompt.slice(identityPrompt.indexOf('\n') + 1))
+        assert.equal(identityMap.canonical_user_id, 'qq:123456789')
+        assert.equal(identityMap.verified_same_person, true)
+        assert.ok(identityMap.verified_identities.some(identity => identity.platform === 'mobile_client' && identity.account_id === alice.account.id))
         assert.match(contents, /当前客户端支持 Markdown 渲染/)
         assert.match(contents, /回复格式由当前渠道决定/)
         assert.match(contents, /历史对话来源：QQ 私聊/)
