@@ -17,7 +17,9 @@ function cleanModelText(text) {
     return sanitizeUserFacingOutput(text)
 }
 
-function getConfiguredMaxImages() {
+function getConfiguredMaxImages(override) {
+    const overrideValue = Number(override)
+    if (Number.isFinite(overrideValue)) return Math.max(0, Math.floor(overrideValue))
     const configured = Number(Config.FAST_CHAT_MAX_CONTEXT_IMAGES)
     if (configured === Infinity) return Infinity
     if (!Number.isFinite(configured)) return 3
@@ -76,6 +78,63 @@ export function isGroupContextSummaryQuestion(text) {
         || /(聊了啥|聊了什么|说了啥|发了啥|发生了什么|什么情况|前情提要|总结.{0,12}群聊|群聊.{0,12}总结)/i.test(value)
 }
 
+export function shouldLoadRecentGroupContextForFollowup(text) {
+    const value = String(text || '').trim()
+    if (!value) return false
+    return /(?:怎么看(?:待)?|怎么评价|如何评价|什么看法|啥看法|你觉得呢|对此.{0,8}(?:看法|怎么看)|(?:这|那)(?:个|段|条|份|件事|些)?\s*(?:怎么看|怎么样|咋样|如何|看法|评价))/i.test(value)
+}
+
+export function filterCurrentGroupMessageLogs(logs = [], currentMessageId = '') {
+    if (!Array.isArray(logs)) return []
+    const currentId = String(currentMessageId || '').trim()
+    if (!currentId) return logs
+    return logs.filter(log => {
+        const messageId = String(log?.messageId || '').trim()
+        return messageId !== currentId && !messageId.startsWith(`${currentId}:part:`)
+    })
+}
+
+function getBaseGroupMessageId(messageId) {
+    return String(messageId || '').replace(/:part:\d+$/, '')
+}
+
+export function getRecentForwardMessageBundle(logs = [], userId = '', nowMs = Date.now(), maxAgeMs = 2 * 60 * 1000) {
+    if (!Array.isArray(logs) || logs.length === 0) return null
+    const actorId = String(userId || '').trim()
+    if (!actorId) return null
+
+    const latest = logs[logs.length - 1]
+    if (!latest || latest.isCommand || latest.isBot || String(latest.userId || '').trim() !== actorId) return null
+
+    const baseId = getBaseGroupMessageId(latest.messageId)
+    const related = baseId
+        ? logs.filter(log => getBaseGroupMessageId(log?.messageId) === baseId && String(log?.userId || '').trim() === actorId)
+        : [latest]
+    const normalizedText = related.map(log => String(log?.normalizedText || '').trim()).filter(Boolean).join('\n')
+    if (!/\[合并转发\]/.test(normalizedText)) return null
+
+    const createdAt = parseDBTimestampMs(latest.createdAt)
+    const ageMs = nowMs - createdAt
+    if (!createdAt || ageMs < 0 || ageMs > maxAgeMs) return null
+
+    const seenImages = new Set()
+    const imageMeta = []
+    for (const item of related.flatMap(log => Array.isArray(log?.imageMeta) ? log.imageMeta : [])) {
+        const url = String(item?.url || '').trim()
+        if (!url || seenImages.has(url)) continue
+        seenImages.add(url)
+        imageMeta.push(item)
+    }
+
+    return { ...latest, normalizedText, imageMeta, relatedMessageIds: related.map(log => log.messageId).filter(Boolean) }
+}
+
+export function shouldReadRecentForwardImagesForFollowup(text, logs = [], userId = '', nowMs = Date.now()) {
+    if (!shouldLoadRecentGroupContextForFollowup(text)) return false
+    const bundle = getRecentForwardMessageBundle(logs, userId, nowMs)
+    return Boolean(bundle?.imageMeta?.length)
+}
+
 export function shouldReadGroupContextImages(text, logs = []) {
     if (!Array.isArray(logs) || !logs.some(log => Array.isArray(log.imageMeta) && log.imageMeta.length > 0)) return false
     return isExplicitGroupContextImageReadRequest(text)
@@ -83,7 +142,7 @@ export function shouldReadGroupContextImages(text, logs = []) {
 }
 
 function collectImageTargets(logs = [], options = {}) {
-    const maxImages = getConfiguredMaxImages()
+    const maxImages = getConfiguredMaxImages(options.maxImages)
     const autoLimit = getAutoReadLimit()
     const explicitRead = options.explicitRead === true
     const seen = new Set()

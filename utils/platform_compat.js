@@ -22,6 +22,12 @@ export function isQQOfficialBot(botOrEvent) {
         && Boolean(bot?.sdk || botOrEvent?.bot?.sdk)
 }
 
+export function normalizeReplyQuote(event, quote = false) {
+    // QQ 官方群 Bot 的被动回复由适配器消息池管理，通用 reply segment 会被转换成
+    // 不可用于群消息 API 的 msg_id；关闭自动引用仍可正常被动回复。私聊引用行为不变。
+    return isQQOfficialBot(event) && Boolean(event?.group_id) ? false : quote
+}
+
 export function getAdapterId(event = {}, value) {
     const id = normalizePlatformId(value)
     if (!id) return id
