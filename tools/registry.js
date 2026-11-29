@@ -8,7 +8,7 @@ import { filterToolCallsByIntent, getPrimaryUserInstruction, inferAutonomousUser
 import { normalizeToolResult } from '../utils/tool_result.js'
 import { applyToolExecutionPolicy, formatCentralPendingToolResult } from '../utils/tool_execution_policy.js'
 import { createAgentCancellationError, createAgentExecutionContext, isAgentCancellationError, isCancelledToolResult, throwIfAgentExecutionCancelled } from '../utils/agent_context.js'
-import { checkToolAuthorizationScope, normalizeAuthorizedToolNames } from '../utils/tool_scope.js'
+import { checkToolAuthorizationScope, MOBILE_ADMIN_READ_ONLY_TOOLS, normalizeAuthorizedToolNames } from '../utils/tool_scope.js'
 
 const TOOL_USAGE_GUIDES = {
     web_search: {
@@ -786,13 +786,13 @@ ${instruction}
             if (Array.isArray(client.webSearchIntentModels) && client.webSearchIntentModels.length > 0 && client.quickIntentRequest) {
                 result = await client.quickIntentRequest(payload, {
                     requestId: options.requestId,
-                    stage: 'tool_discovery'
+                    stage: 'tool_discovery', signal: options.signal, suppressErrorDetails: true
                 })
             }
             if (!result?.success && client.makeRequest) {
                 result = await client.makeRequest('chat', payload, 'flash', 768, {
                     requestId: options.requestId,
-                    stage: 'tool_discovery_fallback'
+                    stage: 'tool_discovery_fallback', signal: options.signal, suppressErrorDetails: true
                 })
             }
             if (!result?.success || !result.data) {
@@ -972,7 +972,11 @@ ${instruction}
         }
 
         // 权限检查：permission 为 'master' 的工具仅主人可调用
-        if (tool.permission === 'master' && !isMaster) {
+        const authorizedMasterToolNames = new Set(Array.isArray(executionContext.authorizedMasterToolNames) ? executionContext.authorizedMasterToolNames : [])
+        const delegatedMobileAdminTool = executionContext.platform === 'mobile_client'
+            && MOBILE_ADMIN_READ_ONLY_TOOLS.includes(name)
+            && authorizedMasterToolNames.has(name)
+        if (tool.permission === 'master' && !isMaster && !delegatedMobileAdminTool) {
             logger.warn(`[AI-Plugin] 工具 ${name} 权限不足：非主人尝试调用`)
             return { success: false, error: '权限不足：此工具仅限机器人主人使用' }
         }
@@ -1455,10 +1459,14 @@ ${toolDescriptionText}
             }
 
             let result = null
+            const requestOptions = options.requestOptions || {
+                requestId: options.requestId, stage: options.stage || 'tool_intent',
+                signal: options.signal, suppressErrorDetails: true
+            }
 
             // 优先使用配置的意图分析专用模型（deepseek-v4-flash 等）
-            if (client.webSearchIntentModels.length > 0) {
-                result = await client.quickIntentRequest(analysisPayload)
+            if (Array.isArray(client.webSearchIntentModels) && client.webSearchIntentModels.length > 0) {
+                result = await client.quickIntentRequest(analysisPayload, requestOptions)
                 if (!result?.success) {
                     logger.warn('[AI-Plugin] 工具路由专用模型均失败，降级到 Flash 模型组')
                 }
@@ -1466,7 +1474,7 @@ ${toolDescriptionText}
 
             // 降级：使用 Flash 模型组
             if (!result?.success) {
-                result = await client.makeRequest('chat', analysisPayload, 'flash', 1024)
+                result = await client.makeRequest('chat', analysisPayload, 'flash', 1024, requestOptions)
             }
 
             if (!result.success || !result.data) {

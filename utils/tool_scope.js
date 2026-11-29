@@ -1,3 +1,7 @@
+export const MOBILE_ADMIN_READ_ONLY_TOOLS = Object.freeze([
+    'web_fetch', 'system_info', 'workspace_list', 'workspace_search', 'workspace_read'
+])
+
 export function normalizeAuthorizedToolNames(value = []) {
     const names = Array.isArray(value) ? value : []
     return [...new Set(names.map(name => String(name || '').trim()).filter(Boolean))]

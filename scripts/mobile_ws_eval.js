@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import WebSocket from 'ws'
 import yaml from 'yaml'
+import sharp from 'sharp'
 
 const cwd = process.cwd(), dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-mobile-ws-'))
 process.chdir(dir)
@@ -58,7 +60,7 @@ function gate() {
     return { promise: new Promise(resolve => { release = resolve }), entered: new Promise(resolve => { enter = resolve }), release: () => release(), enter: () => enter() }
 }
 function fakeClient() {
-    const state = { calls: [], decision: 'allow', output: '移动端回复正常。', reviewGate: null, chatGate: null, failed: false }
+    const state = { calls: [], toolDiscoveryCalls: [], toolDiscovery: null, toolIntentCalls: [], toolExecutions: [], toolPlan: null, toolIntentError: null, decision: 'allow', output: '移动端回复正常。', reviewGate: null, chatGate: null, failed: false }
     state.client = {
         activeModelPools: { flash: { chat: [{}] } },
         async makeRequest(type, payload, group, maxTokens, options) {
@@ -71,6 +73,28 @@ function fakeClient() {
     }
     return state
 }
+function fakeToolRegistry(ai) {
+    const masterTools = new Set(['web_fetch', 'system_info', 'workspace_list', 'workspace_search', 'workspace_read'])
+    return {
+        getToolsForActor(names, isAdmin) { return names.filter(name => !masterTools.has(name) || isAdmin) },
+        get(name) { return { permission: masterTools.has(name) ? 'master' : 'user' } },
+        getToolSummaryLines(names) { return names.map(name => `工具 ${name}：模拟只读能力`) },
+        async discoverToolCandidates(text, client, names, options) {
+            ai.toolDiscoveryCalls.push({ text, names, options })
+            return ai.toolDiscovery || { mode: 'chat', tools: [], confidence: 0 }
+        },
+        async analyzeToolIntent(text, client, names, history, memory, urls, options) {
+            ai.toolIntentCalls.push({ text, names, options })
+            if (ai.toolIntentError) throw ai.toolIntentError
+            return { intent: 'fixture intent', tools: ai.toolPlan || [] }
+        },
+        async execute(name, args, isMaster, context) {
+            ai.toolExecutions.push({ name, args, isMaster, context })
+            return { success: true, data: { result: `fixture ${name} result` }, protocol: { ok: true } }
+        },
+        formatToolResult(name, data) { return data.result }
+    }
+}
 async function fixture(config = {}) {
     const id = String(++fixtureNumber), folder = path.join(dir, id)
     const configFile = path.join(folder, 'plugins', 'AI-Plugin', 'config', 'mobile_ws.yaml')
@@ -78,21 +102,21 @@ async function fixture(config = {}) {
     await fs.writeFile(configFile, '# Keep operator comments and unrelated settings.\nenabled: true\nadmin_account_ids: []\noperator_note: preserved\n')
     const store = new MobileAccountStore({ dbPath: path.join(folder, 'account.db') })
     const db = new AIDatabase({ dbPath: path.join(folder, 'memory.db') })
-    const manager = new ConversationManager({ db, skipMigration: true }), ai = fakeClient(), output = []
+    const manager = new ConversationManager({ db, skipMigration: true }), ai = fakeClient(), toolRegistry = fakeToolRegistry(ai), output = []
     const access = await store.ensureServerAccessKey()
-    const resolved = { enabled: true, port: 0, max_auth_per_minute: 120, max_connections_per_ip: 64, max_unauthenticated_connections: 8, ...config }
+    const resolved = { enabled: true, port: 0, max_auth_per_minute: 120, max_connections_per_ip: 64, max_unauthenticated_connections: 8, max_message_bytes: 100 * 1024 * 1024, ...config }
     const wires = []
     let server
     async function restart() {
         await server?.close()
         const persisted = yaml.parse(await fs.readFile(configFile, 'utf8')) || {}
-        server = new MobileWsServer({ client: ai.client, accountStore: store, conversationManager: manager, configFile,
+        server = new MobileWsServer({ client: ai.client, accountStore: store, conversationManager: manager, toolRegistry, configFile,
             stdout: { write(text) { output.push(text); return true } }, config: { ...resolved, admin_account_ids: persisted.admin_account_ids || [] } })
         await server.start()
     }
     await restart()
     const getUrl = () => `ws://127.0.0.1:${server.httpServer.address().port}/ai-plugin/mobile`
-    return { store, db, manager, ai, output, configFile, get server() { return server }, get url() { return getUrl() }, accessToken: access.token, restart,
+    return { store, db, manager, ai, toolRegistry, output, configFile, get server() { return server }, get url() { return getUrl() }, accessToken: access.token, restart,
         async connect(options = {}) {
             const wire = await new Wire(getUrl(), { ...options, headers: { Authorization: `Bearer ${access.token}`, ...options.headers } }).open()
             wires.push(wire); return wire
@@ -108,8 +132,8 @@ async function fixture(config = {}) {
 async function register(wire, username, requestId = 'register') {
     return wire.request({ type: 'account.register', username, password, device_name: 'Android', request_id: requestId }, 'account.authenticated')
 }
-async function chat(wire, text, requestId) {
-    wire.send({ type: 'chat.send', text, request_id: requestId })
+async function chat(wire, text, requestId, images) {
+    wire.send({ type: 'chat.send', text, ...(images ? { images } : {}), request_id: requestId })
     await wire.wait('chat.started', requestId)
     return wire.wait('chat.done', requestId)
 }
@@ -123,6 +147,13 @@ try {
         const hello = await phone.wait('server.hello')
         assert.equal(hello.protocol, 3)
         assert.equal(hello.features.markdown, true)
+        assert.equal(hello.features.image_input, true)
+        assert.equal(hello.features.tool_calling, true)
+        assert.equal(hello.features.role_scoped_tools, true)
+        assert.equal(hello.features.chunked_image_upload, true)
+        assert.equal(hello.limits.max_frame_bytes, 8 * 1024 * 1024)
+        assert.equal(hello.limits.max_image_chunk_bytes, 4 * 1024 * 1024)
+        assert.equal(Object.hasOwn(hello.limits, 'max_images'), false)
         assert.equal((await phone.request({ type: 'chat.send', text: 'hello', request_id: 'unauth' }, 'chat.error')).code, 'authentication_required')
         const alice = await register(phone, 'alice')
         assert.equal(alice.memory.shared_with_qq, false)
@@ -130,7 +161,7 @@ try {
         await chat(phone, '我在未绑定时喜欢乌龙茶', 'unbound')
         assert.equal((await f.db.getConversationHistory(identity)).length, 2)
         assert.equal((await phone.request({ type: 'chat.send', text: 'forge', qq: '123456789', request_id: 'forge' }, 'chat.error')).code, 'unsupported_fields')
-        assert.equal((await phone.request({ type: 'chat.send', text: 'image', images: [], request_id: 'image' }, 'chat.error')).code, 'unsupported_fields')
+        assert.equal((await phone.request({ type: 'chat.send', text: 'image', images: [{ wrong: 'shape' }], request_id: 'image-invalid' }, 'chat.error')).code, 'invalid_image_input')
         // QQ history, summary, and profile all become visible only after console-token binding.
         await f.manager.appendUserHistory('123456789', [
             { role: 'user', parts: [{ text: 'QQ 端旧记忆：我喜欢桂花糕' }], meta: buildSpeakerMeta({ userId: '123456789', nickname: 'QQ Alice', scope: 'private', source: 'direct_chat' }) },
@@ -172,8 +203,49 @@ try {
         assert.doesNotMatch(contents, /未绑定时喜欢乌龙茶/)
         assert.equal(request.options.suppressErrorDetails, true)
         assert.equal(request.payload.tools, undefined)
+        const sampleImage = await sharp({ create: { width: 8, height: 6, channels: 3, background: '#cc3344' } }).png().toBuffer()
+        const samplePayload = { mime_type: 'image/png', data: sampleImage.toString('base64') }
+        const mixedDone = await chat(phone, '图里是什么颜色？', 'mixed-image', [samplePayload])
+        assert.equal(mixedDone.saved, true)
+        const mixedCalls = f.ai.calls.filter(call => call.options.stage === 'mobile_chat')
+        const mixedRequest = mixedCalls.at(-1)
+        const mixedUser = mixedRequest.payload.contents.at(-1)
+        assert.equal(mixedUser.role, 'user')
+        assert.equal(mixedUser.parts[0].text, '图里是什么颜色？')
+        assert.equal(mixedUser.parts[1].inline_data.mime_type, 'image/png')
+        const reviewCall = f.ai.calls.filter(call => call.options.stage === 'mobile_chat_input_safety').at(-1)
+        assert.equal(reviewCall.payload.contents.at(-1).parts.some(part => part.inline_data), true)
+        const persistedMixed = (await f.db.getConversationHistory('123456789')).at(-2)
+        assert.match(persistedMixed.parts[0].text, /附带 1 张图片/)
+        assert.doesNotMatch(JSON.stringify(persistedMixed), /inline_data/)
+        const largeImage = await sharp(randomBytes(640 * 640 * 3), { raw: { width: 640, height: 640, channels: 3 } })
+            .png({ compressionLevel: 0 }).toBuffer()
+        assert.ok(largeImage.length > 1024 * 1024)
+        const largeData = largeImage.toString('base64')
+        const manyImages = Array.from({ length: 5 }, () => ({ mime_type: 'image/png', data: largeData }))
+        const hugeImage = await sharp(randomBytes(1700 * 1700 * 3), { raw: { width: 1700, height: 1700, channels: 3 } })
+            .png({ compressionLevel: 0 }).toBuffer()
+        assert.ok(hugeImage.length > 8 * 1024 * 1024)
+        const hugeData = hugeImage.toString('base64')
+        const allImages = [...manyImages, { mime_type: 'image/png', data: hugeData }]
+        assert.ok(Buffer.byteLength(JSON.stringify({ images: allImages })) > 8 * 1024 * 1024)
+        const manyDone = await chatWithImageUpload(phone, '请逐张看看这些原图', 'many-large-images', allImages)
+        assert.equal(manyDone.saved, true)
+        const manyUser = f.ai.calls.filter(call => call.options.stage === 'mobile_chat').at(-1).payload.contents.at(-1)
+        const sentImages = manyUser.parts.slice(1).map(part => part.inline_data)
+        assert.equal(sentImages.length, 6)
+        assert.ok(sentImages.every(image => image.mime_type === 'image/png'))
+        assert.deepEqual(sentImages.map(image => image.data), [...Array(5).fill(largeData), hugeData])
+        phone.send({ type: 'chat.image_upload.start', request_id: 'image-upload-cancel', images: [{ mime_type: 'image/png', size_bytes: sampleImage.length }] })
+        await phone.wait('chat.image_upload.ready', 'image-upload-cancel')
+        phone.send({ type: 'chat.cancel', request_id: 'image-upload-cancel' })
+        await phone.wait('chat.cancelled', 'image-upload-cancel')
+        assert.equal(f.server.reservedImageUploadBytes, 0)
+        const imageOnly = await chat(phone, '', 'image-only', [samplePayload])
+        assert.equal(imageOnly.saved, true)
+        assert.match(f.ai.calls.filter(call => call.options.stage === 'mobile_chat').at(-1).payload.contents.at(-1).parts[0].text, /观察我附带的图片/)
         const qqView = (await f.manager.getUserHistoryWithCheckpoint('123456789')).history
-        assert.equal(qqView.length, 4)
+        assert.equal(qqView.length, 10)
         assert.equal(qqView.at(-1).meta.source, 'mobile_chat')
         assert.match(JSON.stringify(toModelHistory(qqView)), /历史对话来源：移动客户端/)
         const bobPhone = await f.connect(), bob = await register(bobPhone, 'bob')
@@ -291,12 +363,44 @@ try {
         assert.ok(bob.session.token)
     } finally { await f.cleanup() }
 
+    const toolFixture = await fixture()
+    try {
+        const phone = await toolFixture.connect()
+        const auth = await register(phone, 'tooluser')
+        toolFixture.ai.toolDiscovery = { mode: 'task', tools: ['web_search', 'system_info'], confidence: 0.92 }
+        toolFixture.ai.toolPlan = [{ name: 'web_search', args: { query: 'AI-Plugin mobile tools' } }]
+        assert.equal((await chat(phone, '请帮我核实下 AI-Plugin 移动端工具调用支持情况', 'mobile-semantic-search')).saved, true)
+        const discoveredCall = toolFixture.ai.toolDiscoveryCalls.at(-1)
+        assert.ok(discoveredCall.names.includes('web_search'))
+        assert.equal(discoveredCall.names.includes('system_info'), false)
+        assert.equal(toolFixture.ai.toolExecutions.at(-1).name, 'web_search')
+        toolFixture.ai.toolDiscovery = null
+        toolFixture.ai.toolPlan = [{ name: 'web_search', args: { query: 'AI-Plugin mobile tools', image_count: 2 } }]
+        const searched = await chat(phone, '请联网搜索 AI-Plugin 移动端工具', 'mobile-search')
+        assert.equal(searched.saved, true)
+        const searchExecution = toolFixture.ai.toolExecutions.at(-1)
+        assert.equal(searchExecution.name, 'web_search')
+        assert.equal(searchExecution.args.image_count, 0)
+        assert.equal(searchExecution.isMaster, false)
+        assert.equal(searchExecution.context.platform, 'mobile_client')
+        assert.equal(searchExecution.context.userId, `mobile_${auth.account.id}`)
+        assert.ok(searchExecution.context.authorizedToolNames.includes('web_search'))
+        assert.match(JSON.stringify(toolFixture.ai.calls.filter(call => call.options.stage === 'mobile_chat').at(-1).payload), /fixture web_search result/)
+        const executedCount = toolFixture.ai.toolExecutions.length
+        toolFixture.ai.toolPlan = [{ name: 'system_info', args: {} }]
+        await chat(phone, '请联网搜索服务器当前状态', 'mobile-forbidden-admin-tool')
+        assert.equal(toolFixture.ai.toolExecutions.length, executedCount)
+        toolFixture.ai.toolPlan = [{ name: 'weather', args: { city: '东京' } }]
+        toolFixture.ai.toolIntentError = new Error('fixture intent model unavailable')
+        assert.equal((await chat(phone, '查一下东京天气', 'mobile-intent-fallback')).saved, true)
+        assert.equal(toolFixture.ai.toolExecutions.length, executedCount)
+    } finally { await toolFixture.cleanup() }
     const adminFixture = await fixture()
     try {
         const phone = await adminFixture.connect()
         const hello = await phone.wait('server.hello')
         assert.equal(hello.features.admin_enrollment, true)
-        assert.equal(hello.features.admin_tools, false)
+        assert.equal(hello.features.admin_tools, true)
         const auth = await register(phone, 'admincandidate')
         assert.equal(auth.account.role, 'user')
         const pending = await phone.request({ type: 'admin.enrollment.request', request_id: 'admin-request' }, 'admin.enrollment.pending')
@@ -315,6 +419,12 @@ try {
         assert.equal(granted.account.id, auth.account.id)
         assert.equal(granted.account.role, 'admin')
         assert.equal(adminFixture.server.isAdminAccount(auth.account.id), true)
+        adminFixture.ai.toolPlan = [{ name: 'system_info', args: {} }]
+        assert.equal((await chat(phone, '查看服务器系统状态', 'mobile-admin-system')).saved, true)
+        const adminExecution = adminFixture.ai.toolExecutions.at(-1)
+        assert.equal(adminExecution.name, 'system_info')
+        assert.equal(adminExecution.isMaster, false)
+        assert.ok(adminExecution.context.authorizedMasterToolNames.includes('system_info'))
         const configText = await fs.readFile(adminFixture.configFile, 'utf8')
         const persistedConfig = yaml.parse(configText)
         assert.deepEqual(persistedConfig.admin_account_ids, [auth.account.id])
@@ -379,4 +489,27 @@ try {
 } finally {
     process.chdir(cwd)
     await fs.rm(dir, { recursive: true, force: true })
+}
+
+async function chatWithImageUpload(wire, text, requestId, images) {
+    wire.send({ type: 'chat.image_upload.start', request_id: requestId,
+        images: images.map(image => ({ mime_type: image.mime_type, size_bytes: Buffer.from(image.data, 'base64').length })) })
+    const ready = await wire.wait('chat.image_upload.ready', requestId)
+    const uploadId = ready.upload_id
+    for (const [imageIndex, image] of images.entries()) {
+        const bytes = Buffer.from(image.data, 'base64')
+        for (let offset = 0; offset < bytes.length;) {
+            const end = Math.min(offset + 4 * 1024 * 1024, bytes.length)
+            const finalChunk = imageIndex === images.length - 1 && end === bytes.length
+            wire.send({ type: 'chat.image_upload.chunk', request_id: requestId, upload_id: uploadId,
+                image_index: imageIndex, offset, data: bytes.subarray(offset, end).toString('base64') })
+            const ack = await wire.wait(finalChunk ? 'chat.image_upload.completed' : 'chat.image_upload.chunk_accepted', requestId)
+            assert.equal(ack.upload_id, uploadId)
+            if (!finalChunk) assert.equal(ack.next_offset, end === bytes.length ? 0 : end)
+            offset = end
+        }
+    }
+    wire.send({ type: 'chat.send', text, upload_id: uploadId, request_id: requestId })
+    await wire.wait('chat.started', requestId)
+    return wire.wait('chat.done', requestId)
 }

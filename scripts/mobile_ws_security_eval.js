@@ -87,12 +87,12 @@ async function fixture(config = {}) {
         async makeRequest(type, payload, group, maxTokens, options) {
             model.calls.push(options.stage)
             if (options.stage === 'mobile_chat_input_safety') return { success: true, data: '{"decision":"allow","confidence":0.99,"categories":[]}' }
-            if (model.gate) { model.gate.enter(); await model.gate.promise }
+            if (model.gate && options.stage === 'mobile_chat') { model.gate.enter(); await model.gate.promise }
             return { success: true, data: '安全测试回复。' }
         }
     }
     const resolved = { enabled: true, port: 0, max_connections_per_ip: 64, max_unauthenticated_connections: 8,
-        max_auth_per_minute: 120, max_handshakes_per_minute: 120, ...config }
+        max_auth_per_minute: 120, max_handshakes_per_minute: 120, max_message_bytes: 100 * 1024 * 1024, ...config }
     let server, accessToken
     const wires = []
     const f = { store, history, output, model,
@@ -262,7 +262,7 @@ try {
         await second.closed
         assert.equal((await limits.store.listSessions(auth.session.id)).length, 1, 'Rejected login must revoke its new session')
         const oversized = await limits.connect()
-        oversized.socket.send('x'.repeat(40000))
+        oversized.socket.send('x'.repeat(8 * 1024 * 1024 + 1))
         assert.equal((await oversized.closed)[0], 1009)
     } finally { await limits.cleanup() }
 

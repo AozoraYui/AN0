@@ -55,6 +55,24 @@ const outOfScope = await toolRegistry.execute('weather', {}, true, {
 })
 check('服务端执行层拒绝越出本轮授权范围的工具', outOfScope?.success === false && /授权范围/.test(String(outOfScope.error || '')), JSON.stringify(outOfScope))
 
+const mobileAdminRead = await toolRegistry.execute('system_info', {}, false, {
+    userId: 'mobile-admin', platform: 'mobile_client', enforceToolScope: true,
+    authorizedToolNames: ['system_info'], authorizedMasterToolNames: ['system_info']
+})
+check('移动管理员白名单可调用只读系统信息工具', mobileAdminRead?.success === true, JSON.stringify(mobileAdminRead))
+
+const forgedAdminScope = await toolRegistry.execute('system_info', {}, false, {
+    userId: 'mobile-user', platform: 'mobile_client', enforceToolScope: true,
+    authorizedToolNames: ['weather'], authorizedMasterToolNames: ['system_info']
+})
+check('移动管理员特权不能越出当前工具授权范围', forgedAdminScope?.success === false && /授权范围/.test(String(forgedAdminScope.error || '')), JSON.stringify(forgedAdminScope))
+
+const forgedMobileAdminDelegation = await toolRegistry.execute('shell_exec', masterArgs.shell_exec, false, {
+    userId: 'mobile-user', platform: 'mobile_client', enforceToolScope: true,
+    authorizedToolNames: ['shell_exec'], authorizedMasterToolNames: ['shell_exec']
+})
+check('移动端管理员委派不能扩展到白名单外的主人工具', forgedMobileAdminDelegation?.success === false && /权限不足/.test(String(forgedMobileAdminDelegation.error || '')), JSON.stringify(forgedMobileAdminDelegation))
+
 if (failures.length > 0) {
     console.error(`Tool permission eval: ${passed} passed, ${failures.length} failed`)
     process.exitCode = 1

@@ -28,7 +28,8 @@ max_unauthenticated_connections: 2
 max_connections_per_ip: 4
 max_connections_per_account: 3
 max_handshakes_per_minute: 30
-max_message_bytes: 32768
+# 单轮图片原始字节总预算（32 KiB–1 GiB）；不设置单图/图片数量限制。
+max_message_bytes: 104857600
 max_text_chars: 12000
 max_output_chars: 24000
 # 最近历史条数；摘要和档案另外加载，0 仅关闭最近历史上下文。

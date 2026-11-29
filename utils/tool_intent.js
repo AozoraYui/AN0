@@ -1086,7 +1086,7 @@ export function detectToolIntentFamilies(text, options = {}) {
     add(Boolean(parseGroupSendRequest(value)), 'group_send')
     add(Boolean(parseGroupLeaveRequest(value)), 'group_leave')
     add(hasExplicitWeatherIntent(value), 'weather')
-    add(/(?:系统信息|服务器信息|主机信息|运行状态|磁盘|内存|CPU|负载|进程|服务状态|系统时间|当前时间|现在几点|几点了)/i.test(value), 'system')
+    add(/(?:系统(?:信息|状态)|服务器(?:信息|状态)|主机(?:信息|状态)|运行状态|磁盘|内存|CPU|负载|进程|服务状态|系统时间|当前时间|现在几点|几点了)/i.test(value), 'system')
     add(/(?:这个人是谁|这人是谁|他是谁|她是谁|@.{0,12}是谁|外号|绰号|群里.{0,12}叫|谁(?:被)?叫|称呼记录|群内称呼)/i.test(value), 'member_alias')
     add(hasExplicitGroupRequestListIntent(value), 'group_request_list')
     add(['group_mute', 'group_whole_mute', 'group_kick', 'group_set_card', 'group_set_title', 'group_essence', 'group_request_handle']
@@ -1295,7 +1295,7 @@ export function isExplicitToolIntent(toolName, text, options = {}) {
         case 'weather':
             return hasExplicitWeatherIntent(text)
         case 'system_info':
-            return /(?:系统信息|服务器信息|主机信息|运行状态|磁盘|内存|CPU|负载|进程|服务状态|系统时间|当前时间|现在几点|几点了)/i.test(getPrimaryUserInstruction(text))
+            return /(?:系统(?:信息|状态)|服务器(?:信息|状态)|主机(?:信息|状态)|运行状态|磁盘|内存|CPU|负载|进程|服务状态|系统时间|当前时间|现在几点|几点了)/i.test(getPrimaryUserInstruction(text))
         case 'group_chat_context':
             return hasExplicitGroupChatContextIntent(text)
         case 'group_chat_digest':

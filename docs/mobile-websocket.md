@@ -58,12 +58,12 @@ Authorization: Bearer <43-character-server-access-key>
 {
   "type":"server.hello","protocol":3,"registration_enabled":true,
   "authentication":["account.login","account.session","account.register"],
-  "limits":{"max_text_chars":12000,"auth_timeout_seconds":30,"request_timeout_seconds":120},
-  "features":{"text_chat":true,"markdown":true,"qq_binding":true,"admin_enrollment":true,"admin_tools":false,"streaming":false,"history_pagination":false,"request_id_required":true}
+  "limits":{"max_text_chars":12000,"auth_timeout_seconds":30,"request_timeout_seconds":120,"max_message_bytes":104857600,"max_frame_bytes":8388608,"max_image_chunk_bytes":4194304},
+  "features":{"text_chat":true,"markdown":true,"qq_binding":true,"image_input":true,"chunked_image_upload":true,"tool_calling":true,"role_scoped_tools":true,"admin_enrollment":true,"admin_tools":true,"streaming":false,"history_pagination":false,"request_id_required":true}
 }
 ```
 
-默认须在连接后 30 秒内完成账号认证，心跳不会延长此期限。同一连接连续 3 次凭据错误会关闭。`chat.send` 必须携带 `request_id`（1–64 位 ASCII 字母、数字、下划线或连字符），`chat.cancel` 使用目标请求 ID；其他请求也建议携带，响应尽可能原样带回。服务端按账号记录已受理的聊天 ID，在本次进程内保留 30 分钟、覆盖重连；重复发送返回 `duplicate_request_id`，不重放结果。不提供跨重启的幂等保证。账号操作失败返回 `error`；聊天失败返回 `chat.error`，均包含 `code`，可附带便于展示的 `message`。
+默认须在连接后 30 秒内完成账号认证，心跳不会延长此期限。同一连接连续 3 次凭据错误会关闭。`features.image_input` 与 `features.chunked_image_upload` 表示图片能力；`features.tool_calling` 表示服务端工具能力，实际工具还受账号角色、插件配置和本轮用户意图限制。`max_frame_bytes` 是固定 8 MiB 的单帧上限，`max_image_chunk_bytes` 是每块原始图片数据上限（默认 4 MiB）。`max_message_bytes` 是每轮图片原始字节总预算，默认 100 MiB、可配置为 32 KiB–1 GiB；服务端同时以此预算限制所有尚未完成的上传预留内存。协议不另设单图大小或图片数量限制，但设备、服务端内存、代理与上游模型仍有实际资源限制。模板不会覆盖已有的 `config/mobile_ws.yaml`，旧安装需将 `max_message_bytes` 调整为 `104857600` 并重启。支持 JPEG、PNG、WebP、GIF；客户端发送并由服务端转交的是原始字节，均不缩放、不转码、不压缩。`chat.send` 必须携带 `request_id`（1–64 位 ASCII 字母、数字、下划线或连字符），`chat.cancel` 使用目标请求 ID；其他请求也建议携带，响应尽可能原样带回。服务端按账号记录已受理的聊天 ID，在本次进程内保留 30 分钟、覆盖重连；重复发送返回 `duplicate_request_id`，不重放结果。不提供跨重启的幂等保证。账号操作失败返回 `error`；聊天失败返回 `chat.error`，均包含 `code`，可附带便于展示的 `message`。
 
 注册后自动登录：
 
@@ -118,7 +118,7 @@ Authorization: Bearer <43-character-server-access-key>
 
 成功返回 `admin.enrollment.completed`，账户角色变为 `admin`；服务端会把 UUID 形式的 `account.id` 追加到 `plugins/AI-Plugin/config/mobile_ws.yaml` 的 `admin_account_ids`，以原子替换方式保存并保留其他 YAML 设置。管理员身份在后续认证、`account.info` 中返回；服务重启后仍有效。授权码随机生成、5 分钟过期、每账户 5 分钟最多申请一次、每服务 5 分钟最多 5 次；单个挑战最多允许 5 次错误提交。挑战只保存在内存中，服务重启、会话失效或接入码重置后作废。配置文件里的管理员 ID 是唯一授权来源。QQ 绑定不会自动授予管理员身份。主人可以通过 `#ai移动端管理员列表` 查看 ID，或用 `#ai移动端管理员移除 账户ID` 撤销；撤销会立即关闭该账户的现有设备会话。也可手动编辑 `admin_account_ids`，编辑后重启插件使配置重新加载。
 
-**当前阶段只完成管理员身份认证与配置持久化，尚未向移动端开放任何管理工具或额外数据访问。** 普通 `user` 账号只能使用现有的自助账户操作和个人对话/记忆能力；管理员身份本身也不会让模型自动获得工具调用能力。后续每项管理接口必须在服务端逐请求按管理员 ID 授权，再按能力做白名单和高风险确认；不能把客户端传来的角色字段或提示词作为权限判断。
+工具调用由服务端在每轮请求中规划、校验和执行，不接受客户端直接提交工具名或参数。普通账号只开放联网搜索、天气和本人记忆检索；已授权的移动管理员额外开放网页抓取、系统状态及工作区只读查询。管理员仍不能通过移动端调用 Shell、写入工具、QQ/群消息或群管理操作；工具权限在服务端按账户角色和当前用户指令双重校验。搜索图片发送能力仅属于 QQ 渠道，移动端搜索固定为纯文字结果。
 
 授权码只在控制台输出，但 systemd、PM2 或容器可能采集 stdout；请像 QQ 绑定码一样保护这些日志。
 
@@ -182,6 +182,25 @@ QQ 字段必须是字符串，不能只凭 QQ 号绑定。绑定码只能成功�
 {"type":"chat.send","request_id":"chat-1","text":"继续聊上次的话题"}
 ```
 
+文字和图片可以作为同一条 `chat.send` 的组成部分发送，不需要 QQ 的“合并转发”或合并消息协议；客户端界面可以在同一个用户气泡中展示说明文字和多张图片。纯图片消息也允许，服务端会补充一个默认观察请求。图片使用 Base64 内嵌在 JSON 文本帧中：
+
+```json
+{"type":"chat.send","request_id":"chat-image-1","text":"这张图里是什么？","images":[{"mime_type":"image/jpeg","data":"/9j/4AAQ..."}]}
+```
+
+`images` 可省略；兼容小图时可直接内嵌于 `chat.send`，但大图应使用下方的分块协议，避免超过固定的 8 MiB 单帧限制。服务端不设单张大小或图片数量限制，`max_message_bytes` 仅限制每轮所有图片原始字节的合计，且预留上传内存也受同一预算控制。客户端发送原文件字节与 MIME，不压缩、不缩放、不转码；服务端校验 MIME 与文件签名后，将相同字节送入内容安全审核和模型。对话记忆只保存文字与“本轮附带 N 张图片”的标记，不保存图片本体；后续轮次不会自动重新看到旧图片。Markdown 图片链接不代表服务器会自动传回或托管图片。
+
+大图分块流程为：发送图片描述，收到 `ready` 后逐块发送并等待每个 ACK；所有图片收到 `completed` 后，再发送带 `upload_id` 的 `chat.send`。每块 `data` 是该块原始字节的独立 Base64，默认每块最多 4 MiB。上传最多保留 5 分钟；客户端可用同一 `request_id` 的 `chat.cancel` 释放未完成上传。
+
+```json
+{"type":"chat.image_upload.start","request_id":"chat-image-1","images":[{"mime_type":"image/jpeg","size_bytes":12582912}]}
+{"type":"chat.image_upload.ready","request_id":"chat-image-1","upload_id":"upload-id","image_index":0,"next_offset":0}
+{"type":"chat.image_upload.chunk","request_id":"chat-image-1","upload_id":"upload-id","image_index":0,"offset":0,"data":"<base64 chunk>"}
+{"type":"chat.image_upload.chunk_accepted","request_id":"chat-image-1","upload_id":"upload-id","image_index":0,"next_offset":4194304}
+{"type":"chat.image_upload.completed","request_id":"chat-image-1","upload_id":"upload-id","total_bytes":12582912}
+{"type":"chat.send","request_id":"chat-image-1","text":"这张图里是什么？","upload_id":"upload-id"}
+```
+
 先返回：
 
 ```json
@@ -198,7 +217,7 @@ QQ 字段必须是字符串，不能只凭 QQ 号绑定。绑定码只能成功�
 
 移动端提示词明确允许 Markdown，QQ 的纯文本限制只在 QQ 渠道生效。已有 `ai_prompt.yaml` 中旧模板的 QQ 格式要求会在构造移动端人设时限定作用范围，无需重写已有配置；其他自定义人设继续保留。共享记忆保留移动端的 Markdown 源文本及来源标记，当前回复格式由当前渠道决定，不随历史消息的来源变化。
 
-客户端将 Markdown 视为展示内容，不执行其中的 HTML、JavaScript 或其他脚本。渲染层关闭原始 HTML，链接仅接受 `http`/`https`；代码块始终作为可复制的文本。此接口当前没有图片/附件传输，Markdown 图片的自动联网加载暂不作为首版能力。渲染可能被长度上限截断的 Markdown 时，也应保持界面可用。
+客户端将 Markdown 视为展示内容，不执行其中的 HTML、JavaScript 或其他脚本。渲染层关闭原始 HTML，链接仅接受 `http`/`https`；代码块始终作为可复制的文本。移动客户端支持在同一条消息中发送文字和图片；AI 回复中的 Markdown 图片链接不会自动联网加载。渲染可能被长度上限截断的 Markdown 时，也应保持界面可用。
 
 审核阻止生成时返回 `chat.blocked`，带 `request_id` 和可展示的 `message`。失败返回 `chat.error`。被阻止、生成失败、输出不可发送、或者在生成阶段成功取消的请求不会追加记忆。每轮使用已有的内容安全审核，审核不确定或不可用时也不继续生成。
 
@@ -270,7 +289,7 @@ QQ 字段必须是字符串，不能只凭 QQ 号绑定。绑定码只能成功�
 | 每日对话额度 | 每账号 200 次、全服务 2000 次，按 UTC 自然日统计 |
 | 待完成底层调用 | 最多 `max_connections` 个；取消但尚未结束的调用仍占名额 |
 | 帧与队列 | 每连接每分钟 180 个数据/控制帧；等待处理最多 8 个消息；不启用压缩 |
-| 消息 | 每帧 32 KiB、输入 12,000 个 UTF-16 字符、输出最多 24,000 字符与 `max_tokens: 2048` |
+| 消息 | 单 WebSocket 帧固定最多 8 MiB；每轮图片原始字节默认 100 MiB（`max_message_bytes` 可配置 32 KiB–1 GiB），每块最多 4 MiB；图片无单张大小/数量限制 |
 | 上下文 | 最近 12 条历史、合计约 16,000 字符；摘要、档案、语义检索另有限长 |
 | 超时 | 账号认证 30 秒、对话 120 秒；无请求且 15 分钟没有客户端消息时关闭 |
 
@@ -305,7 +324,7 @@ QQ 字段必须是字符串，不能只凭 QQ 号绑定。绑定码只能成功�
 | `unsafe_model_output`、`empty_model_output` | 本轮没有可发送回复 |
 | `memory_save_failed` | 未确认保存成功，提示用户检查服务状态 |
 
-当前使用 JSON 文本帧，AI 回复支持 Markdown，采用非流式接口，不开放 QQ 管理、工具执行、模型参数或客户端自报历史/用户身份。后续移动端可补历史分页与断线结果恢复、跨重启的请求幂等、流式回复、媒体输入、账户恢复与注销。绑定前后的独立记忆合并需要明确的迁移策略，当前不自动执行。
+当前使用 JSON 文本帧，AI 回复支持 Markdown，采用非流式接口，不开放 QQ 管理、Shell、写入操作、模型参数或客户端自报历史/用户身份。普通用户可调用联网搜索、天气和本人记忆检索；移动管理员可额外进行网页、系统和工作区只读查询。后续移动端可补历史分页与断线结果恢复、跨重启的请求幂等、流式回复、账户恢复与注销。绑定前后的独立记忆合并需要明确的迁移策略，当前不自动执行。
 
 ## 回归测试
 
