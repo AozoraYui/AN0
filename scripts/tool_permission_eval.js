@@ -1,4 +1,5 @@
-globalThis.logger = globalThis.logger || { info() {}, warn() {}, error() {}, debug() {} }
+const capturedLogs = []
+globalThis.logger = Object.fromEntries(['info', 'warn', 'error', 'debug'].map(level => [level, (...args) => capturedLogs.push(`${level} ${args.map(String).join(' ')}`)]))
 globalThis.Config = globalThis.Config || {}
 const { toolRegistry } = await import('../tools/index.js')
 
@@ -72,6 +73,19 @@ const forgedMobileAdminDelegation = await toolRegistry.execute('shell_exec', mas
     authorizedToolNames: ['shell_exec'], authorizedMasterToolNames: ['shell_exec']
 })
 check('移动端管理员委派不能扩展到白名单外的主人工具', forgedMobileAdminDelegation?.success === false && /权限不足/.test(String(forgedMobileAdminDelegation.error || '')), JSON.stringify(forgedMobileAdminDelegation))
+
+const routeLogStart = capturedLogs.length
+const routed = await toolRegistry.analyzeToolIntent('查一下东京天气', {
+    webSearchIntentModels: [],
+    async makeRequest() {
+        return { success: true, platform: 'fixture/model', data: JSON.stringify({
+            intent: '查询天气', tools: [{ name: 'weather', args: { city: 'SECRET_TOOL_ARGUMENT' } }]
+        }) }
+    }
+}, ['weather'], [], '', [], { requestId: 'mobile-tool-log-test', stage: 'mobile_tool_intent' })
+const routeLogs = capturedLogs.slice(routeLogStart).join('\n')
+check('工具路由日志携带请求 trace', routeLogs.includes('[request=mobile-tool-log-test/mobile_tool_intent]'))
+check('工具路由日志不输出模型原始参数值', routed.tools[0]?.name === 'weather' && !routeLogs.includes('SECRET_TOOL_ARGUMENT'))
 
 if (failures.length > 0) {
     console.error(`Tool permission eval: ${passed} passed, ${failures.length} failed`)

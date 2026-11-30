@@ -10,7 +10,8 @@ import sharp from 'sharp'
 
 const cwd = process.cwd(), dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-mobile-ws-'))
 process.chdir(dir)
-globalThis.logger = { debug() {}, info() {}, warn() {}, error() {} }
+const logEntries = []
+globalThis.logger = Object.fromEntries(['debug', 'info', 'warn', 'error'].map(level => [level, (...args) => logEntries.push(`${level} ${args.map(String).join(' ')}`)]))
 const cache = new Map()
 globalThis.redis = { async get(key) { return cache.get(key) }, async set(key, value) { cache.set(key, value) }, async del(key) { cache.delete(key) }, async expire() {} }
 const { Config } = await import('../utils/config.js')
@@ -158,8 +159,27 @@ try {
         const alice = await register(phone, 'alice')
         assert.equal(alice.memory.shared_with_qq, false)
         const identity = mobileMemoryUserId({ id: alice.account.id, qqUserId: '' })
+        const logStart = logEntries.length
         await chat(phone, '我在未绑定时喜欢乌龙茶', 'unbound')
         assert.equal((await f.db.getConversationHistory(identity)).length, 2)
+        const requestCalls = f.ai.calls.filter(call => ['mobile_chat_input_safety', 'mobile_chat'].includes(call.options.stage))
+        assert.deepEqual(requestCalls.map(call => call.options.requestId), ['mobile-unbound', 'mobile-unbound'])
+        const requestLogs = logEntries.slice(logStart).join('\n')
+        assert.match(requestLogs, /对话请求已触发: request=mobile-unbound/)
+        assert.match(requestLogs, /mobile-unbound\/mobile_chat_input_safety/)
+        assert.match(requestLogs, /对话回复已发送: request=mobile-unbound/)
+        assert.match(requestLogs, /输入=我在未绑定时喜欢乌龙茶/)
+        assert.doesNotMatch(requestLogs, new RegExp(password))
+
+        const priorTurns = (await f.db.getConversationHistory(identity)).length
+        f.ai.output = '< | DSML | calls>< | DSML | invoke name="weather">< | DSML | parameter name="city">中山< | DSML | /invoke>'
+        phone.send({ type: 'chat.send', text: '测试工具协议泄漏过滤', request_id: 'dsml-leak' })
+        await phone.wait('chat.started', 'dsml-leak')
+        assert.equal((await phone.wait('chat.error', 'dsml-leak')).code, 'unsafe_model_output')
+        assert.equal((await f.db.getConversationHistory(identity)).length, priorTurns)
+        assert.match(logEntries.join('\n'), /categories=tool_protocol/)
+        assert.doesNotMatch(logEntries.join('\n'), /< \| DSML \| calls>/)
+        f.ai.output = '移动端回复正常。'
         assert.equal((await phone.request({ type: 'chat.send', text: 'forge', qq: '123456789', request_id: 'forge' }, 'chat.error')).code, 'unsupported_fields')
         assert.equal((await phone.request({ type: 'chat.send', text: 'image', images: [{ wrong: 'shape' }], request_id: 'image-invalid' }, 'chat.error')).code, 'invalid_image_input')
         // QQ history, summary, and profile all become visible only after console-token binding.

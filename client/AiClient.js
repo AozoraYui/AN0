@@ -87,6 +87,16 @@ function getRequestTraceSuffix(requestOptions = {}) {
     return ` [request=${requestId}${stage ? `/${stage}` : ''}]`
 }
 
+function formatSafeFailureDiagnostic(failure = {}) {
+    const fields = [
+        `scope=${failure.scope || 'unknown'}`,
+        `retryable=${failure.retryable === true}`,
+        `category=${failure.reason || 'unknown'}`
+    ]
+    if (Number.isInteger(failure.status) && failure.status > 0) fields.push(`http_status=${failure.status}`)
+    return fields.join(', ')
+}
+
 export class AiClient {
     constructor() {
         this.modelsConfig = []
@@ -293,7 +303,7 @@ export class AiClient {
             this._recordModelFail(statusKey, failure)
             this._recordProviderFail(provider.id, failure)
             this.scheduleModelStatusSave()
-            logger.warn(`[AI-Plugin] 意图分析失败${traceSuffix}: ${provider.name}/${modelConfig.model_id}, 耗时 ${elapsed}s${requestOptions.suppressErrorDetails ? '，错误详情已隐藏' : `, 错误: ${result.error}`}`)
+            logger.warn(`[AI-Plugin] 意图分析失败${traceSuffix}: ${provider.name}/${modelConfig.model_id}, 耗时 ${elapsed}s${requestOptions.suppressErrorDetails ? `，错误详情已隐藏，${formatSafeFailureDiagnostic(failure)}` : `, 错误: ${result.error}`}`)
         }
         return null
     }
@@ -616,6 +626,7 @@ export class AiClient {
                 retryable: false,
                 scope: 'provider',
                 reason: '认证、权限或余额异常',
+                status,
                 error: text
             }
         }
@@ -627,6 +638,7 @@ export class AiClient {
                 retryable: false,
                 scope: 'model',
                 reason: '模型不可用',
+                status,
                 error: text
             }
         }
@@ -638,6 +650,7 @@ export class AiClient {
                 retryable: false,
                 scope: 'model',
                 reason: '请求内容或参数不可用',
+                status,
                 error: text
             }
         }
@@ -648,6 +661,7 @@ export class AiClient {
                 retryable: true,
                 scope: 'provider',
                 reason: '上游返回空响应',
+                status,
                 error: text
             }
         }
@@ -658,6 +672,7 @@ export class AiClient {
             retryable: true,
             scope: isTransient ? 'provider' : 'model',
             reason: isTransient ? '网络或上游暂时不可用' : '未知请求错误',
+            status,
             error: text
         }
     }
@@ -1591,7 +1606,8 @@ export class AiClient {
             }
         } catch (err) {
             const errorText = this._formatRequestError(err)
-            logger.error(`[AI-Plugin] 模型${traceSuffix} [${provider.name} - ${modelId}] 请求失败: ${requestOptions.suppressErrorDetails ? '上游错误详情已隐藏' : errorText}`)
+            const failure = this._classifyRequestError(errorText)
+            logger.error(`[AI-Plugin] 模型${traceSuffix} [${provider.name} - ${modelId}] 请求失败: ${requestOptions.suppressErrorDetails ? `上游错误详情已隐藏，${formatSafeFailureDiagnostic(failure)}` : errorText}`)
             return {
                 success: false,
                 error: requestOptions.suppressErrorDetails ? '模型请求失败' : errorText,
@@ -1838,7 +1854,7 @@ export class AiClient {
                 this._recordModelFail(statusKey)
                 this._recordProviderFail(provider.id, failure)
                 this.scheduleModelStatusSave()
-                logger.debug(`[AI-Plugin] 请求失败${traceSuffix}: ${provider.name} (${modelId})，耗时 ${elapsed}s，得分:${score?.toFixed(2)}${requestOptions.suppressErrorDetails ? '，错误详情已隐藏' : `, 错误: ${result.error}`}`)
+                logger.debug(`[AI-Plugin] 请求失败${traceSuffix}: ${provider.name} (${modelId})，耗时 ${elapsed}s，得分:${score?.toFixed(2)}${requestOptions.suppressErrorDetails ? `，错误详情已隐藏，${formatSafeFailureDiagnostic(failure)}` : `, 错误: ${result.error}`}`)
                 lastError += requestOptions.suppressErrorDetails
                     ? `[${provider.name}-${modelId}]: 上游调用失败\n`
                     : `[${provider.name}-${modelId}]: ${result.error}\n`
@@ -1851,7 +1867,7 @@ export class AiClient {
             const errorMessage = requestOptions.suppressErrorDetails
                 ? `模型组 [${modelGroupKey}] 容灾失败：${attemptSummary}；上游错误详情已隐藏。`
                 : `模型组 [${modelGroupKey}] 容灾失败：${attemptSummary}\n具体错误:\n${lastError.trim() || '没有可用的健康供应商，已避免继续重试。'}`
-            logger.error(`[AI-Plugin] ${errorMessage}`)
+            logger.error(`[AI-Plugin] 模型组容灾失败${traceSuffix}: ${errorMessage}`)
             return { success: false, error: errorMessage }
         } else {
             if (modelGroupKey !== 'flash') {

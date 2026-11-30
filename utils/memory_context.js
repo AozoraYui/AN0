@@ -132,6 +132,11 @@ function logWithLevel(level, text) {
     fn.call(logger, text)
 }
 
+function requestTrace(requestId) {
+    const value = String(requestId || '').replace(/[^\w:-]/g, '').slice(0, 100)
+    return value ? ` request=${value}` : ''
+}
+
 export async function buildAutoSemanticMemoryContext(db, query, options = {}) {
     const {
         vectorEnabled = Config.enable_vector_memory !== false,
@@ -147,7 +152,7 @@ export async function buildAutoSemanticMemoryContext(db, query, options = {}) {
             maxChars
         })
     } catch (err) {
-        logger.warn(`${logPrefix} 向量记忆自动检索失败: ${err.message}`)
+        logger.warn(`${logPrefix} 向量记忆自动检索失败${requestTrace(semanticOptions.requestId)}: ${err.message}`)
         return ''
     }
 }
@@ -169,8 +174,10 @@ export async function loadUserMemoryContext(conversationManager, userId, options
         vectorEnabled = false,
         logPrefix = '[AI-Plugin]',
         logLabel = `用户 ${userId}`,
-        logLevel = 'debug'
+        logLevel = 'debug',
+        requestId = ''
     } = options
+    const trace = requestTrace(requestId)
 
     const result = {
         history: [],
@@ -187,7 +194,7 @@ export async function loadUserMemoryContext(conversationManager, userId, options
     try {
         memoryData = await conversationManager.getUserHistoryWithCheckpoint(userId)
     } catch (err) {
-        logger.warn(`${logPrefix} ${logLabel} 加载个人历史/记忆摘要失败: ${err.message}`)
+        logger.warn(`${logPrefix} ${logLabel} 加载个人历史/记忆摘要失败${trace}: ${err.message}`)
     }
 
     if (includeHistory) {
@@ -197,7 +204,7 @@ export async function loadUserMemoryContext(conversationManager, userId, options
             history = stripped.history
             result.strippedMediaCount = stripped.removed
             if (stripped.removed > 0) {
-                logger.info(`${logPrefix} ${logLabel} 已从历史上下文移除 ${stripped.removed} 个历史图片/媒体输入，避免重复消耗多模态 token`)
+                logger.info(`${logPrefix} ${logLabel} 已从历史上下文移除 ${stripped.removed} 个历史图片/媒体输入，避免重复消耗多模态 token${trace}`)
             }
         }
 
@@ -206,7 +213,7 @@ export async function loadUserMemoryContext(conversationManager, userId, options
         const historyLimit = normalizeHistoryLimit(maxHistoryTurns)
         if (historyLimit !== Infinity && history.length > historyLimit) {
             history = history.slice(-historyLimit)
-            logger.debug(`${logPrefix} ${logLabel} 的历史过长，已截断至最近 ${historyLimit} 条`)
+            logger.debug(`${logPrefix} ${logLabel} 的历史过长，已截断至最近 ${historyLimit} 条${trace}`)
         }
         result.history = history
     }
@@ -215,7 +222,7 @@ export async function loadUserMemoryContext(conversationManager, userId, options
         result.incrementalCheckpoint = truncateMemoryText(memoryData?.incrementalCheckpoint || '', checkpointMaxChars, checkpointTruncateMode)
         result.personalMemory = result.incrementalCheckpoint
         if (result.incrementalCheckpoint) {
-            logWithLevel(logLevel, `${logPrefix} ${logLabel} 加载个人记忆摘要，字符数=${result.incrementalCheckpoint.length}`)
+            logWithLevel(logLevel, `${logPrefix} ${logLabel} 加载个人记忆摘要，字符数=${result.incrementalCheckpoint.length}${trace}`)
         }
     }
 
@@ -224,16 +231,17 @@ export async function loadUserMemoryContext(conversationManager, userId, options
             const profile = await loadUserProfileText(conversationManager.db, userId, Infinity)
             result.userProfileText = truncateMemoryText(profile, profileMaxChars, profileTruncateMode)
             if (result.userProfileText) {
-                logWithLevel(logLevel, `${logPrefix} ${logLabel} 加载个人档案，字符数=${result.userProfileText.length}`)
+                logWithLevel(logLevel, `${logPrefix} ${logLabel} 加载个人档案，字符数=${result.userProfileText.length}${trace}`)
             }
         } catch (err) {
-            logger.warn(`${logPrefix} ${logLabel} 加载个人档案失败: ${err.message}`)
+            logger.warn(`${logPrefix} ${logLabel} 加载个人档案失败${trace}: ${err.message}`)
         }
     }
 
     if (includeSemantic) {
         result.semanticMemoryContext = await buildAutoSemanticMemoryContext(conversationManager.db, semanticQuery, {
             ...semanticOptions,
+            requestId,
             vectorEnabled,
             logPrefix
         })

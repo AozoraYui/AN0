@@ -1,4 +1,4 @@
-import { pluginLogger as logger } from '../utils/plugin_logger.js'
+import { formatLogPreview, pluginLogger as logger } from '../utils/plugin_logger.js'
 /**
  * AI-Plugin 工具注册表
  * 管理所有内置工具，支持 Function Calling schema 生成和结果格式化
@@ -9,6 +9,26 @@ import { normalizeToolResult } from '../utils/tool_result.js'
 import { applyToolExecutionPolicy, formatCentralPendingToolResult } from '../utils/tool_execution_policy.js'
 import { createAgentCancellationError, createAgentExecutionContext, isAgentCancellationError, isCancelledToolResult, throwIfAgentExecutionCancelled } from '../utils/agent_context.js'
 import { checkToolAuthorizationScope, MOBILE_ADMIN_READ_ONLY_TOOLS, normalizeAuthorizedToolNames } from '../utils/tool_scope.js'
+
+function getToolTraceSuffix(options = {}, defaultStage = '') {
+    const requestId = String(options.requestId || '').replace(/[^\w:-]/g, '').slice(0, 100)
+    if (!requestId) return ''
+    const stage = String(options.stage || defaultStage).replace(/[^\w:-]/g, '').slice(0, 50)
+    return ` [request=${requestId}${stage ? `/${stage}` : ''}]`
+}
+
+function safeErrorType(error) {
+    return String(error?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'Error'
+}
+
+function safeToolResultSummary(value) {
+    if (typeof value === 'string') return `result_chars=${value.length}`
+    if (value && typeof value === 'object') {
+        try { return `result_fields=${Object.keys(value).slice(0, 12).join(',') || 'none'}` }
+        catch { return 'result=unavailable' }
+    }
+    return `result_type=${typeof value}`
+}
 
 const TOOL_USAGE_GUIDES = {
     web_search: {
@@ -748,10 +768,12 @@ class ToolRegistry {
      */
     async discoverToolCandidates(userMessage, client, enabledTools = [], options = {}) {
         const available = [...new Set(enabledTools)].filter(name => this.tools.has(name))
+        const traceSuffix = getToolTraceSuffix(options, 'tool_discovery')
         const instruction = getPrimaryUserInstruction(options.currentInstruction || userMessage)
         if (!instruction || available.length === 0 || !client) {
             return { mode: 'chat', tools: [], confidence: 0, reason: '没有可分析的当前指令或可用工具' }
         }
+        logger.info(`[AI-Plugin] 语义工具发现开始${traceSuffix}: 可用工具=${available.join(',')}, 输入字符数=${String(instruction).length}, 有图片=${options.hasImages === true}`)
 
         const maxTools = Math.max(1, Math.min(10, Number(options.maxTools) || 8))
         const catalog = this.getToolSummaryLines(available).join('\n')
@@ -790,16 +812,19 @@ ${instruction}
                 })
             }
             if (!result?.success && client.makeRequest) {
+                if (result) logger.warn(`[AI-Plugin] 语义工具发现专用模型不可用，降级到 Flash 模型组${traceSuffix}`)
                 result = await client.makeRequest('chat', payload, 'flash', 768, {
                     requestId: options.requestId,
                     stage: 'tool_discovery_fallback', signal: options.signal, suppressErrorDetails: true
                 })
             }
             if (!result?.success || !result.data) {
+                logger.warn(`[AI-Plugin] 语义工具发现无有效模型响应${traceSuffix}`)
                 return { mode: 'ambiguous', tools: [], confidence: 0, reason: result?.error || '语义工具发现模型无返回' }
             }
             const parsed = this._parseJsonFromText(result.data)
             if (!parsed || typeof parsed !== 'object') {
+                logger.warn(`[AI-Plugin] 语义工具发现结果解析失败${traceSuffix}: 响应字符数=${String(result.data).length}`)
                 return { mode: 'ambiguous', tools: [], confidence: 0, reason: '语义工具发现结果无法解析' }
             }
             const allowed = new Set(available)
@@ -812,6 +837,7 @@ ${instruction}
                 ? rawMode
                 : (tools.length > 0 ? 'task' : 'ambiguous')
             const confidence = Math.max(0, Math.min(1, Number(parsed.confidence) || 0))
+            logger.info(`[AI-Plugin] 语义工具发现完成${traceSuffix}: model=${result.platform || 'unknown'}, mode=${mode}, confidence=${confidence.toFixed(2)}, tools=${tools.join(',') || 'none'}, reason=${formatLogPreview(parsed.reason || '', 120)}`)
             return {
                 mode,
                 tools,
@@ -820,7 +846,7 @@ ${instruction}
                 model: result.platform || ''
             }
         } catch (err) {
-            logger.warn(`[AI-Plugin] 语义工具发现失败: ${err.message}`)
+            logger.warn(`[AI-Plugin] 语义工具发现失败${traceSuffix}: error_type=${safeErrorType(err)}`)
             return { mode: 'ambiguous', tools: [], confidence: 0, reason: err.message }
         }
     }
@@ -945,6 +971,8 @@ ${instruction}
     /** 执行工具调用 */
     async execute(name, args, isMaster = false, context = {}) {
         const executionContext = createAgentExecutionContext(context, { toolName: name })
+        const isMobile = executionContext.platform === 'mobile_client'
+        const traceSuffix = isMobile ? getToolTraceSuffix(executionContext) : ''
         throwIfAgentExecutionCancelled(executionContext.signal)
         const scope = checkToolAuthorizationScope(name, executionContext)
         if (!scope.allowed) {
@@ -963,7 +991,8 @@ ${instruction}
 
         if (!args || typeof args !== 'object' || Array.isArray(args) || !this._validateArgsAgainstSchema(name, args)) {
             const error = `工具 ${name} 的参数未通过 Schema 校验`
-            logger.warn(`[AI-Plugin] ${error}: ${JSON.stringify(args)}`)
+            const argsSummary = isMobile ? `参数字段=${Object.keys(args || {}).join(',') || 'none'}` : `参数=${JSON.stringify(args)}`
+            logger.warn(`[AI-Plugin] ${error}${traceSuffix}: ${argsSummary}`)
             return {
                 success: false,
                 error,
@@ -1000,7 +1029,8 @@ ${instruction}
             }
         }
 
-        logger.info(`[AI-Plugin] 调用工具: ${name}, 参数: ${JSON.stringify(args)}`)
+        const argsSummary = isMobile ? `参数字段=${Object.keys(args).join(',') || 'none'}` : `参数: ${JSON.stringify(args)}`
+        logger.info(`[AI-Plugin] 调用工具: ${name}${traceSuffix}, ${argsSummary}`)
         const startedAt = Date.now()
         try {
             const result = await tool.execute(args, { ...executionContext, isMaster })
@@ -1012,14 +1042,18 @@ ${instruction}
             const businessFailed = (result && typeof result === 'object' && result.ok === false)
                 || (typeof result === 'string' && /^【[^】]+失败】/.test(result))
             if (businessFailed) {
-                logger.warn(`[AI-Plugin] 工具 ${name} 业务失败: ${typeof result === 'string' ? result : JSON.stringify(result).slice(0, 300)}`)
+                const failureSummary = isMobile
+                    ? safeToolResultSummary(result)
+                    : (typeof result === 'string' ? result : JSON.stringify(result).slice(0, 300))
+                logger.warn(`[AI-Plugin] 工具 ${name} 业务失败${traceSuffix}: ${failureSummary}, elapsed=${Date.now() - startedAt}ms`)
             } else {
-                logger.info(`[AI-Plugin] 工具 ${name} 执行成功`)
+                logger.info(`[AI-Plugin] 工具 ${name} 执行成功${traceSuffix}, elapsed=${Date.now() - startedAt}ms`)
             }
             return { success: true, data: result, protocol }
         } catch (err) {
             if (isAgentCancellationError(err, executionContext.signal)) throw err
-            logger.error(`[AI-Plugin] 工具 ${name} 执行失败:`, err)
+            if (isMobile) logger.error(`[AI-Plugin] 工具 ${name} 执行失败${traceSuffix}: error_type=${safeErrorType(err)}, elapsed=${Date.now() - startedAt}ms`)
+            else logger.error(`[AI-Plugin] 工具 ${name} 执行失败:`, err)
             return {
                 success: false,
                 error: err.message,
@@ -1359,10 +1393,13 @@ ${JSON.stringify(mainPlan, null, 2)}
         const semanticTools = Array.isArray(options.semanticTools) ? options.semanticTools : []
         const semanticConfidence = Number(options.semanticConfidence || 0)
         const fullMessage = String(userMessage || '').trim()
+        const traceSuffix = getToolTraceSuffix(options, 'tool_intent')
+
+        logger.info(`[AI-Plugin] 工具路由开始${traceSuffix}: 候选工具=${enabledTools.join(',')}, 输入字符数=${fullMessage.length}, 历史轮数=${recentHistory.length}, 记忆摘要字符数=${String(memorySummary || '').length}, 链接数=${Array.isArray(candidateUrls) ? candidateUrls.length : 0}, 有图片=${hasImages}`)
 
         const toolDescriptions = this.getToolDetailedLines(enabledTools)
         const toolDescriptionText = toolDescriptions.join('\n\n')
-        logger.info(`[AI-Plugin] 工具路由使用详细工具说明: 工具数=${enabledTools.length}, 详细说明=${toolDescriptionText.length}字`)
+        logger.info(`[AI-Plugin] 工具路由使用详细工具说明${traceSuffix}: 工具数=${enabledTools.length}, 详细说明=${toolDescriptionText.length}字`)
 
         // 构建最近对话上下文（只提取文本，忽略图片）
         let contextBlock = ''
@@ -1468,7 +1505,7 @@ ${toolDescriptionText}
             if (Array.isArray(client.webSearchIntentModels) && client.webSearchIntentModels.length > 0) {
                 result = await client.quickIntentRequest(analysisPayload, requestOptions)
                 if (!result?.success) {
-                    logger.warn('[AI-Plugin] 工具路由专用模型均失败，降级到 Flash 模型组')
+                    logger.warn(`[AI-Plugin] 工具路由专用模型均失败，降级到 Flash 模型组${traceSuffix}`)
                 }
             }
 
@@ -1478,13 +1515,13 @@ ${toolDescriptionText}
             }
 
             if (!result.success || !result.data) {
-                logger.warn('[AI-Plugin] 工具路由 LLM 调用失败')
+                logger.warn(`[AI-Plugin] 工具路由 LLM 调用失败${traceSuffix}`)
                 return { intent: '', tools: [] }
             }
 
             const analysisText = result.data.trim()
             const modelInfo = result.platform ? ` [${result.platform}]` : ''
-            logger.info(`[AI-Plugin] 工具路由${modelInfo} 返回: "${analysisText.slice(0, 300)}"`)
+            logger.info(`[AI-Plugin] 工具路由${modelInfo}${traceSuffix} 收到模型响应: 字符数=${analysisText.length}`)
 
             // 兼容两种 JSON 格式：数组 [{...}] 或对象 {tools: [...]}
             // 注意：必须先匹配数组再匹配对象，否则 [{...}] 中的内层 {} 会被先捕获
@@ -1500,7 +1537,7 @@ ${toolDescriptionText}
                 }
             }
             if (!parsed) {
-                logger.warn('[AI-Plugin] 工具路由 JSON 解析失败')
+                logger.warn(`[AI-Plugin] 工具路由 JSON 解析失败${traceSuffix}: 响应字符数=${analysisText.length}`)
                 return { intent: '', tools: [] }
             }
 
@@ -1519,11 +1556,12 @@ ${toolDescriptionText}
 
             // 提取意图分析
             let intent = parsed.intent || ''
+            logger.info(`[AI-Plugin] 工具路由解析完成${traceSuffix}: intent=${formatLogPreview(intent, 160)}, 模型候选=${tools.map(tool => tool?.name || 'unknown').join(',') || 'none'}`)
 
             // 过滤非法工具调用
             let validCalls = tools.filter(t => {
                 if (!t.name || !enabledTools.includes(t.name)) {
-                    logger.warn(`[AI-Plugin] 工具路由 忽略非法工具: ${t.name}`)
+                    logger.warn(`[AI-Plugin] 工具路由忽略非法工具${traceSuffix}: ${t.name || 'unknown'}`)
                     return false
                 }
                 return true
@@ -1542,9 +1580,9 @@ ${toolDescriptionText}
                 if (validCalls.length === 0 && firstHint) {
                     validCalls = [{ name: 'weather', args: { city: firstHint } }]
                     intent = `规则兜底：用户询问天气，当前消息未提供城市，但上下文地点候选为「${firstHint}」，直接查询该城市天气。`
-                    logger.info(`[AI-Plugin] 天气工具路由兜底命中上下文城市: ${firstHint}`)
+                    logger.info(`[AI-Plugin] 天气工具路由兜底命中上下文城市${traceSuffix}: ${firstHint}`)
                 } else if (filledWeather) {
-                    logger.info(`[AI-Plugin] 天气工具参数已用上下文城市补全: ${firstHint}`)
+                    logger.info(`[AI-Plugin] 天气工具参数已用上下文城市补全${traceSuffix}: ${firstHint}`)
                 }
             }
 
@@ -1553,7 +1591,7 @@ ${toolDescriptionText}
                 const before = validCalls.length
                 validCalls = validCalls.filter(t => t.name !== 'web_search')
                 if (before !== validCalls.length) {
-                    logger.info('[AI-Plugin] 带图消息缺少明确搜索意图，已过滤 web_search，交给多模态主模型处理')
+                    logger.info(`[AI-Plugin] 带图消息缺少明确搜索意图，已过滤 web_search，交给多模态主模型处理${traceSuffix}`)
                 }
             }
 
@@ -1574,14 +1612,14 @@ ${toolDescriptionText}
                 authorizedToolNames: normalizeAuthorizedToolNames(options.authorizedToolNames)
             })
             if (guarded.blocked.length > 0) {
-                logger.warn(`[AI-Plugin] 工具路由安全过滤: ${guarded.blocked.map(call => call.name).join(', ')}`)
+                logger.warn(`[AI-Plugin] 工具路由安全过滤${traceSuffix}: blocked=${guarded.blocked.map(call => call.name).join(', ')}`)
             }
             validCalls = guarded.tools
 
-            logger.info(`[AI-Plugin] 工具路由 决定调用 ${validCalls.length} 个工具: ${validCalls.map(t => t.name).join(', ')}`)
+            logger.info(`[AI-Plugin] 工具路由决定${traceSuffix}: requested=${tools.length}, authorized=${validCalls.length}, tools=${validCalls.map(t => t.name).join(', ') || 'none'}`)
             return { intent, tools: validCalls }
         } catch (err) {
-            logger.warn('[AI-Plugin] 工具路由 失败:', err)
+            logger.warn(`[AI-Plugin] 工具路由失败${traceSuffix}: error_type=${safeErrorType(err)}`)
             return { intent: '', tools: [] }
         }
     }

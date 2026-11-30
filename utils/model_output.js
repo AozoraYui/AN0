@@ -6,6 +6,7 @@ const INTERNAL_FENCE_RE = /^\x60{3}(?:thinking|analysis|reasoning)\s*$/i
 const PLAN_HEADING_RE = /^(?:#{1,6}\s*)?(?:【\s*)?(?:工具规划|工具调用规划|行动计划|执行计划|下一步计划)(?:\s*】)?\s*[：:]?\s*/i
 const XML_TOOL_PROTOCOL_RE = /<function_calls\b[\s\S]*?<invoke\b[\s\S]*?<tool_name\b[\s\S]*?<\/function_calls>/i
 const JSON_TOOL_PROTOCOL_RE = /["']tool_calls["']\s*:\s*\[[\s\S]*?["'](?:function|name|arguments)["']\s*:/i
+const DSML_TOOL_PROTOCOL_RE = /<\s*\|\s*dsml\s*\|\s*(?:function_calls|calls)\s*>[\s\S]*?<\s*\|\s*dsml\s*\|\s*invoke\b/i
 const MALFORMED_ANALYSIS_PREFIX_RE = /^\s*\[\s*::/i
 const INTERNAL_ANALYSIS_OPENING_RE = /^\s*(?:(?:part|section)\s+\d+\s*[:—-]\s*)?(?:\d+[.)]\s*)?(?:let me think\b|let(?:'s| us) think\b|let(?:'s| us) analyze\b|we need to (?:analyze|inspect|review|examine|look at)\b|i need to (?:analyze|inspect|review|examine|look at)\b|first,? (?:we|i) (?:need to |should )?(?:analyze|inspect|review|examine|look at)\b|look closely at\b|carefully inspect\b|我(?:们)?(?:需要|应该|先)分析\b|我(?:们)?(?:需要|应该|先)检查\b|先来分析\b|首先(?:需要|应该|先)?(?:检查|分析|观察)\b)/i
 const INTERNAL_ANALYSIS_MARKER_RE = /^\s*(?:here(?:'s| is) (?:my )?(?:chain[- ]of[- ]thought|internal analysis|private reasoning|scratchpad)|(?:chain[- ]of[- ]thought|internal analysis|private reasoning|scratchpad)\s*[:：]|(?:思维链|内部推理|内部思考|逐步推理|推理草稿)(?:\s*[:：]|$))/i
@@ -144,13 +145,20 @@ export function hasLeakedToolCallProtocol(text, options = {}) {
 
     const xmlProtocol = XML_TOOL_PROTOCOL_RE.test(value)
     const jsonProtocol = JSON_TOOL_PROTOCOL_RE.test(value)
-    if (!xmlProtocol && !jsonProtocol) return false
+    const normalizedDsml = value.replace(/[＜＞｜]/g, char => ({ '＜': '<', '＞': '>', '｜': '|' })[char])
+    const dsmlProtocol = DSML_TOOL_PROTOCOL_RE.test(normalizedDsml)
+        && /<\s*\|\s*dsml\s*\|\s*(?:parameter|\/invoke|\/function_calls|\/calls)\b/i.test(normalizedDsml)
+    if (!xmlProtocol && !jsonProtocol && !dsmlProtocol) return false
 
     const protocolStart = /^(?:```(?:xml|json|text)?\s*)?(?:<function_calls\b|\{\s*["']tool_calls["'])/i.test(value)
+        || /^(?:```(?:xml|text)?\s*)?<\s*\|\s*dsml\s*\|\s*(?:function_calls|calls)\s*>/i.test(normalizedDsml)
     const protocolLength = xmlProtocol
         ? (value.match(/<function_calls\b[\s\S]*?<\/function_calls>/i)?.[0]?.length || 0)
-        : (value.match(/\{[\s\S]*?["']tool_calls["'][\s\S]*?\}/i)?.[0]?.length || 0)
+        : jsonProtocol
+            ? (value.match(/\{[\s\S]*?["']tool_calls["'][\s\S]*?\}/i)?.[0]?.length || 0)
+            : (normalizedDsml.match(/<\s*\|\s*dsml\s*\|\s*(?:function_calls|calls)\s*>[\s\S]*?<\s*\|\s*dsml\s*\|\s*\/(?:function_calls|calls)\s*>/i)?.[0]?.length || 0)
     const mostlyProtocol = protocolLength > 0 && protocolLength / value.length >= 0.7
+        || dsmlProtocol
     return protocolStart || mostlyProtocol
 }
 

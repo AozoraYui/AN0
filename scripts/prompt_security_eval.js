@@ -6,7 +6,7 @@ globalThis.logger = globalThis.logger || { info() {}, debug() {}, warn() {}, err
 
 const { AiClient } = await import('../client/AiClient.js')
 const { APPLICATION_SECURITY_INSTRUCTION } = await import('../utils/prompt_security.js')
-const { buildFinalAnswerRetryInstruction, hasLeakedInternalAnalysis, sanitizeUserFacingOutput } = await import('../utils/model_output.js')
+const { buildFinalAnswerRetryInstruction, hasLeakedInternalAnalysis, hasLeakedToolCallProtocol, sanitizeUserFacingOutput } = await import('../utils/model_output.js')
 const { buildUserProfilePrompt } = await import('../utils/user_profile.js')
 const { Config } = await import('../utils/config.js')
 const previousPrompts = Config.Prompts
@@ -99,5 +99,16 @@ assert.equal(hasLeakedInternalAnalysis(internalDraft), true)
 assert.equal(hasLeakedInternalAnalysis('内部推理：我需要先检查图片，然后再回答。'), true)
 assert.equal(hasLeakedInternalAnalysis('1. 第一张截图展示了设置页面。\n2. 第二张截图展示了运行结果。'), false)
 assert.match(buildFinalAnswerRetryInstruction({ leakedInternalAnalysis: true, hasVisualEvidence: true }), /内部分析草稿/)
+
+for (const protocol of [
+    '<|DSML|function_calls><|DSML|invoke name="weather"><|DSML|parameter name="city">中山<|DSML|/invoke><|DSML|/function_calls>',
+    '< | DSML | calls>< | DSML | invoke name="weather">< | DSML | parameter name="city">中山< | DSML | /invoke>',
+    '<｜DSML｜calls><｜DSML｜invoke name="weather"><｜DSML｜parameter name="city">中山<｜DSML｜/invoke>',
+    '调用结果如下：<|DSML|calls><|DSML|invoke name="weather"><|DSML|/invoke><|DSML|/calls>'
+]) {
+    assert.equal(hasLeakedToolCallProtocol(protocol), true)
+}
+assert.equal(hasLeakedToolCallProtocol('DSML 是一种工具调用协议的标记名称。'), false)
+assert.equal(hasLeakedToolCallProtocol('<|DSML|calls><|DSML|invoke name="weather">', { allowToolProtocolDiscussion: true }), false)
 
 console.log('Prompt security eval: system boundary, channel persona, Markdown preservation and final-output leakage checks passed.')
