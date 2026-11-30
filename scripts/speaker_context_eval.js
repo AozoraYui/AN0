@@ -9,6 +9,7 @@ const {
     formatSpeakerAwareHistoryTurn,
     SPEAKER_ATTRIBUTION_RULE,
     stripLegacyGroupContextMemory,
+    stripLeadingHistorySourceMarker,
     toModelHistory
 } = await import('../utils/speaker_context.js')
 const { buildHistoryText } = await import('../utils/summarizer.js')
@@ -49,6 +50,10 @@ const modelHistory = toModelHistory([
     { role: 'user', parts: [{ text: '测试' }], meta: aliceMeta, date_str: '2026-10-20' }
 ])
 assert.deepEqual(modelHistory, [{ role: 'user', parts: [{ text: '【历史对话来源：QQ 群聊】' }, { text: '测试' }] }])
+assert.equal(stripLeadingHistorySourceMarker('【历史对话来源：移动客户端】 好的，**收到**。'), '好的，**收到**。')
+assert.equal(stripLeadingHistorySourceMarker('\n【历史对话来源：QQ 私聊】\n# 回复\n正文'), '# 回复\n正文')
+assert.equal(stripLeadingHistorySourceMarker('正文提到【历史对话来源：移动客户端】但不在开头'), '正文提到【历史对话来源：移动客户端】但不在开头')
+assert.equal(stripLeadingHistorySourceMarker('普通 Markdown 回复'), '普通 Markdown 回复')
 
 const legacyMemory = [
     '【畅聊模式记录】以下内容来自群聊畅聊模式',

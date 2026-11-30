@@ -114,6 +114,10 @@ export function toModelHistoryTurn(turn = {}) {
     return { role: turn?.role === 'model' ? 'model' : 'user', parts }
 }
 
+export function stripLeadingHistorySourceMarker(text = '') {
+    return String(text ?? '').replace(/^\s*【历史对话来源：[^\r\n】]+】[ \t]*/u, '').trimStart()
+}
+
 export function toModelHistory(history = []) {
     return (Array.isArray(history) ? history : []).map(toModelHistoryTurn)
 }
