@@ -10,6 +10,7 @@ import { isSupportedPlatformId } from './platform_compat.js'
 const scrypt = promisify(scryptCallback)
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const PAIRING_TTL_MS = 5 * 60 * 1000
+const PASSWORD_RESET_TTL_MS = 10 * 60 * 1000
 const OFFICIAL_BOT_PAIRING_TTL_MS = 5 * 60 * 1000
 const OFFICIAL_IDENTITY_REQUEST_TTL_MS = 2 * 60 * 60 * 1000
 const MAX_PENDING_OFFICIAL_IDENTITY_REQUESTS = 1000
@@ -88,6 +89,15 @@ export class MobileAccountStore extends EventEmitter {
                 expires_at INTEGER NOT NULL, revoked_at INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_mobile_sessions_account ON mobile_account_sessions(account_id, revoked_at, expires_at);
+            CREATE TABLE IF NOT EXISTS mobile_password_reset_tokens (
+                token_hash TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES mobile_accounts(account_id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                used_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_mobile_password_reset_account
+                ON mobile_password_reset_tokens(account_id, expires_at, used_at);
             CREATE TABLE IF NOT EXISTS mobile_qq_links (
                 account_id TEXT PRIMARY KEY REFERENCES mobile_accounts(account_id) ON DELETE CASCADE,
                 qq_user_id TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL
@@ -337,6 +347,37 @@ export class MobileAccountStore extends EventEmitter {
             await this._run("UPDATE mobile_accounts SET password_salt = ?, password_hash = ?, password_kdf = 'scrypt-v2' WHERE account_id = ?", [salt.toString('hex'), digest.toString('hex'), session.account.id])
             await this._run('UPDATE mobile_account_sessions SET revoked_at = ? WHERE account_id = ?', [this.clock(), session.account.id])
             return { account: session.account, ...await this._issueSession(session.account.id, '') }
+        }))
+    }
+    createPasswordResetToken(username) {
+        return this._op(() => this._transaction(async () => {
+            const normalizedUsername = usernameOf(username), now = this.clock()
+            const account = await this._get('SELECT account_id, username, disabled_at FROM mobile_accounts WHERE username = ?', [normalizedUsername])
+            if (!account || account.disabled_at !== null) fail('account_not_found', '移动端账户不存在或已停用')
+            await this._run('DELETE FROM mobile_password_reset_tokens WHERE account_id = ? OR expires_at <= ? OR used_at IS NOT NULL', [account.account_id, now])
+            const token = randomBytes(32).toString('base64url'), expiresAt = now + PASSWORD_RESET_TTL_MS
+            await this._run('INSERT INTO mobile_password_reset_tokens (token_hash, account_id, created_at, expires_at) VALUES (?, ?, ?, ?)', [hashToken(token), account.account_id, now, expiresAt])
+            return { token, username: account.username, expiresAt }
+        }))
+    }
+    resetPassword(username, token, newPassword) {
+        return this._op(() => this._transaction(async () => {
+            const normalizedUsername = usernameOf(username)
+            passwordOf(newPassword)
+            if (!validToken(token)) fail('invalid_recovery_code', '恢复码无效、已过期或已使用')
+            const now = this.clock()
+            const account = await this._get(`SELECT a.account_id, a.username, a.disabled_at, t.token_hash
+                FROM mobile_accounts a JOIN mobile_password_reset_tokens t ON t.account_id = a.account_id
+                WHERE a.username = ? AND t.token_hash = ? AND t.used_at IS NULL AND t.expires_at > ?`,
+            [normalizedUsername, hashToken(token), now])
+            if (!account || account.disabled_at !== null) fail('invalid_recovery_code', '恢复码无效、已过期或已使用')
+            const salt = randomBytes(16), digest = await this._digest(newPassword, salt)
+            await this._run(`UPDATE mobile_accounts SET password_salt = ?, password_hash = ?, password_kdf = 'scrypt-v2'
+                WHERE account_id = ?`, [salt.toString('hex'), digest.toString('hex'), account.account_id])
+            await this._run('UPDATE mobile_password_reset_tokens SET used_at = ? WHERE token_hash = ?', [now, account.token_hash])
+            await this._run('DELETE FROM mobile_password_reset_tokens WHERE account_id = ? AND token_hash != ?', [account.account_id, account.token_hash])
+            await this._run('UPDATE mobile_account_sessions SET revoked_at = ? WHERE account_id = ? AND revoked_at IS NULL', [now, account.account_id])
+            return { id: account.account_id, username: account.username }
         }))
     }
     createPairingToken(qqUserId) {

@@ -88,28 +88,51 @@ try {
     assert.equal(await store.resumeSession(current.token), null)
     await assert.rejects(store.login('alice', password), errorCode('authentication_failed'))
     assert.equal((await store.login('alice', newPassword)).account.qqUserId, '123456789')
+    const resetSessionA = await store.login('alice', newPassword, 'reset phone A')
+    const resetSessionB = await store.login('alice', newPassword, 'reset phone B')
+    const expiredRecovery = await store.createPasswordResetToken('ALICE')
+    const storedRecovery = await store._get('SELECT token_hash FROM mobile_password_reset_tokens WHERE account_id = ?', [alice.account.id])
+    assert.equal(storedRecovery.token_hash.length, 64)
+    assert.notEqual(storedRecovery.token_hash, expiredRecovery.token)
+    await assert.rejects(store.resetPassword('alice', 'x'.repeat(43), 'recovered-password-123'), errorCode('invalid_recovery_code'))
+    now += 10 * 60 * 1000
+    await assert.rejects(store.resetPassword('alice', expiredRecovery.token, 'recovered-password-123'), errorCode('invalid_recovery_code'))
+    const recovery = await store.createPasswordResetToken('alice')
+    const recoveredPassword = 'recovered-password-123'
+    assert.deepEqual(await store.resetPassword('alice', recovery.token, recoveredPassword), { id: alice.account.id, username: 'alice' })
+    await assert.rejects(store.resetPassword('alice', recovery.token, 'another-password-123'), errorCode('invalid_recovery_code'))
+    assert.equal(await store.resumeSession(resetSessionA.token), null)
+    assert.equal(await store.resumeSession(resetSessionB.token), null)
+    await assert.rejects(store.login('alice', newPassword), errorCode('authentication_failed'))
+    assert.equal((await store.login('alice', recoveredPassword)).account.id, alice.account.id)
+    const leaseSession = await store.login('alice', recoveredPassword, 'lease test')
     // Revocation waits for an already authorized commit, then blocks all later commits.
     let release, entered
     const inside = new Promise(resolve => { entered = resolve })
-    const lease = store.withSession(changed.sessionId, changed.tokenVersion, '123456789', async () => {
+    const lease = store.withSession(leaseSession.sessionId, leaseSession.tokenVersion, '123456789', async () => {
         entered(); await new Promise(resolve => { release = resolve })
     })
     await inside
-    const revoke = store.revokeSession(changed.sessionId, changed.sessionId)
+    const revoke = store.revokeSession(leaseSession.sessionId, leaseSession.sessionId)
     release(); await lease; await revoke
-    await assert.rejects(store.withSession(changed.sessionId, changed.tokenVersion, '123456789', () => {}), errorCode('session_expired'))
+    await assert.rejects(store.withSession(leaseSession.sessionId, leaseSession.tokenVersion, '123456789', () => {}), errorCode('session_expired'))
 
     const replies = [], output = []
     const command = msg => ({ isMaster: true, msg, async reply(text) { replies.push(text) } })
     assert.equal(await handleMobileAccountCommand({ ...command('#ai移动端绑定码 333333333'), isMaster: false }, { store, stdout: { write: x => output.push(x) } }), false)
     assert.equal(output.length, 0)
+    await handleMobileAccountCommand(command('#ai移动端找回码 alice'), { store, stdout: { write: x => output.push(x) } })
+    const recoverySecret = output.at(-1).split('\n').find(line => /^[A-Za-z0-9_-]{43}$/.test(line))
+    assert.ok(recoverySecret)
+    assert.ok(replies.every(reply => !reply.includes(recoverySecret)))
+    assert.match(replies.at(-1), /服务器控制台/)
     await handleMobileAccountCommand(command('#ai移动端绑定码 333333333'), { store, stdout: { write: x => output.push(x) } })
-    const secret = output[0].split('\n').find(line => /^[A-Za-z0-9_-]{43}$/.test(line))
+    const secret = output.at(-1).split('\n').find(line => /^[A-Za-z0-9_-]{43}$/.test(line))
     assert.ok(secret)
     assert.ok(replies.every(reply => !reply.includes(secret)))
     await handleMobileAccountCommand(command('#ai移动端绑定状态 123456789'), { store })
     assert.match(replies.at(-1), /alice/)
-    const active = await store.login('alice', newPassword)
+    const active = await store.login('alice', recoveredPassword)
     const invalidated = []
     await handleMobileAccountCommand(command('#ai移动端解绑 123456789'), { store, server: { invalidateSessions: value => invalidated.push(value) } })
     assert.equal(await store.getAccountForQq('123456789'), null)

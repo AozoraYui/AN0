@@ -34,6 +34,11 @@ class AnoSocketTest {
         var hello = false
         var adminEnrollmentEnabled = false
         var imageInputEnabled = false
+        var modelGroups = emptyList<String>()
+        var defaultModelGroup = "flash"
+        var drawImageEnabled = false
+        var receivedImage: ChatImage? = null
+        var passwordResetEnabled = false
         var maxMessageBytes = 0L
         var adminPendingUntil: Long? = null
         var adminCompleted: AnoAccount? = null
@@ -43,10 +48,16 @@ class AnoSocketTest {
         var metrics: ChatMetrics? = null
         var account: AnoAccount? = null
         var loggedOut = false
+        var passwordResetCompleted: String? = null
         override fun onStateChanged(state: ConnectionState) { states += state }
-        override fun onHello(registrationEnabled: Boolean, protocol: Int, maxTextChars: Int, adminEnrollmentEnabled: Boolean, imageInputEnabled: Boolean, maxMessageBytes: Long) {
+        override fun onHello(registrationEnabled: Boolean, protocol: Int, maxTextChars: Int, adminEnrollmentEnabled: Boolean,
+                             imageInputEnabled: Boolean, maxMessageBytes: Long, availableModelGroups: List<String>,
+                             defaultModelGroup: String, drawImageEnabled: Boolean, passwordResetEnabled: Boolean) {
             hello = protocol == 3; this.adminEnrollmentEnabled = adminEnrollmentEnabled
             this.imageInputEnabled = imageInputEnabled; this.maxMessageBytes = maxMessageBytes
+            this.modelGroups = availableModelGroups; this.defaultModelGroup = defaultModelGroup
+            this.passwordResetEnabled = passwordResetEnabled
+            this.drawImageEnabled = drawImageEnabled
         }
         override fun onAuthenticated(result: AnoAuthResult) { authenticated = result }
         override fun onAccountUpdated(account: AnoAccount) { this.account = account }
@@ -54,7 +65,11 @@ class AnoSocketTest {
         override fun onAdminEnrollmentCompleted(requestId: String?, account: AnoAccount) { adminCompleted = account }
         override fun onAdminEnrollmentAlreadyAdmin(requestId: String?, account: AnoAccount) { this.account = account }
         override fun onRoleChanged(account: AnoAccount) { roleChanged = account }
+        override fun onPasswordResetCompleted(requestId: String?) { passwordResetCompleted = requestId }
         override fun onChatStarted(requestId: String) {}
+        override fun onChatImage(requestId: String, mimeType: String, bytes: ByteArray, caption: String?) {
+            receivedImage = ChatImage(mimeType, bytes, caption = caption)
+        }
         override fun onChatDone(requestId: String, text: String, format: String, saved: Boolean, metrics: ChatMetrics?) {
             answer = text
             this.metrics = metrics
@@ -62,27 +77,23 @@ class AnoSocketTest {
         override fun onChatCancelled(requestId: String) {}
         override fun onLoggedOut() { loggedOut = true }
         override fun onError(requestId: String?, code: String, message: String?) { errors += code }
+
         override fun onInvalidated(code: String) {}
     }
 
-    @Test fun authenticatesUsingHeaderParsesNullQqAndRotatedSession() {
+    @Test fun submitsOneTimePasswordRecoveryOverAuthenticatedTransport() {
         val server = MockWebServer()
         val received = LinkedBlockingQueue<JSONObject>()
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                webSocket.send("""{"type":"server.hello","protocol":3,"registration_enabled":true,"limits":{"max_message_bytes":20971520},"features":{"image_input":true}}""")
+                webSocket.send("""{"type":"server.hello","protocol":3,"features":{"password_reset":true}}""")
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val message = JSONObject(text)
                 received.add(message)
-                when (message.getString("type")) {
-                    "account.session" -> webSocket.send(JSONObject().put("type", "account.authenticated")
-                        .put("account", JSONObject().put("id", "account-1").put("username", "alice").put("qq_user_id", JSONObject.NULL))
-                        .put("session", JSONObject().put("id", "session-1").put("token", "b".repeat(43)).put("expires_at", 1900000000000L)).toString())
-                    "chat.send" -> webSocket.send(JSONObject().put("type", "chat.done").put("request_id", message.getString("request_id"))
-                        .put("text", "**你好**").put("format", "markdown").put("saved", true)
-                        .put("elapsed_ms", 1832)
-                        .put("usage", JSONObject().put("input_tokens", 101).put("output_tokens", 27).put("incomplete", false)).toString())
+                if (message.getString("type") == "account.password_reset") {
+                    webSocket.send(JSONObject().put("type", "account.password_reset.completed")
+                        .put("request_id", message.getString("request_id")).toString())
                 }
             }
         }))
@@ -93,7 +104,60 @@ class AnoSocketTest {
         try {
             socket.connect(server.url("/ai-plugin/mobile").toString().replace("http://", "ws://"), "a".repeat(43))
             callbacks.until { recorder.hello }
+            assertTrue(recorder.passwordResetEnabled)
+            assertTrue(socket.resetPassword("reset-1", "alice", "b".repeat(43), "new-password-123"))
+            callbacks.until { recorder.passwordResetCompleted != null }
+            val request = received.poll(2, TimeUnit.SECONDS)!!
+            assertEquals("account.password_reset", request.getString("type"))
+            assertEquals("alice", request.getString("username"))
+            assertEquals("b".repeat(43), request.getString("token"))
+            assertEquals("new-password-123", request.getString("new_password"))
+            assertEquals("reset-1", recorder.passwordResetCompleted)
+        } finally { socket.close(); server.shutdown() }
+    }
+
+    @Test fun authenticatesUsingHeaderParsesNullQqAndRotatedSession() {
+        val server = MockWebServer()
+        val received = LinkedBlockingQueue<JSONObject>()
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                webSocket.send("""{"type":"server.hello","protocol":3,"registration_enabled":true,"model_groups":{"default":"pro","available":["flash","pro"]},"limits":{"max_message_bytes":20971520},"features":{"image_input":true,"chat_options":true,"draw_image":true,"output_images":true,"password_reset":true}}""")
+            }
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val message = JSONObject(text)
+                received.add(message)
+                when (message.getString("type")) {
+                    "account.session" -> webSocket.send(JSONObject().put("type", "account.authenticated")
+                        .put("account", JSONObject().put("id", "account-1").put("username", "alice").put("qq_user_id", JSONObject.NULL))
+                        .put("session", JSONObject().put("id", "session-1").put("token", "b".repeat(43)).put("expires_at", 1900000000000L)).toString())
+                    "chat.send" -> {
+                        val requestId = message.getString("request_id")
+                        webSocket.send(JSONObject().put("type", "chat.image.start").put("request_id", requestId)
+                            .put("image_id", "image-1").put("mime_type", "image/png").put("size_bytes", 3).put("caption", "生成完成").toString())
+                        webSocket.send(JSONObject().put("type", "chat.image.chunk").put("request_id", requestId)
+                            .put("image_id", "image-1").put("offset", 0).put("data", "AQID").toString())
+                        webSocket.send(JSONObject().put("type", "chat.image.end").put("request_id", requestId)
+                            .put("image_id", "image-1").put("size_bytes", 3).toString())
+                        webSocket.send(JSONObject().put("type", "chat.done").put("request_id", requestId)
+                            .put("text", "**你好**").put("format", "markdown").put("saved", true)
+                            .put("elapsed_ms", 1832)
+                            .put("usage", JSONObject().put("input_tokens", 101).put("output_tokens", 27).put("incomplete", false)).toString())
+                    }
+                }
+            }
+        }))
+        server.start()
+        val recorder = Recorder()
+        val callbacks = SerialCallbacks()
+        val socket = AnoSocket(recorder, callbacks)
+        try {
+            socket.connect(server.url("/ai-plugin/mobile").toString().replace("http://", "ws://"), "a".repeat(43))
+            callbacks.until { recorder.hello }
+            assertTrue(recorder.passwordResetEnabled)
             assertTrue(recorder.imageInputEnabled)
+            assertEquals(listOf("flash", "pro"), recorder.modelGroups)
+            assertEquals("pro", recorder.defaultModelGroup)
+            assertTrue(recorder.drawImageEnabled)
             assertEquals(20L * 1024 * 1024, recorder.maxMessageBytes)
             val handshake = server.takeRequest(3, TimeUnit.SECONDS)!!
             assertEquals("Bearer " + "a".repeat(43), handshake.getHeader("Authorization"))
@@ -103,17 +167,21 @@ class AnoSocketTest {
             assertNull(recorder.authenticated!!.account.qqUserId)
             assertEquals("user", recorder.authenticated!!.account.role)
             assertEquals("b".repeat(43), recorder.authenticated!!.session.token)
-            assertTrue(socket.sendChat("request-1", "你好", listOf(ChatImage("image/jpeg", byteArrayOf(1, 2, 3)))))
+            assertTrue(socket.sendChat("request-1", "你好", listOf(ChatImage("image/jpeg", byteArrayOf(1, 2, 3))), "pro", true))
             callbacks.until { recorder.answer.isNotBlank() }
             assertEquals("**你好**", recorder.answer)
             assertEquals(101L, recorder.metrics?.inputTokens)
             assertEquals(27L, recorder.metrics?.outputTokens)
             assertEquals(1832L, recorder.metrics?.elapsedMs)
             assertFalse(recorder.metrics?.usageIncomplete ?: true)
+            assertArrayEquals(byteArrayOf(1, 2, 3), recorder.receivedImage?.bytes)
+            assertEquals("生成完成", recorder.receivedImage?.caption)
             assertEquals("account.session", received.poll(2, TimeUnit.SECONDS)!!.getString("type"))
             val sentChat = received.poll(2, TimeUnit.SECONDS)!!
             assertEquals("request-1", sentChat.getString("request_id"))
             assertEquals("你好", sentChat.getString("text"))
+            assertEquals("pro", sentChat.getString("model_group"))
+            assertTrue(sentChat.getBoolean("allow_draw"))
             val original = ByteArray(4 * 1024 * 1024) { (it % 251).toByte() }.apply { this[0] = 0xff.toByte(); this[1] = 0xd8.toByte() }
             assertTrue(socket.sendChat("large-image", "原图", listOf(ChatImage("image/jpeg", original))))
             val largeSent = received.poll(10, TimeUnit.SECONDS)!!
@@ -136,7 +204,7 @@ class AnoSocketTest {
         val chatMessages = LinkedBlockingQueue<JSONObject>()
         server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                webSocket.send("""{"type":"server.hello","protocol":3,"limits":{"max_message_bytes":20971520,"max_image_chunk_bytes":4194304},"features":{"image_input":true,"chunked_image_upload":true}}""")
+                webSocket.send("""{"type":"server.hello","protocol":3,"model_groups":{"default":"flash","available":["flash","pro"]},"limits":{"max_message_bytes":20971520,"max_image_chunk_bytes":4194304},"features":{"image_input":true,"chunked_image_upload":true,"chat_options":true,"draw_image":true}}""")
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val message = JSONObject(text)
@@ -174,7 +242,7 @@ class AnoSocketTest {
         try {
             socket.connect(server.url("/ai-plugin/mobile").toString().replace("http://", "ws://"), "a".repeat(43))
             callbacks.until { recorder.hello }
-            assertTrue(socket.sendChat("chunked-image", "原图", listOf(ChatImage("image/jpeg", original))))
+            assertTrue(socket.sendChat("chunked-image", "原图", listOf(ChatImage("image/jpeg", original)), "pro", true))
             callbacks.until { recorder.answer == "chunked image received" }
             assertEquals(3, chunkSizes.size)
             assertEquals(listOf(4, 4, 2).map { it * 1024 * 1024 }, chunkSizes.toList())
@@ -182,6 +250,8 @@ class AnoSocketTest {
             val sent = chatMessages.poll(2, TimeUnit.SECONDS)!!
             assertEquals("原图", sent.getString("text"))
             assertEquals("upload-1", sent.getString("upload_id"))
+            assertEquals("pro", sent.getString("model_group"))
+            assertTrue(sent.getBoolean("allow_draw"))
             assertFalse(sent.has("images"))
             assertEquals(listOf("chat.image_upload.start", "chat.image_upload.chunk", "chat.image_upload.chunk", "chat.image_upload.chunk", "chat.send"), frameTypes.toList())
         } finally { socket.close(); server.shutdown() }

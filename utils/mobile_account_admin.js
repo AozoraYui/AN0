@@ -4,9 +4,12 @@ import { writeMobileConsoleSecret } from './mobile_ws_security.js'
 // Kept separate from Yunzai's plugin class so the authorization/secret boundary is testable.
 export async function handleMobileAccountCommand(event, { store, server, stdout = process.stdout } = {}) {
     if (event?.isMaster !== true) return false
-    const match = String(event.msg || '').match(/^#ai移动端(?:(绑定码|绑定状态|解绑)\s+(\d{5,12})|(重置接入码|状态|管理员列表)|(管理员移除)\s+([0-9a-f-]{36}))$/i)
-    if (!match) return false
-    const action = match[1] || match[3] || match[4], qq = match[2], accountId = match[5]
+    const message = String(event.msg || '')
+    const resetMatch = message.match(/^#ai移动端找回码\s+([a-z0-9_.-]{3,32})$/i)
+    const match = message.match(/^#ai移动端(?:(绑定码|绑定状态|解绑)\s+(\d{5,12})|(重置接入码|状态|管理员列表)|(管理员移除)\s+([0-9a-f-]{36}))$/i)
+    if (!match && !resetMatch) return false
+    const action = resetMatch ? '找回码' : match[1] || match[3] || match[4]
+    const qq = match?.[2], username = resetMatch?.[1], accountId = match?.[5]
     try {
         store ||= getMobileAccountStore()
         server ||= globalThis[Symbol.for('ai-plugin.mobile-ws-server')]
@@ -34,6 +37,10 @@ export async function handleMobileAccountCommand(event, { store, server, stdout 
             // or to a QQ reply. The server operator copies it into their mobile client.
             writeMobileConsoleSecret(stdout, `移动端 QQ ${qq} 绑定码（5 分钟内有效，仅限一次）：`, pairing.token)
             await event.reply(`QQ ${qq} 的一次性绑定码已输出到服务器控制台，5 分钟内有效。请在移动客户端提交 QQ 号和绑定码；请勿把绑定码发到 QQ 聊天中。`)
+        } else if (action === '找回码') {
+            const recovery = await store.createPasswordResetToken(username)
+            writeMobileConsoleSecret(stdout, `移动端账号 ${recovery.username} 密码恢复码（10 分钟有效，仅限一次）：`, recovery.token)
+            await event.reply(`账号 ${recovery.username} 的一次性恢复码已输出到服务器控制台，10 分钟内有效。请通过私密渠道交给账号持有人，不要发到群聊或日志中。`)
         } else if (action === '绑定状态') {
             const account = await store.getAccountForQq(qq)
             await event.reply(account ? `QQ ${qq} 已绑定移动账号：${account.username}` : `QQ ${qq} 尚未绑定移动账号。`)

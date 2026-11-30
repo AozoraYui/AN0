@@ -1,5 +1,6 @@
 package com.ai.plugin.ano.data
 
+import com.ai.plugin.ano.BuildConfig
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -8,6 +9,7 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.Executor
@@ -26,14 +28,18 @@ class AnoSocket(
 ) {
     interface Listener {
         fun onStateChanged(state: ConnectionState)
-        fun onHello(registrationEnabled: Boolean, protocol: Int, maxTextChars: Int, adminEnrollmentEnabled: Boolean, imageInputEnabled: Boolean, maxMessageBytes: Long)
+        fun onHello(registrationEnabled: Boolean, protocol: Int, maxTextChars: Int, adminEnrollmentEnabled: Boolean,
+                    imageInputEnabled: Boolean, maxMessageBytes: Long, availableModelGroups: List<String>,
+                    defaultModelGroup: String, drawImageEnabled: Boolean, passwordResetEnabled: Boolean)
         fun onAuthenticated(result: AnoAuthResult)
         fun onAccountUpdated(account: AnoAccount)
         fun onAdminEnrollmentPending(requestId: String?, expiresAt: Long)
         fun onAdminEnrollmentCompleted(requestId: String?, account: AnoAccount)
         fun onAdminEnrollmentAlreadyAdmin(requestId: String?, account: AnoAccount)
+        fun onPasswordResetCompleted(requestId: String?)
         fun onRoleChanged(account: AnoAccount)
         fun onChatStarted(requestId: String)
+        fun onChatImage(requestId: String, mimeType: String, bytes: ByteArray, caption: String?)
         fun onChatDone(requestId: String, text: String, format: String, saved: Boolean, metrics: ChatMetrics?)
         fun onChatCancelled(requestId: String)
         fun onLoggedOut()
@@ -46,6 +52,11 @@ class AnoSocket(
     private var open = false
     private var chunkedImageUploadEnabled = false
     private var imageInputEnabled = false
+    private var chatOptionsEnabled = false
+    private var availableModelGroups = listOf("flash")
+    private var drawImageEnabled = false
+    private var passwordResetEnabled = false
+    private var pendingOutputImage: PendingOutputImage? = null
     private val pendingImageUploads = mutableMapOf<String, PendingImageUpload>()
     private var maxImageChunkBytes = DEFAULT_IMAGE_CHUNK_BYTES
     private val imageUploadExecutor = Executors.newSingleThreadExecutor { task ->
@@ -56,10 +67,20 @@ class AnoSocket(
         val requestId: String,
         val text: String,
         val images: List<ChatImage>,
+        val modelGroup: String,
+        val allowDraw: Boolean,
         val connectionGeneration: Long,
         var uploadId: String = "",
         var imageIndex: Int = 0,
         var offset: Int = 0
+    )
+    private data class PendingOutputImage(
+        val requestId: String,
+        val imageId: String,
+        val mimeType: String,
+        val sizeBytes: Int,
+        val caption: String?,
+        val output: ByteArrayOutputStream = ByteArrayOutputStream()
     )
     private var maxMessageBytes = 100L * 1024 * 1024
 
@@ -78,7 +99,7 @@ class AnoSocket(
         val request = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer ${accessCode.trim()}")
-            .header("User-Agent", "ANO/0.1.7 Android")
+            .header("User-Agent", "ANO/${BuildConfig.VERSION_NAME} Android")
             .build()
         socket = client.newWebSocket(request, object : WebSocketListener() {
             private fun dispatch(action: () -> Unit) {
@@ -136,6 +157,11 @@ class AnoSocket(
         pendingImageUploads.clear()
         chunkedImageUploadEnabled = false
         imageInputEnabled = false
+        chatOptionsEnabled = false
+        availableModelGroups = listOf("flash")
+        drawImageEnabled = false
+        passwordResetEnabled = false
+        pendingOutputImage = null
         maxImageChunkBytes = DEFAULT_IMAGE_CHUNK_BYTES
         listener.onStateChanged(ConnectionState.Disconnected)
     }
@@ -146,12 +172,33 @@ class AnoSocket(
     fun login(username: String, password: String, deviceName: String): Boolean =
         sendAuth("account.login", username, password, deviceName)
 
+    fun resetPassword(requestId: String, username: String, token: String, newPassword: String): Boolean = send(
+        JSONObject().put("type", "account.password_reset").put("username", username)
+            .put("token", token).put("new_password", newPassword).put("request_id", requestId)
+    )
+
     fun resume(token: String, deviceName: String): Boolean = send(
         JSONObject().put("type", "account.session").put("token", token)
             .put("device_name", deviceName).put("request_id", requestId())
     )
 
-    fun sendChat(requestId: String, text: String, images: List<ChatImage> = emptyList()): Boolean {
+    fun sendChat(
+        requestId: String,
+        text: String,
+        images: List<ChatImage> = emptyList(),
+        modelGroup: String = "flash",
+        allowDraw: Boolean = false
+    ): Boolean {
+        if (chatOptionsEnabled && modelGroup !in availableModelGroups) {
+            listener.onError(requestId, "model_group_unavailable", "所选模型组当前不可用，请重新选择")
+            return false
+        }
+        if (allowDraw && (!chatOptionsEnabled || !drawImageEnabled)) {
+            listener.onError(requestId, "draw_image_unavailable", "服务器未启用绘图功能")
+            return false
+        }
+        val chatMessage = JSONObject().put("type", "chat.send").put("text", text).put("request_id", requestId)
+        if (chatOptionsEnabled) chatMessage.put("model_group", modelGroup).put("allow_draw", allowDraw)
         if (images.isNotEmpty() && !imageInputEnabled) {
             listener.onError(requestId, "image_input_unavailable", "服务器暂不支持图片，请检查 WebSocket 图片接收配置")
             return false
@@ -161,8 +208,7 @@ class AnoSocket(
             return false
         }
         if (images.isEmpty()) {
-            return sendRaw(JSONObject().put("type", "chat.send").put("text", text)
-                .put("request_id", requestId).toString(), requestId)
+            return sendRaw(chatMessage.toString(), requestId)
         }
         val imageBytes = images.sumOf { it.bytes.size.toLong() }
         if (imageBytes > maxMessageBytes) {
@@ -174,7 +220,7 @@ class AnoSocket(
                 listener.onError(requestId, "image_upload_in_progress", "请等待当前图片上传完成")
                 return false
             }
-            val upload = PendingImageUpload(requestId, text, images, generation)
+            val upload = PendingImageUpload(requestId, text, images, modelGroup, allowDraw, generation)
             pendingImageUploads[requestId] = upload
             val start = JSONObject().put("type", "chat.image_upload.start").put("request_id", requestId)
                 .put("images", JSONArray().apply {
@@ -188,7 +234,7 @@ class AnoSocket(
             listener.onError(requestId, "message_too_large", "此旧版服务端不支持大图分块上传；请更新服务端或减少本条图片内容")
             return false
         }
-        val legacy = JSONObject().put("type", "chat.send").put("text", text).put("request_id", requestId)
+        val legacy = chatMessage
             .put("images", JSONArray().apply {
                 images.forEach { image -> put(JSONObject().put("mime_type", image.mimeType)
                     .put("data", Base64.getEncoder().encodeToString(image.bytes))) }
@@ -274,17 +320,29 @@ class AnoSocket(
             "server.hello" -> {
                 val limits = message.optJSONObject("limits")
                 val features = message.optJSONObject("features")
+                val groups = message.optJSONObject("model_groups")
+                val advertisedGroups = groups?.optJSONArray("available")?.let { values ->
+                    (0 until values.length()).mapNotNull { index -> values.optString(index).takeIf { it in SUPPORTED_MODEL_GROUPS } }
+                }.orEmpty().distinct().ifEmpty { listOf("flash") }
+                val advertisedDefault = groups?.optString("default")?.takeIf { it in advertisedGroups } ?: advertisedGroups.first()
                 imageInputEnabled = features?.optBoolean("image_input", false) ?: false
                 chunkedImageUploadEnabled = features?.optBoolean("chunked_image_upload", false) ?: false
+                chatOptionsEnabled = features?.optBoolean("chat_options", false) ?: false
+                availableModelGroups = if (chatOptionsEnabled) advertisedGroups else listOf("flash")
+                passwordResetEnabled = features?.optBoolean("password_reset", false) ?: false
+                drawImageEnabled = chatOptionsEnabled && (features?.optBoolean("draw_image", false) ?: false)
                 maxImageChunkBytes = (limits?.optInt("max_image_chunk_bytes", DEFAULT_IMAGE_CHUNK_BYTES) ?: DEFAULT_IMAGE_CHUNK_BYTES).coerceIn(1_024, DEFAULT_IMAGE_CHUNK_BYTES)
                 maxMessageBytes = (limits?.optLong("max_message_bytes", 32_768) ?: 32_768).coerceIn(1_024, 1024L * 1024 * 1024)
                 listener.onHello(
                     message.optBoolean("registration_enabled", false), message.optInt("protocol", 0),
                     (limits?.optInt("max_text_chars", 12000) ?: 12000).coerceIn(1, 12000),
                     features?.optBoolean("admin_enrollment", false) ?: false,
-                    imageInputEnabled, maxMessageBytes
+                    imageInputEnabled, maxMessageBytes, availableModelGroups,
+                    advertisedDefault.takeIf { it in availableModelGroups } ?: availableModelGroups.first(), drawImageEnabled,
+                    passwordResetEnabled
                 )
             }
+            "account.password_reset.completed" -> listener.onPasswordResetCompleted(id)
             "account.authenticated" -> {
                 val account = accountFrom(message.optJSONObject("account"))
                 val session = message.optJSONObject("session")
@@ -337,7 +395,50 @@ class AnoSocket(
                 pendingImageUploads.remove(upload.requestId)
                 val sendMessage = JSONObject().put("type", "chat.send").put("request_id", upload.requestId)
                     .put("text", upload.text).put("upload_id", upload.uploadId)
+                if (chatOptionsEnabled) sendMessage.put("model_group", upload.modelGroup).put("allow_draw", upload.allowDraw)
                 sendRaw(sendMessage.toString(), upload.requestId)
+            }
+            "chat.image.start" -> {
+                val requestId = id ?: return
+                val imageId = message.optString("image_id")
+                val mimeType = message.optString("mime_type")
+                val sizeBytes = message.optInt("size_bytes", -1)
+                if (pendingOutputImage != null || imageId.isBlank() || imageId.length > 80
+                    || mimeType !in ALLOWED_IMAGE_TYPES || sizeBytes !in 1..MAX_OUTPUT_IMAGE_BYTES) {
+                    pendingOutputImage = null
+                    listener.onError(requestId, "invalid_output_image", "服务器返回的图片信息无效")
+                    return
+                }
+                pendingOutputImage = PendingOutputImage(
+                    requestId, imageId, mimeType, sizeBytes,
+                    message.optString("caption").ifBlank { null }
+                )
+            }
+            "chat.image.chunk" -> {
+                val image = pendingOutputImage ?: return
+                val encoded = message.optString("data")
+                val chunk = try { Base64.getDecoder().decode(encoded) } catch (_: IllegalArgumentException) { null }
+                val offset = message.optInt("offset", -1)
+                if (id != image.requestId || message.optString("image_id") != image.imageId
+                    || chunk == null || chunk.isEmpty() || chunk.size > MAX_OUTPUT_IMAGE_CHUNK_BYTES
+                    || Base64.getEncoder().encodeToString(chunk) != encoded
+                    || offset != image.output.size() || offset.toLong() + chunk.size > image.sizeBytes) {
+                    pendingOutputImage = null
+                    listener.onError(image.requestId, "invalid_output_image", "生成图片传输不完整，请重试")
+                    return
+                }
+                image.output.write(chunk)
+            }
+            "chat.image.end" -> {
+                val image = pendingOutputImage ?: return
+                if (id != image.requestId || message.optString("image_id") != image.imageId
+                    || message.optInt("size_bytes", -1) != image.sizeBytes || image.output.size() != image.sizeBytes) {
+                    pendingOutputImage = null
+                    listener.onError(image.requestId, "invalid_output_image", "生成图片传输不完整，请重试")
+                    return
+                }
+                pendingOutputImage = null
+                listener.onChatImage(image.requestId, image.mimeType, image.output.toByteArray(), image.caption)
             }
             "chat.started" -> id?.let(listener::onChatStarted)
             "chat.done" -> id?.let {
@@ -355,15 +456,18 @@ class AnoSocket(
             }
             "chat.cancelled" -> id?.let {
                 pendingImageUploads.remove(it)
+                if (pendingOutputImage?.requestId == it) pendingOutputImage = null
                 listener.onChatCancelled(it)
             }
             "account.invalidated" -> listener.onInvalidated(message.optString("code", "session_expired"))
             "chat.blocked" -> {
                 if (id != null) pendingImageUploads.remove(id)
+                if (pendingOutputImage?.requestId == id) pendingOutputImage = null
                 listener.onError(id, "content_blocked", message.optString("message").ifBlank { null })
             }
             "chat.error", "error" -> {
                 if (id != null) pendingImageUploads.remove(id)
+                if (pendingOutputImage?.requestId == id) pendingOutputImage = null
                 listener.onError(id, message.optString("code", "request_failed"), message.optString("message").ifBlank { null })
             }
         }
@@ -389,7 +493,10 @@ class AnoSocket(
         private val TOKEN_PATTERN = Regex("^[A-Za-z0-9_-]{43}$")
         private val ALLOWED_IMAGE_TYPES = setOf("image/jpeg", "image/png", "image/webp", "image/gif")
         private const val DEFAULT_IMAGE_CHUNK_BYTES = 4 * 1024 * 1024
+        private const val MAX_OUTPUT_IMAGE_BYTES = 16 * 1024 * 1024
+        private const val MAX_OUTPUT_IMAGE_CHUNK_BYTES = 24 * 1024
         private const val LEGACY_IMAGE_MAX_RAW_BYTES = 5L * 1024 * 1024
         private const val LEGACY_IMAGE_FRAME_LIMIT_BYTES = 7L * 1024 * 1024
+        private val SUPPORTED_MODEL_GROUPS = setOf("flash", "pro", "ultra")
     }
 }

@@ -247,15 +247,29 @@ export const imageGenTool = {
         const throwIfCancelled = () => throwIfAgentExecutionCancelled(signal)
         throwIfCancelled()
 
-        const event = context.event
-        if (!event) return '【画图失败】缺少会话上下文，无法发送图片。'
+        const event = context.event || null
+        const mobileMode = context.platform === 'mobile_client' && typeof context.sendImage === 'function'
+        const mobileImages = mobileMode && Array.isArray(context.mobileImages) ? context.mobileImages : []
+        const sendProgress = async text => {
+            if (event?.reply) await event.reply(text)
+        }
+        const react = async emoji => {
+            if (event) await setMsgEmojiLike(event, emoji)
+        }
+        if (!event && !mobileMode) return '【画图失败】缺少会话上下文，无法发送图片。'
 
         const client = global.AIPluginClient
         if (!client) return '【画图失败】AI 客户端未初始化。'
 
         let prompt = String(args.prompt || '').trim()
         let presetName = String(args.preset || '').trim()
-        const modelGroupKey = ['flash', 'pro', 'ultra'].includes(args.quality) ? args.quality : 'flash'
+        const allowedMobileGroups = Array.isArray(context.allowedModelGroups) ? context.allowedModelGroups : null
+        const requestedQuality = ['flash', 'pro', 'ultra'].includes(args.quality) ? args.quality : ''
+        const modelGroupKey = allowedMobileGroups
+            ? (requestedQuality && allowedMobileGroups.includes(requestedQuality)
+                ? requestedQuality
+                : (allowedMobileGroups.includes(context.modelGroup) ? context.modelGroup : 'flash'))
+            : (requestedQuality || 'flash')
         const isSelfPortrait = args.self_portrait === true || args.self_portrait === 'true'
         const rawCharacters = Array.isArray(args.characters) ? args.characters : []
         const characterInputs = isSelfPortrait
@@ -299,35 +313,40 @@ export const imageGenTool = {
         }
 
         // 收集参考图
-        const { images: refImages, hasReply } = await collectReferenceImages(event, signal)
+        const { images: refImages, hasReply } = event
+            ? await collectReferenceImages(event, signal)
+            : { images: [], hasReply: false }
         throwIfCancelled()
-        if (refImages.length === 0) {
+        if (refImages.length === 0 && event) {
             refImages.push(...await loadCachedReferenceImages(event, args, signal))
         }
         throwIfCancelled()
         // 无参考图、无描述、无预设、也没有角色参考图时，无法判断画什么
-        if (refImages.length === 0 && characterImages.length === 0 && !prompt && !preset) {
+        if (refImages.length === 0 && mobileImages.length === 0 && characterImages.length === 0 && !prompt && !preset) {
             return '【画图失败】没有可用的画图内容：请提供文字描述，或附带/引用图片，或@某位成员。'
         }
         // 纯预设且无图时，默认用发送者头像作为参考（与 #draw 行为一致）
-        if (refImages.length === 0 && characterImages.length === 0 && preset && !prompt && !hasReply) {
+        if (event && refImages.length === 0 && mobileImages.length === 0 && characterImages.length === 0 && preset && !prompt && !hasReply) {
             try { const avatar = await getAvatarUrl(event.user_id); if (avatar) refImages.push(avatar) } catch { /* ignore */ }
             throwIfCancelled()
         }
 
         const imagesToProcess = refImages.slice(0, Config.MAX_IMAGES_PER_MESSAGE)
+        const mobileImagesToProcess = mobileImages.slice(0, Config.MAX_IMAGES_PER_MESSAGE)
 
         try {
             throwIfCancelled()
             const parts = []
             // 角色图库参考图优先放最前，锁定目标角色形象
             if (characterImages.length > 0) parts.push(...characterImages)
-            const processedImages = imagesToProcess.length > 0
-                ? await processImagesInBatches(imagesToProcess, { signal, preserveAnimation: true })
-                : []
+            const processedImages = mobileImagesToProcess.length > 0
+                ? (await Promise.all(mobileImagesToProcess.map(image => processImageBufferForAI(image.buffer, { signal, preserveAnimation: true }))).then(results => results.filter(Boolean)))
+                : imagesToProcess.length > 0
+                    ? await processImagesInBatches(imagesToProcess, { signal, preserveAnimation: true })
+                    : []
             throwIfCancelled()
-            if (imagesToProcess.length > 0 && processedImages.length === 0) {
-                await setMsgEmojiLike(event, 10)
+            if ((imagesToProcess.length > 0 || mobileImagesToProcess.length > 0) && processedImages.length === 0) {
+                await react(10)
                 return '【画图失败】参考图获取失败，请检查图片来源是否可访问，或稍后重试。'
             }
             parts.push(...processedImages)
@@ -374,19 +393,19 @@ export const imageGenTool = {
             if (finalText) parts.push({ text: finalText })
 
             if (parts.length === 0) {
-                await setMsgEmojiLike(event, 10)
+                await react(10)
                 return '【画图失败】没有可提交的画图内容。'
             }
 
-            if (processedImages.length !== imagesToProcess.length) {
-                await setMsgEmojiLike(event, 10)
+            if (processedImages.length !== imagesToProcess.length + mobileImagesToProcess.length) {
+                await react(10)
                 return getContentSafetyBlockMessage()
             }
             const explicitGifRequest = isAnimatedImageRequested(finalText)
             const supportsGifOutput = typeof client.supportsGifOutput === 'function'
                 && client.supportsGifOutput(modelGroupKey)
             if (explicitGifRequest && !supportsGifOutput) {
-                await setMsgEmojiLike(event, 10)
+                await react(10)
                 return '【画图失败】当前绘图模型组没有配置支持 GIF 动图输出的模型，请检查 models_config.yaml。'
             }
             const imageOutputFormat = explicitGifRequest || (supportsGifOutput && [...processedImages, ...characterImages].some(part => part?.inline_data?.mime_type === 'image/gif'))
@@ -397,18 +416,18 @@ export const imageGenTool = {
                 client,
                 text: parts.filter(part => part?.text).map(part => part.text).join('\n'),
                 imageParts: parts,
-                requestId: String(context.requestId || event.message_id || ''),
+                requestId: String(context.requestId || event?.message_id || ''),
                 stage: 'draw_tool_input_safety',
                 signal,
-                isAdmin: context.contentSafetyAdmin === true || context.isMaster === true || event.isMaster === true
+                isAdmin: context.contentSafetyAdmin === true || context.isMaster === true || event?.isMaster === true
             })
             if (!safetyReview.allowed) {
-                await setMsgEmojiLike(event, 10)
+                await react(10)
                 return getContentSafetyBlockMessage(safetyReview)
             }
-            await setMsgEmojiLike(event, 282)
+            await react(282)
             const modelDisplay = resolveModelDisplay(modelGroupKey)
-            await event.reply(`正在生成 (使用 ${modelDisplay} 模型组)，请稍候…`)
+            await sendProgress(`正在生成 (使用 ${modelDisplay} 模型组)，请稍候…`)
             throwIfCancelled()
             const startTime = Date.now()
             const result = await client.makeRequest('image', payload, modelGroupKey, 8192, {
@@ -419,7 +438,7 @@ export const imageGenTool = {
             const elapsed = ((Date.now() - startTime) / 1000).toFixed(2)
 
             if (!result.success || !result.data) {
-                await setMsgEmojiLike(event, 10)
+                await react(10)
                 return `【画图失败】模型返回失败 (${elapsed}s): ${result.error || '未知错误'}`
             }
 
@@ -427,11 +446,13 @@ export const imageGenTool = {
             if (typeof result.data === 'string' && (result.data.startsWith('data:image/') || result.data.startsWith('http'))) {
                 let imageToSend = result.data
                 let reviewImage = null
+                let generatedBuffer = null
                 if (result.data.startsWith('data:image/')) {
                     const match = result.data.match(/^data:(image\/[^;]+);base64,(.+)$/)
                     if (match) {
                         reviewImage = { mime_type: match[1], data: match[2] }
                         imageToSend = `base64://${match[2]}`
+                        generatedBuffer = Buffer.from(match[2], 'base64')
                     } else {
                         imageToSend = `base64://${result.data.split(',')[1]}`
                     }
@@ -443,15 +464,28 @@ export const imageGenTool = {
                         const data = buf.toString('base64')
                         reviewImage = { mime_type: mimeType, data }
                         imageToSend = `base64://${data}`
-                    } catch { /* 用原 url */ }
+                        generatedBuffer = buf
+                    } catch (error) {
+                        if (mobileMode) return `【画图失败】无法读取生成图片，未能发送到移动端：${error.message}`
+                    }
                 }
                 throwIfCancelled()
                 const caption = preset
                     ? `✅ 生成完成 (${elapsed}s)｜预设：${preset.name}${prompt ? ' + 自定义' : ''} @${result.platform}`
                     : `✅ 创作完成 (${elapsed}s) @${result.platform}`
-                await event.reply([segment.image(imageToSend), caption], true)
+                if (mobileMode) {
+                    const mimeType = generatedBuffer && getImageMimeType(generatedBuffer)
+                    if (!generatedBuffer?.length || !['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(mimeType)) {
+                        return '【画图失败】生成结果不是受支持的图片格式，未能发送到移动端。'
+                    }
+                    const maxBytes = Math.max(1, Number(context.maxGeneratedImageBytes) || 16 * 1024 * 1024)
+                    if (generatedBuffer.length > maxBytes) return `【画图失败】生成图片超过移动端单图上限（${Math.ceil(maxBytes / 1024 / 1024)} MiB），未能发送。`
+                    await context.sendImage(generatedBuffer, mimeType, caption)
+                } else {
+                    await event.reply([segment.image(imageToSend), caption], true)
+                }
                 throwIfCancelled()
-                await setMsgEmojiLike(event, 144)
+                await react(144)
                 return {
                     ok: true,
                     elapsed,
@@ -466,7 +500,7 @@ export const imageGenTool = {
             } else {
                 // 模型只返回了文本（如拒绝/描述），交回文本
                 throwIfCancelled()
-                await setMsgEmojiLike(event, 144)
+                await react(144)
                 return `【画图结果（模型返回文本）】${String(result.data).trim()}`
             }
         } catch (err) {
@@ -474,7 +508,7 @@ export const imageGenTool = {
                 logger.info('[AI-Plugin] 画图工具请求已取消：触发消息已撤回')
                 throw err
             }
-            try { await setMsgEmojiLike(event, 10) } catch { /* ignore */ }
+            try { await react(10) } catch { /* ignore */ }
             logger.error('[AI-Plugin] 画图工具异常:', err)
             return `【画图失败】处理异常: ${err.message}`
         }

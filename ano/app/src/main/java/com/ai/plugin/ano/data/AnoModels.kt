@@ -31,7 +31,8 @@ data class AnoSession(
 data class ChatImage(
     val mimeType: String,
     val bytes: ByteArray,
-    val previewBytes: ByteArray = bytes
+    val previewBytes: ByteArray = bytes,
+    val caption: String? = null
 )
 
 data class ChatMetrics(

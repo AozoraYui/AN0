@@ -57,9 +57,10 @@ Authorization: Bearer <43-character-server-access-key>
 ```json
 {
   "type":"server.hello","protocol":3,"registration_enabled":true,
-  "authentication":["account.login","account.session","account.register"],
+  "model_groups":{"default":"flash","available":["flash","pro"]},
+  "authentication":["account.login","account.session","account.password_reset","account.register"],
   "limits":{"max_text_chars":12000,"auth_timeout_seconds":30,"request_timeout_seconds":120,"max_message_bytes":104857600,"max_frame_bytes":8388608,"max_image_chunk_bytes":4194304},
-  "features":{"text_chat":true,"markdown":true,"qq_binding":true,"image_input":true,"chunked_image_upload":true,"tool_calling":true,"role_scoped_tools":true,"admin_enrollment":true,"admin_tools":true,"streaming":false,"history_pagination":false,"request_id_required":true}
+  "features":{"text_chat":true,"markdown":true,"qq_binding":true,"image_input":true,"chunked_image_upload":true,"tool_calling":true,"role_scoped_tools":true,"chat_options":true,"password_reset":true,"draw_image":false,"output_images":false,"admin_enrollment":true,"admin_tools":true,"streaming":false,"history_pagination":false,"request_id_required":true}
 }
 ```
 
@@ -93,6 +94,15 @@ Authorization: Bearer <43-character-server-access-key>
 ```
 
 `expires_at` 为 Unix 毫秒时间戳。设备会话有效期为 30 天，每个账户最多保留 10 个有效设备会话；超过后撤销最早的会话。客户端使用 Android Keystore 等安全存储持久保存 token，不必保存登录密码。
+账号密码忘记后，客户端可以使用服务器主人生成的一次性恢复码重置密码。主人通过 QQ 向机器人发送 `#ai移动端找回码 用户名`，恢复码只输出到插件所在服务器的控制台，10 分钟有效且仅可使用一次；不要通过群聊、普通日志或不可信渠道转发。客户端先连接服务器，在登录页选择“忘记密码”，提交用户名、恢复码和新密码。服务端数据库只保存恢复码摘要，密码重置成功后会撤销此账号的所有已登录设备会话，客户端需重新登录。恢复码不支持自行邮件找回，必须由服务器主人核验身份后生成。
+
+```json
+{"type":"account.password_reset","username":"alice","token":"43-character-recovery-token","new_password":"your-new-long-password","request_id":"reset-1"}
+```
+
+成功响应为 `account.password_reset.completed`；失败返回通用恢复码错误或限流错误。客户端不应记录恢复码或新密码。
+
+连接地址可以使用域名或 IP；插件本身仍只监听回环地址。手机远程连接必须使用 `wss://`，且 TLS 证书 SAN 必须包含客户端填写的 IP 地址，例如 `wss://1.13.179.251:443/ai-plugin/mobile`。仅有 FRP TCP 映射并不会自动提供 TLS；如果 `1.13.179.251:8700` 后端是普通 WS，就不能直接当作 WSS 地址使用。仅本机调试地址允许明文 `ws://`。不要在公网开放明文 WebSocket。
 
 `account.role` 为 `user` 或 `admin`，由服务端配置决定，不接受客户端自报身份。
 
@@ -214,6 +224,8 @@ QQ 字段必须是字符串，不能只凭 QQ 号绑定。绑定码只能成功�
 ```
 
 `server.hello.features.markdown: true` 声明 Markdown 输出能力，`chat.done.format: "markdown"` 表示 `text` 是 Markdown 源文本，由客户端解析和渲染。JSON 中的 `\n` 会在解析后成为真正的换行，不要再次转义，也不要把整段答复包成代码块。移动端可支持标题、加粗、斜体、列表、引用、表格、链接和带语言标记的代码块；普通文字也能作为 Markdown 显示。错误、绑定和状态提示的 `message` 字段按普通文字展示。
+
+当 `features.chat_options` 为 true 时，`model_groups.available` 是本连接允许选择的模型组，`model_groups.default` 是默认组。客户端可在 `chat.send` 增加 `model_group` 和布尔值 `allow_draw`；未提供时分别回退到默认模型组和关闭绘图。服务端会再次校验模型组。绘图还必须由服务端 `draw_image_enabled: true` 开启、客户端本轮勾选，并由服务端确认用户明确提出绘图请求。绘图结果通过 `chat.image.start`、`chat.image.chunk`、`chat.image.end` 分块返回；单张输出上限由 `limits.max_output_image_bytes` 声明。
 
 移动端提示词明确允许 Markdown，QQ 的纯文本限制只在 QQ 渠道生效。已有 `ai_prompt.yaml` 中旧模板的 QQ 格式要求会在构造移动端人设时限定作用范围，无需重写已有配置；其他自定义人设继续保留。共享记忆保留移动端的 Markdown 源文本及来源标记，当前回复格式由当前渠道决定，不随历史消息的来源变化。
 

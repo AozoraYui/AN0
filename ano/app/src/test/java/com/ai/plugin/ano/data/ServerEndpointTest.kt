@@ -7,6 +7,7 @@ class ServerEndpointTest {
     @Test fun canonicalizesDefaultPathPortAndHost() {
         assertEquals("wss://example.com/ai-plugin/mobile", normalizeServerUrl(" wss://EXAMPLE.com:443/ "))
         assertEquals("ws://127.0.0.1:8700/ai-plugin/mobile", normalizeServerUrl("ws://127.0.0.1:8700"))
+        assertEquals("wss://1.13.179.251:8700/ai-plugin/mobile", normalizeServerUrl("wss://1.13.179.251:8700"))
         assertEquals("wss://example.com/custom/path", normalizeServerUrl("wss://example.com/custom/path/"))
         assertEquals("ws://[::1]:8700/ai-plugin/mobile", normalizeServerUrl("ws://[::1]:8700"))
     }

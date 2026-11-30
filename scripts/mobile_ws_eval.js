@@ -65,7 +65,7 @@ function fakeClient() {
     const state = { calls: [], toolDiscoveryCalls: [], toolDiscovery: null, toolIntentCalls: [], toolExecutions: [], toolPlan: null, toolIntentError: null, decision: 'allow', output: '移动端回复正常。', reviewGate: null, chatGate: null, failed: false }
     const usageContext = new AsyncLocalStorage()
     state.client = {
-        activeModelPools: { flash: { chat: [{}] } },
+        activeModelPools: { flash: { chat: [{}] }, pro: { chat: [{}] } },
         withUsageTracking(callback) {
             const tracker = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0,
                 promptReportedCalls: 0, completionReportedCalls: 0, calls: 0, missingUsageCalls: 0 }
@@ -109,6 +109,10 @@ function fakeToolRegistry(ai) {
         },
         async execute(name, args, isMaster, context) {
             ai.toolExecutions.push({ name, args, isMaster, context })
+            if (name === 'draw_image') {
+                await context.sendImage(Buffer.from([1, 2, 3, 4]), 'image/png', 'fixture generated image')
+                return { success: true, data: { ok: true, result: 'fixture drawing sent' }, protocol: { ok: true } }
+            }
             return { success: true, data: { result: `fixture ${name} result` }, protocol: { ok: true } }
         },
         formatToolResult(name, data) { return data.result }
@@ -151,8 +155,8 @@ async function fixture(config = {}) {
 async function register(wire, username, requestId = 'register') {
     return wire.request({ type: 'account.register', username, password, device_name: 'Android', request_id: requestId }, 'account.authenticated')
 }
-async function chat(wire, text, requestId, images) {
-    wire.send({ type: 'chat.send', text, ...(images ? { images } : {}), request_id: requestId })
+async function chat(wire, text, requestId, images, options = {}) {
+    wire.send({ type: 'chat.send', text, ...(images ? { images } : {}), ...options, request_id: requestId })
     await wire.wait('chat.started', requestId)
     return wire.wait('chat.done', requestId)
 }
@@ -170,12 +174,18 @@ try {
         assert.equal(hello.features.tool_calling, true)
         assert.equal(hello.features.role_scoped_tools, true)
         assert.equal(hello.features.chunked_image_upload, true)
+        assert.equal(hello.features.chat_options, true)
+        assert.deepEqual(hello.model_groups.available, ['flash', 'pro'])
+        assert.equal(hello.model_groups.default, 'flash')
+        assert.equal(hello.features.draw_image, false)
         assert.equal(hello.limits.max_frame_bytes, 8 * 1024 * 1024)
         assert.equal(hello.limits.max_image_chunk_bytes, 4 * 1024 * 1024)
         assert.equal(Object.hasOwn(hello.limits, 'max_images'), false)
         assert.equal((await phone.request({ type: 'chat.send', text: 'hello', request_id: 'unauth' }, 'chat.error')).code, 'authentication_required')
         const alice = await register(phone, 'alice')
         assert.equal(alice.memory.shared_with_qq, false)
+        assert.equal((await phone.request({ type: 'chat.send', text: '测试非法模型组', model_group: 'ultra', request_id: 'bad-model-group' }, 'chat.error')).code, 'model_group_unavailable')
+        assert.equal((await phone.request({ type: 'chat.send', text: '未启用的绘图', model_group: 'flash', allow_draw: true, request_id: 'draw-disabled' }, 'chat.error')).code, 'draw_image_unavailable')
         const identity = mobileMemoryUserId({ id: alice.account.id, qqUserId: '' })
         const logStart = logEntries.length
         const firstDone = await chat(phone, '我在未绑定时喜欢乌龙茶', 'unbound')
@@ -438,6 +448,28 @@ try {
         assert.equal((await chat(phone, '查一下东京天气', 'mobile-intent-fallback')).saved, true)
         assert.equal(toolFixture.ai.toolExecutions.length, executedCount)
     } finally { await toolFixture.cleanup() }
+
+    const drawFixture = await fixture({ draw_image_enabled: true })
+    try {
+        const phone = await drawFixture.connect()
+        await phone.wait('server.hello')
+        const auth = await register(phone, 'drawuser')
+        assert.equal((await phone.request({ type: 'chat.send', text: '非法绘图选项', allow_draw: 1, request_id: 'bad-draw-option' }, 'chat.error')).code, 'invalid_field_type')
+        drawFixture.ai.toolPlan = [{ name: 'draw_image', args: { prompt: '一只蓝色猫咪' } }]
+        const before = drawFixture.ai.toolExecutions.length
+        await chat(phone, '帮我画一只蓝色猫咪', 'draw-not-authorized', undefined, { model_group: 'pro', allow_draw: false })
+        assert.equal(drawFixture.ai.toolExecutions.length, before)
+        assert.equal(drawFixture.ai.calls.filter(call => call.options.stage === 'mobile_chat').at(-1).group, 'pro')
+        const done = await chat(phone, '帮我画一只蓝色猫咪', 'draw-authorized', undefined, { model_group: 'pro', allow_draw: true })
+        assert.equal(done.saved, true)
+        assert.equal(drawFixture.ai.toolExecutions.at(-1).name, 'draw_image')
+        assert.ok(drawFixture.ai.toolExecutions.at(-1).context.authorizedToolNames.includes('draw_image'))
+        assert.equal(drawFixture.ai.toolExecutions.at(-1).context.userId, `mobile_${auth.account.id}`)
+        assert.equal((await phone.wait('chat.image.start', 'draw-authorized')).mime_type, 'image/png')
+        assert.equal((await phone.wait('chat.image.chunk', 'draw-authorized')).data, 'AQIDBA==')
+        assert.equal((await phone.wait('chat.image.end', 'draw-authorized')).size_bytes, 4)
+    } finally { await drawFixture.cleanup() }
+
     const adminFixture = await fixture()
     try {
         const phone = await adminFixture.connect()
@@ -528,6 +560,30 @@ try {
         assert.equal((await stopping.db.getConversationHistory(`mobile_${auth.account.id}`)).length, 0)
         await assert.rejects(stopping.server.start(), /已关闭/)
     } finally { await stopping.cleanup() }
+    const recoveryFixture = await fixture()
+    try {
+        const ownerDevice = await recoveryFixture.connect()
+        const hello = await ownerDevice.wait('server.hello')
+        assert.equal(hello.features.password_reset, true)
+        const auth = await register(ownerDevice, 'recoverable')
+        const otherDevice = await recoveryFixture.connect()
+        const secondAuth = await otherDevice.request({ type: 'account.login', username: 'recoverable', password, request_id: 'second-device' }, 'account.authenticated')
+        const recovery = await recoveryFixture.store.createPasswordResetToken('recoverable')
+        const resetSocket = await recoveryFixture.connect()
+        const revoked = otherDevice.wait('account.invalidated')
+        const reset = await resetSocket.request({ type: 'account.password_reset', username: 'recoverable', token: recovery.token,
+            new_password: 'recovered-password-123', request_id: 'recover-password' }, 'account.password_reset.completed')
+        assert.equal(reset.request_id, 'recover-password')
+        assert.equal((await revoked).code, 'session_revoked')
+        assert.equal(await recoveryFixture.store.resumeSession(auth.session.token), null)
+        assert.equal(await recoveryFixture.store.resumeSession(secondAuth.session.token), null)
+        const replay = await recoveryFixture.connect()
+        assert.equal((await replay.request({ type: 'account.password_reset', username: 'recoverable', token: recovery.token,
+            new_password: 'another-password-123', request_id: 'replay-reset' }, 'error')).code, 'invalid_recovery_code')
+        const login = await recoveryFixture.connect()
+        assert.equal((await login.request({ type: 'account.login', username: 'recoverable', password: 'recovered-password-123',
+            request_id: 'recovered-login' }, 'account.authenticated')).account.username, 'recoverable')
+    } finally { await recoveryFixture.cleanup() }
     console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {
     process.chdir(cwd)

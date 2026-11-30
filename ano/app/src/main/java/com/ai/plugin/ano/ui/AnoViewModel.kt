@@ -20,6 +20,9 @@ import com.ai.plugin.ano.data.ChatRole
 import com.ai.plugin.ano.data.ConnectionState
 import com.ai.plugin.ano.data.normalizeServerUrl
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,7 +35,7 @@ import java.util.Locale
 import java.util.UUID
 
 enum class AnoScreen { Setup, Login, Chat, Mine, Binding }
-enum class AuthMode { Login, Register }
+enum class AuthMode { Login, Register, PasswordReset }
 
 data class AnoUiState(
     val screen: AnoScreen,
@@ -43,6 +46,7 @@ data class AnoUiState(
     val account: AnoAccount? = null,
     val session: AnoSession? = null,
     val registrationEnabled: Boolean = false,
+    val passwordResetEnabled: Boolean = false,
     val adminEnrollmentEnabled: Boolean = false,
     val adminEnrollmentPendingUntil: Long? = null,
     val adminEnrollmentBusy: Boolean = false,
@@ -50,6 +54,10 @@ data class AnoUiState(
     val pendingRequestId: String? = null,
     val maxTextChars: Int = 12000,
     val imageInputEnabled: Boolean = false,
+    val availableModelGroups: List<String> = listOf("flash"),
+    val selectedModelGroup: String = "flash",
+    val drawImageEnabled: Boolean = false,
+    val allowDrawThisTurn: Boolean = false,
     val maxMessageBytes: Long = 32_768,
     val selectedImages: List<ChatImage> = emptyList(),
     val imageProcessing: Boolean = false,
@@ -63,6 +71,8 @@ class AnoViewModel(application: Application) : AndroidViewModel(application), An
         val requestId: String,
         val text: String,
         val images: List<ChatImage>,
+        val modelGroup: String,
+        val allowDraw: Boolean,
         val needsConfirmation: Boolean = false
     )
 
@@ -82,7 +92,9 @@ class AnoViewModel(application: Application) : AndroidViewModel(application), An
     private var adminEnrollmentRequestId: String? = null
     private var adminEnrollmentConfirmId: String? = null
     private var adminEnrollmentTimeout: Job? = null
+    private var passwordResetRequestId: String? = null
     private var retryPayload: RetryPayload? = null
+    private val generatedImageJobs = mutableMapOf<String, MutableList<Deferred<ChatImage>>>()
     val deviceLabel: String = "ANO · ${Build.MANUFACTURER} ${Build.MODEL}".take(80)
 
     init {
@@ -210,12 +222,49 @@ class AnoViewModel(application: Application) : AndroidViewModel(application), An
     }
 
     fun toggleAuthMode() {
-        if (!_state.value.registrationEnabled || _state.value.isBusy) return
-        _state.value = _state.value.copy(authMode = if (_state.value.authMode == AuthMode.Login) AuthMode.Register else AuthMode.Login, notice = null)
+        val current = _state.value
+        if (current.isBusy) return
+        val next = if (current.authMode == AuthMode.Register || current.authMode == AuthMode.PasswordReset) AuthMode.Login else AuthMode.Register
+        if (next == AuthMode.Register && !current.registrationEnabled) return
+        _state.value = current.copy(authMode = next, notice = null)
+    }
+
+    fun openPasswordReset() {
+        val current = _state.value
+        if (current.isBusy || !current.passwordResetEnabled) return
+        _state.value = current.copy(authMode = AuthMode.PasswordReset, notice = null)
+    }
+
+    fun requestPasswordReset(username: String, token: String, newPassword: String, confirmPassword: String) {
+        val current = _state.value
+        if (current.isBusy) return
+        if (!current.passwordResetEnabled) { notice("当前服务端不支持密码找回，请先更新插件"); return }
+        if (!current.protocolReady || current.connectionState != ConnectionState.Connected) {
+            notice("请先连接服务器，再重置密码")
+            return
+        }
+        val name = username.trim().lowercase(Locale.ROOT)
+        if (!Regex("^[a-z0-9_.-]{3,32}$").matches(name)) {
+            notice("用户名需为 3-32 位字母、数字或 ._-")
+            return
+        }
+        val recoveryCode = token.trim()
+        if (!TOKEN_PATTERN.matches(recoveryCode)) { notice("恢复码格式不正确，请填写控制台生成的 43 位恢复码"); return }
+        if (newPassword.codePointCount(0, newPassword.length) !in 10..128 || newPassword.toByteArray(Charsets.UTF_8).size > 512) {
+            notice("新密码需为 10-128 个字符，最多 512 字节")
+            return
+        }
+        if (newPassword != confirmPassword) { notice("两次输入的新密码不一致"); return }
+        val requestId = UUID.randomUUID().toString()
+        passwordResetRequestId = requestId
+        _state.value = current.copy(isBusy = true, notice = null)
+        armTimeout()
+        socket.resetPassword(requestId, name, recoveryCode, newPassword)
     }
 
     fun authenticate(username: String, password: String, confirmPassword: String) {
         if (_state.value.isBusy) return
+        if (_state.value.authMode == AuthMode.PasswordReset) return
         if (!_state.value.protocolReady || _state.value.connectionState != ConnectionState.Connected) {
             notice("请先连接服务器，再登录账号")
             return
@@ -273,14 +322,15 @@ class AnoViewModel(application: Application) : AndroidViewModel(application), An
         if (cleanText.length > current.maxTextChars) { notice("单条消息最多 ${current.maxTextChars} 个字符"); return false }
         if (images.isNotEmpty() && !current.imageInputEnabled) { notice("服务器暂不支持图片，请检查 WebSocket 配置"); return false }
         val requestId = UUID.randomUUID().toString()
-        if (!socket.sendChat(requestId, cleanText, images)) return false
-        retryPayload = RetryPayload(requestId, cleanText, images.toList())
+        val allowDraw = current.allowDrawThisTurn
+        if (!socket.sendChat(requestId, cleanText, images, current.selectedModelGroup, allowDraw)) return false
+        retryPayload = RetryPayload(requestId, cleanText, images.toList(), current.selectedModelGroup, allowDraw)
         val messages = current.messages.map {
             if (it.retryable) it.copy(retryable = false, retryNeedsConfirmation = false) else it
         }
         _state.value = current.copy(
             messages = messages + ChatItem(requestId, ChatRole.User, cleanText, format = "plain", images = images.map { it.copy(bytes = ByteArray(0)) }),
-            selectedImages = emptyList(), pendingRequestId = requestId, notice = null
+            selectedImages = emptyList(), pendingRequestId = requestId, allowDrawThisTurn = false, notice = null
         )
         return true
     }
@@ -295,7 +345,7 @@ class AnoViewModel(application: Application) : AndroidViewModel(application), An
             return
         }
         val requestId = UUID.randomUUID().toString()
-        if (!socket.sendChat(requestId, payload.text, payload.images)) return
+        if (!socket.sendChat(requestId, payload.text, payload.images, payload.modelGroup, payload.allowDraw)) return
         retryPayload = payload.copy(requestId = requestId, needsConfirmation = false)
         val messages = current.messages.map {
             when {
@@ -311,6 +361,18 @@ class AnoViewModel(application: Application) : AndroidViewModel(application), An
             }
         }
         _state.value = current.copy(messages = messages, pendingRequestId = requestId, notice = null)
+    }
+
+    fun selectModelGroup(modelGroup: String) {
+        val current = _state.value
+        if (modelGroup !in current.availableModelGroups || current.pendingRequestId != null) return
+        _state.value = current.copy(selectedModelGroup = modelGroup)
+    }
+
+    fun setAllowDrawThisTurn(enabled: Boolean) {
+        val current = _state.value
+        if (current.pendingRequestId != null) return
+        _state.value = current.copy(allowDrawThisTurn = enabled && current.drawImageEnabled)
     }
 
     private fun readOriginalImage(uri: Uri): ChatImage {
@@ -404,11 +466,13 @@ class AnoViewModel(application: Application) : AndroidViewModel(application), An
     override fun onStateChanged(state: ConnectionState) {
         val current = _state.value
         val disconnected = state == ConnectionState.Disconnected
+        val interruptedPasswordReset = disconnected && passwordResetRequestId != null
         val interruptedRetry = retryPayload?.takeIf { it.requestId == current.pendingRequestId }
         if (disconnected && interruptedRetry != null) {
             retryPayload = interruptedRetry.copy(needsConfirmation = true)
         }
         if (disconnected) operationTimeout?.cancel()
+        if (interruptedPasswordReset) passwordResetRequestId = null
         _state.value = current.copy(
             connectionState = state,
             adminEnrollmentPendingUntil = if (disconnected) null else current.adminEnrollmentPendingUntil,
@@ -423,23 +487,46 @@ class AnoViewModel(application: Application) : AndroidViewModel(application), An
                 retryable = interruptedRetry != null,
                 retryNeedsConfirmation = interruptedRetry != null
             ) else current.messages,
-            notice = if (disconnected && current.pendingRequestId != null) "连接中断，本轮结果未知；请确认后再重试" else current.notice
+            notice = when {
+                disconnected && current.pendingRequestId != null -> "连接中断，本轮结果未知；请确认后再重试"
+                interruptedPasswordReset -> "重置请求连接中断，结果未知。请尝试用新密码登录；若失败，请联系管理员重新生成恢复码。"
+                else -> current.notice
+            }
         )
         if (disconnected) clearAdminEnrollment()
         if (disconnected && loggingOut) finishLogout()
     }
 
-    override fun onHello(registrationEnabled: Boolean, protocol: Int, maxTextChars: Int, adminEnrollmentEnabled: Boolean, imageInputEnabled: Boolean, maxMessageBytes: Long) {
+    override fun onHello(
+        registrationEnabled: Boolean,
+        protocol: Int,
+        maxTextChars: Int,
+        adminEnrollmentEnabled: Boolean,
+        imageInputEnabled: Boolean,
+        maxMessageBytes: Long,
+        availableModelGroups: List<String>,
+        defaultModelGroup: String,
+        drawImageEnabled: Boolean,
+        passwordResetEnabled: Boolean
+    ) {
         if (protocol != 3) {
             socket.close()
             notice("服务器协议 v$protocol 不兼容，请使用协议 v3")
             return
         }
         _state.value = _state.value.copy(protocolReady = true, registrationEnabled = registrationEnabled,
+            passwordResetEnabled = passwordResetEnabled,
             adminEnrollmentEnabled = adminEnrollmentEnabled, adminEnrollmentPendingUntil = null,
             maxTextChars = maxTextChars, imageInputEnabled = imageInputEnabled, maxMessageBytes = maxMessageBytes,
+            availableModelGroups = availableModelGroups,
+            selectedModelGroup = _state.value.selectedModelGroup.takeIf { it in availableModelGroups } ?: defaultModelGroup,
+            drawImageEnabled = drawImageEnabled, allowDrawThisTurn = false,
             selectedImages = emptyList(), imageProcessing = false,
-            authMode = if (registrationEnabled) _state.value.authMode else AuthMode.Login)
+            authMode = when {
+                _state.value.authMode == AuthMode.PasswordReset && passwordResetEnabled -> AuthMode.PasswordReset
+                _state.value.authMode == AuthMode.Register && registrationEnabled -> AuthMode.Register
+                else -> AuthMode.Login
+            })
         val token = store.getSessionToken()
         if (token.isNotBlank()) {
             resumingSession = true
@@ -450,6 +537,15 @@ class AnoViewModel(application: Application) : AndroidViewModel(application), An
             _state.value = _state.value.copy(screen = AnoScreen.Login, isBusy = false, notice = null, account = null, session = null)
         }
     }
+
+    override fun onPasswordResetCompleted(requestId: String?) {
+        if (requestId == null || requestId != passwordResetRequestId) return
+        passwordResetRequestId = null
+        operationTimeout?.cancel()
+        _state.value = _state.value.copy(authMode = AuthMode.Login, isBusy = false,
+            notice = "密码已重置，请使用新密码登录。连接关闭后点重新连接即可继续。")
+    }
+
 
     override fun onAuthenticated(result: AnoAuthResult) {
         operationTimeout?.cancel()
@@ -528,29 +624,51 @@ class AnoViewModel(application: Application) : AndroidViewModel(application), An
         if (_state.value.pendingRequestId == requestId) clearNotice()
     }
 
+    override fun onChatImage(requestId: String, mimeType: String, bytes: ByteArray, caption: String?) {
+        if (_state.value.pendingRequestId != requestId) return
+        generatedImageJobs.getOrPut(requestId) { mutableListOf() }.add(viewModelScope.async(Dispatchers.Default) {
+            ChatImage(mimeType, bytes, createImagePreview(bytes), caption)
+        })
+    }
+
     override fun onChatDone(requestId: String, text: String, format: String, saved: Boolean, metrics: ChatMetrics?) {
-        val current = _state.value
-        if (current.pendingRequestId != requestId) return
-        retryPayload = null
-        _state.value = current.copy(messages = current.messages + ChatItem(requestId, ChatRole.Assistant, text, format, saved, metrics = metrics),
-            pendingRequestId = null, notice = null)
+        if (_state.value.pendingRequestId != requestId) return
+        viewModelScope.launch {
+            val images = takeGeneratedImages(requestId)
+            val current = _state.value
+            if (current.pendingRequestId != requestId) return@launch
+            retryPayload = null
+            _state.value = current.copy(messages = current.messages + ChatItem(
+                requestId, ChatRole.Assistant, text, format, saved, images = images, metrics = metrics
+            ), pendingRequestId = null, notice = null)
+        }
     }
 
     override fun onChatCancelled(requestId: String) {
         if (_state.value.pendingRequestId != requestId) return
-        retryPayload = retryPayload?.takeIf { it.requestId == requestId }?.copy(needsConfirmation = true)
-        _state.value = _state.value.copy(pendingRequestId = null,
-            messages = markMessage(
-                _state.value.messages,
-                requestId,
-                "已停止生成",
+        viewModelScope.launch {
+            val images = takeGeneratedImages(requestId)
+            val current = _state.value
+            if (current.pendingRequestId != requestId) return@launch
+            retryPayload = retryPayload?.takeIf { it.requestId == requestId }?.copy(needsConfirmation = true)
+            val messageList = markMessage(
+                current.messages, requestId, "已停止生成",
                 retryable = retryPayload?.requestId == requestId,
                 retryNeedsConfirmation = true
-            ), notice = "已停止生成")
+            ) + generatedImageMessage(requestId, images)
+            _state.value = current.copy(pendingRequestId = null, messages = messageList,
+                notice = "已停止生成")
+        }
     }
 
     override fun onError(requestId: String?, code: String, message: String?) {
         if (loggingOut) { finishLogout(); return }
+        if (requestId != null && requestId == passwordResetRequestId) {
+            passwordResetRequestId = null
+            operationTimeout?.cancel()
+            _state.value = _state.value.copy(isBusy = false, notice = message ?: userMessage(code))
+            return
+        }
         if (requestId != null && requestId in setOf(adminEnrollmentRequestId, adminEnrollmentConfirmId)) {
             adminEnrollmentTimeout?.cancel()
             adminEnrollmentTimeout = null
@@ -584,11 +702,17 @@ class AnoViewModel(application: Application) : AndroidViewModel(application), An
             val canRetry = retryPayload?.requestId == requestId && isRetryableFailure(code)
             val needsConfirmation = canRetry && isUncertainFailure(code)
             retryPayload = if (canRetry) retryPayload?.copy(needsConfirmation = needsConfirmation) else null
-            _state.value = current.copy(
-                pendingRequestId = null,
-                messages = markMessage(current.messages, requestId, readable, canRetry, needsConfirmation),
-                notice = readable
-            )
+            viewModelScope.launch {
+                val images = takeGeneratedImages(requestId)
+                val now = _state.value
+                if (now.pendingRequestId != requestId) return@launch
+                _state.value = now.copy(
+                    pendingRequestId = null,
+                    messages = markMessage(now.messages, requestId, readable, canRetry, needsConfirmation)
+                        + generatedImageMessage(requestId, images),
+                    notice = readable
+                )
+            }
         } else {
             operationTimeout?.cancel()
             _state.value = current.copy(isBusy = false,
@@ -616,6 +740,14 @@ class AnoViewModel(application: Application) : AndroidViewModel(application), An
             notice("操作超时，请重新连接后再试")
         }
     }
+
+    private suspend fun takeGeneratedImages(requestId: String): List<ChatImage> =
+        generatedImageJobs.remove(requestId)?.awaitAll().orEmpty()
+
+    private fun generatedImageMessage(requestId: String, images: List<ChatImage>): List<ChatItem> =
+        if (images.isEmpty()) emptyList() else listOf(
+            ChatItem("generated-$requestId", ChatRole.Assistant, "图片已生成。", images = images)
+        )
 
     private fun markMessage(
         messages: List<ChatItem>,
@@ -665,6 +797,9 @@ class AnoViewModel(application: Application) : AndroidViewModel(application), An
         "request_timeout" -> "等待回复超时，请确认后再重试"
         "memory_save_failed" -> "回复未能保存到记忆，请稍后再试"
         "account_changed" -> "账号绑定状态已改变，请重新发送消息"
+        "invalid_recovery_code" -> "恢复码无效、已过期或已使用，请联系管理员重新生成"
+        "invalid_password" -> "新密码不符合服务端要求"
+        "invalid_username" -> "用户名格式不正确"
         "registration_disabled" -> "服务器已关闭注册，请登录已有账号"
         "username_taken" -> "用户名已被使用，请换一个"
         "server_access_rejected" -> "服务器接入码无效，请填写控制台中的新码"

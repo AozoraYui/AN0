@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.CheckCircle
@@ -68,6 +70,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -221,8 +224,10 @@ private fun LoginScreen(state: AnoUiState, viewModel: AnoViewModel) {
     var username by rememberSaveable { mutableStateOf("") }
     var password by remember(state.authMode) { mutableStateOf("") }
     var confirmPassword by remember(state.authMode) { mutableStateOf("") }
+    var recoveryCode by remember(state.authMode) { mutableStateOf("") }
     var showPassword by rememberSaveable { mutableStateOf(false) }
     val register = state.authMode == AuthMode.Register
+    val resetPassword = state.authMode == AuthMode.PasswordReset
 
     OnboardingScaffold {
         Column(
@@ -234,7 +239,7 @@ private fun LoginScreen(state: AnoUiState, viewModel: AnoViewModel) {
         ) {
             AnoMark(compact = true)
             Spacer(Modifier.height(20.dp))
-            Text(if (register) "创建 ANO 账号" else "登录 ANO", style = MaterialTheme.typography.headlineMedium)
+            Text(if (resetPassword) "找回密码" else if (register) "创建 ANO 账号" else "登录 ANO", style = MaterialTheme.typography.headlineMedium)
             Spacer(Modifier.height(8.dp))
             Text(
                 text = state.serverUrl.ifBlank { "尚未设置服务器" },
@@ -254,12 +259,26 @@ private fun LoginScreen(state: AnoUiState, viewModel: AnoViewModel) {
                 leadingIcon = { Icon(Icons.Outlined.AccountCircle, contentDescription = null) },
                 enabled = !state.isBusy
             )
+            if (resetPassword) {
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = recoveryCode,
+                    onValueChange = { recoveryCode = it.filterNot(Char::isWhitespace) },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("一次性恢复码") },
+                    singleLine = true,
+                    leadingIcon = { Icon(Icons.Outlined.Key, contentDescription = null) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false),
+                    supportingText = { Text("请从服务器管理员处通过私密渠道获取") },
+                    enabled = !state.isBusy
+                )
+            }
             Spacer(Modifier.height(10.dp))
             OutlinedTextField(
                 value = password,
                 onValueChange = { password = it },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("密码") },
+                label = { Text(if (resetPassword) "新密码" else "密码") },
                 singleLine = true,
                 leadingIcon = { Icon(Icons.Outlined.Lock, contentDescription = null) },
                 trailingIcon = {
@@ -274,13 +293,13 @@ private fun LoginScreen(state: AnoUiState, viewModel: AnoViewModel) {
                 keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Password),
                 enabled = !state.isBusy
             )
-            if (register) {
+            if (register || resetPassword) {
                 Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
                     value = confirmPassword,
                     onValueChange = { confirmPassword = it },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("确认密码") },
+                    label = { Text(if (resetPassword) "确认新密码" else "确认密码") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -289,7 +308,10 @@ private fun LoginScreen(state: AnoUiState, viewModel: AnoViewModel) {
             }
             Spacer(Modifier.height(20.dp))
             Button(
-                onClick = { viewModel.authenticate(username, password, confirmPassword) },
+                onClick = {
+                    if (resetPassword) viewModel.requestPasswordReset(username, recoveryCode, password, confirmPassword)
+                    else viewModel.authenticate(username, password, confirmPassword)
+                },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = !state.isBusy && state.protocolReady && state.connectionState == ConnectionState.Connected
             ) {
@@ -297,7 +319,7 @@ private fun LoginScreen(state: AnoUiState, viewModel: AnoViewModel) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(8.dp))
                 }
-                Text(if (register) "注册并登录" else "登录")
+                Text(if (resetPassword) "重置密码" else if (register) "注册并登录" else "登录")
             }
             if (state.connectionState == ConnectionState.Disconnected) {
                 OutlinedButton(onClick = viewModel::connect, modifier = Modifier.fillMaxWidth()) {
@@ -306,13 +328,32 @@ private fun LoginScreen(state: AnoUiState, viewModel: AnoViewModel) {
                     Text("重新连接")
                 }
             }
-            if (state.registrationEnabled) {
+            if (resetPassword) {
                 TextButton(
                     onClick = viewModel::toggleAuthMode,
                     modifier = Modifier.align(Alignment.CenterHorizontally),
                     enabled = !state.isBusy
                 ) {
-                    Text(if (register) "已有账号？返回登录" else "还没有账号？注册一个")
+                    Text("返回登录")
+                }
+            } else {
+                if (!register && state.passwordResetEnabled) {
+                    TextButton(
+                        onClick = viewModel::openPasswordReset,
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                        enabled = !state.isBusy
+                    ) {
+                        Text("忘记密码？")
+                    }
+                }
+                if (state.registrationEnabled) {
+                    TextButton(
+                        onClick = viewModel::toggleAuthMode,
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                        enabled = !state.isBusy
+                    ) {
+                        Text(if (register) "已有账号？返回登录" else "还没有账号？注册一个")
+                    }
                 }
             }
             TextButton(
@@ -408,7 +449,7 @@ private fun ChatScreen(state: AnoUiState, viewModel: AnoViewModel) {
             )
         },
         bottomBar = {
-            Column(Modifier.imePadding()) {
+            Column(Modifier.navigationBarsPadding().imePadding().padding(bottom = 6.dp)) {
                 if (state.connectionState != ConnectionState.Ready) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(connectionLabel(state.connectionState), Modifier.weight(1f),
@@ -424,6 +465,12 @@ private fun ChatScreen(state: AnoUiState, viewModel: AnoViewModel) {
                     images = state.selectedImages,
                     imageInputEnabled = state.imageInputEnabled,
                     imageProcessing = state.imageProcessing,
+                    availableModelGroups = state.availableModelGroups,
+                    selectedModelGroup = state.selectedModelGroup,
+                    drawImageEnabled = state.drawImageEnabled,
+                    allowDrawThisTurn = state.allowDrawThisTurn,
+                    onModelGroupSelected = viewModel::selectModelGroup,
+                    onAllowDrawChanged = viewModel::setAllowDrawThisTurn,
                     onPickImages = {
                         imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     },
@@ -489,12 +536,19 @@ private fun ChatInput(
     images: List<ChatImage>,
     imageInputEnabled: Boolean,
     imageProcessing: Boolean,
+    availableModelGroups: List<String>,
+    selectedModelGroup: String,
+    drawImageEnabled: Boolean,
+    allowDrawThisTurn: Boolean,
+    onModelGroupSelected: (String) -> Unit,
+    onAllowDrawChanged: (Boolean) -> Unit,
     onPickImages: () -> Unit,
     onRemoveImage: (Int) -> Unit,
     onSend: (String) -> Boolean,
     onCancel: () -> Unit
 ) {
     var text by rememberSaveable { mutableStateOf("") }
+    var modelMenuExpanded by rememberSaveable { mutableStateOf(false) }
     Surface(modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.background) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
             if (images.isNotEmpty()) {
@@ -541,8 +595,56 @@ private fun ChatInput(
                     }
                 }
             }
+            if (drawImageEnabled || availableModelGroups.size > 1) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 4.dp, top = 2.dp, bottom = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (drawImageEnabled) {
+                        FilterChip(
+                            selected = allowDrawThisTurn,
+                            onClick = { onAllowDrawChanged(!allowDrawThisTurn) },
+                            enabled = connected && !sending,
+                            label = { Text("允许绘图") },
+                            leadingIcon = { Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                        )
+                    }
+                    if (availableModelGroups.size > 1) {
+                        Box {
+                            FilterChip(
+                                selected = selectedModelGroup != "flash",
+                                onClick = { modelMenuExpanded = true },
+                                enabled = connected && !sending,
+                                label = { Text(modelGroupLabel(selectedModelGroup)) },
+                                leadingIcon = { Icon(Icons.Outlined.Tune, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                            )
+                            DropdownMenu(expanded = modelMenuExpanded, onDismissRequest = { modelMenuExpanded = false }) {
+                                availableModelGroups.forEach { group ->
+                                    DropdownMenuItem(
+                                        text = { Text(modelGroupLabel(group)) },
+                                        leadingIcon = if (group == selectedModelGroup) {
+                                            { Icon(Icons.Outlined.CheckCircle, contentDescription = null) }
+                                        } else null,
+                                        onClick = {
+                                            onModelGroupSelected(group)
+                                            modelMenuExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+private fun modelGroupLabel(group: String): String = when (group) {
+    "pro" -> "专业模型"
+    "ultra" -> "旗舰模型"
+    else -> "快速模型"
 }
 
 @Composable
@@ -616,6 +718,19 @@ private fun ChatMessage(item: ChatItem, largeText: Boolean, onRetry: () -> Unit)
             }
         } else {
             Column(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (item.images.isNotEmpty()) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(item.images) { image ->
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                ImageThumbnail(image, Modifier.size(220.dp), contentScale = ContentScale.Fit)
+                                image.caption?.let { caption ->
+                                    Text(caption, style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
                 if (item.format == "markdown") {
                     MarkdownText(markdown = item.text, largeText = largeText,
                         modifier = Modifier.fillMaxWidth())
