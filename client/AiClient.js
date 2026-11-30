@@ -797,6 +797,8 @@ export class AiClient {
                 value.FAST_CHAT_CONTEXT_IMAGE_MAX_AGE_SECONDS !== undefined ||
                 value.show_thinking_notice !== undefined ||
                 value.draw_review_after_generate !== undefined ||
+                value.enable_content_safety !== undefined ||
+                value.content_safety_admin_bypass !== undefined ||
                 value.weather_api_key !== undefined ||
                 value.openweathermap_api_key !== undefined
             ))
@@ -893,6 +895,8 @@ export class AiClient {
                 this.vectorMemoryConfig = { enabled: rawConfig.enable_vector_memory === true }
                 Config.show_thinking_notice = rawConfig.show_thinking_notice === true
                 Config.draw_review_after_generate = rawConfig.draw_review_after_generate === true
+                Config.enable_content_safety = rawConfig.enable_content_safety !== false
+                Config.content_safety_admin_bypass = rawConfig.content_safety_admin_bypass === true
                 Config.enable_shell_session = rawConfig.enable_shell_session === true
                 Config.enable_group_send = rawConfig.enable_group_send === true
                 Config.enable_group_leave = rawConfig.enable_group_leave === true
@@ -938,6 +942,7 @@ export class AiClient {
                 if (this.enableVectorMemory) {
                     logger.info(`[AI-Plugin] 本地向量记忆已启用：模型=${Config.VECTOR_MODEL}, 端口=${Config.VECTOR_SERVER_PORT}`)
                 }
+                logger.info(`[AI-Plugin] 内容安全审核${Config.enable_content_safety ? '已启用' : '已关闭'}，管理员豁免${Config.content_safety_admin_bypass ? '已启用' : '已关闭'}`)
 
                 // 提取 weather_api_key（高德地图天气查询）
                 this.weatherApiKey = rawConfig.weather_api_key || null

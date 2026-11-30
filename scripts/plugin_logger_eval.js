@@ -7,6 +7,7 @@ const {
     createPluginLogger,
     formatLogPreview,
     formatLogValueSummary,
+    runWithPluginLogContext,
     sanitizeLogText
 } = await import('../utils/plugin_logger.js')
 
@@ -70,6 +71,19 @@ logger.info('[AI-Plugin] 群=1039793252, user=956753394, payload=', {
     raw: Buffer.from('binary image data')
 })
 logger.warn('Authorization: Bearer object-bearer-secret')
+await Promise.all([
+    runWithPluginLogContext({ source: 'qq', requestId: 'group:100:10' }, async () => {
+        logger.info('QQ 请求开始')
+        await new Promise(resolve => setTimeout(resolve, 4))
+        logger.info('QQ 请求继续')
+    }),
+    runWithPluginLogContext({ source: 'qq_official_bot', requestId: 'group:200:20' }, async () => {
+        logger.info('官方 Bot 请求开始')
+        await new Promise(resolve => setTimeout(resolve, 1))
+        logger.info('官方 Bot 请求继续')
+    })
+])
+logger.info('上下文外日志')
 await logger.flush()
 
 const currentFile = path.join(logDir, 'ai-plugin.2026-10-25.log')
@@ -82,6 +96,12 @@ assert.ok(!content.includes('A'.repeat(1024)))
 assert.ok(!content.includes('binary image data'))
 assert.match(content, /binary payload omitted: \d+ bytes/)
 assert.match(content, /base64 omitted: \d+ bytes/)
+assert.match(content, /\[source=qq request=group:100:10\] QQ 请求开始/)
+assert.match(content, /\[source=qq request=group:100:10\] QQ 请求继续/)
+assert.match(content, /\[source=qq_official_bot request=group:200:20\] 官方 Bot 请求开始/)
+assert.match(content, /\[source=qq_official_bot request=group:200:20\] 官方 Bot 请求继续/)
+assert.doesNotMatch(content, /\[source=qq request=group:100:10\] 官方 Bot/)
+assert.match(content, /\[INFO\] 上下文外日志/)
 assert.equal(fs.statSync(logDir).mode & 0o777, 0o700)
 assert.equal(fs.statSync(currentFile).mode & 0o777, 0o600)
 assert.ok(consoleLines.some(line => line[0] === 'info'))

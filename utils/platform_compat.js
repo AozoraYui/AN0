@@ -110,3 +110,19 @@ function isHttpUrl(value) {
         return false
     }
 }
+
+export function getEventPlatformSource(event = {}) {
+    const adapter = event?.bot?.adapter
+    const rawName = String(adapter?.id || adapter?.name || '').trim().toLowerCase()
+    if (isQQOfficialBot(event) || rawName === 'qqbot') return 'qq_official_bot'
+    if (/onebot|icqq|oicq|napcat|lagrange|shamrock/.test(rawName) || /^(qq|qqnt)$/.test(rawName)) return 'qq'
+    return rawName.replace(/[^a-z0-9_-]/g, '').slice(0, 32) || 'unknown_platform'
+}
+
+export function getEventPlatformName(event = {}) {
+    const source = getEventPlatformSource(event)
+    if (source === 'qq') return 'QQ'
+    if (source === 'qq_official_bot') return 'QQ官方Bot'
+    const adapter = event?.bot?.adapter
+    return String(adapter?.name || adapter?.id || '未知平台').replace(/[\x00-\x1f\x7f]/g, '').slice(0, 48)
+}

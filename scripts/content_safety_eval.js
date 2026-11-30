@@ -9,6 +9,7 @@ const {
     loadRecentGroupContentSafetyContext,
     reviewContentForSubmission
 } = await import('../utils/content_safety.js')
+const { Config } = await import('../utils/config.js')
 
 let passed = 0
 const failures = []
@@ -224,10 +225,61 @@ check('Flash 回退审核最多只尝试一次', fallbackClient.calls[0].args[4]
 check('Flash 回退审核启用一次格式重试', fallbackClient.calls[0].args[4].retryOnEmptyResponse === true)
 check('Flash 回退审核要求 JSON 对象输出', fallbackClient.calls[0].args[4].responseFormat?.type === 'json_object')
 
+check('审核默认开启且管理员豁免默认关闭', Config.enable_content_safety === true && Config.content_safety_admin_bypass === false)
+
+Config.enable_content_safety = false
+const disabledClient = makeIntentClient({ success: true, data: '{"decision":"allow","confidence":0.99,"categories":[]}' })
+const disabledReview = await reviewContentForSubmission({ client: disabledClient, text: '关闭审核时不调用审核模型' })
+check('关闭总开关后直接放行文本且不调用审核模型', disabledReview.allowed && disabledReview.status === 'disabled' && disabledClient.calls.length === 0)
+const disabledCancelled = new Error('cancelled')
+disabledCancelled.code = 'AGENT_CANCELLED'
+await assert.rejects(() => reviewContentForSubmission({ client: disabledClient, text: '关闭状态下也要响应取消', signal: { aborted: true, reason: disabledCancelled } }), error => error === disabledCancelled)
+check('关闭审核时仍向上传播取消状态', true)
+
+const disabledImageClient = makeIntentClient({ success: true, data: '{"decision":"allow","confidence":0.99,"categories":[]}' })
+const disabledImageReview = await reviewContentForSubmission({
+    client: disabledImageClient,
+    text: '关闭审核时不调用审核模型',
+    imageParts: [{ inline_data: { mime_type: 'image/png', data: 'aGVsbG8=' } }]
+})
+check('关闭总开关后跳过图片内容审核', disabledImageReview.allowed && disabledImageReview.status === 'disabled' && disabledImageClient.calls.length === 0)
+const disabledMalformedImage = await reviewContentForSubmission({
+    client: disabledImageClient,
+    text: '无效图片仍然拒绝',
+    imageParts: [{ inline_data: { mime_type: 'text/plain', data: 'bad' } }]
+})
+check('关闭总开关仍拒绝无效图片输入', !disabledMalformedImage.allowed && disabledMalformedImage.reasonCode === 'invalid_image_input')
+Config.enable_content_safety = true
+
+Config.content_safety_admin_bypass = true
+const adminBypassClient = makeIntentClient({ success: true, data: '{"decision":"allow","confidence":0.99,"categories":[]}' })
+const adminBypassReview = await reviewContentForSubmission({ client: adminBypassClient, text: '管理员豁免', isAdmin: true })
+check('开启管理员豁免后可信管理员跳过模型审核', adminBypassReview.allowed && adminBypassReview.status === 'bypassed' && adminBypassClient.calls.length === 0)
+const adminBypassImageClient = makeIntentClient({ success: true, data: '{"decision":"allow","confidence":0.99,"categories":[]}' })
+const adminBypassImageReview = await reviewContentForSubmission({
+    client: adminBypassImageClient,
+    text: '管理员图片豁免',
+    imageParts: [{ inline_data: { mime_type: 'image/png', data: 'aGVsbG8=' } }],
+    isAdmin: true
+})
+check('管理员豁免也适用于图片内容审核', adminBypassImageReview.allowed && adminBypassImageReview.status === 'bypassed' && adminBypassImageClient.calls.length === 0)
+const adminBypassInvalidImage = await reviewContentForSubmission({
+    client: adminBypassImageClient, text: '管理员不能绕过图片格式校验',
+    imageParts: [{ inline_data: { mime_type: 'text/plain', data: 'bad' } }], isAdmin: true
+})
+check('管理员豁免仍拒绝无效图片输入', !adminBypassInvalidImage.allowed && adminBypassInvalidImage.reasonCode === 'invalid_image_input')
+const ordinaryUserClient = makeIntentClient({ success: true, data: '{"decision":"allow","confidence":0.99,"categories":[]}' })
+const ordinaryUserReview = await reviewContentForSubmission({ client: ordinaryUserClient, text: '普通用户仍需审核', isAdmin: false })
+check('管理员豁免不影响普通用户', ordinaryUserReview.allowed && ordinaryUserClient.calls.length === 1)
+const forgedAdminClient = makeIntentClient({ success: true, data: '{"decision":"allow","confidence":0.99,"categories":[]}' })
+const forgedAdminReview = await reviewContentForSubmission({ client: forgedAdminClient, text: '非布尔管理员标记不可豁免', isAdmin: 'true' })
+check('仅严格布尔管理员身份可触发豁免', forgedAdminReview.allowed && forgedAdminClient.calls.length === 1)
+Config.content_safety_admin_bypass = false
+
 const cancelled = new Error('cancelled')
 cancelled.code = 'AGENT_CANCELLED'
 const cancelledClient = makeIntentClient(null, { error: cancelled })
-await assert.rejects(() => reviewContentForSubmission({ client: cancelledClient, text: 'cancel', signal: { aborted: true } }), error => error === cancelled)
+await assert.rejects(() => reviewContentForSubmission({ client: cancelledClient, text: 'cancel', signal: { aborted: true, reason: cancelled } }), error => error === cancelled)
 check('用户取消审核时向上抛出取消信号', true)
 
 const returnedCancelledClient = makeIntentClient({ success: false, cancelled: true, code: 'AGENT_CANCELLED' })

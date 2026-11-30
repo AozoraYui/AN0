@@ -182,7 +182,15 @@ function unavailableResult(reason = 'review_unavailable', categories = []) {
     return { allowed: false, decision: 'review', status: 'unavailable', confidence: 0, categories, reasonCode: reason }
 }
 
-export async function reviewContentForSubmission({ client, text = '', imageParts = [], contextMessages = [], requestId = '', stage = 'content_safety', signal, suppressErrorDetails = false, aiName = Config.AI_NAME } = {}) {
+function throwIfContentSafetyCancelled(signal) {
+    if (!signal?.aborted) return
+    if (signal.reason instanceof Error) throw signal.reason
+    const error = new Error('内容审核已取消')
+    error.code = 'AGENT_CANCELLED'
+    throw error
+}
+
+export async function reviewContentForSubmission({ client, text = '', imageParts = [], contextMessages = [], requestId = '', stage = 'content_safety', signal, suppressErrorDetails = false, aiName = Config.AI_NAME, isAdmin = false } = {}) {
     if (!Array.isArray(imageParts)) return unavailableResult('invalid_image_input')
     const suppliedImages = imageParts
         .filter(part => part?.inline_data || part?.image_url || part?.type === 'image')
@@ -206,6 +214,15 @@ export async function reviewContentForSubmission({ client, text = '', imageParts
     const safeContextMessages = recentContextFirst.reverse()
     if (images.some(image => !image) || images.length !== suppliedImages.length) return unavailableResult('invalid_image_input')
     if (!contentText && images.length === 0) return unavailableResult('empty_or_missing_input')
+    throwIfContentSafetyCancelled(signal)
+    if (Config.enable_content_safety === false) {
+        logger.info(`[AI-Plugin] 内容审核已关闭，跳过审核模型: request=${requestId || 'unknown'}, stage=${stage}, images=${images.length}`)
+        return { allowed: true, decision: 'allow', status: 'disabled', confidence: 1, categories: [], reasonCode: 'content_safety_disabled' }
+    }
+    if (Config.content_safety_admin_bypass === true && isAdmin === true) {
+        logger.info(`[AI-Plugin] 管理员审核豁免生效，跳过审核模型: request=${requestId || 'unknown'}, stage=${stage}, images=${images.length}`)
+        return { allowed: true, decision: 'allow', status: 'bypassed', confidence: 1, categories: [], reasonCode: 'admin_safety_bypass' }
+    }
     if (images.length === 0 && isDeterministicallyBenignText(contentText, aiName)) {
         logger.info(`[AI-Plugin] 内容审核本地放行明确的无害社交文本: request=${requestId || 'unknown'}, stage=${stage}`)
         return deterministicAllow('deterministic_benign_social')
@@ -258,9 +275,10 @@ export async function reviewContentForSubmission({ client, text = '', imageParts
         }
 
         if (signal?.aborted || result?.cancelled || result?.code === 'AGENT_CANCELLED') {
-            const cancellationError = new Error('内容审核已取消')
-            cancellationError.code = 'AGENT_CANCELLED'
-            throw cancellationError
+            if (signal?.aborted) throwIfContentSafetyCancelled(signal)
+            const error = new Error('内容审核已取消')
+            error.code = 'AGENT_CANCELLED'
+            throw error
         }
 
         if (!result?.success || !result.data) {

@@ -289,6 +289,8 @@ web_fetch_allowed_private_origins: []
 # show_thinking: 已弃用并忽略；模型内部推理不会发送给用户
 # show_thinking_notice: 是否在普通对话请求模型前发送“xx思考中”占位提示（默认 false）
 # draw_review_after_generate: 画图成功后是否把生成图再交给 AI 看一眼，并基于图片说一句短评（默认 false，会额外消耗一次多模态输入）
+# enable_content_safety: 是否审核提交给生成模型的用户文本和图片（默认 true）
+# content_safety_admin_bypass: 是否豁免已认证插件管理员的内容审核（默认 false；不影响权限、图片校验或工具授权）
 # 注意：以上开关均与 enable_web_search 平级（不要缩进！）
 # ================================================
 # enable_shell_exec: false
@@ -317,6 +319,8 @@ web_fetch_allowed_private_origins: []
 # VECTOR_AUTO_CONTEXT_MAX_CHARS: 6000
 # show_thinking_notice: false
 # draw_review_after_generate: false
+# enable_content_safety: true
+# content_safety_admin_bypass: false
 # SHELL_EXEC_TIMEOUT_MS: 60000
 # SHELL_EXEC_MAX_TIMEOUT_MS: 240000
 # SHELL_EXEC_MAX_OUTPUT_CHARS: 24000

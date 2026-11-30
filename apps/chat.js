@@ -1,4 +1,4 @@
-import { formatLogPreview, formatLogValueSummary, pluginLogger as logger } from '../utils/plugin_logger.js'
+import { formatLogPreview, formatLogValueSummary, pluginLogger as logger, runWithPluginLogContext } from '../utils/plugin_logger.js'
 import plugin from '../../../lib/plugins/plugin.js'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -17,7 +17,7 @@ import { buildEnvironmentHint, buildParticipantIdentityHint, expandForwardMsg, e
 import { buildEventSpeakerMeta, buildSpeakerMeta, toModelHistory } from '../utils/speaker_context.js'
 import { resolveMemoryUserId } from '../utils/qq_official_identity.js'
 import { buildEventIdentityContext } from '../utils/identity_roster.js'
-import { isQQOfficialBot, normalizeReplyQuote } from '../utils/platform_compat.js'
+import { getEventPlatformName, getEventPlatformSource, isQQOfficialBot, normalizeReplyQuote } from '../utils/platform_compat.js'
 import { collectQQFaceImageUrls, describeQQFaceSegment, formatQQFaceSegments } from '../utils/qq_face.js'
 import { detectToolIntentFamilies, extractUrlsFromText, filterToolCallsByIntent, getPrimaryUserInstruction, hasExplicitDrawIntent, hasExplicitFileSendIntent, hasExplicitGroupChatContextIntent, hasGroupChatContextQuestion, hasStrongGroupChatContextQuestion, hasExplicitHumanizeIntent, hasExplicitLocalFileReadIntent, hasExplicitUserProfileHistoryExtractionIntent, hasExplicitUserProfileUpdateIntent, hasExplicitWebFetchIntent, hasNegatedDrawIntent, hasSemanticValidationFamily, inferAutonomousUserProfileUpdate, isContinuationToolInstruction, parseExplicitLocalFileReadRequest, parseGroupChatDigestRequest, parseGroupLeaveRequest, parseGroupSendRequest, parseMemorySearchRequest, parseNamedGroupChatContextRequest, parsePluginUpdateRequest, parseQQUserLookupRequest, parseRecentGroupChatFollowupRequest, parseWebSearchRequest, parseWorkspaceSurveyRequest, selectToolCandidates, shouldSemanticallyValidateToolCandidates } from '../utils/tool_intent.js'
 import { claimPendingAction, clearPendingAction, loadPendingAction, parseStandalonePendingCommand, parseStrictPendingDecision, releasePendingActionClaim } from '../utils/pending_actions.js'
@@ -1893,13 +1893,19 @@ export class ChatHandler extends plugin {
     }
 
     async handleChat(e) {
-        const execute = () => this.handleChatWithUsage(e)
-        return typeof this.client?.withUsageTracking === 'function'
-            ? this.client.withUsageTracking(execute)
-            : execute()
+        const startedAt = Date.now()
+        const traceGroupId = String(e.group_id || 'private').replace(/[^\w:-]/g, '').slice(0, 60)
+        const traceMessageId = String(e.message_id || e.seq || startedAt).replace(/[^\w:-]/g, '').slice(0, 100)
+        const requestTraceId = `${traceGroupId}:${traceMessageId}`
+        const execute = () => this.handleChatWithUsage(e, requestTraceId)
+        return runWithPluginLogContext({ source: getEventPlatformSource(e), requestId: requestTraceId }, () => (
+            typeof this.client?.withUsageTracking === 'function'
+                ? this.client.withUsageTracking(execute)
+                : execute()
+        ))
     }
 
-    async handleChatWithUsage(e) {
+    async handleChatWithUsage(e, requestId = '') {
         if (!await checkAccess(e)) return true
 
         const chatCmd = Config.CHAT_COMMAND
@@ -1951,9 +1957,9 @@ export class ChatHandler extends plugin {
         const startTime = Date.now()
         const traceGroupId = String(e.group_id || 'private').replace(/[^\w:-]/g, '').slice(0, 60)
         const traceMessageId = String(e.message_id || e.seq || startTime).replace(/[^\w:-]/g, '').slice(0, 100)
-        const requestTraceId = `${traceGroupId}:${traceMessageId}`
+        const requestTraceId = requestId || `${traceGroupId}:${traceMessageId}`
         const inputImageCount = (e.message || []).filter(segment => segment?.type === 'image').length
-        logger.info(`[AI-Plugin] 对话请求已触发: request=${requestTraceId}, scene=${e.group_id ? `群 ${e.group_id}` : '私聊'}, 用户=${e.user_id || 'unknown'}, mode=${e._singleMode ? 'single' : 'chat'}, model_group=${modelGroupKey}, 图片=${inputImageCount}, 引用=${(e.message || []).some(segment => segment?.type === 'reply')}, 输入=${formatLogPreview(userMessage)}`)
+        logger.info(`[AI-Plugin] 收到对话消息: 平台=${getEventPlatformName(e)}, request=${requestTraceId}, message_id=${e.message_id || e.seq || 'unknown'}, scene=${e.group_id ? `群 ${e.group_id}` : '私聊'}, 用户=${e.user_id || 'unknown'}, mode=${e._singleMode ? 'single' : 'chat'}, model_group=${modelGroupKey}, 图片=${inputImageCount}, 引用=${(e.message || []).some(segment => segment?.type === 'reply')}, 输入=${formatLogPreview(userMessage)}`)
         let allImages = []
 
         try {
@@ -2202,7 +2208,8 @@ export class ChatHandler extends plugin {
                 contextMessages: safetyContextMessages,
                 requestId: requestTraceId,
                 stage: 'chat_input_safety',
-                signal: cancellationHandle?.signal
+                signal: cancellationHandle?.signal,
+                isAdmin: e.isMaster === true
             })
             if (!inputSafetyReview.allowed) {
                 logger.warn('[AI-Plugin] 对话请求审核未放行，已阻止后续流程: request=' + requestTraceId + ', status=' + inputSafetyReview.status + ', reason=' + inputSafetyReview.reasonCode + ', categories=' + (inputSafetyReview.categories.join(',') || 'none'))

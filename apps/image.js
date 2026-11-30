@@ -1,4 +1,5 @@
-import { formatLogPreview, pluginLogger as logger } from '../utils/plugin_logger.js'
+import { formatLogPreview, pluginLogger as logger, runWithPluginLogContext } from '../utils/plugin_logger.js'
+import { getEventPlatformName, getEventPlatformSource } from '../utils/platform_compat.js'
 import plugin from '../../../lib/plugins/plugin.js'
 import { Config } from '../utils/config.js'
 import { AiClient } from '../client/AiClient.js'
@@ -74,6 +75,12 @@ export class ImageHandler extends plugin {
     }
 
     async generateImage(e) {
+        const timestamp = Date.now()
+        const requestTraceId = `${e.group_id || 'private'}:${e.message_id || e.seq || timestamp}`
+        return runWithPluginLogContext({ source: getEventPlatformSource(e), requestId: requestTraceId }, () => this.generateImageWithLogContext(e, requestTraceId))
+    }
+
+    async generateImageWithLogContext(e, requestTraceId) {
         if (!await checkAccess(e)) return true
 
         let modelGroupKey = resolveModelGroup('', Config.DEFAULT_MODEL_GROUP)
@@ -110,9 +117,8 @@ export class ImageHandler extends plugin {
         if (!match) return
 
         const directImageCount = (e.message || []).filter(segment => segment?.type === 'image').length
-        const requestTraceId = `${e.group_id || 'private'}:${e.message_id || e.seq || Date.now()}`
         const startTime = Date.now()
-        logger.info(`[AI-Plugin] 作图请求已触发: request=${requestTraceId}, scene=${e.group_id ? `群 ${e.group_id}` : '私聊'}, 用户=${e.user_id || 'unknown'}, model_group=${modelGroupKey}, 图片=${directImageCount}, 引用=${(e.message || []).some(segment => segment?.type === 'reply')}, 输入=${formatLogPreview(e.msg)}`)
+        logger.info(`[AI-Plugin] 收到作图消息: 平台=${getEventPlatformName(e)}, request=${requestTraceId}, message_id=${e.message_id || e.seq || 'unknown'}, scene=${e.group_id ? `群 ${e.group_id}` : '私聊'}, 用户=${e.user_id || 'unknown'}, model_group=${modelGroupKey}, 图片=${directImageCount}, 引用=${(e.message || []).some(segment => segment?.type === 'reply')}, 输入=${formatLogPreview(e.msg)}`)
 
         const cancellationHandle = registerAgentExecution({
             messageId: e.message_id || e.seq || '',
@@ -215,7 +221,8 @@ export class ImageHandler extends plugin {
                 imageParts: parts,
                 requestId: requestTraceId,
                 stage: 'image_input_safety',
-                signal
+                signal,
+                isAdmin: e.isMaster === true
             })
             if (!safetyReview.allowed) {
                 await setMsgEmojiLike(e, 10)

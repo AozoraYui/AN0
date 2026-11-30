@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import fs from 'node:fs/promises'
@@ -62,14 +63,31 @@ function gate() {
 }
 function fakeClient() {
     const state = { calls: [], toolDiscoveryCalls: [], toolDiscovery: null, toolIntentCalls: [], toolExecutions: [], toolPlan: null, toolIntentError: null, decision: 'allow', output: '移动端回复正常。', reviewGate: null, chatGate: null, failed: false }
+    const usageContext = new AsyncLocalStorage()
     state.client = {
         activeModelPools: { flash: { chat: [{}] } },
+        withUsageTracking(callback) {
+            const tracker = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0,
+                promptReportedCalls: 0, completionReportedCalls: 0, calls: 0, missingUsageCalls: 0 }
+            return usageContext.run(tracker, () => callback(tracker))
+        },
         async makeRequest(type, payload, group, maxTokens, options) {
             state.calls.push({ payload, group, maxTokens, options })
             const review = options.stage === 'mobile_chat_input_safety', pending = review ? state.reviewGate : state.chatGate
             if (pending) { pending.enter(); await pending.promise }
-            if (review) return { success: true, data: JSON.stringify({ decision: state.decision, confidence: 0.99, categories: [] }) }
-            return { success: !state.failed, data: state.output }
+            const usage = review ? { prompt_tokens: 3, completion_tokens: 1 } : { prompt_tokens: 17, completion_tokens: 5 }
+            const success = review || !state.failed
+            const tracker = usageContext.getStore()
+            if (success && tracker) {
+                tracker.calls++
+                tracker.prompt_tokens += usage.prompt_tokens
+                tracker.completion_tokens += usage.completion_tokens
+                tracker.total_tokens += usage.prompt_tokens + usage.completion_tokens
+                tracker.promptReportedCalls++
+                tracker.completionReportedCalls++
+            }
+            if (review) return { success: true, data: JSON.stringify({ decision: state.decision, confidence: 0.99, categories: [] }), usage }
+            return { success, data: state.output, usage }
         }
     }
     return state
@@ -160,12 +178,17 @@ try {
         assert.equal(alice.memory.shared_with_qq, false)
         const identity = mobileMemoryUserId({ id: alice.account.id, qqUserId: '' })
         const logStart = logEntries.length
-        await chat(phone, '我在未绑定时喜欢乌龙茶', 'unbound')
+        const firstDone = await chat(phone, '我在未绑定时喜欢乌龙茶', 'unbound')
+        assert.equal(typeof firstDone.elapsed_ms, 'number')
+        assert.ok(firstDone.usage.input_tokens >= 17)
+        assert.ok(firstDone.usage.output_tokens >= 5)
+        assert.equal(firstDone.usage.incomplete, false)
         assert.equal((await f.db.getConversationHistory(identity)).length, 2)
         const requestCalls = f.ai.calls.filter(call => ['mobile_chat_input_safety', 'mobile_chat'].includes(call.options.stage))
         assert.deepEqual(requestCalls.map(call => call.options.requestId), ['mobile-unbound', 'mobile-unbound'])
         const requestLogs = logEntries.slice(logStart).join('\n')
-        assert.match(requestLogs, /对话请求已触发: request=mobile-unbound/)
+        assert.match(requestLogs, /收到移动端消息: 平台=移动客户端, request=mobile-unbound/)
+        assert.match(requestLogs, /\[source=mobile_client request=mobile-unbound\]/)
         assert.match(requestLogs, /mobile-unbound\/mobile_chat_input_safety/)
         assert.match(requestLogs, /对话回复已发送: request=mobile-unbound/)
         assert.match(requestLogs, /输入=我在未绑定时喜欢乌龙茶/)

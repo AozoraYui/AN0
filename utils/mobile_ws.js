@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import yaml from 'yaml'
 import { Config, MOBILE_WS_CONFIG_FILE, MOBILE_WS_TEMPLATE_FILE } from './config.js'
-import { formatLogPreview, pluginLogger as logger } from './plugin_logger.js'
+import { formatLogPreview, pluginLogger as logger, runWithPluginLogContext } from './plugin_logger.js'
 import { getMobileAccountStore, mobileMemoryUserId, MobileAccountError } from './mobile_account_store.js'
 import { loadUserMemoryContext, compactConversationHistory, buildAutoSemanticMemoryContext } from './memory_context.js'
 import { buildSpeakerMeta, getTurnText, toModelHistoryTurn } from './speaker_context.js'
@@ -736,6 +736,11 @@ export class MobileWsServer {
         return images
     }
     async _startChat(socket, state, message, session) {
+        const traceId = mobileTraceId(message.request_id)
+        return runWithPluginLogContext({ source: 'mobile_client', requestId: traceId }, () => this._startChatWithLogContext(socket, state, message, session, traceId))
+    }
+
+    async _startChatWithLogContext(socket, state, message, session, traceId) {
         if (!message.request_id) { this._error(socket, message, 'request_id_required'); return }
         const text = typeof message.text === 'string' ? message.text : ''
         if (text.length > this.config.maxTextChars) { this._error(socket, message, 'message_too_long'); return }
@@ -761,7 +766,6 @@ export class MobileWsServer {
         const duplicate = this._recordRequest(session.account.id, message.request_id)
         if (duplicate) { releaseUpload(); this._error(socket, message, duplicate); return }
         const requestId = message.request_id, controller = new AbortController()
-        const traceId = mobileTraceId(requestId)
         const task = { controller, phase: 'generating', traceId }
         if (upload) { upload.status = 'consumed'; clearTimeout(upload.timer) }
         state.activeRequests.set(requestId, task); this.activeOwners.add(owner)
@@ -784,7 +788,7 @@ export class MobileWsServer {
         }, this.config.requestTimeoutSeconds * 1000)
         timer.unref?.()
         const imageBytes = images.reduce((total, image) => total + image.buffer.length, 0)
-        logger.info(`[AI-Plugin] 对话请求已触发: request=${traceId}, scene=移动端私聊, 用户=${session.account.username}(${session.account.id}), role=${this.isAdminAccount(session.account.id) ? 'admin' : 'user'}, qq_bound=${Boolean(session.account.qqUserId)}, mode=chat, model_group=${this.config.modelGroup}, 图片=${images.length}, 图片大小=${imageBytes}bytes, 引用=false, 输入=${formatLogPreview(text.trim() || (images.length ? '[纯图片消息]' : ''))}`)
+        logger.info(`[AI-Plugin] 收到移动端消息: 平台=移动客户端, request=${traceId}, message_id=${requestId}, 用户=${session.account.username}(${session.account.id}), role=${this.isAdminAccount(session.account.id) ? 'admin' : 'user'}, qq_bound=${Boolean(session.account.qqUserId)}, mode=chat, model_group=${this.config.modelGroup}, 图片=${images.length}, 图片大小=${imageBytes}bytes, 引用=false, 输入=${formatLogPreview(text.trim() || (images.length ? '[纯图片消息]' : ''))}`)
         send(socket, { type: 'chat.started', request_id: requestId })
         const pending = this._runChat(socket, state, requestId, text, images, session, task).finally(() => {
             clearTimeout(timer); state.activeRequests.delete(requestId); this.activeOwners.delete(owner); this.inFlight.delete(pending); releaseUpload()
@@ -888,7 +892,7 @@ export class MobileWsServer {
             registry: this.toolRegistry, toolCalls, isMaster: false,
             context: {
                 userId: mobileMemoryUserId(session.account), client: this.client, signal,
-                userMessage: text, originalUserMessage: text, platform: 'mobile_client',
+                userMessage: text, originalUserMessage: text, platform: 'mobile_client', contentSafetyAdmin: isAdmin,
                 requestId: traceId, enforceToolScope: true, authorizedToolNames, authorizedMasterToolNames
             },
             onExecution: execution => logger.info(`[AI-Plugin] 移动端工具执行: request=${traceId}, tool=${execution.call.name}, status=${execution.status}, elapsed=${execution.metrics?.elapsedMs ?? 'n/a'}ms, result_chars=${String(execution.formattedResult || '').length}`)
@@ -902,6 +906,13 @@ export class MobileWsServer {
         })
     }
     async _runChat(socket, state, requestId, text, images, session, task) {
+        const execute = usage => this._runChatWithUsage(socket, state, requestId, text, images, session, task, usage)
+        if (typeof this.client?.withUsageTracking === 'function') {
+            return this.client.withUsageTracking(execute)
+        }
+        return execute(null)
+    }
+    async _runChatWithUsage(socket, state, requestId, text, images, session, task, usageTracker) {
         const { controller } = task, { signal } = controller, owner = mobileMemoryUserId(session.account)
         const traceId = task.traceId || mobileTraceId(requestId)
         const requestStartedAt = Date.now()
@@ -922,7 +933,8 @@ export class MobileWsServer {
             logger.info(`[AI-Plugin] 移动端内容审核开始: request=${traceId}, text_chars=${promptText.length}, images=${imageParts.length}, context_turns=${history.length}`)
             const reviewRequest = await this._submit(session, socket, signal, () => reviewContentForSubmission({
                 client: this.client, text: promptText, imageParts, contextMessages: history.map(turn => ({ speaker: turn.role === 'model' ? '机器人此前' : '当前用户此前', text: getTurnText(turn) })),
-                requestId: traceId, stage: 'mobile_chat_input_safety', signal, suppressErrorDetails: true
+                requestId: traceId, stage: 'mobile_chat_input_safety', signal, suppressErrorDetails: true,
+                isAdmin: this.isAdminAccount(session.account.id)
             }))
             const review = await abortable(reviewRequest.pending, signal)
             logMobileStage(traceId, 'mobile_chat_input_safety', stageStartedAt, `status=${review?.status || 'unknown'}, decision=${review?.decision || 'unknown'}, confidence=${Number(review?.confidence || 0).toFixed(2)}, categories=${review?.categories?.join(',') || 'none'}`)
@@ -1005,10 +1017,28 @@ export class MobileWsServer {
                 })
                 await this.conversationManager.appendUserHistory(owner, turns)
                 logMobileStage(traceId, 'mobile_memory_save', stageStartedAt, `turns=${turns.length}, output_chars=${boundedOutput.length}`)
-                const delivered = send(socket, { type: 'chat.done', request_id: requestId, text: boundedOutput, format: 'markdown', saved: true })
+                const elapsedMs = Date.now() - requestStartedAt
+                const inputTokens = usageTracker?.promptReportedCalls
+                    ? usageTracker.prompt_tokens
+                    : result.usage?.prompt_tokens ?? result.usage?.input_tokens ?? null
+                const outputTokens = usageTracker?.completionReportedCalls
+                    ? usageTracker.completion_tokens
+                    : result.usage?.completion_tokens ?? result.usage?.output_tokens ?? null
+                const usageIncomplete = Number(usageTracker?.missingUsageCalls || 0) > 0
+                const delivered = send(socket, {
+                    type: 'chat.done', request_id: requestId, text: boundedOutput, format: 'markdown', saved: true,
+                    elapsed_ms: elapsedMs,
+                    usage: {
+                        input_tokens: inputTokens,
+                        output_tokens: outputTokens,
+                        incomplete: usageIncomplete,
+                        model_calls: Number(usageTracker?.calls || 0),
+                        missing_model_calls: Number(usageTracker?.missingUsageCalls || 0)
+                    }
+                })
                 const modelInfo = result.platform || 'unknown'
                 if (delivered) {
-                    logger.info(`[AI-Plugin] 对话回复已发送: request=${traceId}, scene=移动端私聊, 用户=${current.account.username}(${current.account.id}), model=${modelInfo}, elapsed=${((Date.now() - requestStartedAt) / 1000).toFixed(2)}s, 图片=${images.length}, saved=true, 输出=${formatLogPreview(boundedOutput)}`)
+                    logger.info(`[AI-Plugin] 对话回复已发送: request=${traceId}, scene=移动端私聊, 用户=${current.account.username}(${current.account.id}), model=${modelInfo}, elapsed=${(elapsedMs / 1000).toFixed(2)}s, usage_input=${inputTokens ?? 'n/a'}, usage_output=${outputTokens ?? 'n/a'}, usage_incomplete=${usageIncomplete}, 图片=${images.length}, saved=true, 输出=${formatLogPreview(boundedOutput)}`)
                 } else {
                     logger.warn(`[AI-Plugin] 移动端回复发送失败: request=${traceId}, output_chars=${boundedOutput.length}`)
                 }

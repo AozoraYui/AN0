@@ -16,6 +16,8 @@ const defaultConfig = {
     SESSION_TIMEOUT_MS: 180000,
     SUMMARY_PROMPT_TEMPLATE: "请你扮演一个总结者的角色，用简洁的语言概括以下用户与AI助手之间的一段对话历史的核心主题、关键信息和重要结论。摘要应该只包含事实信息，并能帮助AI助手在后续对话中回忆起重要的上下文。请用中文输出摘要。对话历史：\n\n",
     trustedGroups: [],
+    enable_content_safety: true,
+    content_safety_admin_bypass: false,
     // ========== 对话历史管理配置 ==========
     // 发送给 AI 的最大对话历史条数，防止请求体过大导致 413 错误
     // 使用场景: apps/chat.js 中限制历史长度
@@ -453,6 +455,10 @@ export const Config = {
     set show_thinking_notice(val) { config.show_thinking_notice = val === true },
     get draw_review_after_generate() { return config.draw_review_after_generate ?? defaultConfig.draw_review_after_generate },
     set draw_review_after_generate(val) { config.draw_review_after_generate = val === true },
+    get enable_content_safety() { return config.enable_content_safety ?? defaultConfig.enable_content_safety },
+    set enable_content_safety(val) { config.enable_content_safety = val === true },
+    get content_safety_admin_bypass() { return config.content_safety_admin_bypass ?? defaultConfig.content_safety_admin_bypass },
+    set content_safety_admin_bypass(val) { config.content_safety_admin_bypass = val === true },
     get enable_group_send() { return config.enable_group_send ?? defaultConfig.enable_group_send },
     set enable_group_send(val) { config.enable_group_send = val === true },
     get enable_group_leave() { return config.enable_group_leave ?? defaultConfig.enable_group_leave },

@@ -1,4 +1,4 @@
-import { formatLogPreview, formatLogValueSummary, pluginLogger as logger } from '../utils/plugin_logger.js'
+import { formatLogPreview, formatLogValueSummary, pluginLogger as logger, runWithPluginLogContext } from '../utils/plugin_logger.js'
 import crypto from 'node:crypto'
 import plugin from '../../../lib/plugins/plugin.js'
 import { Config } from '../utils/config.js'
@@ -10,7 +10,7 @@ import { formatRecentGroupContentSafetyContext, getContentSafetyBlockMessage, re
 import { buildEnvironmentHint, buildParticipantIdentityHint, expandForwardMsg, expandInlineContent, extractCardInfo, isThirdPartySubjectQuery, resolvePrivateMemorySubject } from '../utils/message_context.js'
 import { buildEventSpeakerMeta, buildSpeakerMeta } from '../utils/speaker_context.js'
 import { resolveMemoryUserId } from '../utils/qq_official_identity.js'
-import { isQQOfficialBot } from '../utils/platform_compat.js'
+import { getEventPlatformName, getEventPlatformSource, isQQOfficialBot } from '../utils/platform_compat.js'
 import { describeQQFaceSegment } from '../utils/qq_face.js'
 import { buildGroupAliasMemoryText, captureGroupMemberAliases, extractMentionedUserIds } from '../utils/group_alias.js'
 import { buildGroupContextImageSummary, formatGroupContextImageSummary, isExpiredGroupContextImageUrl, isGroupContextImageQuestion, shouldReadGroupContextImages } from '../utils/group_context_images.js'
@@ -849,7 +849,8 @@ async function persistCurrentMessageImageMemory(client, db, normalized, options 
         text: normalized.instructionText || normalized.currentText || '',
         imageParts: imagePartsForReview,
         requestId: String(normalized.messageId || ''),
-        stage: 'fast_chat_background_image_safety'
+        stage: 'fast_chat_background_image_safety',
+        isAdmin: options.isAdmin === true
     })
     if (!safetyReview.allowed) return false
     const imageContext = await prepareFastChatImageContext(client, imageReadPlan, normalized, imagePartsForReview.length === imageReadPlan.imageUrls.length ? imagePartsForReview : null)
@@ -1229,6 +1230,12 @@ export class FastChatHandler extends plugin {
     }
 
     async handleFastChat(e) {
+        const source = getEventPlatformSource(e)
+        const requestId = String(getMessageId(e))
+        return runWithPluginLogContext({ source, requestId }, () => this.handleFastChatWithLogContext(e, requestId))
+    }
+
+    async handleFastChatWithLogContext(e, requestId) {
         const enabled = this.client?.enableFastChat || Config.enable_fast_chat === true
         if (!enabled) return false
         if (!e.group_id || !e.message || !Array.isArray(e.message)) return false
@@ -1289,7 +1296,7 @@ export class FastChatHandler extends plugin {
                 const messageKind = (normalized.instructionText || '').trim() ? '图文混合' : '纯图片'
                 logger.info(`[AI-Plugin] [畅聊] ${messageKind}消息未触发回复，开始静默读图入库: 图片=${normalized.currentImageCount}`)
                 void persistCurrentMessageImageMemory(this.client, this.conversationManager.db, normalized, {
-                    reason: '静默读图'
+                    reason: '静默读图', isAdmin: e.isMaster === true
                 })
                     .catch(err => {
                         logger.warn(`[AI-Plugin] [畅聊] 静默读图入库失败: ${err.message}`)
@@ -1301,8 +1308,8 @@ export class FastChatHandler extends plugin {
             logger.info(`[AI-Plugin] [畅聊] 图片消息同时命中回复触发条件: reason=${trigger.reason}, 图片=${normalized.currentImageCount}`)
         }
 
-        const replyRequestId = getMessageId(e)
-        logger.info(`[AI-Plugin] [畅聊] AI回复请求已触发: request=${replyRequestId}, reason=${trigger.reason}, 群=${normalized.groupId}, 用户=${normalized.userId}, message_id=${normalized.messageId}, 图片=${normalized.currentImageCount}, 输入=${formatLogPreview(normalized.currentText || normalized.instructionText)}`)
+        const replyRequestId = requestId
+        logger.info(`[AI-Plugin] [畅聊] 收到触发消息: 平台=${getEventPlatformName(e)}, request=${replyRequestId}, reason=${trigger.reason}, 群=${normalized.groupId}, 用户=${normalized.userId}, message_id=${normalized.messageId}, 图片=${normalized.currentImageCount}, 输入=${formatLogPreview(normalized.currentText || normalized.instructionText)}`)
 
         const cooldownMs = Math.max(0, Number(Config.FAST_CHAT_REPLY_COOLDOWN_MS) || 0)
         const cooldownKey = String(e.group_id)
@@ -1312,7 +1319,7 @@ export class FastChatHandler extends plugin {
             logger.info(`[AI-Plugin] [畅聊] 触发命中但仍在冷却中: 群 ${e.group_id}`)
             if (trigger.forceReadCurrentImages && normalized.currentImageCount > 0) {
                 void persistCurrentMessageImageMemory(this.client, this.conversationManager.db, normalized, {
-                    reason: '冷却期后台读图'
+                    reason: '冷却期后台读图', isAdmin: e.isMaster === true
                 })
                     .catch(err => {
                         logger.warn(`[AI-Plugin] [畅聊] 冷却期后台读图失败: ${err.message}`)
@@ -1445,7 +1452,8 @@ export class FastChatHandler extends plugin {
                 currentTimestamp: e.time
             }),
             requestId: String(replyRequestId),
-            stage: 'fast_chat_input_safety'
+            stage: 'fast_chat_input_safety',
+            isAdmin: e.isMaster === true
         })
         if (!inputSafetyReview.allowed) {
             logger.warn('[AI-Plugin] [畅聊] 输入审核未放行，已阻止后续流程: request=' + replyRequestId + ', status=' + inputSafetyReview.status + ', reason=' + inputSafetyReview.reasonCode + ', categories=' + (inputSafetyReview.categories.join(',') || 'none'))

@@ -26,6 +26,8 @@ function saveRuntimeSwitch(key, value) {
                 value.enable_group_send !== undefined ||
                 value.enable_group_leave !== undefined ||
                 value.enable_fast_chat !== undefined ||
+                value.enable_content_safety !== undefined ||
+                value.content_safety_admin_bypass !== undefined ||
                 value.FAST_CHAT_TRIGGER_ON_IMAGE !== undefined ||
                 value.FAST_CHAT_DIRECT_IMAGE_LIMIT !== undefined ||
                 value.FAST_CHAT_TRIGGER_KEYWORDS !== undefined ||
@@ -70,6 +72,9 @@ export class ManagementHandler extends plugin {
                 { reg: /^#?ai(开启|关闭)代发$/i, fnc: 'switchGroupSend', permission: 'master' },
                 { reg: /^#?ai(开启|关闭)退群$/i, fnc: 'switchGroupLeave', permission: 'master' },
                 { reg: /^#?ai(开启|关闭)畅聊$/i, fnc: 'switchFastChat', permission: 'master' },
+                { reg: /^#?ai(开启|关闭)内容审核$/i, fnc: 'switchContentSafety', permission: 'master' },
+                { reg: /^#?ai(开启|关闭)管理员审核豁免$/i, fnc: 'switchContentSafetyAdminBypass', permission: 'master' },
+                { reg: /^#ai审核状态$/i, fnc: 'showContentSafetyStatus', permission: 'master' },
                 { reg: /^#ai向量(?:库)?(状态|迁移|重建|重建索引)$/i, fnc: 'handleVectorMemoryIndex', permission: 'master' },
                 { reg: /^#ai状态$/i, fnc: 'showStatus', permission: 'master' },
             ]
@@ -358,6 +363,44 @@ export class ManagementHandler extends plugin {
         return true
     }
 
+    async switchContentSafety(e) {
+        const enabled = e.msg.includes('开启')
+        try {
+            saveRuntimeSwitch('enable_content_safety', enabled)
+            Config.enable_content_safety = enabled
+            logger.warn(`[AI-Plugin] 内容安全审核已${enabled ? '开启' : '关闭'}（运行时立即生效）`)
+            await e.reply(enabled ? '✅ 已开启内容审核。用户文本和图片会在提交给生成模型前进行审核。' : '⚠️ 已关闭内容审核；图片格式校验、权限与工具授权仍然生效。')
+        } catch (err) {
+            logger.error('[AI-Plugin] 切换内容审核开关失败:', err)
+            await e.reply(`❌ 切换失败: ${err.message}`)
+        }
+        return true
+    }
+
+    async switchContentSafetyAdminBypass(e) {
+        const enabled = e.msg.includes('开启')
+        try {
+            saveRuntimeSwitch('content_safety_admin_bypass', enabled)
+            Config.content_safety_admin_bypass = enabled
+            logger.warn(`[AI-Plugin] 管理员内容审核豁免已${enabled ? '开启' : '关闭'}（运行时立即生效）`)
+            await e.reply(enabled ? '✅ 已开启管理员审核豁免。仅 Yunzai 主人和服务端管理员名单中的移动账号豁免；群管理员不自动豁免。' : '已关闭管理员审核豁免。')
+        } catch (err) {
+            logger.error('[AI-Plugin] 切换管理员审核豁免失败:', err)
+            await e.reply(`❌ 切换失败: ${err.message}`)
+        }
+        return true
+    }
+
+    async showContentSafetyStatus(e) {
+        await e.reply([
+            '内容安全审核状态',
+            `  - 内容审核：${Config.enable_content_safety ? '开启' : '关闭'}`,
+            `  - 管理员豁免：${Config.content_safety_admin_bypass ? '开启' : '关闭'}`,
+            '  - 豁免范围：Yunzai 主人、服务端管理员名单中的移动账号'
+        ].join('\n'))
+        return true
+    }
+
     async switchGroupSend(e) {
         const isTurnOn = e.msg.includes('开启')
         try {
@@ -557,6 +600,8 @@ export class ManagementHandler extends plugin {
                 `  - 群消息代发: ${groupSendMode}`,
                 `  - 遥控退群: ${groupLeaveMode}`,
                 `  - 畅聊模式: ${fastChatMode}`,
+                `  - 内容安全审核: ${Config.enable_content_safety ? '开启' : '关闭'}`,
+                `  - 管理员审核豁免: ${Config.content_safety_admin_bypass ? '开启' : '关闭'}`,
                 `  - 信任群聊: ${trustedGroupCount} 个`,
                 '=============================='
             ].join('\n')

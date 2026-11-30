@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
@@ -10,6 +11,7 @@ const LOG_FILE_PREFIX = 'ai-plugin.'
 const LOG_RETENTION_DAYS = 180
 const MAX_LOG_ENTRY_CHARS = 24000
 const LEVEL_NAMES = new Set(['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'mark'])
+const logContextStorage = new AsyncLocalStorage()
 const SECRET_KEY_PATTERN = /^(?:api[ _-]?key|key|access[ _-]?token|refresh[ _-]?token|id[ _-]?token|token|authorization|auth|bearer|password|passwd|client[_-]?secret|secret|cookie|set-cookie|rkey|signature|sig)$/i
 const SECRET_ASSIGNMENT_PATTERN = /(["']?(?:api[ _-]?key|key|access[ _-]?token|refresh[ _-]?token|id[ _-]?token|token|authorization|auth|bearer|password|passwd|client[_-]?secret|secret|cookie|set-cookie|rkey|signature|sig)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+[^\s,;&}]+|[^"'\s,;&}\]]+)/gi
 const COOKIE_HEADER_PATTERN = /(["']?(?:cookie|set-cookie)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,\r\n]+)/gi
@@ -31,6 +33,26 @@ const TIME_FORMATTER = new Intl.DateTimeFormat('en-GB', {
     second: '2-digit',
     hourCycle: 'h23'
 })
+
+function normalizeLogContext(context) {
+    if (!context || typeof context !== 'object') return null
+    const source = String(context.source || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32)
+    const requestId = String(context.requestId || '').replace(/[^a-zA-Z0-9_.:-]/g, '').slice(0, 120)
+    return source || requestId ? { source, requestId } : null
+}
+
+function formatLogContext(context) {
+    if (!context) return ''
+    const fields = []
+    if (context.source) fields.push(`source=${context.source}`)
+    if (context.requestId) fields.push(`request=${context.requestId}`)
+    return fields.length ? `[${fields.join(' ')}] ` : ''
+}
+
+export function runWithPluginLogContext(context, callback) {
+    if (typeof callback !== 'function') throw new TypeError('日志上下文回调必须是函数')
+    return logContextStorage.run(normalizeLogContext(context), callback)
+}
 
 function getBeijingDate(date) {
     return DATE_FORMATTER.format(date)
@@ -301,6 +323,11 @@ export function createPluginLogger({
             if (value instanceof Error || (value && typeof value === 'object')) return sanitizeStructuredValue(value)
             return value
         })
+        const contextPrefix = formatLogContext(logContextStorage.getStore())
+        if (contextPrefix) {
+            if (typeof safeArgs[0] === 'string') safeArgs[0] = `${contextPrefix}${safeArgs[0]}`
+            else safeArgs.unshift(contextPrefix)
+        }
         try {
             const consoleLogger = getConsoleLogger()
             const method = consoleLogger?.[level]

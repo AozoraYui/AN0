@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import {
     findCachedBotAvatar,
     getAdapterId,
+    getEventPlatformName,
+    getEventPlatformSource,
     isQQOfficialBot,
     isSupportedPlatformId,
     pickEventGroup,
@@ -59,6 +61,10 @@ const event = {
 }
 
 assert.equal(isQQOfficialBot(event), true)
+assert.equal(getEventPlatformSource(event), 'qq_official_bot')
+assert.equal(getEventPlatformName(event), 'QQ官方Bot')
+assert.equal(getEventPlatformSource({ bot: { adapter: { id: 'OneBot' } } }), 'qq')
+assert.equal(getEventPlatformName({ bot: { adapter: { id: 'OneBot' } } }), 'QQ')
 assert.equal(isQQOfficialBot({ bot: { adapter: { id: 'Other' }, sdk: {} } }), false)
 assert.equal(pickEventGroup(event), group)
 assert.equal(pickGroupMember(group, event, userOpenId).info.user_id, userOpenId)
@@ -91,4 +97,4 @@ const muteResult = await groupMuteTool.execute({ user_id: userOpenId, time: 2, u
 assert.equal(muteResult?.ok, true, JSON.stringify(muteResult))
 assert.deepEqual(group.muteCall, { id: userOpenId, seconds: 120 })
 
-console.log('QQ official bot eval: 22 passed, 0 failed')
+console.log('QQ official bot eval: 26 passed, 0 failed')

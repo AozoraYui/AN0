@@ -399,7 +399,8 @@ export const imageGenTool = {
                 imageParts: parts,
                 requestId: String(context.requestId || event.message_id || ''),
                 stage: 'draw_tool_input_safety',
-                signal
+                signal,
+                isAdmin: context.contentSafetyAdmin === true || context.isMaster === true || event.isMaster === true
             })
             if (!safetyReview.allowed) {
                 await setMsgEmojiLike(event, 10)
