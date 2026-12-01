@@ -220,8 +220,10 @@ QQ 字段必须是字符串，不能只凭 QQ 号绑定。绑定码只能成功�
 完成时先将用户和 AI 两条消息作为同一批追加到 SQLite，再返回：
 
 ```json
-{"type":"chat.done","request_id":"chat-1","text":"## 回复标题\n\n**AI 的最终回复**","format":"markdown","saved":true}
+{"type":"chat.done","request_id":"chat-1","text":"## 回复标题\n\n**AI 的最终回复**","format":"markdown","saved":true,"model_id":"example-chat-model"}
 ```
+
+`chat.done.model_id` 是可选字段，表示插件在最终回复的成功请求中使用的模型 ID（故障切换时是成功的候选模型），不是 `model_group`，也不是审核、工具调用或绘图模型的 ID。旧版服务端可能不返回此字段，客户端此时隐藏模型名，仍正常显示其他数据。
 
 `server.hello.features.markdown: true` 声明 Markdown 输出能力，`chat.done.format: "markdown"` 表示 `text` 是 Markdown 源文本，由客户端解析和渲染。JSON 中的 `\n` 会在解析后成为真正的换行，不要再次转义，也不要把整段答复包成代码块。移动端可支持标题、加粗、斜体、列表、引用、表格、链接和带语言标记的代码块；普通文字也能作为 Markdown 显示。错误、绑定和状态提示的 `message` 字段按普通文字展示。
 

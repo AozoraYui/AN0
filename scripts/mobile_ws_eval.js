@@ -86,8 +86,8 @@ function fakeClient() {
                 tracker.promptReportedCalls++
                 tracker.completionReportedCalls++
             }
-            if (review) return { success: true, data: JSON.stringify({ decision: state.decision, confidence: 0.99, categories: [] }), usage }
-            return { success, data: state.output, usage }
+            if (review) return { success: true, data: JSON.stringify({ decision: state.decision, confidence: 0.99, categories: [] }), usage, modelId: 'fixture-review-model' }
+            return { success, data: state.output, usage, modelId: 'vendor/final-chat-model' }
         }
     }
     return state
@@ -189,6 +189,7 @@ try {
         const identity = mobileMemoryUserId({ id: alice.account.id, qqUserId: '' })
         const logStart = logEntries.length
         const firstDone = await chat(phone, '我在未绑定时喜欢乌龙茶', 'unbound')
+        assert.equal(firstDone.model_id, 'vendor/final-chat-model')
         assert.equal(typeof firstDone.elapsed_ms, 'number')
         assert.ok(firstDone.usage.input_tokens >= 17)
         assert.ok(firstDone.usage.output_tokens >= 5)

@@ -287,6 +287,7 @@ async function testProviderFailoverBudget() {
 
     const result = await client.makeRequest('chat', { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] })
     assert.equal(result.success, true)
+    assert.equal(result.modelId, 'flash-c')
     assert.deepEqual(calls, ['qianye', 'backup'])
     assert.equal(client.providerStatus.qianye.fail_count, 1)
 }

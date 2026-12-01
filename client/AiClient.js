@@ -1847,7 +1847,7 @@ export class AiClient {
                         logger.info(`[AI-Plugin] 模型阶段请求成功${traceSuffix}: ${provider.name}/${modelId}, elapsed=${elapsedMs}ms, attempt=${attempt}${usageDiagnostic ? `, ${usageDiagnostic}` : ''}`)
                     }
                     logger.debug(`[AI-Plugin] 请求成功: ${provider.name} (${modelId})，耗时 ${elapsed}s, 得分:${score?.toFixed(2)}`)
-                    return result
+                    return { ...result, modelId }
                 }
 
                 if (result.cancelled || requestOptions.signal?.aborted) return result

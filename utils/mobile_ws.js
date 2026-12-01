@@ -28,6 +28,7 @@ const MOBILE_OUTPUT_IMAGE_CHUNK_BYTES = 24 * 1024
 const MOBILE_IMAGE_UPLOAD_TTL_MS = 5 * 60 * 1000
 const MAX_MOBILE_TOOL_CALLS = 4
 const MAX_MOBILE_TOOL_RESULT_CHARS = 6000
+const MAX_MOBILE_MODEL_ID_CHARS = 160
 const MOBILE_MODEL_GROUPS = ['flash', 'pro', 'ultra']
 const MOBILE_USER_TOOLS = new Set(['web_search', 'weather', 'memory_search'])
 const MOBILE_ADMIN_TOOLS = new Set(MOBILE_ADMIN_READ_ONLY_TOOLS)
@@ -1118,8 +1119,11 @@ export class MobileWsServer {
                     ? usageTracker.completion_tokens
                     : result.usage?.completion_tokens ?? result.usage?.output_tokens ?? null
                 const usageIncomplete = Number(usageTracker?.missingUsageCalls || 0) > 0
+                const modelId = typeof result.modelId === 'string' ? result.modelId.trim() : ''
                 const delivered = send(socket, {
                     type: 'chat.done', request_id: requestId, text: boundedOutput, format: 'markdown', saved: true,
+                    ...(modelId && modelId.length <= MAX_MOBILE_MODEL_ID_CHARS && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(modelId)
+                        ? { model_id: modelId } : {}),
                     elapsed_ms: elapsedMs,
                     usage: {
                         input_tokens: inputTokens,
