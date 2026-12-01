@@ -13,6 +13,37 @@ export function agentToolCallKey(call = {}) {
     return `${call.name || ''}:${stableAgentStringify(call.args || {})}`
 }
 
+export function createAgentOutcomeLedger() {
+    const outcomes = new Map()
+    let nextId = 0
+
+    return {
+        record(callOrName, status, reason = '') {
+            const call = typeof callOrName === 'string' ? { name: callOrName, args: {} } : (callOrName || {})
+            const name = String(call.name || '').trim()
+            if (!name || !status) return null
+
+            const key = agentToolCallKey({ name, args: call.args || call.params || {} })
+            const previous = outcomes.get(key)
+            if (status === 'skipped' && reason === 'duplicate_call' && previous?.status === 'succeeded') return previous
+
+            const optionalSkip = status === 'skipped' && ['duplicate_call', 'redundant_local_image'].includes(String(reason))
+            const outcome = {
+                id: previous?.id || `tool-${++nextId}`,
+                name,
+                status,
+                required: !optionalSkip,
+                ...(reason ? { reason } : {})
+            }
+            outcomes.set(key, outcome)
+            return outcome
+        },
+        values() {
+            return [...outcomes.values()]
+        }
+    }
+}
+
 export function filterRepeatedAgentToolCalls(toolCalls = [], seenToolCalls = new Set()) {
     const tools = []
     const skipped = []

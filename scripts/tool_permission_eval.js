@@ -2,6 +2,7 @@ const capturedLogs = []
 globalThis.logger = Object.fromEntries(['info', 'warn', 'error', 'debug'].map(level => [level, (...args) => capturedLogs.push(`${level} ${args.map(String).join(' ')}`)]))
 globalThis.Config = globalThis.Config || {}
 const { toolRegistry } = await import('../tools/index.js')
+const { filterToolCallsByIntent } = await import('../utils/tool_intent.js')
 
 const failures = []
 let passed = 0
@@ -86,6 +87,19 @@ const routed = await toolRegistry.analyzeToolIntent('查一下东京天气', {
 const routeLogs = capturedLogs.slice(routeLogStart).join('\n')
 check('工具路由日志携带请求 trace', routeLogs.includes('[request=mobile-tool-log-test/mobile_tool_intent]'))
 check('工具路由日志不输出模型原始参数值', routed.tools[0]?.name === 'weather' && !routeLogs.includes('SECRET_TOOL_ARGUMENT'))
+
+const contextualRead = filterToolCallsByIntent([
+    { name: 'memory_search', args: { query: '相关历史线索' } }
+], '那还能补充其他相关线索吗？', {
+    allowModelPlannedLowRisk: true,
+    enforceToolScope: true,
+    authorizedToolNames: ['memory_search']
+})
+check('已授权候选中的只读工具允许自然语言路由', contextualRead.tools[0]?.name === 'memory_search' && contextualRead.blocked.length === 0)
+const unrequestedSideEffect = filterToolCallsByIntent([
+    { name: 'group_send_message', args: { message: 'hello' } }
+], '那还能补充其他相关线索吗？', { allowModelPlannedLowRisk: true })
+check('只读候选兜底不能放行未明确请求的副作用工具', unrequestedSideEffect.tools.length === 0 && unrequestedSideEffect.blocked[0]?.name === 'group_send_message')
 
 if (failures.length > 0) {
     console.error(`Tool permission eval: ${passed} passed, ${failures.length} failed`)

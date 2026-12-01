@@ -440,6 +440,15 @@ try {
         assert.equal(searchExecution.context.userId, `mobile_${auth.account.id}`)
         assert.ok(searchExecution.context.authorizedToolNames.includes('web_search'))
         assert.match(JSON.stringify(toolFixture.ai.calls.filter(call => call.options.stage === 'mobile_chat').at(-1).payload), /fixture web_search result/)
+        toolFixture.ai.client.enableVectorMemory = true
+        Config.enable_vector_memory = true
+        toolFixture.ai.toolDiscovery = { mode: 'task', tools: ['memory_search'], confidence: 0.86 }
+        toolFixture.ai.toolPlan = [{ name: 'memory_search', args: { query: '相关历史线索' } }]
+        assert.equal((await chat(phone, '那还能补充其他相关线索吗？', 'mobile-contextual-readonly')).saved, true)
+        assert.ok(toolFixture.ai.toolDiscoveryCalls.at(-1).names.includes('memory_search'))
+        assert.equal(toolFixture.ai.toolExecutions.at(-1).name, 'memory_search')
+        assert.match(JSON.stringify(toolFixture.ai.calls.filter(call => call.options.stage === 'mobile_chat').at(-1).payload), /fixture memory_search result/)
+        Config.enable_vector_memory = false
         const executedCount = toolFixture.ai.toolExecutions.length
         toolFixture.ai.toolPlan = [{ name: 'system_info', args: {} }]
         await chat(phone, '请联网搜索服务器当前状态', 'mobile-forbidden-admin-tool')
@@ -448,6 +457,8 @@ try {
         toolFixture.ai.toolIntentError = new Error('fixture intent model unavailable')
         assert.equal((await chat(phone, '查一下东京天气', 'mobile-intent-fallback')).saved, true)
         assert.equal(toolFixture.ai.toolExecutions.length, executedCount)
+        const fallbackPayload = JSON.stringify(toolFixture.ai.calls.filter(call => call.options.stage === 'mobile_chat').at(-1).payload)
+        assert.match(fallbackPayload, /tool_routing.*failed/)
     } finally { await toolFixture.cleanup() }
 
     const drawFixture = await fixture({ draw_image_enabled: true })

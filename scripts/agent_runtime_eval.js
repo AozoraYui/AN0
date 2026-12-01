@@ -14,6 +14,27 @@ const {
     resolveAgentRoundCompletion,
     summarizeAgentExecutions
 } = await import('../utils/agent_runtime.js')
+const { createAgentOutcomeLedger } = await import('../utils/agent_runtime.js')
+const { formatToolExecutionStatusContext, hasIncompleteToolExecutionOutcomes } = await import('../utils/tool_intent.js')
+
+function testAgentOutcomeLedger() {
+    const ledger = createAgentOutcomeLedger()
+    ledger.record({ name: 'memory_search', args: { query: 'first' } }, 'failed', 'execution_failed')
+    ledger.record({ name: 'memory_search', args: { query: 'second' } }, 'succeeded')
+    const outcomes = ledger.values()
+    assert.equal(outcomes.length, 2)
+    assert.equal(hasIncompleteToolExecutionOutcomes(outcomes), true)
+    assert.equal((formatToolExecutionStatusContext(outcomes).match(/memory_search/g) || []).length, 2)
+
+    const retryLedger = createAgentOutcomeLedger()
+    retryLedger.record({ name: 'memory_search', args: { query: 'same' } }, 'failed', 'execution_failed')
+    const failedId = retryLedger.values()[0].id
+    retryLedger.record({ name: 'memory_search', args: { query: 'same' } }, 'succeeded')
+    assert.equal(retryLedger.values().length, 1)
+    assert.equal(retryLedger.values()[0].id, failedId)
+    assert.equal(hasIncompleteToolExecutionOutcomes(retryLedger.values()), false)
+    assert.match(formatToolExecutionStatusContext(retryLedger.values()), /succeeded/)
+}
 
 function testUnifiedProtocol() {
     const unverified = normalizeToolResult('demo', { ok: true, summary: '已读取' })
@@ -298,10 +319,11 @@ function testSharedRoundCompletionStateMachine() {
 }
 
 testUnifiedProtocol()
+testAgentOutcomeLedger()
 await testBudgetAndMetrics()
 await testExecutionErrorsBecomeStructuredFailures()
 await testMalformedToolResultsBecomeStructuredFailures()
 await testAgentExecutionContextAndCancellation()
 testCrossModeExecutionSummary()
 testSharedRoundCompletionStateMachine()
-console.log('Agent runtime eval: 7 passed, 0 failed')
+console.log('Agent runtime eval: 8 passed, 0 failed')

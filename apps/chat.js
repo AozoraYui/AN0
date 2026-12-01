@@ -19,7 +19,7 @@ import { resolveMemoryUserId } from '../utils/qq_official_identity.js'
 import { buildEventIdentityContext } from '../utils/identity_roster.js'
 import { getEventPlatformName, getEventPlatformSource, isQQOfficialBot, normalizeReplyQuote } from '../utils/platform_compat.js'
 import { collectQQFaceImageUrls, describeQQFaceSegment, formatQQFaceSegments } from '../utils/qq_face.js'
-import { detectToolIntentFamilies, extractUrlsFromText, filterToolCallsByIntent, getPrimaryUserInstruction, hasExplicitDrawIntent, hasExplicitFileSendIntent, hasExplicitGroupChatContextIntent, hasGroupChatContextQuestion, hasStrongGroupChatContextQuestion, hasExplicitHumanizeIntent, hasExplicitLocalFileReadIntent, hasExplicitUserProfileHistoryExtractionIntent, hasExplicitUserProfileUpdateIntent, hasExplicitWebFetchIntent, hasNegatedDrawIntent, hasSemanticValidationFamily, inferAutonomousUserProfileUpdate, isContinuationToolInstruction, parseExplicitLocalFileReadRequest, parseGroupChatDigestRequest, parseGroupLeaveRequest, parseGroupSendRequest, parseMemorySearchRequest, parseNamedGroupChatContextRequest, parsePluginUpdateRequest, parseQQUserLookupRequest, parseRecentGroupChatFollowupRequest, parseWebSearchRequest, parseWorkspaceSurveyRequest, selectToolCandidates, shouldSemanticallyValidateToolCandidates } from '../utils/tool_intent.js'
+import { detectToolIntentFamilies, extractUrlsFromText, filterToolCallsByIntent, formatToolExecutionStatusContext, hasIncompleteToolExecutionOutcomes, getPrimaryUserInstruction, hasExplicitDrawIntent, hasExplicitFileSendIntent, hasExplicitGroupChatContextIntent, hasGroupChatContextQuestion, hasStrongGroupChatContextQuestion, hasExplicitHumanizeIntent, hasExplicitLocalFileReadIntent, hasExplicitUserProfileHistoryExtractionIntent, hasExplicitUserProfileUpdateIntent, hasExplicitWebFetchIntent, hasNegatedDrawIntent, hasSemanticValidationFamily, inferAutonomousUserProfileUpdate, isContinuationToolInstruction, parseExplicitLocalFileReadRequest, parseGroupChatDigestRequest, parseGroupLeaveRequest, parseGroupSendRequest, parseMemorySearchRequest, parseNamedGroupChatContextRequest, parsePluginUpdateRequest, parseQQUserLookupRequest, parseRecentGroupChatFollowupRequest, parseWebSearchRequest, parseWorkspaceSurveyRequest, selectToolCandidates, shouldSemanticallyValidateToolCandidates } from '../utils/tool_intent.js'
 import { claimPendingAction, clearPendingAction, loadPendingAction, parseStandalonePendingCommand, parseStrictPendingDecision, releasePendingActionClaim } from '../utils/pending_actions.js'
 import { executeConfirmedPendingToolCall, getToolActionLabel, validatePendingToolCallScene } from '../utils/tool_execution_policy.js'
 import { classifyAgentRisk, decideAgentContinuation, normalizeAgentPlan, summarizeDeterministicAgentRound } from '../utils/agent_policy.js'
@@ -27,7 +27,7 @@ import { getRecentTaskToolArgs, hasImplicitRecentTaskReference } from '../utils/
 import { buildFinalAnswerRetryInstruction, hasLeakedInternalAnalysis, hasLeakedToolCallProtocol, hasUnsupportedToolResultClaim, hasUnsupportedUserProfileClaim, isPlanOnlyResponse, sanitizePlainTextOutput, sanitizeUserFacingOutput, shouldAuditUnsupportedToolClaim } from '../utils/model_output.js'
 import { formatToolProtocol } from '../utils/tool_result.js'
 import { executeAgentRound, planAgentContinuation } from '../utils/agent_orchestrator.js'
-import { buildAgentRoundFingerprint, createAgentBudget, createAgentTelemetry, getAgentBudgetSnapshot, getAgentTelemetrySnapshot, deferDependentSideEffectCalls, filterRepeatedAgentToolCalls, isUnfulfilledImageSearch, retainAgentContinuationTools, resolveAgentRoundCompletion, shouldContinueAgentRound, shouldStopRepeatedImageSearch, stableAgentStringify, summarizeAgentExecutions, updateAgentStagnationState } from '../utils/agent_runtime.js'
+import { buildAgentRoundFingerprint, createAgentBudget, createAgentOutcomeLedger, createAgentTelemetry, getAgentBudgetSnapshot, getAgentTelemetrySnapshot, deferDependentSideEffectCalls, filterRepeatedAgentToolCalls, isUnfulfilledImageSearch, retainAgentContinuationTools, resolveAgentRoundCompletion, shouldContinueAgentRound, shouldStopRepeatedImageSearch, stableAgentStringify, summarizeAgentExecutions, updateAgentStagnationState } from '../utils/agent_runtime.js'
 import { findPendingWorkspaceVerification, normalizeAgentCompletionStatus, resolvePersistedAgentStatus } from '../utils/agent_completion.js'
 import { AGENT_TASK_OBSERVATION_MAX_CHARS, AGENT_TASK_STEP_MAX_CHARS, AGENT_TASK_SUMMARY_MAX_CHARS, mergeAgentRisk, recordAgentTaskStep, updateAgentTaskProgress } from '../utils/agent_task_runtime.js'
 import { buildAgentTaskPlan, updateAgentTaskPlanFromObservations } from '../utils/agent_plan.js'
@@ -2515,6 +2515,8 @@ ${visualDescription}`
             let successfulToolResultCount = 0
             let verifiedToolResultCount = 0
             let hasSuccessfulProfileUpdate = false
+            const toolOutcomeLedger = createAgentOutcomeLedger()
+            const recordToolOutcome = (call, status, reason = '') => toolOutcomeLedger.record(call, status, reason)
             let shellToolExecutionCount = 0
             let shellConnectionLost = false
             let shellCommandOutcomeUnknown = false
@@ -2765,6 +2767,9 @@ ${visualDescription}`
                 let currentAgentPlan = toolAnalysis?.plan || {}
                 let currentPlanMetadata = normalizeAgentPlan(currentAgentPlan)
                 let toolCalls = Array.isArray(toolAnalysis?.tools) ? toolAnalysis.tools : []
+                if (toolAnalysis?.routeStatus === 'failed' || toolAnalysis?.routedBy === 'main_model_plan_failed') {
+                    recordToolOutcome({ name: 'tool_routing', args: { stage: toolAnalysis?.routedBy || 'initial' } }, 'failed', 'model_unavailable')
+                }
                 if (toolCalls.some(call => ['weather', 'system_info'].includes(call.name))) {
                     suppressAutoFastChatContext = true
                     logger.info('[AI-Plugin] 当前任务包含直接查询工具，跳过无关畅聊流水注入')
@@ -2777,7 +2782,7 @@ ${visualDescription}`
                     allowContinuation: allowToolContinuation,
                     allowTaskContextContinuation: taskContextContinuation,
                     continuationTools: continuationToolsForGuard,
-                    allowModelPlannedLowRisk: ['main_model_plan', 'main_model_direct'].includes(toolAnalysis?.routedBy),
+                    allowModelPlannedLowRisk: ['main_model_plan', 'main_model_direct', 'intent_model'].includes(toolAnalysis?.routedBy),
                     botId: e.self_id || e.bot?.uin || e.bot?.self_id || '',
                     allowSemanticSideEffects: semanticAuthorizedTools.length > 0,
                     semanticTools: semanticAuthorizedTools,
@@ -2789,6 +2794,9 @@ ${visualDescription}`
                 if (guardedToolCalls.blocked.length > 0) {
                     logger.warn(`[AI-Plugin] [工具安全] 已拦截缺少明确当前指令的工具: ${guardedToolCalls.blocked.map(call => call.name).join(', ')}`)
                 }
+                for (const item of [...(toolAnalysis?.blockedTools || []), ...(guardedToolCalls.blockedDetails || [])]) {
+                    recordToolOutcome(item, 'blocked', item.reason || 'intent_not_authorized')
+                }
                 toolCalls = guardedToolCalls.tools
                 if (hasLocalImageInput) {
                     const attachedPaths = new Set(localImageInput.paths.flatMap(item => [item.requestedPath, item.realPath]).filter(Boolean))
@@ -2797,6 +2805,7 @@ ${visualDescription}`
                         const argsText = JSON.stringify(call.args || {})
                         const redundant = [...attachedPaths].some(filePath => argsText.includes(filePath))
                         if (redundant) {
+                            recordToolOutcome(call, 'skipped', 'redundant_local_image')
                             logger.info(`[AI-Plugin] 已跳过冗余 ${call.name}: 本地图片已作为多模态输入附加`)
                             return false
                         }
@@ -2808,6 +2817,7 @@ ${visualDescription}`
                 let agentStagnationState = { fingerprint: '', repeatCount: 0, shouldStop: false }
                 const repeatedFilter = filterRepeatedAgentToolCalls(toolCalls, seenToolCalls)
                 if (repeatedFilter.skipped.length > 0) {
+                    for (const call of repeatedFilter.skipped) recordToolOutcome(call, 'skipped', 'duplicate_call')
                     logger.info(`[AI-Plugin] Agent 去重跳过重复工具: ${repeatedFilter.skipped.map(call => call.name).join(', ')}`)
                 }
                 toolCalls = repeatedFilter.tools
@@ -2879,6 +2889,9 @@ ${visualDescription}`
                     }
                     const deferredBatch = deferDependentSideEffectCalls(toolCalls, AGENT_SIDE_EFFECT_TOOLS)
                     const roundToolCalls = deferredBatch.tools
+                    for (const call of deferredBatch.deferred) {
+                        recordToolOutcome(call, 'waiting', 'dependency_deferred')
+                    }
                     if (deferredBatch.deferred.length > 0) {
                         logger.info(`[AI-Plugin] Agent 第 ${agentRound} 轮延后依赖真实结果的动作工具: ${deferredBatch.deferred.map(call => call.name).join(', ')}`)
                     }
@@ -2905,6 +2918,7 @@ ${visualDescription}`
                         const { call, index: roundCallIndex, key, result, protocol, formattedResult: runtimeFormattedResult, status: runtimeStatus, pending } = execution
                         const executionFailed = !result.success || protocol?.ok === false
                         const failureReason = result.error || protocol?.error || result.data?.error || '工具返回业务失败'
+                        recordToolOutcome(call, pending ? 'waiting' : executionFailed ? 'failed' : 'succeeded', pending ? 'confirmation_required' : executionFailed ? 'execution_failed' : '')
                         logger.info(`[AI-Plugin] Agent工具结果: request=${requestTraceId}, round=${agentRound}, tool=${call.name}, status=${pending ? 'pending' : executionFailed ? 'failed' : 'success'}, protocol=${protocol?.ok === false ? 'failed' : protocol?.ok === true ? 'ok' : 'n/a'}, data=${formatLogValueSummary(result.data)}`)
                         seenToolCalls.add(key)
                         if (call.name === 'shell_exec' || call.name === 'shell_session') shellToolExecutionCount++
@@ -3550,10 +3564,15 @@ ${visualDescription}`
                         seenToolCalls,
                         maxTools: 2
                     })
+                    if (continuationPlan.analysis?.routeStatus === 'failed') {
+                        recordToolOutcome({ name: 'tool_routing', args: { stage: `agent_continuation_${agentRound + 1}` } }, 'failed', 'model_unavailable')
+                    }
                     if (continuationPlan.blocked.length > 0) {
+                        for (const call of continuationPlan.blocked) recordToolOutcome(call, 'blocked', 'intent_not_authorized')
                         logger.warn(`[AI-Plugin] [Agent安全] 已拦截后续工具: ${continuationPlan.blocked.map(call => call.name).join(', ')}`)
                     }
                     if (continuationPlan.skipped.length > 0) {
+                        for (const call of continuationPlan.skipped) recordToolOutcome(call, 'skipped', 'duplicate_call')
                         logger.info(`[AI-Plugin] Agent 后续去重跳过重复工具: ${continuationPlan.skipped.map(call => call.name).join(', ')}`)
                     }
                     toolCalls = continuationPlan.tools
@@ -3635,6 +3654,7 @@ ${visualDescription}`
                         const result = await toolRegistry.execute('shell_exec', args, e.isMaster, toolContext)
                         shellToolExecutionCount++
                         if (!result.success || result.protocol?.ok === false) {
+                            recordToolOutcome({ name: 'shell_exec', args }, 'failed', 'execution_failed')
                             const failureReason = result.error || result.protocol?.error || result.data?.error || '工具返回业务失败'
                             logger.warn(`[AI-Plugin] Shell 补查失败: ${failureReason}`)
                             userMessage += `\n\n【Shell补查失败】命令: ${command}\n错误: ${failureReason}\n`
@@ -3651,6 +3671,7 @@ ${visualDescription}`
 
                         const formattedResult = toolRegistry.formatToolResult('shell_exec', result.data)
                         if (result.data?.ok !== false && result.data?.pending !== true) successfulToolResultCount++
+                        recordToolOutcome({ name: 'shell_exec', args }, result.data?.pending === true ? 'waiting' : 'succeeded', result.data?.pending === true ? 'confirmation_required' : '')
                         if (result.data?.verified === true && result.data?.pending !== true) verifiedToolResultCount++
                         const pagingNote = result.data?.paging?.hasMore ? '（注意：本页仍未读完，如需完整数据可继续翻页）' : ''
                         userMessage += `\n\n【Shell补查第${round}轮】主模型判断需要继续补充服务器信息。请同样严格基于实际执行结果回答，不要编造未执行的结果。${pagingNote}${formattedResult}`
@@ -3857,6 +3878,11 @@ ${visualDescription}`
                     userMessage
                 )
             })
+
+            const toolExecutionStatusContext = formatToolExecutionStatusContext(toolOutcomeLedger.values())
+            if (toolExecutionStatusContext) {
+                currentUserTurnParts.push({ text: toolExecutionStatusContext })
+            }
 
             let contents = [...Config.personaPrimer]
             if (isQQOfficialBot(e)) {
@@ -4108,9 +4134,10 @@ ${visualDescription}`
                 if (insufficientResearchEvidence && agentTaskFinalStatus !== 'waiting') {
                     agentTaskFinalStatus = 'blocked'
                 }
-                const hasTaskCompletionEvidence = agentTaskFinalStatus === 'ready' && !agentPendingMandatoryVerification
+                const hasIncompleteToolOutcomes = hasIncompleteToolExecutionOutcomes(toolOutcomeLedger.values())
+                const hasTaskCompletionEvidence = agentTaskFinalStatus === 'ready' && !agentPendingMandatoryVerification && !hasIncompleteToolOutcomes
                 const hasVisualEvidence = currentImageParts.length > 0 || Boolean(visionRelayDescription)
-                const auditUnsupportedToolClaim = shouldAuditUnsupportedToolClaim(currentToolInstruction, {
+                const auditUnsupportedToolClaim = hasIncompleteToolOutcomes || shouldAuditUnsupportedToolClaim(currentToolInstruction, {
                     hasActualToolResults: successfulToolResultCount > 0
                 })
                 let unsupportedToolClaim = auditUnsupportedToolClaim && hasUnsupportedToolResultClaim(finalResponseText, {

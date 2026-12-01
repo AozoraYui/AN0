@@ -1656,9 +1656,13 @@ export class FastChatHandler extends plugin {
                             botId: e.self_id || e.bot?.uin || e.bot?.self_id || '',
                             allowSemanticSideEffects: semanticAuthorizedTools.length > 0,
                             semanticTools: semanticAuthorizedTools,
+                            allowModelPlannedLowRisk: true,
                             semanticConfidence: semanticAuthorizationConfidence
                         }
                     )
+                    if (toolAnalysis?.routeStatus === 'failed') {
+                        toolContextText = truncateMiddleText(`${toolContextText}\n\n【工具路由状态】本轮工具意图分析未能完成，因此未执行本次路由请求对应的工具。不得声称相关查询或操作已成功。`, FAST_CHAT_TOOL_CONTEXT_MAX_CHARS)
+                    }
                     toolCalls = filterFastChatToolCalls(
                         Array.isArray(toolAnalysis?.tools) ? toolAnalysis.tools.slice(0, 3) : [],
                         toolRoutingText,
@@ -1998,6 +2002,7 @@ export class FastChatHandler extends plugin {
                             allowSemanticSideEffects: semanticAuthorizedTools.length > 0,
                             semanticTools: semanticAuthorizedTools,
                             semanticConfidence: semanticAuthorizationConfidence,
+                            allowModelPlannedLowRisk: true,
                             enforceToolScope: true,
                             authorizedToolNames: [...requestToolScope]
                         }),
@@ -2006,6 +2011,9 @@ export class FastChatHandler extends plugin {
                         seenToolCalls,
                         maxTools: 2
                     })
+                    if (continuationPlan.analysis?.routeStatus === 'failed') {
+                        toolContextText = truncateMiddleText(`${toolContextText}\n\n【Agent 后续路由状态】后续工具规划未能完成，因此没有执行本次后续规划中的工具。不得声称后续查询或操作已成功。`, FAST_CHAT_TOOL_CONTEXT_MAX_CHARS)
+                    }
                     if (continuationPlan.blocked.length > 0) {
                         logger.warn(`[AI-Plugin] [畅聊][Agent安全] 已拦截后续工具: ${continuationPlan.blocked.map(call => call.name).join(', ')}`)
                     }

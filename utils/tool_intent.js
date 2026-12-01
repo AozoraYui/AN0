@@ -1325,6 +1325,11 @@ export function isExplicitToolIntent(toolName, text, options = {}) {
 export function filterToolCallsByIntent(toolCalls = [], text = '', options = {}) {
     const filtered = []
     const blocked = []
+    const blockedDetails = []
+    const block = (call, reason) => {
+        blocked.push(call)
+        blockedDetails.push({ name: call.name, args: call.args || call.params || {}, status: 'blocked', reason })
+    }
     const instruction = getPrimaryUserInstruction(text)
     const normalizedToolCalls = normalizeGroupRequestDecisionCalls(toolCalls, instruction, options)
     const allowContinuation = options.allowContinuation === true
@@ -1344,11 +1349,11 @@ export function filterToolCallsByIntent(toolCalls = [], text = '', options = {})
         if (!call?.name) continue
         const scope = checkToolAuthorizationScope(call.name, options)
         if (!scope.allowed) {
-            blocked.push(call)
+            block(call, 'out_of_scope')
             continue
         }
         if (shellCommandDiscussion && shellTools.has(call.name)) {
-            blocked.push(call)
+            block(call, 'command_discussion')
             continue
         }
         const semanticallyAuthorized = semanticAuthorization
@@ -1367,10 +1372,66 @@ export function filterToolCallsByIntent(toolCalls = [], text = '', options = {})
                 filtered.push(call)
                 continue
             }
-            blocked.push(call)
+            block(call, 'intent_not_authorized')
             continue
         }
         filtered.push(call)
     }
-    return { tools: filtered, blocked }
+    return { tools: filtered, blocked, blockedDetails }
+}
+
+const TOOL_OUTCOME_STATUS_LABELS = Object.freeze({
+    succeeded: 'succeeded',
+    success: 'succeeded',
+    ok: 'succeeded',
+    completed: 'succeeded',
+    blocked: 'blocked',
+    failed: 'failed',
+    waiting: 'waiting',
+    pending: 'waiting',
+    skipped: 'skipped'
+})
+
+function normalizeToolExecutionOutcome(item = {}) {
+    const name = String(item?.name || '').replace(/[^\w.-]/g, '').slice(0, 64)
+    const status = TOOL_OUTCOME_STATUS_LABELS[String(item?.status || '').toLowerCase()]
+    if (!name || !status) return null
+    const id = /^[\w.-]{1,64}$/.test(String(item.id || '')) ? String(item.id) : ''
+    const rawReason = String(item.reason || '')
+    const reason = /^[\w:-]{1,48}$/.test(rawReason) ? rawReason : ''
+    const required = item.required === true || (item.required !== false && status !== 'skipped')
+    return { id, name, status, reason, required }
+}
+
+export function hasIncompleteToolExecutionOutcomes(outcomes = []) {
+    const latestByCall = new Map()
+    for (const [index, item] of (Array.isArray(outcomes) ? outcomes : []).entries()) {
+        const normalized = normalizeToolExecutionOutcome(item)
+        if (normalized) latestByCall.set(normalized.id || `entry-${index}`, normalized)
+    }
+    return [...latestByCall.values()].some(item =>
+        ['blocked', 'failed', 'waiting'].includes(item.status)
+        || (item.status === 'skipped' && item.required)
+    )
+}
+
+export function formatToolExecutionStatusContext(outcomes = []) {
+    const latestByCall = new Map()
+    for (const [index, item] of (Array.isArray(outcomes) ? outcomes : []).entries()) {
+        const normalized = normalizeToolExecutionOutcome(item)
+        if (normalized) latestByCall.set(normalized.id || `entry-${index}`, normalized)
+    }
+    if (!latestByCall.size) return ''
+    const entries = [...latestByCall.entries()]
+    const incomplete = entries.filter(([, item]) =>
+        ['blocked', 'failed', 'waiting'].includes(item.status)
+        || (item.status === 'skipped' && item.required)
+    )
+    const incompleteIds = new Set(incomplete.map(([id]) => id))
+    const completed = entries.filter(([id]) => !incompleteIds.has(id))
+    const lines = [...incomplete, ...completed].slice(0, 32).map(([, item]) =>
+        `- ${item.name}${item.id ? ` [${item.id}]` : ''}: ${item.status}${item.reason ? ` (${item.reason})` : ''}`
+    )
+    const omitted = entries.length - lines.length
+    return `【本轮工具执行状态（服务端记录）】\n${lines.join('\n')}${omitted > 0 ? `\n- 另有 ${omitted} 项状态未展开` : ''}\nblocked/failed/waiting 表示对应调用未完成或未执行；skipped 表示未执行；只有 succeeded 才能依据对应调用的真实结果描述该项操作。某项成功不代表其他调用或整个用户任务已完成；任务完成必须有满足成功标准的证据。`
 }

@@ -1170,11 +1170,11 @@ ${instruction}
      * @returns {Promise<{intent: string, tools: Array<{name: string, args: object}>}>}
      */
     async compileToolPlan(mainPlan, client, enabledTools = [], options = {}) {
-        if (!mainPlan || enabledTools.length === 0) return { intent: '', tools: [] }
+        if (!mainPlan || enabledTools.length === 0) return { intent: '', tools: [], routeStatus: 'not_needed' }
 
         const plannedCalls = Array.isArray(mainPlan.tool_plan) ? mainPlan.tool_plan : []
         if (mainPlan.need_tools !== true || plannedCalls.length === 0) {
-            return { intent: mainPlan.reason || '', tools: [] }
+            return { intent: mainPlan.reason || '', tools: [], routeStatus: 'not_needed' }
         }
 
         const now = new Date()
@@ -1229,7 +1229,8 @@ ${instruction}
                 return {
                     intent: mainPlan.resolved_request || mainPlan.reason || '',
                     tools: validCalls,
-                    routedBy: 'main_model_direct'
+                    routedBy: 'main_model_direct',
+                    routeStatus: 'completed'
                 }
             }
             logger.warn(`[AI-Plugin] 主模型直接参数被安全过滤，转入工具编译器复核: ${guarded.blocked.map(call => call.name).join(', ')}`)
@@ -1319,7 +1320,7 @@ ${JSON.stringify(mainPlan, null, 2)}
 
             if (!result.success || !result.data) {
                 logger.warn('[AI-Plugin] 工具计划编译 LLM 调用失败')
-                return { intent: mainPlan.reason || '', tools: [] }
+                return { intent: mainPlan.reason || '', tools: [], routeStatus: 'failed' }
             }
 
             const analysisText = String(result.data || '').trim()
@@ -1329,7 +1330,7 @@ ${JSON.stringify(mainPlan, null, 2)}
             const parsed = this._parseJsonFromText(analysisText)
             if (!parsed) {
                 logger.warn('[AI-Plugin] 工具计划编译 JSON 解析失败')
-                return { intent: mainPlan.reason || '', tools: [] }
+                return { intent: mainPlan.reason || '', tools: [], routeStatus: 'failed' }
             }
 
             let validCalls = this._normalizeToolCalls(parsed, enabledTools).slice(0, maxTools)
@@ -1365,10 +1366,10 @@ ${JSON.stringify(mainPlan, null, 2)}
 
             const intent = parsed.intent || mainPlan.resolved_request || mainPlan.reason || ''
             logger.info(`[AI-Plugin] 工具计划编译决定调用 ${validCalls.length} 个工具: ${validCalls.map(t => t.name).join(', ')}`)
-            return { intent, tools: validCalls, routedBy: 'main_model_plan' }
+            return { intent, tools: validCalls, blockedTools: guarded.blockedDetails, routedBy: 'main_model_plan', routeStatus: 'completed' }
         } catch (err) {
             logger.warn('[AI-Plugin] 工具计划编译失败:', err)
-            return { intent: mainPlan.reason || '', tools: [] }
+            return { intent: mainPlan.reason || '', tools: [], routeStatus: 'failed' }
         }
     }
 
@@ -1381,7 +1382,7 @@ ${JSON.stringify(mainPlan, null, 2)}
      * @returns {Promise<{intent: string, tools: Array<{name: string, args: object}>}>} 意图和工具调用列表
      */
     async analyzeToolIntent(userMessage, client, enabledTools = [], recentHistory = [], memorySummary = '', candidateUrls = [], options = {}) {
-        if (!userMessage || !userMessage.trim() || enabledTools.length === 0) return { intent: '', tools: [] }
+        if (!userMessage || !userMessage.trim() || enabledTools.length === 0) return { intent: '', tools: [], routeStatus: 'not_needed' }
 
         const now = new Date()
         const hasImages = options.hasImages === true
@@ -1516,7 +1517,7 @@ ${toolDescriptionText}
 
             if (!result.success || !result.data) {
                 logger.warn(`[AI-Plugin] 工具路由 LLM 调用失败${traceSuffix}`)
-                return { intent: '', tools: [] }
+                return { intent: '', tools: [], routeStatus: 'failed' }
             }
 
             const analysisText = result.data.trim()
@@ -1538,7 +1539,7 @@ ${toolDescriptionText}
             }
             if (!parsed) {
                 logger.warn(`[AI-Plugin] 工具路由 JSON 解析失败${traceSuffix}: 响应字符数=${analysisText.length}`)
-                return { intent: '', tools: [] }
+                return { intent: '', tools: [], routeStatus: 'failed' }
             }
 
             // 标准化：数组直接作为工具列表，对象取 .tools 字段
@@ -1603,6 +1604,7 @@ ${toolDescriptionText}
                 allowContinuation: options.allowContinuation === true,
                 allowTaskContextContinuation: options.allowTaskContextContinuation === true,
                 continuationTools: Array.isArray(options.continuationTools) ? options.continuationTools : [],
+                allowModelPlannedLowRisk: options.allowModelPlannedLowRisk === true,
                 allowSemanticSideEffects,
                 semanticTools,
                 semanticConfidence,
@@ -1617,10 +1619,10 @@ ${toolDescriptionText}
             validCalls = guarded.tools
 
             logger.info(`[AI-Plugin] 工具路由决定${traceSuffix}: requested=${tools.length}, authorized=${validCalls.length}, tools=${validCalls.map(t => t.name).join(', ') || 'none'}`)
-            return { intent, tools: validCalls }
+            return { intent, tools: validCalls, blockedTools: guarded.blockedDetails, routedBy: 'intent_model', routeStatus: 'completed' }
         } catch (err) {
             logger.warn(`[AI-Plugin] 工具路由失败${traceSuffix}: error_type=${safeErrorType(err)}`)
-            return { intent: '', tools: [] }
+            return { intent: '', tools: [], routeStatus: 'failed' }
         }
     }
 }
