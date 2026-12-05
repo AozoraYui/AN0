@@ -264,11 +264,18 @@ export const imageGenTool = {
         let prompt = String(args.prompt || '').trim()
         let presetName = String(args.preset || '').trim()
         const allowedMobileGroups = Array.isArray(context.allowedModelGroups) ? context.allowedModelGroups : null
+        const allowedDrawGroups = Array.isArray(context.allowedDrawModelGroups) ? context.allowedDrawModelGroups : null
         const requestedQuality = ['flash', 'pro', 'ultra'].includes(args.quality) ? args.quality : ''
+        const selectedDrawGroup = typeof context.drawModelGroup === 'string' ? context.drawModelGroup : ''
         const modelGroupKey = allowedMobileGroups
-            ? (requestedQuality && allowedMobileGroups.includes(requestedQuality)
-                ? requestedQuality
-                : (allowedMobileGroups.includes(context.modelGroup) ? context.modelGroup : 'flash'))
+            ? (allowedDrawGroups?.includes(selectedDrawGroup)
+                ? selectedDrawGroup
+                : (allowedDrawGroups?.includes(requestedQuality)
+                    ? requestedQuality
+                    : (allowedDrawGroups?.includes(context.modelGroup)
+                        ? context.modelGroup
+                        : (allowedDrawGroups?.[0]
+                            || (allowedMobileGroups.includes(context.modelGroup) ? context.modelGroup : 'flash')))))
             : (requestedQuality || 'flash')
         const isSelfPortrait = args.self_portrait === true || args.self_portrait === 'true'
         const rawCharacters = Array.isArray(args.characters) ? args.characters : []

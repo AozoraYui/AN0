@@ -65,7 +65,11 @@ function fakeClient() {
     const state = { calls: [], toolDiscoveryCalls: [], toolDiscovery: null, toolIntentCalls: [], toolExecutions: [], toolPlan: null, toolIntentError: null, decision: 'allow', output: '移动端回复正常。', reviewGate: null, chatGate: null, failed: false }
     const usageContext = new AsyncLocalStorage()
     state.client = {
-        activeModelPools: { flash: { chat: [{}] }, pro: { chat: [{}] } },
+        activeModelPools: {
+            flash: { chat: [{}], image: [{}] },
+            pro: { chat: [{}], image: [{}] },
+            ultra: { chat: [], image: [] }
+        },
         withUsageTracking(callback) {
             const tracker = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0,
                 promptReportedCalls: 0, completionReportedCalls: 0, calls: 0, missingUsageCalls: 0 }
@@ -177,6 +181,8 @@ try {
         assert.equal(hello.features.chat_options, true)
         assert.deepEqual(hello.model_groups.available, ['flash', 'pro'])
         assert.equal(hello.model_groups.default, 'flash')
+        assert.deepEqual(hello.model_groups.draw_available, ['flash', 'pro'])
+        assert.equal(hello.model_groups.draw_default, 'flash')
         assert.equal(hello.features.draw_image, false)
         assert.equal(hello.limits.max_frame_bytes, 8 * 1024 * 1024)
         assert.equal(hello.limits.max_image_chunk_bytes, 4 * 1024 * 1024)
@@ -464,17 +470,22 @@ try {
     const drawFixture = await fixture({ draw_image_enabled: true })
     try {
         const phone = await drawFixture.connect()
-        await phone.wait('server.hello')
+        const hello = await phone.wait('server.hello')
+        assert.deepEqual(hello.model_groups.draw_available, ['flash', 'pro'])
+        assert.equal(hello.model_groups.draw_default, 'flash')
         const auth = await register(phone, 'drawuser')
         assert.equal((await phone.request({ type: 'chat.send', text: '非法绘图选项', allow_draw: 1, request_id: 'bad-draw-option' }, 'chat.error')).code, 'invalid_field_type')
+        assert.equal((await phone.request({ type: 'chat.send', text: '非法绘图模型组', model_group: 'flash', allow_draw: true, draw_model_group: 'ultra', request_id: 'bad-draw-group' }, 'chat.error')).code, 'draw_model_group_unavailable')
         drawFixture.ai.toolPlan = [{ name: 'draw_image', args: { prompt: '一只蓝色猫咪' } }]
         const before = drawFixture.ai.toolExecutions.length
         await chat(phone, '帮我画一只蓝色猫咪', 'draw-not-authorized', undefined, { model_group: 'pro', allow_draw: false })
         assert.equal(drawFixture.ai.toolExecutions.length, before)
         assert.equal(drawFixture.ai.calls.filter(call => call.options.stage === 'mobile_chat').at(-1).group, 'pro')
-        const done = await chat(phone, '帮我画一只蓝色猫咪', 'draw-authorized', undefined, { model_group: 'pro', allow_draw: true })
+        const done = await chat(phone, '帮我画一只蓝色猫咪', 'draw-authorized', undefined, { model_group: 'pro', allow_draw: true, draw_model_group: 'flash' })
         assert.equal(done.saved, true)
         assert.equal(drawFixture.ai.toolExecutions.at(-1).name, 'draw_image')
+        assert.equal(drawFixture.ai.toolExecutions.at(-1).context.drawModelGroup, 'flash')
+        assert.deepEqual(drawFixture.ai.toolExecutions.at(-1).context.allowedDrawModelGroups, ['flash', 'pro'])
         assert.ok(drawFixture.ai.toolExecutions.at(-1).context.authorizedToolNames.includes('draw_image'))
         assert.equal(drawFixture.ai.toolExecutions.at(-1).context.userId, `mobile_${auth.account.id}`)
         assert.equal((await phone.wait('chat.image.start', 'draw-authorized')).mime_type, 'image/png')

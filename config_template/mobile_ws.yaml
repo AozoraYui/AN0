@@ -26,7 +26,8 @@ model_group: flash
 # 客户端可选的对话模型组；仅实际存在可用 chat 模型的组会下发给客户端。
 # model_group 必须包含在此列表中。未配置时兼容地允许 flash/pro/ultra。
 allowed_model_groups: [flash, pro, ultra]
-# 允许移动端在单轮请求中选择“允许绘图”。客户端勾选后仍要求本轮消息明确提出绘图。
+# 允许移动端在单轮请求中选择“允许绘图”和绘图模型组。绘图组来自 allowed_model_groups
+# 中实际配置了 draw_models 的组；客户端勾选后仍要求本轮消息明确提出绘图。
 # 默认关闭，避免升级服务端后意外开放图片生成额度。
 draw_image_enabled: false
 max_connections: 8

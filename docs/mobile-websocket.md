@@ -57,7 +57,7 @@ Authorization: Bearer <43-character-server-access-key>
 ```json
 {
   "type":"server.hello","protocol":3,"registration_enabled":true,
-  "model_groups":{"default":"flash","available":["flash","pro"]},
+  "model_groups":{"default":"flash","available":["flash","pro"],"draw_default":"flash","draw_available":["flash","pro"]},
   "authentication":["account.login","account.session","account.password_reset","account.register"],
   "limits":{"max_text_chars":12000,"auth_timeout_seconds":30,"request_timeout_seconds":120,"max_message_bytes":104857600,"max_frame_bytes":8388608,"max_image_chunk_bytes":4194304},
   "features":{"text_chat":true,"markdown":true,"qq_binding":true,"image_input":true,"chunked_image_upload":true,"tool_calling":true,"role_scoped_tools":true,"chat_options":true,"password_reset":true,"draw_image":false,"output_images":false,"admin_enrollment":true,"admin_tools":true,"streaming":false,"history_pagination":false,"request_id_required":true}
@@ -227,7 +227,7 @@ QQ 字段必须是字符串，不能只凭 QQ 号绑定。绑定码只能成功�
 
 `server.hello.features.markdown: true` 声明 Markdown 输出能力，`chat.done.format: "markdown"` 表示 `text` 是 Markdown 源文本，由客户端解析和渲染。JSON 中的 `\n` 会在解析后成为真正的换行，不要再次转义，也不要把整段答复包成代码块。移动端可支持标题、加粗、斜体、列表、引用、表格、链接和带语言标记的代码块；普通文字也能作为 Markdown 显示。错误、绑定和状态提示的 `message` 字段按普通文字展示。
 
-当 `features.chat_options` 为 true 时，`model_groups.available` 是本连接允许选择的模型组，`model_groups.default` 是默认组。客户端可在 `chat.send` 增加 `model_group` 和布尔值 `allow_draw`；未提供时分别回退到默认模型组和关闭绘图。服务端会再次校验模型组。绘图还必须由服务端 `draw_image_enabled: true` 开启、客户端本轮勾选，并由服务端确认用户明确提出绘图请求。绘图结果通过 `chat.image.start`、`chat.image.chunk`、`chat.image.end` 分块返回；单张输出上限由 `limits.max_output_image_bytes` 声明。
+当 `features.chat_options` 为 true 时，`model_groups.available` 是本连接允许选择的对话模型组，`model_groups.default` 是默认组；`model_groups.draw_available` 是实际配置了可用绘图模型的组，`model_groups.draw_default` 是默认绘图组。客户端可在 `chat.send` 增加 `model_group`、布尔值 `allow_draw` 和 `draw_model_group`；未提供时分别回退到默认对话组、关闭绘图和默认绘图组。服务端会再次校验模型组，绘图组还会校验必须存在于 `draw_available`。绘图还必须由服务端 `draw_image_enabled: true` 开启、存在可用绘图模型、客户端本轮勾选，并由服务端确认用户明确提出绘图请求。绘图组内配置多个模型时仍按服务端故障转移顺序选择具体模型。绘图结果通过 `chat.image.start`、`chat.image.chunk`、`chat.image.end` 分块返回；单张输出上限由 `limits.max_output_image_bytes` 声明。
 
 移动端提示词明确允许 Markdown，QQ 的纯文本限制只在 QQ 渠道生效。已有 `ai_prompt.yaml` 中旧模板的 QQ 格式要求会在构造移动端人设时限定作用范围，无需重写已有配置；其他自定义人设继续保留。共享记忆保留移动端的 Markdown 源文本及来源标记，当前回复格式由当前渠道决定，不随历史消息的来源变化。
 

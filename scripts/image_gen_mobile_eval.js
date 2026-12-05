@@ -37,6 +37,8 @@ try {
         requestId: 'mobile-draw-test',
         modelGroup: 'pro',
         allowedModelGroups: ['flash', 'pro'],
+        drawModelGroup: 'flash',
+        allowedDrawModelGroups: ['flash', 'pro'],
         mobileImages: [{ mimeType: 'image/png', buffer: inputImage }],
         maxGeneratedImageBytes: 1024 * 1024,
         async sendImage(buffer, mimeType, caption) {
@@ -47,13 +49,13 @@ try {
     assert.equal(result.ok, true)
     assert.equal(requests.length, 1)
     assert.equal(requests[0].type, 'image')
-    assert.equal(requests[0].modelGroup, 'pro')
+    assert.equal(requests[0].modelGroup, 'flash')
     assert.equal(requests[0].payload.contents[0].parts.some(part => part.inline_data?.mime_type === 'image/png'), true)
     assert.equal(sentImages.length, 1)
     assert.equal(sentImages[0].mimeType, 'image/png')
     assert.deepEqual(sentImages[0].buffer, outputImage)
     assert.match(sentImages[0].caption, /创作完成/)
-    console.log('image_gen_mobile_eval: passed (selected model group, mobile reference image, generated image delivery)')
+    console.log('image_gen_mobile_eval: passed (selected drawing group, mobile reference image, generated image delivery)')
 } finally {
     process.chdir(originalCwd)
     await fs.rm(tempDir, { recursive: true, force: true })
