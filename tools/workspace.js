@@ -4,13 +4,22 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import yaml from 'yaml'
 import { toolRegistry } from './registry.js'
-import { checkPathAllowed, checkPathAllowedForWrite, normalizeFuzzyFileName, rememberResolvedPath, resolvePathInput } from '../utils/file_access.js'
+import { checkPathAllowed, checkPathAllowedForWrite, normalizeFuzzyFileName, rememberResolvedPath, resolvePathInput, WORKSPACE_SENSITIVE_RG_EXCLUDES } from '../utils/file_access.js'
 
 const IGNORED_DIRS = new Set(['.git', 'node_modules', 'data/chroma_db'])
 
+function buildWorkspacePathPolicy(context = {}) {
+    return {
+        enforceWorkspaceRoots: true,
+        blockSensitive: true,
+        allowedRoots: Array.isArray(context?.allowedWorkspaceRoots) ? context.allowedWorkspaceRoots : undefined
+    }
+}
+
 function resolveAllowedPath(rawPath, context = {}, write = false) {
     const resolved = path.resolve(resolvePathInput(String(rawPath || '.'), context) || '.')
-    const check = write ? checkPathAllowedForWrite(resolved) : checkPathAllowed(resolved)
+    const policy = buildWorkspacePathPolicy(context)
+    const check = write ? checkPathAllowedForWrite(resolved, policy) : checkPathAllowed(resolved, policy)
     if (!check.allowed) return { ok: false, error: check.reason }
     rememberResolvedPath(context, check.realPath)
     return { ok: true, path: check.realPath }
@@ -119,6 +128,7 @@ export const workspaceListTool = {
         const maxDepth = normalizeLimit(args.depth, 1, 5)
         const limit = normalizeLimit(args.limit, 200, 1000)
         const includeHidden = args.include_hidden === true
+        const pathPolicy = buildWorkspacePathPolicy(context)
         const entries = []
         async function walk(directory, depth) {
             if (entries.length >= limit || depth > maxDepth) return
@@ -129,6 +139,8 @@ export const workspaceListTool = {
                 if (!includeHidden && child.name.startsWith('.')) continue
                 if (child.isDirectory() && IGNORED_DIRS.has(child.name)) continue
                 const fullPath = path.join(directory, child.name)
+                const childCheck = checkPathAllowed(fullPath, pathPolicy)
+                if (!childCheck.allowed) continue
                 let size = 0
                 let mtime = ''
                 try {
@@ -192,10 +204,12 @@ export const workspaceSearchTool = {
         if (!query) return { ok: false, recoverable: true, error: '搜索词不能为空。' }
         const limit = normalizeLimit(args.limit, 100, 500)
         const mode = args.mode === 'filename' ? 'filename' : 'content'
+        const pathPolicy = buildWorkspacePathPolicy(context)
+        const sensitiveGlobArgs = WORKSPACE_SENSITIVE_RG_EXCLUDES.flatMap(pattern => [`--glob=${pattern}`])
         const rgArgs = mode === 'filename'
-            ? ['--files', '--hidden', '--glob', '!node_modules/**', '--glob', '!.git/**']
-            : ['--line-number', '--column', '--no-heading', '--color', 'never', '--hidden', '--glob', '!node_modules/**', '--glob', '!.git/**']
-        if (args.glob) rgArgs.push('--glob', String(args.glob))
+            ? ['--files', '--hidden', '--glob=!node_modules/**', '--glob=!.git/**', ...sensitiveGlobArgs]
+            : ['--line-number', '--column', '--no-heading', '--color', 'never', '--hidden', '--glob=!node_modules/**', '--glob=!.git/**', ...sensitiveGlobArgs]
+        if (args.glob) rgArgs.push(`--glob=${String(args.glob)}`)
         if (args.case_sensitive !== true && mode === 'content') rgArgs.push('--ignore-case')
         if (mode === 'content') rgArgs.push('--fixed-strings', '--', query, '.')
         else rgArgs.push('.')
@@ -207,14 +221,18 @@ export const workspaceSearchTool = {
             if (mode === 'filename') {
                 const matchScore = scoreWorkspaceFilenameMatch(path.basename(line), query)
                 if (matchScore <= 0) continue
-                matches.push({ path: path.resolve(target.path, line), relativePath: line, type: 'file', matchScore, matchType: matchScore >= 95 ? 'exact' : 'fuzzy' })
+                const matchPath = path.resolve(target.path, line)
+                if (!checkPathAllowed(matchPath, pathPolicy).allowed) continue
+                matches.push({ path: matchPath, relativePath: line, type: 'file', matchScore, matchType: matchScore >= 95 ? 'exact' : 'fuzzy' })
                 continue
             }
             if (matches.length >= limit) break
             const match = line.match(/^(.+?):(\d+):(\d+):(.*)$/)
             if (!match) continue
+            const matchPath = path.resolve(target.path, match[1])
+            if (!checkPathAllowed(matchPath, pathPolicy).allowed) continue
             matches.push({
-                path: path.resolve(target.path, match[1]),
+                path: matchPath,
                 relativePath: match[1],
                 line: Number(match[2]),
                 column: Number(match[3]),
@@ -366,7 +384,8 @@ export const workspaceSurveyTool = {
             maxFiles: args.max_files,
             includeHidden: args.include_hidden
         })
-        const paths = walkResult.files
+        const pathPolicy = buildWorkspacePathPolicy(context)
+        const paths = walkResult.files.filter(filePath => checkPathAllowed(filePath, pathPolicy).allowed)
         const summaries = []
         for (const filePath of paths) {
             let source = ''

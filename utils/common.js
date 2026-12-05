@@ -128,18 +128,75 @@ function isPrivateIpv4(value) {
     if (parts.length !== 4 || parts.some(part => !Number.isInteger(part) || part < 0 || part > 255)) return false
     const [a, b] = parts
     return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127)
-        || (a === 169 && b === 254) || a === 172 && b >= 16 && b <= 31
-        || a === 192 && b === 168 || a === 198 && (b === 18 || b === 19)
+        || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
+        || (a === 192 && b === 168) || (a === 198 && (b === 18 || b === 19))
         || a >= 224
 }
 
-function isPrivateIp(value) {
-    const ip = String(value || '').toLowerCase()
+function ipv4FromTwoGroups(high, low) {
+    return `${(high >> 8) & 0xff}.${high & 0xff}.${(low >> 8) & 0xff}.${low & 0xff}`
+}
+
+function parseIpv6Groups(value) {
+    const raw = String(value || '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0]
+    if (!raw || !net.isIPv6(raw)) return null
+    let normalized = raw
+    const lastColon = normalized.lastIndexOf(':')
+    if (lastColon >= 0 && normalized.slice(lastColon + 1).includes('.')) {
+        const ipv4Part = normalized.slice(lastColon + 1)
+        if (!net.isIPv4(ipv4Part)) return null
+        const octets = ipv4Part.split('.').map(Number)
+        const hi = ((octets[0] << 8) | octets[1]).toString(16)
+        const lo = ((octets[2] << 8) | octets[3]).toString(16)
+        normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`
+    }
+    const halves = normalized.split('::')
+    if (halves.length > 2) return null
+    const left = halves[0] ? halves[0].split(':') : []
+    const right = halves.length === 2 && halves[1] ? halves[1].split(':') : []
+    if (halves.length === 1 && left.length !== 8) return null
+    if (halves.length === 2 && left.length + right.length > 7) return null
+    const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0
+    const rawGroups = [...left, ...Array(missing).fill('0'), ...right]
+    if (rawGroups.length !== 8) return null
+    const groups = rawGroups.map(part => (/^[0-9a-f]{1,4}$/.test(part) ? parseInt(part, 16) : NaN))
+    return groups.some(Number.isNaN) ? null : groups
+}
+
+export function isPrivateIp(value) {
+    const ip = String(value || '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0]
     if (net.isIPv4(ip)) return isPrivateIpv4(ip)
-    if (!net.isIPv6(ip)) return false
-    if (ip === '::1' || ip === '::' || ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) return true
-    const mapped = ip.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/)
-    return Boolean(mapped && isPrivateIpv4(mapped[1]))
+    const g = parseIpv6Groups(ip)
+    if (!g) return false
+    const allZeroPrefix5 = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0
+    // :: and ::1
+    if (allZeroPrefix5 && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true
+    // IPv4-mapped ::ffff:0:0/96 (covers both dotted and canonical hex forms like ::ffff:7f00:1)
+    if (allZeroPrefix5 && g[5] === 0xffff) return isPrivateIpv4(ipv4FromTwoGroups(g[6], g[7]))
+    // IPv4-compatible ::/96
+    if (allZeroPrefix5 && g[5] === 0) return isPrivateIpv4(ipv4FromTwoGroups(g[6], g[7]))
+    // IPv4-translated ::ffff:0:0:0/96
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+        return isPrivateIpv4(ipv4FromTwoGroups(g[6], g[7]))
+    }
+    // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+    if (g[0] === 0x0064 && g[1] === 0xff9b) {
+        if (g[2] === 0x0001) return true
+        if (g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return isPrivateIpv4(ipv4FromTwoGroups(g[6], g[7]))
+    }
+    // 6to4 2002::/16 embeds IPv4 in groups 1 and 2
+    if (g[0] === 0x2002) return isPrivateIpv4(ipv4FromTwoGroups(g[1], g[2]))
+    // Teredo 2001::/32 embeds obfuscated IPv4 in groups 6 and 7
+    if (g[0] === 0x2001 && g[1] === 0x0000) return isPrivateIpv4(ipv4FromTwoGroups(g[6] ^ 0xffff, g[7] ^ 0xffff))
+    // Unique local fc00::/7, link-local fe80::/10, site-local fec0::/10, multicast ff00::/8
+    if ((g[0] & 0xfe00) === 0xfc00) return true
+    if ((g[0] & 0xffc0) === 0xfe80) return true
+    if ((g[0] & 0xffc0) === 0xfec0) return true
+    if ((g[0] & 0xff00) === 0xff00) return true
+    // Discard 100::/64 and documentation 2001:db8::/32
+    if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true
+    if (g[0] === 0x2001 && g[1] === 0x0db8) return true
+    return false
 }
 
 function isPrivateHostname(hostname) {
@@ -177,20 +234,92 @@ export function isConfiguredPrivateNetworkUrl(targetUrl, origins = Config.WEB_FE
     }
 }
 
-export async function assertPublicUrl(targetUrl, options = {}) {
+function normalizeResolvedAddresses(records = []) {
+    const list = Array.isArray(records) ? records : [records]
+    return list
+        .map(item => {
+            if (typeof item === 'string') {
+                const family = net.isIP(item)
+                return family ? { address: item, family } : null
+            }
+            const address = String(item?.address || '').trim()
+            const family = item?.family === 4 || item?.family === 6 ? item.family : net.isIP(address)
+            return address && family ? { address, family } : null
+        })
+        .filter(Boolean)
+}
+
+export async function resolvePublicUrl(targetUrl, options = {}) {
     const parsed = new URL(targetUrl)
     if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error(`不支持的网络协议: ${parsed.protocol}`)
-    if (options.allowPrivateNetwork === true) return parsed
-    if (options.allowConfiguredPrivateNetwork === true && isConfiguredPrivateNetworkUrl(parsed, options.privateNetworkOrigins)) return parsed
+    if (options.allowPrivateNetwork === true) return { url: parsed, addresses: null }
+    if (options.allowConfiguredPrivateNetwork === true && isConfiguredPrivateNetworkUrl(parsed, options.privateNetworkOrigins)) {
+        return { url: parsed, addresses: null }
+    }
     if (isPrivateHostname(parsed.hostname)) throw new Error('为避免 SSRF，已阻止访问本机或内网地址')
-    let addresses
+
+    const bareHost = parsed.hostname.replace(/^\[|\]$/g, '')
+    const literalFamily = net.isIP(bareHost)
+    if (literalFamily) {
+        if (isPrivateIp(bareHost)) throw new Error('为避免 SSRF，已阻止访问本机或内网地址')
+        return { url: parsed, addresses: [{ address: bareHost, family: literalFamily }] }
+    }
+
+    const lookupFn = typeof options.dnsLookup === 'function' ? options.dnsLookup : dns.lookup
+    let records
     try {
-        addresses = (await dns.lookup(parsed.hostname, { all: true, verbatim: true })).map(item => item.address)
+        records = normalizeResolvedAddresses(await lookupFn(bareHost, { all: true, verbatim: true }))
     } catch {
         throw new Error('无法解析目标域名，已阻止网络请求')
     }
-    if (addresses.some(isPrivateIp)) throw new Error('为避免 SSRF，目标域名解析到了本机或内网地址')
-    return parsed
+    if (records.length === 0) throw new Error('无法解析目标域名，已阻止网络请求')
+    if (records.some(item => isPrivateIp(item.address))) throw new Error('为避免 SSRF，目标域名解析到了本机或内网地址')
+    return { url: parsed, addresses: records }
+}
+
+export async function assertPublicUrl(targetUrl, options = {}) {
+    const { url } = await resolvePublicUrl(targetUrl, options)
+    return url
+}
+
+function createPinnedLookup(addresses, forcedFamily) {
+    return (hostname, lookupOptions, callback) => {
+        let opts = lookupOptions
+        let cb = callback
+        if (typeof opts === 'function') {
+            cb = opts
+            opts = {}
+        }
+        const requestedFamily = opts?.family === 4 || opts?.family === 6
+            ? opts.family
+            : (forcedFamily === 4 || forcedFamily === 6 ? forcedFamily : 0)
+        const matching = requestedFamily
+            ? addresses.filter(item => item.family === requestedFamily)
+            : addresses
+        if (matching.length === 0) {
+            const err = new Error(`未找到匹配 IPv${requestedFamily} 的已校验公网地址: ${hostname}`)
+            err.code = 'ENOTFOUND'
+            cb(err)
+            return
+        }
+        if (opts?.all) {
+            cb(null, matching.map(item => ({ address: item.address, family: item.family })))
+            return
+        }
+        cb(null, matching[0].address, matching[0].family)
+    }
+}
+
+function stripCrossOriginRedirectHeaders(headers = {}) {
+    return Object.fromEntries(
+        Object.entries(headers || {}).filter(([name]) => !/^(authorization|proxy-authorization|cookie|referer)$/i.test(name))
+    )
+}
+
+function stripRedirectBodyHeaders(headers = {}) {
+    return Object.fromEntries(
+        Object.entries(headers || {}).filter(([name]) => !/^(content-length|content-type|transfer-encoding)$/i.test(name))
+    )
 }
 
 function normalizeProxyUrl(value = '') {
@@ -296,21 +425,31 @@ export async function fetchWithProxy(url, options = {}) {
     const requestTimeout = options.timeout || 600000
     const maxRedirects = Math.max(0, Math.min(10, Number(options.maxRedirects ?? 5) || 0))
     const maxResponseBytes = Math.max(1024, Number(options.maxResponseBytes) || DEFAULT_MAX_RESPONSE_BYTES)
-    const request = (targetUrl, redirectCount = 0) => new Promise((resolve, reject) => {
-        assertPublicUrl(targetUrl, options).then(urlObj => {
+    const request = (
+        targetUrl,
+        redirectCount = 0,
+        currentHeaders = { ...(options.headers || {}) },
+        currentMethod = options.method || 'GET',
+        currentBody = options.body
+    ) => new Promise((resolve, reject) => {
+        resolvePublicUrl(targetUrl, options).then(({ url: urlObj, addresses }) => {
         if (signal?.aborted) {
             reject(createAbortError())
             return
         }
         const httpModule = urlObj.protocol === 'https:' ? https : http
+        const forcedFamily = options.family === 4 || options.family === 6 ? options.family : undefined
         const requestOptions = {
             hostname: urlObj.hostname,
             port: urlObj.port || (urlObj.protocol === 'https:' ? 443 : 80),
             path: urlObj.pathname + urlObj.search,
-            method: options.method || 'GET',
-            headers: options.headers || {},
+            method: currentMethod,
+            headers: currentHeaders,
             agent: agent,
-            family: options.family === 4 || options.family === 6 ? options.family : undefined,
+            family: forcedFamily,
+            lookup: (!agent && Array.isArray(addresses) && addresses.length > 0)
+                ? createPinnedLookup(addresses, forcedFamily)
+                : undefined,
             timeout: requestTimeout
         }
         const req = httpModule.request(requestOptions, (res) => {
@@ -321,8 +460,20 @@ export async function fetchWithProxy(url, options = {}) {
             if (location && res.statusCode >= 300 && res.statusCode < 400 && options.redirect !== 'manual' && redirectCount < maxRedirects) {
                 res.resume()
                 cleanupAbort()
-                const nextUrl = new URL(location, targetUrl).toString()
-                resolve(request(nextUrl, redirectCount + 1))
+                const nextUrlObj = new URL(location, targetUrl)
+                let nextHeaders = { ...currentHeaders }
+                let nextMethod = currentMethod
+                let nextBody = currentBody
+                if (nextUrlObj.origin !== urlObj.origin) {
+                    nextHeaders = stripCrossOriginRedirectHeaders(nextHeaders)
+                }
+                const upperMethod = String(currentMethod || 'GET').toUpperCase()
+                if ((res.statusCode === 303 && upperMethod !== 'GET' && upperMethod !== 'HEAD') || ((res.statusCode === 301 || res.statusCode === 302) && upperMethod === 'POST')) {
+                    nextMethod = 'GET'
+                    nextBody = undefined
+                    nextHeaders = stripRedirectBodyHeaders(nextHeaders)
+                }
+                resolve(request(nextUrlObj.toString(), redirectCount + 1, nextHeaders, nextMethod, nextBody))
                 return
             }
             const chunks = []
@@ -371,7 +522,7 @@ export async function fetchWithProxy(url, options = {}) {
             reject(error)
         })
         req.on('timeout', () => { req.destroy(new Error('请求超时')); reject(new Error('请求超时')) })
-        if (options.body) req.write(options.body)
+        if (currentBody) req.write(currentBody)
         req.end()
         }).catch(reject)
     })

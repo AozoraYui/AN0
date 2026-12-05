@@ -1,4 +1,5 @@
 import { pluginLogger as logger } from './plugin_logger.js'
+import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawn, execFile } from 'node:child_process'
@@ -17,7 +18,7 @@ const VECTOR_WRITE_TIMEOUT_MS = 300000
 const VECTOR_WRITE_RETRY_COUNT = 3
 const VECTOR_WRITE_RETRY_BASE_MS = 1500
 const VECTOR_WRITE_CHUNK_SIZE = 32
-const VECTOR_SERVER_PROTOCOL_VERSION = '2026-07-25.9'
+const VECTOR_SERVER_PROTOCOL_VERSION = '2026-12-05.10'
 
 function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms))
@@ -215,11 +216,11 @@ async function terminatePid(pid) {
     return !processExists(pid)
 }
 
-async function postJson(url, body, timeoutMs = 30000) {
+async function postJson(url, body, timeoutMs = 30000, headers = {}) {
     try {
         const res = await fetch(url, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...headers },
             body: safeJsonStringify(body),
             signal: AbortSignal.timeout(timeoutMs)
         })
@@ -271,6 +272,12 @@ export class VectorDBClient {
         this.lastError = ''
         this.writeQueue = Promise.resolve()
         this.recoveryPromise = null
+        const configuredToken = String(process.env.AI_PLUGIN_VECTOR_AUTH_TOKEN || '').trim()
+        this.authToken = configuredToken.length >= 16 ? configuredToken : randomBytes(32).toString('hex')
+    }
+
+    getAuthHeaders() {
+        return { Authorization: `Bearer ${this.authToken}` }
     }
 
     get enabled() {
@@ -305,12 +312,16 @@ export class VectorDBClient {
         try {
             const res = await fetch(`${this.serverUrl}/health`, {
                 method: 'GET',
+                headers: this.getAuthHeaders(),
                 signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS)
             })
             if (!res.ok) {
                 this.isReady = false
-                this.lastError = `${this.serverUrl} 已被占用，/health 返回 HTTP ${res.status}`
-                return { reachable: true, compatible: false, ready: false, error: this.lastError }
+                const unauthorized = res.status === 401
+                this.lastError = unauthorized
+                    ? `${this.serverUrl} 向量服务鉴权令牌不匹配（HTTP 401），将尝试重建托管进程`
+                    : `${this.serverUrl} 已被占用，/health 返回 HTTP ${res.status}`
+                return { reachable: true, compatible: false, ready: false, unauthorized, error: this.lastError }
             }
             const data = await res.json()
             const model = typeof data?.model === 'string' ? data.model.trim() : ''
@@ -434,7 +445,7 @@ export class VectorDBClient {
         }
         if (health.reachable) {
             if (!health.compatible) {
-                if (!cleanupTried && health.model && health.collection && await this.stopOwnedVectorServer(this.lastError)) {
+                if (!cleanupTried && (health.unauthorized || (health.model && health.collection)) && await this.stopOwnedVectorServer(this.lastError)) {
                     await sleep(800)
                     return await this._init(true)
                 }
@@ -486,7 +497,8 @@ export class VectorDBClient {
             env: {
                 ...process.env,
                 PYTHONUNBUFFERED: '1',
-                AI_PLUGIN_VECTOR_MODEL: this.modelName
+                AI_PLUGIN_VECTOR_MODEL: this.modelName,
+                AI_PLUGIN_VECTOR_AUTH_TOKEN: this.authToken
             }
         })
 
@@ -616,8 +628,8 @@ export class VectorDBClient {
             for (const chunk of chunkArray(normalized, VECTOR_WRITE_CHUNK_SIZE)) {
                 const data = await this.requestWithRetries(`写入 ${chunk.length} 个片段`, async () => {
                     return chunk.length === 1
-                        ? await postJson(`${this.serverUrl}/add`, chunk[0], VECTOR_WRITE_TIMEOUT_MS)
-                        : await postJson(`${this.serverUrl}/add_many`, { documents: chunk }, VECTOR_WRITE_TIMEOUT_MS)
+                        ? await postJson(`${this.serverUrl}/add`, chunk[0], VECTOR_WRITE_TIMEOUT_MS, this.getAuthHeaders())
+                        : await postJson(`${this.serverUrl}/add_many`, { documents: chunk }, VECTOR_WRITE_TIMEOUT_MS, this.getAuthHeaders())
                 })
                 if (Number(data?.failed) > 0) {
                     logger.warn(`[AI-Plugin] 向量记忆写入跳过 ${Number(data.failed)} 个异常片段: ${safeJsonStringify(data.failures || []).slice(0, 500)}`)
@@ -651,7 +663,7 @@ export class VectorDBClient {
         let lastError = null
         for (let attempt = 0; attempt < 3; attempt++) {
             try {
-                const data = await postJson(`${this.serverUrl}/search`, body, 60000)
+                const data = await postJson(`${this.serverUrl}/search`, body, 60000, this.getAuthHeaders())
                 this.lastError = ''
                 return Array.isArray(data?.results) ? data.results : []
             } catch (err) {
@@ -690,7 +702,7 @@ export class VectorDBClient {
             }
         }
         try {
-            const data = await postJson(`${this.serverUrl}/stats`, {}, 30000)
+            const data = await postJson(`${this.serverUrl}/stats`, {}, 30000, this.getAuthHeaders())
             const count = Number(data?.count)
             return {
                 enabled: true,
@@ -727,7 +739,7 @@ export class VectorDBClient {
         const ready = await this.waitForReady(60000)
         if (!ready) return false
         try {
-            const data = await this.requestWithRetries('重置索引', () => postJson(`${this.serverUrl}/reset`, {}, 120000), 2)
+            const data = await this.requestWithRetries('重置索引', () => postJson(`${this.serverUrl}/reset`, {}, 120000, this.getAuthHeaders()), 2)
             return data?.success === true
         } catch (err) {
             this.lastError = formatFetchError(err)
@@ -745,7 +757,7 @@ export class VectorDBClient {
         const ready = await this.waitForReady(0)
         if (!ready) return false
         try {
-            const data = await this.requestWithRetries('条件删除', () => postJson(`${this.serverUrl}/delete_where`, { where: sanitizeMetadata(where) }, 120000), 2)
+            const data = await this.requestWithRetries('条件删除', () => postJson(`${this.serverUrl}/delete_where`, { where: sanitizeMetadata(where) }, 120000, this.getAuthHeaders()), 2)
             return data?.success === true
         } catch (err) {
             this.lastError = formatFetchError(err)

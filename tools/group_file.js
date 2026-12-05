@@ -12,6 +12,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { toolRegistry } from './registry.js'
 import { fetchWithProxy, takeSourceMsg } from '../utils/common.js'
+import { checkPathAllowedForWrite } from '../utils/file_access.js'
 
 const GF_MAX_DEPTH = 3          // 递归遍历群文件夹的最大深度
 const GF_DL_MAX_RETRIES = 3     // 下载重试次数
@@ -130,12 +131,19 @@ function resolveSaveDir(inputDir) {
     } else {
         baseDir = path.join(process.cwd(), 'resources', 'noa', 'group-download')
     }
+    const check = checkPathAllowedForWrite(baseDir, { enforceWorkspaceRoots: true, blockSensitive: true })
+    if (!check.allowed) {
+        return { error: `保存目录不受允许: ${check.reason}` }
+    }
     try {
-        fs.mkdirSync(baseDir, { recursive: true })
+        if (fs.existsSync(check.realPath) && !fs.statSync(check.realPath).isDirectory()) {
+            return { error: `保存路径不是目录: ${check.realPath}` }
+        }
+        fs.mkdirSync(check.realPath, { recursive: true })
     } catch (err) {
         return { error: `创建保存目录失败: ${err.message}` }
     }
-    return { dir: fs.realpathSync(baseDir) }
+    return { dir: fs.realpathSync(check.realPath) }
 }
 
 // 下载单个 URL 到目标目录，返回保存结果

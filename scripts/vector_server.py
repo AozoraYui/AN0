@@ -6,6 +6,7 @@ This service keeps all embeddings and ChromaDB data on the local machine.
 Node talks to it over 127.0.0.1 only.
 """
 
+import hmac
 import json
 import os
 import sys
@@ -27,7 +28,10 @@ from sentence_transformers import SentenceTransformer
 CHROMA_DB_PATH = sys.argv[1] if len(sys.argv) > 1 else "./chroma_db"
 SERVER_HOST = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"
 SERVER_PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 9901
-SERVER_VERSION = "2026-07-25.9"
+SERVER_VERSION = "2026-12-05.10"
+AUTH_TOKEN = os.environ.get("AI_PLUGIN_VECTOR_AUTH_TOKEN", "").strip()
+MIN_AUTH_TOKEN_LEN = 16
+LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 MAX_DOCUMENTS_PER_REQUEST = 64
 MAX_TEXT_CHARS = 12000
@@ -222,8 +226,25 @@ def update_cached_count():
 
 
 class VectorDBHandler(BaseHTTPRequestHandler):
+    def _is_authorized(self):
+        if len(AUTH_TOKEN) < MIN_AUTH_TOKEN_LEN:
+            return False
+        header = str(self.headers.get("Authorization", "") or "").strip()
+        if not header.startswith("Bearer "):
+            return False
+        provided = header[7:].strip()
+        return bool(provided) and hmac.compare_digest(provided, AUTH_TOKEN)
+
+    def _require_auth(self):
+        if self._is_authorized():
+            return True
+        write_json(self, 401, {"success": False, "error": "unauthorized"})
+        return False
+
     def do_GET(self):
         try:
+            if not self._require_auth():
+                return
             if self.path == "/health":
                 self.handle_health()
             elif self.path == "/stats":
@@ -235,6 +256,8 @@ class VectorDBHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
+            if not self._require_auth():
+                return
             if self.path == "/health":
                 self.handle_health()
             elif self.path in ("/add", "/upsert"):
@@ -473,6 +496,12 @@ class ReusableHTTPServer(ThreadingHTTPServer):
 
 
 def main():
+    if SERVER_HOST not in LOOPBACK_HOSTS:
+        print(f"Refusing to bind vector server to non-loopback host: {SERVER_HOST}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    if len(AUTH_TOKEN) < MIN_AUTH_TOKEN_LEN:
+        print("AI_PLUGIN_VECTOR_AUTH_TOKEN must be set (at least 16 chars) before starting vector_server.py", file=sys.stderr, flush=True)
+        sys.exit(1)
     os.makedirs(CHROMA_DB_PATH, exist_ok=True)
     server = ReusableHTTPServer((SERVER_HOST, SERVER_PORT), VectorDBHandler)
     print(f"HTTP server listening at http://{SERVER_HOST}:{SERVER_PORT}, version={SERVER_VERSION}", flush=True)

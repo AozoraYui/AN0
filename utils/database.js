@@ -17,6 +17,10 @@ const LEGACY_DB_FILES = ['ai_plugin.db', 'ai_assistant.db']
 
 export const DB_FILE = path.join(DATA_DIR, 'ai_plugin.db')
 
+export function escapeLikePattern(value) {
+    return String(value ?? '').replace(/[\\%_]/g, '\\$&')
+}
+
 function moveFileSync(from, to) {
     try {
         fs.renameSync(from, to)
@@ -111,7 +115,23 @@ export class AIDatabase {
         this.db.run('PRAGMA journal_mode = WAL')
         this.db.run('PRAGMA foreign_keys = ON')
         this.db.run('PRAGMA wal_autocheckpoint = 1000')
+        this._txQueue = Promise.resolve()
         this._initPromise = this.initTables()
+    }
+
+    _enqueueTx(task) {
+        const next = this._txQueue.then(task, task)
+        this._txQueue = next.then(() => {}, () => {})
+        return next
+    }
+
+    _run(sql, params = []) {
+        return new Promise((resolve, reject) => {
+            this.db.run(sql, params, function(err) {
+                if (err) reject(err)
+                else resolve({ lastID: this.lastID, changes: this.changes })
+            })
+        })
     }
 
     async waitForReady() {
@@ -469,82 +489,65 @@ export class AIDatabase {
         })
     }
 
-    saveConversation(userId, history) {
-        return new Promise((resolve, reject) => {
-            const userIdStr = String(userId)
-            
-            // 获取日期（从第一条对话中获取）
-            const dateStr = history.length > 0 && history[0].date_str 
-                ? history[0].date_str 
-                : new Date().toISOString().split('T')[0]
-            const historyWithDate = history.map(turn => ({
-                ...turn,
-                date_str: turn.date_str || dateStr
-            }))
+    async saveConversation(userId, history) {
+        await this.waitForReady()
+        const userIdStr = String(userId)
+        const list = Array.isArray(history) ? history : []
+        const dateStr = list.length > 0 && list[0].date_str
+            ? list[0].date_str
+            : new Date().toISOString().split('T')[0]
+        const historyWithDate = list.map(turn => ({
+            ...turn,
+            date_str: turn.date_str || dateStr
+        }))
 
-            logger.debug(`[AI-Plugin] 保存用户 ${userId} 的 ${history.length} 条对话到 SQLite，日期: ${dateStr}`)
+        logger.debug(`[AI-Plugin] 保存用户 ${userId} 的 ${list.length} 条对话到 SQLite，日期: ${dateStr}`)
 
-            // 先删除该用户该日期的旧数据
-            this.db.run('DELETE FROM user_histories WHERE user_id = ? AND date_str = ?', [userIdStr, dateStr], (err) => {
-                if (err) {
-                    logger.error(`[AI-Plugin] 删除用户 ${userId} 的旧数据失败:`, err)
-                    reject(err)
-                    return
+        await this._enqueueTx(async () => {
+            let inTx = false
+            try {
+                await this._run('BEGIN IMMEDIATE')
+                inTx = true
+                await this._run('DELETE FROM user_histories WHERE user_id = ? AND date_str = ?', [userIdStr, dateStr])
+
+                const batchSize = 64
+                for (let offset = 0; offset < historyWithDate.length; offset += batchSize) {
+                    const batch = historyWithDate.slice(offset, offset + batchSize)
+                    const placeholders = batch.map(() => '(?, ?, ?, ?, ?)').join(', ')
+                    const args = batch.flatMap(turn => [
+                        userIdStr,
+                        turn.role,
+                        JSON.stringify(turn.parts),
+                        JSON.stringify(turn.meta || {}),
+                        turn.date_str
+                    ])
+                    await this._run(
+                        `INSERT INTO user_histories (user_id, role, parts, meta, date_str) VALUES ${placeholders}`,
+                        args
+                    )
                 }
-                
-                if (history.length === 0) {
-                    logger.debug(`[AI-Plugin] 没有数据需要保存，跳过插入`)
-                    resolve()
-                    return
+
+                await this._run('COMMIT')
+                inTx = false
+            } catch (err) {
+                if (inTx) {
+                    await this._run('ROLLBACK').catch(() => {})
                 }
-                
-                logger.debug(`[AI-Plugin] 已删除用户 ${userId} 在 ${dateStr} 的旧数据，准备插入 ${history.length} 条新数据`)
-                
-                // 再插入新的完整历史
-                const insert = this.db.prepare(`
-                    INSERT INTO user_histories (user_id, role, parts, meta, date_str)
-                    VALUES (?, ?, ?, ?, ?)
-                `)
-                
-                try {
-                    this.db.serialize(() => {
-                        this.db.run('BEGIN TRANSACTION')
-                        
-                        for (const turn of historyWithDate) {
-                            insert.run(
-                                userIdStr,
-                                turn.role,
-                                JSON.stringify(turn.parts),
-                                JSON.stringify(turn.meta || {}),
-                                turn.date_str
-                            )
-                        }
-                        
-                        this.db.run('COMMIT', (err) => {
-                            insert.finalize()
-                            if (err) {
-                                logger.error(`[AI-Plugin] 提交事务失败:`, err)
-                                reject(err)
-                            } else {
-                                this.getVectorHistoryRowsByUserDate(userIdStr, dateStr)
-                                    .then(rows => replaceHistoryRowsVectorIndex(userIdStr, dateStr, rows))
-                                    .catch(err => logger.warn(`[AI-Plugin] 对话向量索引读取 row id 失败: ${err.message}`))
-                                logger.debug(`[AI-Plugin] 成功保存用户 ${userId} 的 ${history.length} 条对话`)
-                                resolve()
-                            }
-                        })
-                    })
-                } catch (err) {
-                    insert.finalize()
-                    logger.error(`[AI-Plugin] 插入数据时出错:`, err)
-                    reject(err)
-                }
-            })
+                logger.error(`[AI-Plugin] 保存用户 ${userId} 对话事务失败并已回滚:`, err)
+                throw err
+            }
         })
+
+        if (historyWithDate.length > 0) {
+            this.getVectorHistoryRowsByUserDate(userIdStr, dateStr)
+                .then(rows => replaceHistoryRowsVectorIndex(userIdStr, dateStr, rows))
+                .catch(err => logger.warn(`[AI-Plugin] 对话向量索引读取 row id 失败: ${err.message}`))
+        }
+        logger.debug(`[AI-Plugin] 成功保存用户 ${userId} 的 ${list.length} 条对话`)
     }
 
-    // A single INSERT makes the user/model pair atomic without opening a transaction
-    // that could capture unrelated writes on this shared SQLite connection.
+    // A single INSERT serialized on _txQueue keeps each user/model pair atomic
+    // and prevents interleaving with explicit transactions on this shared connection.
     async appendConversationTurns(userId, turns) {
         await this.waitForReady()
         if (!Array.isArray(turns) || turns.length === 0) return
@@ -556,34 +559,27 @@ export class AIDatabase {
         }))
         const args = rows.flatMap(row => [row.user_id, row.role, JSON.stringify(row.parts), JSON.stringify(row.meta), row.date_str])
         const placeholders = rows.map(() => '(?, ?, ?, ?, ?)').join(', ')
-        const lastID = await new Promise((resolve, reject) => {
-            this.db.run(`INSERT INTO user_histories (user_id, role, parts, meta, date_str) VALUES ${placeholders}`, args, function(error) {
-                error ? reject(error) : resolve(this.lastID)
-            })
-        })
+        const { lastID } = await this._enqueueTx(() => this._run(
+            `INSERT INTO user_histories (user_id, role, parts, meta, date_str) VALUES ${placeholders}`,
+            args
+        ))
         queueHistoryRowsVectorIndex(rows.map((row, index) => ({ ...row, id: lastID - rows.length + index + 1 })))
     }
 
-    saveConversationEntry(userId, role, parts, dateStr, meta = {}) {
-        return new Promise((resolve, reject) => {
-            this.db.run(`
-                INSERT INTO user_histories (user_id, role, parts, meta, date_str)
-                VALUES (?, ?, ?, ?, ?)
-            `, [String(userId), role, JSON.stringify(parts), JSON.stringify(meta || {}), dateStr], function(err) {
-                if (err) reject(err)
-                else {
-                    queueHistoryRowsVectorIndex([{
-                        id: this.lastID,
-                        user_id: String(userId),
-                        role,
-                        parts,
-                        meta,
-                        date_str: dateStr
-                    }])
-                    resolve()
-                }
-            })
-        })
+    async saveConversationEntry(userId, role, parts, dateStr, meta = {}) {
+        await this.waitForReady()
+        const { lastID } = await this._enqueueTx(() => this._run(`
+            INSERT INTO user_histories (user_id, role, parts, meta, date_str)
+            VALUES (?, ?, ?, ?, ?)
+        `, [String(userId), role, JSON.stringify(parts), JSON.stringify(meta || {}), dateStr]))
+        queueHistoryRowsVectorIndex([{
+            id: lastID,
+            user_id: String(userId),
+            role,
+            parts,
+            meta,
+            date_str: dateStr
+        }])
     }
 
     saveGroupMessageLog(log) {
@@ -667,8 +663,8 @@ export class AIDatabase {
             }
             const q = String(options.query || '').trim()
             if (q) {
-                const like = `%${q}%`
-                query += ' AND (normalized_text LIKE ? OR nickname LIKE ? OR user_id LIKE ? OR group_id LIKE ?)'
+                const like = `%${escapeLikePattern(q)}%`
+                query += " AND (normalized_text LIKE ? ESCAPE '\\' OR nickname LIKE ? ESCAPE '\\' OR user_id LIKE ? ESCAPE '\\' OR group_id LIKE ? ESCAPE '\\')"
                 params.push(like, like, like, like)
             }
             query = appendLimitClause(`${query} ORDER BY id DESC`, params, options.limit, 60, 300)
@@ -900,12 +896,12 @@ export class AIDatabase {
                 SELECT id
                 FROM group_message_logs
                 WHERE group_id = ?
-                  AND (message_id = ? OR message_id LIKE ?)
+                  AND (message_id = ? OR message_id LIKE ? ESCAPE '\\')
                   AND image_meta IS NOT NULL
                   AND image_meta != '[]'
                 ORDER BY CASE WHEN message_id = ? THEN 0 ELSE 1 END, id ASC
                 LIMIT 1
-            `, [group, message, `${message}:part:%`, message], (findErr, row) => {
+            `, [group, message, `${escapeLikePattern(message)}:part:%`, message], (findErr, row) => {
                 if (findErr) {
                     reject(findErr)
                     return
@@ -928,10 +924,10 @@ export class AIDatabase {
                 this.db.get(`
                     SELECT id, group_id, message_id, seq, user_id, nickname, normalized_text, image_meta, image_summary, is_command, is_bot, created_at
                     FROM group_message_logs
-                    WHERE group_id = ? AND (message_id = ? OR message_id LIKE ?)
+                    WHERE group_id = ? AND (message_id = ? OR message_id LIKE ? ESCAPE '\\')
                     ORDER BY CASE WHEN message_id = ? THEN 0 ELSE 1 END, id ASC
                     LIMIT 1
-                `, [String(groupId), String(messageId), `${String(messageId)}:part:%`, String(messageId)], (err, result) => {
+                `, [String(groupId), String(messageId), `${escapeLikePattern(messageId)}:part:%`, String(messageId)], (err, result) => {
                     if (err) reject(err)
                     else resolve(result ? normalizeGroupMessageRow(result) : null)
                 })
@@ -1007,8 +1003,8 @@ export class AIDatabase {
 
             const q = String(options.query || '').trim()
             if (q) {
-                const like = `%${q}%`
-                query += ' AND (normalized_text LIKE ? OR image_summary LIKE ? OR nickname LIKE ? OR user_id LIKE ? OR group_id LIKE ?)'
+                const like = `%${escapeLikePattern(q)}%`
+                query += " AND (normalized_text LIKE ? ESCAPE '\\' OR image_summary LIKE ? ESCAPE '\\' OR nickname LIKE ? ESCAPE '\\' OR user_id LIKE ? ESCAPE '\\' OR group_id LIKE ? ESCAPE '\\')"
                 params.push(like, like, like, like, like)
             }
 
@@ -1066,9 +1062,9 @@ export class AIDatabase {
                 params.push(Number(options.startAfterId) || 0)
             }
             if (options.excludeMessageId) {
-                query += ' AND (message_id IS NULL OR (message_id != ? AND message_id NOT LIKE ?))'
+                query += " AND (message_id IS NULL OR (message_id != ? AND message_id NOT LIKE ? ESCAPE '\\'))"
                 const messageId = String(options.excludeMessageId)
-                params.push(messageId, `${messageId}:part:%`)
+                params.push(messageId, `${escapeLikePattern(messageId)}:part:%`)
             }
             if (options.excludeCommands === true) {
                 query += ' AND is_command = 0'
@@ -1076,8 +1072,8 @@ export class AIDatabase {
 
             const q = String(options.query || '').trim()
             if (q) {
-                const like = `%${q}%`
-                query += ' AND (normalized_text LIKE ? OR image_summary LIKE ? OR nickname LIKE ? OR user_id LIKE ? OR group_id LIKE ?)'
+                const like = `%${escapeLikePattern(q)}%`
+                query += " AND (normalized_text LIKE ? ESCAPE '\\' OR image_summary LIKE ? ESCAPE '\\' OR nickname LIKE ? ESCAPE '\\' OR user_id LIKE ? ESCAPE '\\' OR group_id LIKE ? ESCAPE '\\')"
                 params.push(like, like, like, like, like)
             }
 
@@ -1132,9 +1128,9 @@ export class AIDatabase {
                 params.push(Number(options.startAfterId) || 0)
             }
             if (options.excludeMessageId) {
-                query += ' AND (message_id IS NULL OR (message_id != ? AND message_id NOT LIKE ?))'
+                query += " AND (message_id IS NULL OR (message_id != ? AND message_id NOT LIKE ? ESCAPE '\\'))"
                 const messageId = String(options.excludeMessageId)
-                params.push(messageId, `${messageId}:part:%`)
+                params.push(messageId, `${escapeLikePattern(messageId)}:part:%`)
             }
             if (options.excludeCommands === true) {
                 query += ' AND is_command = 0'
@@ -1142,8 +1138,8 @@ export class AIDatabase {
 
             const q = String(options.query || '').trim()
             if (q) {
-                const like = `%${q}%`
-                query += ' AND (normalized_text LIKE ? OR image_summary LIKE ? OR nickname LIKE ? OR user_id LIKE ? OR group_id LIKE ?)'
+                const like = `%${escapeLikePattern(q)}%`
+                query += " AND (normalized_text LIKE ? ESCAPE '\\' OR image_summary LIKE ? ESCAPE '\\' OR nickname LIKE ? ESCAPE '\\' OR user_id LIKE ? ESCAPE '\\' OR group_id LIKE ? ESCAPE '\\')"
                 params.push(like, like, like, like, like)
             }
 
@@ -1175,9 +1171,9 @@ export class AIDatabase {
                   AND user_id = ?
             `
             if (options.excludeMessageId) {
-                query += ' AND (message_id IS NULL OR (message_id != ? AND message_id NOT LIKE ?))'
+                query += " AND (message_id IS NULL OR (message_id != ? AND message_id NOT LIKE ? ESCAPE '\\'))"
                 const messageId = String(options.excludeMessageId)
-                params.push(messageId, `${messageId}:part:%`)
+                params.push(messageId, `${escapeLikePattern(messageId)}:part:%`)
             }
             if (options.beforeId) {
                 query += ' AND id < ?'
@@ -1221,8 +1217,8 @@ export class AIDatabase {
 
             const q = String(options.query || '').trim()
             if (q) {
-                query += ' AND group_id LIKE ?'
-                params.push(`%${q}%`)
+                query += " AND group_id LIKE ? ESCAPE '\\'"
+                params.push(`%${escapeLikePattern(q)}%`)
             }
 
             query = appendLimitClause(`${query} GROUP BY group_id ORDER BY last_message_at DESC`, params, options.limit, 120, 500)
@@ -1326,8 +1322,8 @@ export class AIDatabase {
             `
             const q = String(query || '').trim()
             if (q) {
-                const like = `%${q}%`
-                sql += ' AND (alias LIKE ? OR target_user_id LIKE ? OR source_user_id LIKE ? OR source_nickname LIKE ? OR note LIKE ?)'
+                const like = `%${escapeLikePattern(q)}%`
+                sql += " AND (alias LIKE ? ESCAPE '\\' OR target_user_id LIKE ? ESCAPE '\\' OR source_user_id LIKE ? ESCAPE '\\' OR source_nickname LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\')"
                 params.push(like, like, like, like, like)
             }
             sql += ' ORDER BY updated_at DESC, id DESC LIMIT ?'

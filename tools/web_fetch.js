@@ -324,31 +324,6 @@ function buildHttpRequestProfiles(rawUrl) {
     ]
 }
 
-function isPrivateOrLocalHostname(hostname = '') {
-    const host = String(hostname || '').trim().toLowerCase()
-    if (!host) return true
-    if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true
-    if (host === '0.0.0.0' || host === '::1') return true
-    if (host.startsWith('[') && host.endsWith(']')) {
-        const ipv6 = host.slice(1, -1)
-        return ipv6 === '::1' || /^f[cd][0-9a-f]*:/i.test(ipv6) || /^fe80:/i.test(ipv6)
-    }
-    if (host.includes(':')) {
-        return host === '::1' || /^f[cd][0-9a-f]*:/i.test(host) || /^fe80:/i.test(host)
-    }
-    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
-        const parts = host.split('.').map(n => Number(n))
-        if (parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true
-        const [a, b] = parts
-        return a === 10
-            || a === 127
-            || (a === 169 && b === 254)
-            || (a === 172 && b >= 16 && b <= 31)
-            || (a === 192 && b === 168)
-    }
-    return false
-}
-
 async function fetchPublicHttp(url, options = {}, maxRedirects = MAX_CLIENT_REDIRECTS) {
     let currentUrl = String(url || '').trim()
     let headers = { ...options.headers }
@@ -464,14 +439,19 @@ async function readResponseTextLimited(response, maxBytes = MAX_RESPONSE_SIZE) {
     return text
 }
 
-function canUseReaderFallback(rawUrl) {
+export async function canUseReaderFallback(rawUrl, options = {}) {
     try {
         const u = new URL(rawUrl)
         if (!/^https?:$/i.test(u.protocol)) return false
-        if (isPrivateOrLocalHostname(u.hostname)) return false
+        if (u.username || u.password) return false
         if (u.hostname === 'r.jina.ai' || u.hostname.endsWith('.jina.ai')) return false
         const sensitiveKeys = /(token|access[_-]?token|api[_-]?key|secret|password|passwd|sig(?:nature)?|authorization|credential)/i
         if ([...u.searchParams.keys()].some(key => sensitiveKeys.test(key))) return false
+        await assertPublicUrl(rawUrl, {
+            allowPrivateNetwork: false,
+            allowConfiguredPrivateNetwork: false,
+            dnsLookup: options.dnsLookup
+        })
         return true
     } catch {
         return false
@@ -479,7 +459,7 @@ function canUseReaderFallback(rawUrl) {
 }
 
 async function fetchWebPageWithReader(url, maxChars = DEFAULT_MAX_CHARS, reason = '常规抓取失败', signal) {
-    if (!canUseReaderFallback(url)) {
+    if (!await canUseReaderFallback(url)) {
         return { ok: false, error: 'Reader 降级已跳过：目标是本地/内网地址或不适合交给外部文本化服务' }
     }
     if (Date.now() < readerUnavailableUntil) {
@@ -601,9 +581,12 @@ async function createBrowserPage() {
     try {
         if (!directBrowserPromise) {
             const puppeteer = (await import('puppeteer')).default
+            const requireNoSandbox = process.env.AI_PLUGIN_PUPPETEER_NO_SANDBOX === '1' || process.getuid?.() === 0
             directBrowserPromise = puppeteer.launch({
                 headless: 'new',
-                args: ['--disable-gpu', '--disable-setuid-sandbox', '--no-sandbox', '--no-zygote']
+                args: requireNoSandbox
+                    ? ['--disable-gpu', '--disable-setuid-sandbox', '--no-sandbox', '--no-zygote']
+                    : ['--disable-gpu']
             })
         }
         const browser = await directBrowserPromise

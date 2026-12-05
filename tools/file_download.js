@@ -9,6 +9,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { toolRegistry } from './registry.js'
 import { fetchWithProxy } from '../utils/common.js'
+import { checkPathAllowedForWrite } from '../utils/file_access.js'
 
 const MAX_FORWARD_DEPTH = 3
 const DL_MAX_RETRIES = 3
@@ -149,12 +150,19 @@ function resolveSaveDir(inputDir) {
         }
     }
 
+    const check = checkPathAllowedForWrite(target, { enforceWorkspaceRoots: true, blockSensitive: true })
+    if (!check.allowed) {
+        return { error: `保存目录不受允许: ${check.reason}` }
+    }
     try {
-        fs.mkdirSync(target, { recursive: true })
+        if (fs.existsSync(check.realPath) && !fs.statSync(check.realPath).isDirectory()) {
+            return { error: `保存路径不是目录: ${check.realPath}` }
+        }
+        fs.mkdirSync(check.realPath, { recursive: true })
     } catch (err) {
         return { error: `创建保存目录失败: ${err.message}` }
     }
-    return { dir: fs.realpathSync(target), userSpecified: !!hasInput }
+    return { dir: fs.realpathSync(check.realPath), userSpecified: !!hasInput }
 }
 
 // 下载单个媒体（带重试 + 超时）

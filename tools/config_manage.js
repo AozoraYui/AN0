@@ -5,19 +5,31 @@ import { toolRegistry } from './registry.js'
 
 const MAX_CONFIG_BYTES = 2 * 1024 * 1024
 const MAX_READ_CHARS = 30000
+const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function assertSafePathSegments(segments = []) {
+    for (const segment of segments) {
+        if (typeof segment === 'string' && FORBIDDEN_PATH_SEGMENTS.has(segment)) {
+            throw new Error(`禁止访问受保护的原型链键名：${segment}`)
+        }
+    }
+    return segments
+}
 
 function parseKeyPath(value = '') {
     const raw = String(value || '').trim()
     if (!raw) return []
     if (raw.startsWith('/')) {
-        return raw.split('/').slice(1).map(part => part.replace(/~1/g, '/').replace(/~0/g, '~'))
+        return assertSafePathSegments(
+            raw.split('/').slice(1).map(part => part.replace(/~1/g, '/').replace(/~0/g, '~'))
+        )
     }
     const parts = []
     raw.replace(/(?:^|\.)([^.[\]]+)|\[(?:(\d+)|["']([^"']+)["'])\]/g, (_, dotted, index, quoted) => {
         parts.push(index !== undefined ? Number(index) : (quoted ?? dotted))
         return ''
     })
-    return parts
+    return assertSafePathSegments(parts)
 }
 
 function inferFormat(filePath, requested = 'auto') {
@@ -78,21 +90,24 @@ function parseConfig(content, format) {
 }
 
 function getObjectPath(root, segments) {
+    assertSafePathSegments(segments)
     let current = root
     for (const segment of segments) {
-        if (current === null || current === undefined || !(segment in Object(current))) return undefined
+        if (current === null || current === undefined || typeof current !== 'object' || !Object.hasOwn(current, segment)) return undefined
         current = current[segment]
     }
     return current
 }
 
 function setObjectPath(root, segments, value, createMissing) {
+    assertSafePathSegments(segments)
     if (segments.length === 0) return value
+    if (!root || typeof root !== 'object') throw new Error('配置根节点不是可写容器')
     let current = root
     for (let index = 0; index < segments.length - 1; index++) {
         const segment = segments[index]
         const next = segments[index + 1]
-        if (current[segment] === undefined) {
+        if (!Object.hasOwn(current, segment) || current[segment] === undefined) {
             if (!createMissing) throw new Error(`路径不存在：${segments.slice(0, index + 1).join('.')}`)
             current[segment] = typeof next === 'number' ? [] : {}
         }
@@ -104,11 +119,12 @@ function setObjectPath(root, segments, value, createMissing) {
 }
 
 function deleteObjectPath(root, segments) {
+    assertSafePathSegments(segments)
     if (segments.length === 0) throw new Error('不能删除配置根节点')
     const parent = getObjectPath(root, segments.slice(0, -1))
     if (!parent || typeof parent !== 'object') return false
     const key = segments.at(-1)
-    if (!(key in parent)) return false
+    if (!Object.hasOwn(parent, key)) return false
     Array.isArray(parent) && typeof key === 'number' ? parent.splice(key, 1) : delete parent[key]
     return true
 }

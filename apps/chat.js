@@ -38,6 +38,8 @@ import { toolRegistry, relayImagesToVision, relayImagesToVisionInBatches, resolv
 import { executeGroupSend, executePendingGroupSend, parseGroupSendDisambiguationSelection } from '../tools/group_send.js'
 import { executePendingGroupLeave } from '../tools/group_leave.js'
 import { executePendingShellExec } from '../tools/shell_exec.js'
+
+const memoryExportCooldowns = new Map()
 import { executePendingShellSession } from '../tools/shell_session.js'
 import { summarizeShellResultForReply } from '../utils/shell_result_summary.js'
 import { selectWorkspaceSurveyFiles } from '../utils/workspace_survey.js'
@@ -4493,7 +4495,37 @@ ${visualDescription}`
         }
     }
 
+    async _guardMemoryExport(e, { requireMaster = false } = {}) {
+        if (requireMaster) {
+            if (e?.isMaster !== true) return false
+        } else if (!await checkAccess(e)) {
+            return false
+        }
+        if (e?.isGroup === true || Boolean(e?.group_id)) {
+            await e.reply('为保护隐私，请在私聊中使用记忆导出命令。', true)
+            return false
+        }
+        if (e?.isMaster !== true) {
+            const now = Date.now()
+            const key = String(e?.user_id || 'unknown')
+            const expiresAt = memoryExportCooldowns.get(key) || 0
+            if (expiresAt > now) {
+                const remainSec = Math.max(1, Math.ceil((expiresAt - now) / 1000))
+                await e.reply(`导出操作过于频繁，请 ${remainSec} 秒后再试。`, true)
+                return false
+            }
+            memoryExportCooldowns.set(key, now + 30 * 1000)
+            if (memoryExportCooldowns.size > 500) {
+                for (const [k, exp] of memoryExportCooldowns) {
+                    if (exp <= now) memoryExportCooldowns.delete(k)
+                }
+            }
+        }
+        return true
+    }
+
     async exportMyMemory(e) {
+        if (!await this._guardMemoryExport(e)) return true
         await e.reply("收到指令，正在打包你的专属记忆… 请稍等片刻。")
         try {
             const userId = String(e.user_id)
@@ -4505,12 +4537,14 @@ ${visualDescription}`
             }
         } catch (err) {
             logger.error(`[AI-Plugin] 导出个人记忆失败:`, err)
-            await e.reply(`❌ 导出失败了，呜呜呜…\n错误信息：${err.message}`, true)
+            await e.reply('❌ 导出失败，请稍后重试或联系管理员查看日志。', true)
         }
     }
 
     async exportMemoryByDate(e) {
-        const dateMatch = e.msg.match(new RegExp(`^#导出${Config.AI_NAME}记忆\\s+(\\d{4}-\\d{2}-\\d{2})$`, 'i'))
+        if (!await this._guardMemoryExport(e)) return true
+        const dateMatch = String(e.msg || '').match(new RegExp(`^#导出${Config.AI_NAME}记忆\\s+(\\d{4}-\\d{2}-\\d{2})$`, 'i'))
+        if (!dateMatch) return true
         const targetDate = dateMatch[1]
         await e.reply(`收到指令，正在打包 ${targetDate} 的记忆… 请稍等片刻。`)
         try {
@@ -4523,11 +4557,12 @@ ${visualDescription}`
             }
         } catch (err) {
             logger.error(`[AI-Plugin] 导出指定日期记忆失败:`, err)
-            await e.reply(`❌ 导出失败了，呜呜呜…\n错误信息：${err.message}`, true)
+            await e.reply('❌ 导出失败，请稍后重试或联系管理员查看日志。', true)
         }
     }
 
     async exportAllMemory(e) {
+        if (!await this._guardMemoryExport(e, { requireMaster: true })) return true
         await e.reply(`收到最高权限指令，开始导出${Config.AI_NAME}的全部记忆… 这可能需要一点时间。`)
         try {
             const result = await this.conversationManager.exportMemory(e, null, 'all')
@@ -4538,12 +4573,14 @@ ${visualDescription}`
             }
         } catch (err) {
             logger.error(`[AI-Plugin] 导出全部记忆失败:`, err)
-            await e.reply(`❌ 导出失败了，呜呜呜…\n错误信息：${err.message}`, true)
+            await e.reply('❌ 导出失败，请稍后重试或联系管理员查看日志。', true)
         }
     }
 
     async exportAllMemoryByDate(e) {
-        const dateMatch = e.msg.match(new RegExp(`^#导出${Config.AI_NAME}全部记忆\\s+(\\d{4}-\\d{2}-\\d{2})$`, 'i'))
+        if (!await this._guardMemoryExport(e, { requireMaster: true })) return true
+        const dateMatch = String(e.msg || '').match(new RegExp(`^#导出${Config.AI_NAME}全部记忆\\s+(\\d{4}-\\d{2}-\\d{2})$`, 'i'))
+        if (!dateMatch) return true
         const targetDate = dateMatch[1]
         await e.reply(`收到最高权限指令，开始导出 ${targetDate} 的全部记忆… 这可能需要一点时间。`)
         try {
@@ -4555,31 +4592,34 @@ ${visualDescription}`
             }
         } catch (err) {
             logger.error(`[AI-Plugin] 导出全部指定日期记忆失败:`, err)
-            await e.reply(`❌ 导出失败了，呜呜呜…\n错误信息：${err.message}`, true)
+            await e.reply('❌ 导出失败，请稍后重试或联系管理员查看日志。', true)
         }
     }
 
     async _sendMemoryFile(e, filePath, memoryType) {
-        if (e.isGroup) {
-            try {
-                await e.reply(`✅ 成功导出${memoryType}！正在上传到本群...`, true)
-                await e.group.sendFile(filePath)
-            } catch (uploadErr) {
-                logger.error(`[AI-Plugin] 记忆文件群聊上传失败:`, uploadErr)
-                await e.reply(`呜...文件上传失败了！\n但别担心，文件已经成功保存在服务器上了哦：\n${filePath}`, true)
+        try {
+            if (!e?.friend?.sendFile) {
+                await e.reply('❌ 当前会话不支持私聊文件发送，已自动清理临时导出文件。', true)
+                return
             }
-        } else {
-            try {
-                await e.reply(`✅ 成功导出${memoryType}！正在发送给你...`, true)
-                await e.friend.sendFile(filePath)
-            } catch (uploadErr) {
-                logger.error(`[AI-Plugin] 记忆文件私聊发送失败:`, uploadErr)
-                await e.reply(`呜...文件发送失败了！\n但别担心，文件已经成功保存在服务器上了哦：\n${filePath}`, true)
+            await e.reply(`✅ 成功导出${memoryType}！正在发送给你...`, true)
+            await e.friend.sendFile(filePath)
+        } catch (uploadErr) {
+            logger.error(`[AI-Plugin] 记忆文件私聊发送失败:`, uploadErr)
+            await e.reply('❌ 记忆文件发送失败，临时文件已清理，请稍后重试或联系管理员查看日志。', true)
+        } finally {
+            if (filePath) {
+                try {
+                    if (fs.existsSync(filePath)) fs.unlinkSync(filePath)
+                } catch (cleanupErr) {
+                    logger.warn(`[AI-Plugin] 清理临时记忆导出文件失败: ${cleanupErr.message}`)
+                }
             }
         }
     }
 
     async switchThinkingNotice(e) {
+        if (e?.isMaster !== true) return true
         const isTurnOn = e.msg.includes("开启")
         saveMainConfigSwitch('show_thinking_notice', isTurnOn)
 
@@ -4591,6 +4631,7 @@ ${visualDescription}`
     }
 
     async switchDrawReview(e) {
+        if (e?.isMaster !== true) return true
         const isTurnOn = e.msg.includes("开启")
         saveMainConfigSwitch('draw_review_after_generate', isTurnOn)
 

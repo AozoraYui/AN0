@@ -27,6 +27,7 @@ const MAX_MOBILE_IMAGE_CHUNK_BYTES = 4 * 1024 * 1024
 const MAX_MOBILE_OUTPUT_IMAGE_BYTES = 16 * 1024 * 1024
 const MOBILE_OUTPUT_IMAGE_CHUNK_BYTES = 24 * 1024
 const MOBILE_IMAGE_UPLOAD_TTL_MS = 5 * 60 * 1000
+const MAX_MOBILE_IMAGES_PER_REQUEST = 20
 const MAX_MOBILE_TOOL_CALLS = 4
 const MAX_MOBILE_TOOL_RESULT_CHARS = 6000
 const MAX_MOBILE_MODEL_ID_CHARS = 160
@@ -245,6 +246,7 @@ export class MobileWsServer {
         this.connectionStates = new Map()
         this.activeOwners = new Set()
         this.reservedImageUploadBytes = 0
+        this.reservedImageUploadBytesByAccount = new Map()
         this.inFlight = new Set()
         this.rateLimits = new Map()
         this.summaryOwners = new Set()
@@ -545,14 +547,16 @@ export class MobileWsServer {
         if (message.request_id !== undefined && (typeof message.request_id !== 'string' || !/^[\w-]{1,64}$/.test(message.request_id))) { this._error(socket, {}, 'invalid_request_id'); return }
         const allowed = new Set(['type', 'request_id', ...FIELDS[message.type]])
         if (Object.keys(message).some(key => !allowed.has(key))) { this._error(socket, message, 'unsupported_fields'); return }
-        const arrayFields = ['chat.send.images', 'chat.image_upload.start.images']
-        const numericFields = ['chat.image_upload.chunk.image_index', 'chat.image_upload.chunk.offset']
-        const booleanFields = ['chat.send.allow_draw']
+        const arrayFields = new Set(['chat.send.images', 'chat.image_upload.start.images'])
+        const numericFields = new Set(['chat.image_upload.chunk.image_index', 'chat.image_upload.chunk.offset'])
+        const booleanFields = new Set(['chat.send.allow_draw'])
         if (FIELDS[message.type].some(key => {
-            if (message[key] === undefined || typeof message[key] === 'string') return false
-            if (arrayFields.includes(`${message.type}.${key}`)) return !Array.isArray(message[key])
-            if (booleanFields.includes(`${message.type}.${key}`)) return typeof message[key] !== 'boolean'
-            return !numericFields.includes(`${message.type}.${key}`) || !Number.isSafeInteger(message[key]) || message[key] < 0
+            if (message[key] === undefined) return false
+            const fieldPath = `${message.type}.${key}`
+            if (arrayFields.has(fieldPath)) return !Array.isArray(message[key])
+            if (booleanFields.has(fieldPath)) return typeof message[key] !== 'boolean'
+            if (numericFields.has(fieldPath)) return !Number.isSafeInteger(message[key]) || message[key] < 0
+            return typeof message[key] !== 'string'
         })) { this._error(socket, message, 'invalid_field_type'); return }
         if (message.type === 'ping') { send(socket, { type: 'pong', ...(typeof message.id === 'string' ? { id: message.id.slice(0, 64) } : {}) }); return }
         const authType = ['account.register', 'account.login', 'account.session'].includes(message.type)
@@ -713,6 +717,14 @@ export class MobileWsServer {
         clearTimeout(upload.timer)
         state.imageUploads.delete(uploadId)
         this.reservedImageUploadBytes = Math.max(0, this.reservedImageUploadBytes - upload.totalBytes)
+        const prevAccountBytes = this.reservedImageUploadBytesByAccount.get(upload.accountId) || 0
+        const nextAccountBytes = prevAccountBytes - upload.totalBytes
+        if (nextAccountBytes > 0) this.reservedImageUploadBytesByAccount.set(upload.accountId, nextAccountBytes)
+        else this.reservedImageUploadBytesByAccount.delete(upload.accountId)
+        for (const image of upload.images) {
+            image.chunks = []
+            image.buffer = null
+        }
     }
     _refreshImageUploadExpiry(socket, state, upload) {
         clearTimeout(upload.timer)
@@ -726,7 +738,9 @@ export class MobileWsServer {
         if (!message.request_id) { this._error(socket, message, 'request_id_required'); return }
         if (state.imageUploads.size) { this._error(socket, message, 'image_upload_in_progress'); return }
         if (!this._limit('image-upload-account', session.account.id, 3)) { this._error(socket, message, 'rate_limited'); return }
-        if (!Array.isArray(message.images) || message.images.length === 0) { this._error(socket, message, 'invalid_image_input'); return }
+        if (!Array.isArray(message.images) || message.images.length === 0 || message.images.length > MAX_MOBILE_IMAGES_PER_REQUEST) {
+            this._error(socket, message, 'invalid_image_input'); return
+        }
         let totalBytes = 0
         const descriptors = []
         for (const image of message.images) {
@@ -742,21 +756,19 @@ export class MobileWsServer {
             }
             descriptors.push({ mimeType: image.mime_type, size: image.size_bytes })
         }
-        if (this.reservedImageUploadBytes + totalBytes > this.config.maxMessageBytes) {
+        const accountReserved = this.reservedImageUploadBytesByAccount.get(session.account.id) || 0
+        const globalUploadCapacity = Math.min(MAX_MOBILE_FRAME_LIMIT_BYTES, this.config.maxMessageBytes * 2)
+        if (accountReserved + totalBytes > this.config.maxMessageBytes || this.reservedImageUploadBytes + totalBytes > globalUploadCapacity) {
             this._error(socket, message, 'image_upload_capacity'); return
         }
-        let images
-        try {
-            images = descriptors.map(item => ({ mimeType: item.mimeType, size: item.size, buffer: Buffer.allocUnsafe(item.size), received: 0 }))
-        } catch {
-            this._error(socket, message, 'server_busy'); return
-        }
+        const images = descriptors.map(item => ({ mimeType: item.mimeType, size: item.size, chunks: [], buffer: null, received: 0 }))
         const upload = {
             id: randomUUID(), requestId: message.request_id, sessionId: session.sessionId,
             accountId: session.account.id, images, totalBytes, nextImageIndex: 0, status: 'uploading', timer: null
         }
         state.imageUploads.set(upload.id, upload)
         this.reservedImageUploadBytes += totalBytes
+        this.reservedImageUploadBytesByAccount.set(session.account.id, accountReserved + totalBytes)
         this._refreshImageUploadExpiry(socket, state, upload)
         send(socket, { type: 'chat.image_upload.ready', request_id: message.request_id,
             upload_id: upload.id, image_index: 0, next_offset: 0 })
@@ -778,13 +790,22 @@ export class MobileWsServer {
             || chunk.length > image.size - image.received) {
             this._error(socket, message, 'invalid_image_chunk'); return
         }
-        chunk.copy(image.buffer, image.received)
+        image.chunks.push(chunk)
         image.received += chunk.length
         if (image.received === image.size) {
-            if (getImageMimeType(image.buffer) !== image.mimeType) {
+            let assembled
+            try {
+                assembled = image.chunks.length === 1 ? image.chunks[0] : Buffer.concat(image.chunks, image.size)
+            } catch {
+                this._releaseImageUpload(state, upload.id)
+                this._error(socket, message, 'server_busy'); return
+            }
+            image.chunks = []
+            if (getImageMimeType(assembled) !== image.mimeType) {
                 this._releaseImageUpload(state, upload.id)
                 this._error(socket, message, 'invalid_image_input'); return
             }
+            image.buffer = assembled
             upload.nextImageIndex++
         }
         this._refreshImageUploadExpiry(socket, state, upload)
@@ -800,7 +821,7 @@ export class MobileWsServer {
     }
     _decodeMobileImages(socket, input, message) {
         if (input === undefined) return []
-        if (!Array.isArray(input)) {
+        if (!Array.isArray(input) || input.length > MAX_MOBILE_IMAGES_PER_REQUEST) {
             this._error(socket, message, 'invalid_image_input')
             return null
         }
@@ -864,7 +885,7 @@ export class MobileWsServer {
                 if (upload) this._releaseImageUpload(state, upload.id)
                 this._error(socket, message, 'image_upload_not_found'); return
             }
-            images = upload.images
+            images = upload.images.map(image => ({ mimeType: image.mimeType, buffer: image.buffer }))
         } else {
             images = this._decodeMobileImages(socket, message.images, message)
             if (images === null) return

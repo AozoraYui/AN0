@@ -1,6 +1,8 @@
 import { pluginLogger as logger } from '../utils/plugin_logger.js'
+import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { HISTORY_DIR, CHECKPOINT_DIR, SUMMARY_CACHE_DIR, Config } from '../utils/config.js'
 import { AIDatabase } from '../utils/database.js'
 import { getTodayDateStr, ensureDir } from '../utils/common.js'
@@ -8,6 +10,8 @@ import { getTodayDateStr, ensureDir } from '../utils/common.js'
 const historySaveQueues = new Map()
 const dirtyHistoryCaches = new Set()
 const historyCacheVersions = new Map()
+const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const MEMORY_EXPORT_DIR = path.join(PLUGIN_DIR, 'data', 'exports')
 
 export class ConversationManager {
     constructor({ db, skipMigration = false } = {}) {
@@ -451,7 +455,10 @@ export class ConversationManager {
         ensureDir(CHECKPOINT_DIR)
     }
 
-    async exportMemory(e, userId, scope = 'single', dateStr = null) {
+    async exportMemory(e, userId, scope = 'single', dateStr = null, options = {}) {
+        if (dateStr !== null && dateStr !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr))) {
+            return { success: false, message: '日期格式无效，应为 YYYY-MM-DD' }
+        }
         const exportedData = {}
 
         if (scope === 'single') {
@@ -480,23 +487,28 @@ export class ConversationManager {
             return { success: false, message: `没有找到${dateMsg}记忆数据` }
         }
 
-        const exportDir = path.join(process.cwd(), 'plugins', 'AI-Plugin', 'config')
-        if (!fs.existsSync(exportDir)) {
-            fs.mkdirSync(exportDir, { recursive: true })
-        }
+        const exportDir = options.exportDir ? path.resolve(String(options.exportDir)) : MEMORY_EXPORT_DIR
+        fs.mkdirSync(exportDir, { recursive: true, mode: 0o700 })
+        try { fs.chmodSync(exportDir, 0o700) } catch { /* ignore unsupported platform chmod */ }
 
         const timestamp = new Date().toISOString().replace(/:/g, '-').slice(0, 19)
-        const identifier = scope === 'single' ? userId : 'all'
+        const safeId = String(userId || 'unknown').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'unknown'
+        const identifier = scope === 'single' ? safeId : 'all'
         const dateSuffix = dateStr ? `_${dateStr}` : ''
-        const fileName = `noa_memory_export_${identifier}${dateSuffix}_${timestamp}.json`
-        const filePath = path.join(exportDir, fileName)
+        const nonce = randomBytes(6).toString('hex')
+        const fileName = `noa_memory_export_${identifier}${dateSuffix}_${timestamp}_${nonce}.json`
+        const filePath = path.resolve(exportDir, fileName)
+        if (path.dirname(filePath) !== path.resolve(exportDir)) {
+            return { success: false, message: '导出文件路径校验失败' }
+        }
 
         try {
-            fs.writeFileSync(filePath, JSON.stringify(exportedData, null, 2), 'utf8')
+            fs.writeFileSync(filePath, JSON.stringify(exportedData, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+            try { fs.chmodSync(filePath, 0o600) } catch { /* ignore unsupported platform chmod */ }
             return { success: true, filePath, fileName }
         } catch (err) {
             logger.error(`[AI-Plugin] 保存记忆文件失败:`, err)
-            return { success: false, message: "保存记忆文件失败" }
+            return { success: false, message: '保存记忆文件失败' }
         }
     }
 
