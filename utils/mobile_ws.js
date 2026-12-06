@@ -31,6 +31,9 @@ const MAX_MOBILE_IMAGES_PER_REQUEST = 20
 const MAX_MOBILE_TOOL_CALLS = 4
 const MAX_MOBILE_TOOL_RESULT_CHARS = 6000
 const MAX_MOBILE_MODEL_ID_CHARS = 160
+const DEFAULT_MOBILE_HISTORY_LIMIT = 30
+const MAX_MOBILE_HISTORY_LIMIT = 50
+const MAX_MOBILE_HISTORY_PAGE_CHARS = 180 * 1024
 const MOBILE_MODEL_GROUPS = ['flash', 'pro', 'ultra']
 const MOBILE_USER_TOOLS = new Set(['web_search', 'weather', 'memory_search'])
 const MOBILE_ADMIN_TOOLS = new Set(MOBILE_ADMIN_READ_ONLY_TOOLS)
@@ -54,7 +57,8 @@ const FIELDS = {
     'chat.image_upload.start': ['images'],
     'chat.image_upload.chunk': ['upload_id', 'image_index', 'offset', 'data'],
     'chat.send': ['text', 'images', 'upload_id', 'model_group', 'allow_draw', 'draw_model_group'],
-    'chat.cancel': []
+    'chat.cancel': [],
+    'chat.history': ['before_id', 'limit', 'scope']
 }
 function decodeCanonicalBase64(value) {
     if (typeof value !== 'string' || value.length < 4 || value.length % 4 !== 0) return null
@@ -189,6 +193,59 @@ function extractText(value) {
     if (typeof value === 'string') return value
     if (!Array.isArray(value)) return typeof value?.text === 'string' ? value.text : ''
     return value.map(part => typeof part === 'string' ? part : part?.text || '').filter(Boolean).join('\n')
+}
+function sanitizeMobileModelId(value) {
+    const text = typeof value === 'string' ? value.trim() : ''
+    return text && text.length <= MAX_MOBILE_MODEL_ID_CHARS && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(text) ? text : ''
+}
+function extractFastChatTriggerText(raw = '') {
+    const text = String(raw || '')
+    const marker = '\n触发消息：'
+    const idx = text.indexOf(marker)
+    if (idx < 0) return text
+    let body = text.slice(idx + marker.length)
+    for (const stop of [
+        '\n触发消息图片内容摘要：',
+        '\n群聊中其他人的发言保存在群级流水',
+        '\n当时最近群聊上下文：'
+    ]) {
+        const stopIdx = body.indexOf(stop)
+        if (stopIdx >= 0) body = body.slice(0, stopIdx)
+    }
+    return body.trim()
+}
+function mobileHistorySourceCode(meta = {}) {
+    const src = String(meta?.source || '').trim()
+    const scope = String(meta?.scope || '').trim()
+    if (src === 'mobile_chat') return 'mobile'
+    if (src === 'fast_chat') return 'qq_group'
+    if (src === 'qq_official_bot' || src === 'direct' || src === 'direct_chat') {
+        return scope === 'group' ? 'qq_group' : 'qq_private'
+    }
+    return scope === 'group' ? 'qq_group' : 'other'
+}
+function formatMobileHistoryRow(row, maxChars = 24000) {
+    const id = Number(row?.id)
+    if (!Number.isSafeInteger(id) || id <= 0) return null
+    const isAssistant = row.role === 'model'
+    let text = stripLeadingHistorySourceMarker(getTurnText(row))
+    if (!isAssistant && text.startsWith('【畅聊模式记录】')) {
+        text = extractFastChatTriggerText(text) || '（群聊消息）'
+    }
+    text = text.trim()
+    if (!text) return null
+    if (text.length > maxChars) text = `${text.slice(0, maxChars)}\n\n（历史消息过长，已截断）`
+    const modelId = isAssistant ? sanitizeMobileModelId(row?.meta?.model_id) : ''
+    return {
+        id,
+        role: isAssistant ? 'assistant' : 'user',
+        text,
+        format: isAssistant ? 'markdown' : 'plain',
+        date: typeof row?.date_str === 'string' ? row.date_str.slice(0, 16) : '',
+        created_at: typeof row?.created_at === 'string' ? row.created_at.slice(0, 32) : '',
+        source: mobileHistorySourceCode(row?.meta),
+        ...(modelId ? { model_id: modelId } : {})
+    }
 }
 function mobileTraceId(requestId) { return `mobile-${String(requestId || '').replace(/[^\w-]/g, '').slice(0, 64) || 'unknown'}` }
 function mobileErrorDiagnostic(error) {
@@ -438,7 +495,7 @@ export class MobileWsServer {
                 draw_available: this.availableDrawModelGroups
             },
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
-            features: { text_chat: true, markdown: true, qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: true, draw_image: this.drawImageAvailable, output_images: this.drawImageAvailable, admin_enrollment: true, admin_tools: true, streaming: false, history_pagination: false, request_id_required: true } })
+            features: { text_chat: true, markdown: true, qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: true, draw_image: this.drawImageAvailable, output_images: this.drawImageAvailable, admin_enrollment: true, admin_tools: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', request_id_required: true } })
     }
     _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
     isAdminAccount(accountId) { return this.adminAccountIds.has(String(accountId || '').toLowerCase()) }
@@ -548,7 +605,7 @@ export class MobileWsServer {
         const allowed = new Set(['type', 'request_id', ...FIELDS[message.type]])
         if (Object.keys(message).some(key => !allowed.has(key))) { this._error(socket, message, 'unsupported_fields'); return }
         const arrayFields = new Set(['chat.send.images', 'chat.image_upload.start.images'])
-        const numericFields = new Set(['chat.image_upload.chunk.image_index', 'chat.image_upload.chunk.offset'])
+        const numericFields = new Set(['chat.image_upload.chunk.image_index', 'chat.image_upload.chunk.offset', 'chat.history.before_id', 'chat.history.limit'])
         const booleanFields = new Set(['chat.send.allow_draw'])
         if (FIELDS[message.type].some(key => {
             if (message[key] === undefined) return false
@@ -610,6 +667,7 @@ export class MobileWsServer {
                 case 'chat.image_upload.start': this._startImageUpload(socket, state, session, message); return
                 case 'chat.image_upload.chunk': this._appendImageUploadChunk(socket, state, session, message); return
                 case 'chat.send': await this._startChat(socket, state, message, { ...session, account: { ...session.account } }); return
+                case 'chat.history': await this._handleHistory(socket, state, session, message); return
                 case 'admin.enrollment.request': this._requestAdminEnrollment(socket, state, session, message); return
                 case 'admin.enrollment.confirm': this._confirmAdminEnrollment(socket, state, session, message); return
                 case 'account.info': reply({ type: 'account.info', account: this._accountPayload(session.account), memory: memoryPayload(session.account) }); return
@@ -926,6 +984,62 @@ export class MobileWsServer {
             clearTimeout(timer); state.activeRequests.delete(requestId); this.activeOwners.delete(owner); this.inFlight.delete(pending); releaseUpload()
         })
         this.inFlight.add(pending)
+    }
+    async _handleHistory(socket, state, session, message) {
+        if (!this._limit('history-account', session.account.id, 60)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+        const beforeId = message.before_id === undefined ? null : message.before_id
+        if (beforeId !== null && beforeId < 1) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const limit = message.limit === undefined ? DEFAULT_MOBILE_HISTORY_LIMIT : message.limit
+        if (limit < 1 || limit > MAX_MOBILE_HISTORY_LIMIT) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const scope = message.scope === undefined ? 'mobile' : message.scope
+        if (!['mobile', 'all'].includes(scope)) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const loader = typeof this.conversationManager?.getUserHistoryPage === 'function'
+            ? (owner, opts) => this.conversationManager.getUserHistoryPage(owner, opts)
+            : typeof this.conversationManager?.db?.getConversationHistoryPage === 'function'
+                ? (owner, opts) => this.conversationManager.db.getConversationHistoryPage(owner, opts)
+                : null
+        if (!loader) {
+            this._error(socket, message, 'history_unavailable'); return
+        }
+        const owner = mobileMemoryUserId(session.account)
+        const page = await loader(owner, { beforeId, limit, source: scope })
+        if (socket.readyState !== 1) return
+        const formattedAll = (Array.isArray(page?.items) ? page.items : [])
+            .map(row => formatMobileHistoryRow(row, this.config.maxOutputChars))
+            .filter(Boolean)
+        const boundedDesc = []
+        let totalChars = 0
+        let budgetTrimmed = false
+        for (let i = formattedAll.length - 1; i >= 0; i--) {
+            const item = formattedAll[i]
+            if (boundedDesc.length > 0 && totalChars + item.text.length > MAX_MOBILE_HISTORY_PAGE_CHARS) {
+                budgetTrimmed = true
+                break
+            }
+            boundedDesc.push(item)
+            totalChars += item.text.length
+        }
+        const items = boundedDesc.reverse()
+        const hasMore = Boolean(page?.hasMore || budgetTrimmed)
+        const nextBeforeId = hasMore
+            ? (budgetTrimmed ? (items[0]?.id ?? null) : (page?.nextBeforeId ?? items[0]?.id ?? null))
+            : null
+        send(socket, {
+            type: 'chat.history',
+            ...(message.request_id ? { request_id: message.request_id } : {}),
+            items,
+            has_more: hasMore,
+            next_before_id: nextBeforeId,
+            scope
+        })
     }
     _cancelRequest(socket, state, message) {
         const task = state.activeRequests.get(message.request_id)
@@ -1252,9 +1366,11 @@ export class MobileWsServer {
             await this.accountStore.withSession(session.sessionId, session.tokenVersion, session.account.qqUserId, async current => {
                 if (signal.aborted || socket.readyState !== 1) return
                 task.phase = 'committing'
+                const safeModelId = sanitizeMobileModelId(result.modelId)
+                const todayDate = getTodayDateStr()
                 const turns = [
                     { role: 'user', parts: [{ text: images.length ? `${promptText}\n[本轮附带 ${images.length} 张图片；图片本体未持久化到对话历史。]` : promptText }], meta: buildSpeakerMeta({ userId: current.account.qqUserId || owner, nickname: current.account.username, scope: 'private', source: 'mobile_chat' }) },
-                    { role: 'model', parts: [{ text: boundedOutput }], meta: buildSpeakerMeta({ nickname: Config.AI_NAME, isBot: true, scope: 'private', source: 'mobile_chat' }) }
+                    { role: 'model', parts: [{ text: boundedOutput }], meta: { ...buildSpeakerMeta({ nickname: Config.AI_NAME, isBot: true, scope: 'private', source: 'mobile_chat' }), ...(safeModelId ? { model_id: safeModelId } : {}) } }
                 ].map(turn => compactConversationHistory([turn])[0] || {
                     ...turn, parts: [{ text: '[本轮文本在记忆清理时已省略]' }]
                 })
@@ -1268,11 +1384,9 @@ export class MobileWsServer {
                     ? usageTracker.completion_tokens
                     : result.usage?.completion_tokens ?? result.usage?.output_tokens ?? null
                 const usageIncomplete = Number(usageTracker?.missingUsageCalls || 0) > 0
-                const modelId = typeof result.modelId === 'string' ? result.modelId.trim() : ''
                 const delivered = send(socket, {
-                    type: 'chat.done', request_id: requestId, text: boundedOutput, format: 'markdown', saved: true,
-                    ...(modelId && modelId.length <= MAX_MOBILE_MODEL_ID_CHARS && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(modelId)
-                        ? { model_id: modelId } : {}),
+                    type: 'chat.done', request_id: requestId, text: boundedOutput, format: 'markdown', saved: true, date: todayDate,
+                    ...(safeModelId ? { model_id: safeModelId } : {}),
                     elapsed_ms: elapsedMs,
                     usage: {
                         input_tokens: inputTokens,

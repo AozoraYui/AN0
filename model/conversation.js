@@ -307,6 +307,14 @@ export class ConversationManager {
         }
     }
 
+    async getUserHistoryPage(userId, options = {}) {
+        const userIdStr = String(userId || '')
+        if (!userIdStr || typeof this.db?.getConversationHistoryPage !== 'function') {
+            return { items: [], hasMore: false, nextBeforeId: null }
+        }
+        return this.db.getConversationHistoryPage(userIdStr, options)
+    }
+
     async saveUserHistory(userId, history) {
         const key = String(userId || '')
         const previous = historySaveQueues.get(key) || Promise.resolve()

@@ -655,6 +655,77 @@ try {
         assert.equal((await login.request({ type: 'account.login', username: 'recoverable', password: 'recovered-password-123',
             request_id: 'recovered-login' }, 'account.authenticated')).account.username, 'recoverable')
     } finally { await recoveryFixture.cleanup() }
+    const historyFixture = await fixture()
+    try {
+        const phone = await historyFixture.connect()
+        const hello = await phone.wait('server.hello')
+        assert.equal(hello.features.history_pagination, true)
+        const auth = await register(phone, 'histuser')
+        const pairing = await historyFixture.store.createPairingToken('55667788')
+        await phone.request({ type: 'account.bind_qq', qq: '55667788', token: pairing.token, request_id: 'hist-bind' }, 'account.bound')
+        // Seed QQ direct + QQ fast_chat history into the bound QQ owner
+        await historyFixture.manager.appendUserHistory('55667788', [
+            {
+                role: 'user',
+                parts: [{ text: '【畅聊模式记录】以下内容来自群聊畅聊模式，已同步到个人对话记忆。\n群聊：测试群(10001)\n触发者：由依(55667788)\n触发消息：今天晚饭吃啥\n群聊中其他人的发言保存在群级流水，不属于本用户的个人事实。' }],
+                meta: buildSpeakerMeta({ userId: '55667788', nickname: '由依', scope: 'group', source: 'fast_chat', groupId: '10001' }),
+                date_str: '2026-12-05'
+            },
+            {
+                role: 'model',
+                parts: [{ text: '试试咖喱猪排饭吧！' }],
+                meta: buildSpeakerMeta({ nickname: 'ANO', isBot: true, scope: 'group', source: 'fast_chat', groupId: '10001' }),
+                date_str: '2026-12-05'
+            }
+        ])
+        // Send two mobile turns (4 rows)
+        const turn1 = await chat(phone, '移动端第一句', 'hist-m1')
+        assert.match(turn1.date, /^\d{4}-\d{2}-\d{2}$/)
+        await chat(phone, '移动端第二句', 'hist-m2')
+
+        // Reject invalid pagination arguments
+        assert.equal((await phone.request({ type: 'chat.history', limit: 0, request_id: 'hist-bad-limit' }, 'chat.error')).code, 'invalid_chat_options')
+        assert.equal((await phone.request({ type: 'chat.history', limit: 99, request_id: 'hist-big-limit' }, 'chat.error')).code, 'invalid_chat_options')
+        assert.equal((await phone.request({ type: 'chat.history', before_id: 0, request_id: 'hist-bad-before' }, 'chat.error')).code, 'invalid_chat_options')
+        assert.equal((await phone.request({ type: 'chat.history', scope: 'invalid', request_id: 'hist-bad-scope' }, 'chat.error')).code, 'invalid_chat_options')
+
+        // Default scope='mobile' excludes QQ rows and paginates chronologically
+        const page1 = await phone.request({ type: 'chat.history', limit: 2, scope: 'mobile', request_id: 'hist-p1' }, 'chat.history')
+        assert.equal(page1.scope, 'mobile')
+        assert.equal(page1.items.length, 2)
+        assert.equal(page1.has_more, true)
+        assert.equal(page1.items[0].role, 'user')
+        assert.equal(page1.items[0].text, '移动端第二句')
+        assert.equal(page1.items[0].source, 'mobile')
+        assert.equal(page1.items[1].role, 'assistant')
+        assert.equal(page1.items[1].model_id, 'vendor/final-chat-model')
+        assert.ok(page1.next_before_id === page1.items[0].id)
+
+        const page2 = await phone.request({ type: 'chat.history', before_id: page1.next_before_id, limit: 2, scope: 'mobile', request_id: 'hist-p2' }, 'chat.history')
+        assert.equal(page2.items.length, 2)
+        assert.equal(page2.items[0].text, '移动端第一句')
+        assert.equal(page2.has_more, false)
+        assert.equal(page2.next_before_id, null)
+
+        // scope='all' includes cleaned QQ fast_chat entries in chronological order
+        const allPage = await phone.request({ type: 'chat.history', limit: 10, scope: 'all', request_id: 'hist-all' }, 'chat.history')
+        assert.equal(allPage.scope, 'all')
+        assert.equal(allPage.items.length, 6)
+        assert.equal(allPage.has_more, false)
+        assert.equal(allPage.items[0].text, '今天晚饭吃啥')
+        assert.equal(allPage.items[0].source, 'qq_group')
+        assert.equal(allPage.items[0].date, '2026-12-05')
+        assert.equal(allPage.items[1].text, '试试咖喱猪排饭吧！')
+        assert.equal(allPage.items[1].source, 'qq_group')
+
+        // Another user cannot see histuser's history
+        const stranger = await historyFixture.connect()
+        await register(stranger, 'strangerhist')
+        const strangerHist = await stranger.request({ type: 'chat.history', scope: 'all', request_id: 'hist-stranger' }, 'chat.history')
+        assert.deepEqual(strangerHist.items, [])
+        assert.equal(strangerHist.has_more, false)
+        assert.ok(auth.account.id)
+    } finally { await historyFixture.cleanup() }
     console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {
     process.chdir(cwd)

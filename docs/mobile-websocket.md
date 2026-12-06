@@ -60,7 +60,7 @@ Authorization: Bearer <43-character-server-access-key>
   "model_groups":{"default":"flash","available":["flash","pro"],"draw_default":"flash","draw_available":["flash","pro"]},
   "authentication":["account.login","account.session","account.password_reset","account.register"],
   "limits":{"max_text_chars":12000,"auth_timeout_seconds":30,"request_timeout_seconds":120,"max_message_bytes":104857600,"max_frame_bytes":8388608,"max_image_chunk_bytes":4194304},
-  "features":{"text_chat":true,"markdown":true,"qq_binding":true,"image_input":true,"chunked_image_upload":true,"tool_calling":true,"role_scoped_tools":true,"chat_options":true,"password_reset":true,"draw_image":false,"output_images":false,"admin_enrollment":true,"admin_tools":true,"streaming":false,"history_pagination":false,"request_id_required":true}
+  "features":{"text_chat":true,"markdown":true,"qq_binding":true,"image_input":true,"chunked_image_upload":true,"tool_calling":true,"role_scoped_tools":true,"chat_options":true,"password_reset":true,"draw_image":false,"output_images":false,"admin_enrollment":true,"admin_tools":true,"streaming":false,"history_pagination":true,"request_id_required":true}
 }
 ```
 
