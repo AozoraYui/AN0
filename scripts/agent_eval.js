@@ -10,6 +10,7 @@ const {
     hasExplicitGroupFileDownloadIntent,
     hasExplicitGroupFileListIntent,
     hasExplicitDrawIntent,
+    hasNegatedDrawIntent,
     hasExplicitHumanizeIntent,
     hasExplicitMemorySearchIntent,
     hasExplicitQQUserLookupIntent,
@@ -1211,6 +1212,40 @@ check('否定真人化不会触发绘图', !hasExplicitDrawIntent('#c不要把�
 check('真人化绘图即使误填同名预设也能通过意图安全门', (() => {
     const guarded = filterToolCallsByIntent([{ name: 'draw_image', args: { prompt: '', preset: '真人化' } }], '#c使用绘图工具把这张图给真人化', { hasImages: true })
     return guarded.tools.length === 1 && guarded.blocked.length === 0
+})())
+check('带参考图“修一下图/替换头饰/不要红框”能直接命中绘图意图并放行', (() => {
+    const editText = '帮我修一下图，图1为参考图，图2红框位置的头饰在图3上有，用图3的头饰，返回的图片不要有红框'
+    const guarded = filterToolCallsByIntent([{ name: 'draw_image', args: { prompt: '替换图1头饰为图3红框头饰并去除红框' } }], editText, { hasImages: true })
+    const replaceText = '用图3红框的发饰替换图1耳侧的发饰，输出无红框版本'
+    return hasExplicitDrawIntent(editText, { hasImages: true })
+        && !hasNegatedDrawIntent(editText)
+        && guarded.tools.length === 1 && guarded.blocked.length === 0
+        && hasExplicitDrawIntent(replaceText, { hasImages: true })
+})())
+check('正向画图中的负面元素约束不会被误判为否定绘图', (() => {
+    const promptWithConstraint = '帮我画一个白发少女，不要画红框，别把背景画太暗'
+    const guarded = filterToolCallsByIntent([{ name: 'draw_image', args: { prompt: '白发少女，无红框' } }], promptWithConstraint)
+    return !hasNegatedDrawIntent(promptWithConstraint)
+        && hasExplicitDrawIntent(promptWithConstraint)
+        && guarded.tools.length === 1 && guarded.blocked.length === 0
+})())
+check('明确否定绘图即使处于高置信度语义授权中也会被硬拦截', (() => {
+    const negated = '不要画图，只帮我分析一下这张图构图'
+    const guarded = filterToolCallsByIntent([{ name: 'draw_image', args: { prompt: '重绘' } }], negated, {
+        hasImages: true,
+        allowSemanticSideEffects: true,
+        semanticTools: ['draw_image'],
+        semanticConfidence: 0.99
+    })
+    return hasNegatedDrawIntent(negated) && guarded.tools.length === 0 && guarded.blocked.length === 1
+})())
+check('工具路由 JSON 解析优先保留外层对象而不是截断到内层数组', (() => {
+    const fencedObj = toolRegistry._parseJsonFromText('```json\n{"intent":"把图1发饰换成图3头饰","tools":[{"tool":"draw_image","params":{"prompt":"edit"}}]}\n```')
+    const discoveryObj = toolRegistry._parseJsonFromText('好的，分析如下：\n{"mode":"task","tools":["draw_image"],"confidence":0.98,"reason":"修图"}')
+    const pureArray = toolRegistry._parseJsonFromText('[{"tool":"weather","params":{"city":"上海"}}]')
+    return fencedObj && !Array.isArray(fencedObj) && fencedObj.intent === '把图1发饰换成图3头饰' && fencedObj.tools?.[0]?.tool === 'draw_image'
+        && discoveryObj && !Array.isArray(discoveryObj) && discoveryObj.mode === 'task' && discoveryObj.tools?.[0] === 'draw_image'
+        && Array.isArray(pureArray) && pureArray[0]?.tool === 'weather'
 })())
 check('明确更新当前插件可生成规划失败降级参数', (() => {
     const request = parsePluginUpdateRequest('#c诺亚更新一下插件')

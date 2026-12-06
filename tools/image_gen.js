@@ -258,7 +258,7 @@ export const imageGenTool = {
         }
         if (!event && !mobileMode) return '【画图失败】缺少会话上下文，无法发送图片。'
 
-        const client = global.AIPluginClient
+        const client = context.client || global.AIPluginClient
         if (!client) return '【画图失败】AI 客户端未初始化。'
 
         let prompt = String(args.prompt || '').trim()
@@ -439,7 +439,9 @@ export const imageGenTool = {
             const startTime = Date.now()
             const result = await client.makeRequest('image', payload, modelGroupKey, 8192, {
                 signal,
-                imageOutputFormat
+                imageOutputFormat,
+                requestId: String(context.requestId || event?.message_id || ''),
+                stage: 'draw_image'
             })
             throwIfCancelled()
             const elapsed = ((Date.now() - startTime) / 1000).toFixed(2)
@@ -455,7 +457,7 @@ export const imageGenTool = {
                 let reviewImage = null
                 let generatedBuffer = null
                 if (result.data.startsWith('data:image/')) {
-                    const match = result.data.match(/^data:(image\/[^;]+);base64,(.+)$/)
+                    const match = result.data.match(/^data:(image\/[^;]+)(?:;[^;,]+)*;base64,(.+)$/i)
                     if (match) {
                         reviewImage = { mime_type: match[1], data: match[2] }
                         imageToSend = `base64://${match[2]}`

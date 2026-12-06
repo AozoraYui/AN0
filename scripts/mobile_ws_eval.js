@@ -491,6 +491,54 @@ try {
         assert.equal((await phone.wait('chat.image.start', 'draw-authorized')).mime_type, 'image/png')
         assert.equal((await phone.wait('chat.image.chunk', 'draw-authorized')).data, 'AQIDBA==')
         assert.equal((await phone.wait('chat.image.end', 'draw-authorized')).size_bytes, 4)
+
+        // Regression 1: colloquial multi-image edit phrasing ("帮我修一下图...不要有红框") directly authorizes draw_image
+        const editPng = await sharp({ create: { width: 16, height: 16, channels: 3, background: '#5b6ce6' } }).png().toBuffer()
+        const editImages = [{ mime_type: 'image/png', data: editPng.toString('base64') }]
+        drawFixture.ai.toolPlan = [{ name: 'draw_image', args: { prompt: '替换图1头饰为图3头饰，去掉红框' } }]
+        const editDone = await chat(
+            phone,
+            '帮我修一下图，图1为参考图，图2红框位置的头饰在图3上有，用图3的头饰，返回的图片不要有红框',
+            'draw-colloquial-edit',
+            editImages,
+            { model_group: 'flash', allow_draw: true, draw_model_group: 'pro' }
+        )
+        assert.equal(editDone.saved, true)
+        assert.equal(drawFixture.ai.toolExecutions.at(-1).name, 'draw_image')
+        assert.equal(drawFixture.ai.toolExecutions.at(-1).context.drawModelGroup, 'pro')
+        assert.equal((await phone.wait('chat.image.end', 'draw-colloquial-edit')).size_bytes, 4)
+
+        // Regression 2: non-keyword image edit discovered via semantic discovery propagates semantic authorization
+        drawFixture.ai.toolDiscovery = { mode: 'task', tools: ['draw_image'], confidence: 0.96 }
+        drawFixture.ai.toolPlan = [{ name: 'draw_image', args: { prompt: '给照片加上晚霞氛围' } }]
+        const semanticDone = await chat(
+            phone,
+            '给这张照片加点温暖的晚霞光影',
+            'draw-semantic-discovered',
+            editImages,
+            { model_group: 'flash', allow_draw: true, draw_model_group: 'pro' }
+        )
+        assert.equal(semanticDone.saved, true)
+        assert.equal(drawFixture.ai.toolExecutions.at(-1).name, 'draw_image')
+        const lastIntentOptions = drawFixture.ai.toolIntentCalls.at(-1).options
+        assert.equal(lastIntentOptions.allowSemanticSideEffects, true)
+        assert.deepEqual(lastIntentOptions.semanticTools, ['draw_image'])
+        assert.equal(lastIntentOptions.semanticConfidence, 0.96)
+        assert.equal((await phone.wait('chat.image.end', 'draw-semantic-discovered')).size_bytes, 4)
+
+        // Regression 3: explicit negation is still blocked even if semantic discovery mistakenly returns draw_image
+        const beforeNegated = drawFixture.ai.toolExecutions.length
+        drawFixture.ai.toolDiscovery = { mode: 'task', tools: ['draw_image'], confidence: 0.98 }
+        drawFixture.ai.toolPlan = [{ name: 'draw_image', args: { prompt: '误触发' } }]
+        await chat(
+            phone,
+            '不要画图，只看看这两张图的区别',
+            'draw-semantic-negated',
+            editImages,
+            { model_group: 'flash', allow_draw: true, draw_model_group: 'pro' }
+        )
+        assert.equal(drawFixture.ai.toolExecutions.length, beforeNegated)
+        drawFixture.ai.toolDiscovery = null
     } finally { await drawFixture.cleanup() }
 
     const adminFixture = await fixture()

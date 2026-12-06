@@ -1080,14 +1080,27 @@ ${instruction}
             return JSON.parse(value)
         } catch { /* 尝试从回复中提取 JSON */ }
 
-        const arrMatch = value.match(/\[[\s\S]*\]/)
-        if (arrMatch) {
-            try { return JSON.parse(arrMatch[0]) } catch { /* 继续尝试对象 */ }
+        const fencedMatch = value.match(/```(?:json)?\s*([\s\S]*?)```/i)
+        if (fencedMatch?.[1]) {
+            try {
+                return JSON.parse(fencedMatch[1].trim())
+            } catch { /* 继续尝试从正文提取 */ }
         }
 
-        const objMatch = value.match(/\{[\s\S]*\}/)
-        if (objMatch) {
-            try { return JSON.parse(objMatch[0]) } catch { /* ignore */ }
+        const source = fencedMatch?.[1]?.trim() || value
+        const objIdx = source.indexOf('{')
+        const arrIdx = source.indexOf('[')
+        const candidates = []
+        if (objIdx >= 0 && (arrIdx < 0 || objIdx < arrIdx)) {
+            candidates.push(source.match(/\{[\s\S]*\}/)?.[0], source.match(/\[[\s\S]*\]/)?.[0])
+        } else {
+            candidates.push(source.match(/\[[\s\S]*\]/)?.[0], source.match(/\{[\s\S]*\}/)?.[0])
+        }
+        for (const candidate of candidates) {
+            if (!candidate) continue
+            try {
+                return JSON.parse(candidate)
+            } catch { /* 尝试下一个候选 */ }
         }
 
         return null
@@ -1443,7 +1456,7 @@ ${JSON.stringify(mainPlan, null, 2)}
 
         // 当前消息图片上下文：意图分析模型只接收文本，不看图；带图时避免从短文本脑补工具需求
         const imageContextBlock = hasImages
-            ? '\n\n当前用户消息包含图片。注意：你看不到图片内容，图片理解会交给后续多模态主模型处理。若文字本身没有明确要求搜索、查天气、读文件、执行命令或抓取链接，不要仅凭短语/表情/图片上下文脑补工具调用，tools 应返回空数组。\n'
+            ? `\n\n当前用户消息包含图片。注意：你看不到图片内容，图片理解会交给后续多模态主模型处理。若文字本身没有明确要求${enabledTools.includes('draw_image') ? '绘图/修图、' : ''}搜索、查天气、读文件、执行命令或抓取链接，不要仅凭短语/表情/图片上下文脑补工具调用，tools 应返回空数组。\n`
             : (hasRecentImages ? '\n\n当前用户消息没有新图片，但最近图片缓存可用。若用户明确说“刚才那张/这张图/用 p 模型处理/修图/去水印/套预设”等，draw_image 可以复用最近图片；普通聊天不要因此调用工具。\n' : '')
 
         // 角色参考图库说明：角色外貌设定统一放在 data/characters/{角色ID}/profile.yaml
@@ -1524,19 +1537,8 @@ ${toolDescriptionText}
             const modelInfo = result.platform ? ` [${result.platform}]` : ''
             logger.info(`[AI-Plugin] 工具路由${modelInfo}${traceSuffix} 收到模型响应: 字符数=${analysisText.length}`)
 
-            // 兼容两种 JSON 格式：数组 [{...}] 或对象 {tools: [...]}
-            // 注意：必须先匹配数组再匹配对象，否则 [{...}] 中的内层 {} 会被先捕获
-            let parsed = null
-            const arrMatch = analysisText.match(/\[[\s\S]*\]/)
-            if (arrMatch) {
-                try { parsed = JSON.parse(arrMatch[0]) } catch (_) { /* 继续尝试对象 */ }
-            }
-            if (!parsed) {
-                const objMatch = analysisText.match(/\{[\s\S]*\}/)
-                if (objMatch) {
-                    try { parsed = JSON.parse(objMatch[0]) } catch (_) { /* 失败 */ }
-                }
-            }
+            // 兼容对象 {intent, tools: [...]} 与数组 [{...}]，优先按外层起始定界符解析避免截断 intent
+            const parsed = this._parseJsonFromText(analysisText)
             if (!parsed) {
                 logger.warn(`[AI-Plugin] 工具路由 JSON 解析失败${traceSuffix}: 响应字符数=${analysisText.length}`)
                 return { intent: '', tools: [], routeStatus: 'failed' }

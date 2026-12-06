@@ -961,6 +961,7 @@ export class MobileWsServer {
         const urls = extractUrlsFromText(text, 10)
         const routed = selectToolCandidates(roleTools, text, { urls, hasImages })
         let candidateToolNames = routed.tools
+        let semanticAuthorizedTools = []
         let semanticConfidence = 0
         logger.info(`[AI-Plugin] 移动端工具候选筛选: request=${traceId}, role=${isAdmin ? 'admin' : 'user'}, enabled=${roleTools.join(',') || 'none'}, keyword_candidates=${candidateToolNames.join(',') || 'none'}, urls=${urls.length}, images=${hasImages}`)
         if (!candidateToolNames.length && roleTools.length && text.trim().length >= 4
@@ -975,6 +976,7 @@ export class MobileWsServer {
                 const discovered = new Set(Array.isArray(discovery?.tools) ? discovery.tools : [])
                 if (discovery?.mode === 'task' && Number(discovery.confidence) >= 0.65) {
                     candidateToolNames = roleTools.filter(name => discovered.has(name)).slice(0, MAX_MOBILE_TOOL_CALLS)
+                    semanticAuthorizedTools = [...candidateToolNames]
                     semanticConfidence = Number(discovery.confidence)
                 }
                 logMobileStage(traceId, 'mobile_tool_discovery', discoveryStartedAt, `mode=${discovery?.mode || 'unknown'}, confidence=${Number(discovery?.confidence || 0).toFixed(2)}, discovered=${[...discovered].join(',') || 'none'}, authorized_candidates=${candidateToolNames.join(',') || 'none'}`)
@@ -988,17 +990,23 @@ export class MobileWsServer {
             logger.info(`[AI-Plugin] 移动端工具路由结束: request=${traceId}, decision=no_tools, reason=${roleTools.length ? 'no_candidate_or_low_confidence' : 'no_tools_enabled'}`)
             return { observations: [], outcomes: outcomeLedger.values(), successfulToolCount: 0 }
         }
+        const authorizedToolNames = candidateToolNames.slice(0, MAX_MOBILE_TOOL_CALLS)
+        const allowSemanticSideEffects = semanticAuthorizedTools.length > 0
         let analysis
         try {
             const intentStartedAt = Date.now()
             const intentSubmission = await this._submit(session, socket, signal, () => this.toolRegistry.analyzeToolIntent(
-                text, this.client, candidateToolNames, history, memorySummary, urls,
-                { currentInstruction: text, hasImages, maxTools: MAX_MOBILE_TOOL_CALLS, requestId: traceId, signal, stage: 'mobile_tool_intent',
-                    allowModelPlannedLowRisk: candidateToolNames.length > 0, semanticConfidence }
+                text, this.client, authorizedToolNames, history, memorySummary, urls,
+                {
+                    currentInstruction: text, hasImages, maxTools: MAX_MOBILE_TOOL_CALLS, requestId: traceId, signal, stage: 'mobile_tool_intent',
+                    enforceToolScope: true, authorizedToolNames,
+                    allowModelPlannedLowRisk: authorizedToolNames.length > 0,
+                    allowSemanticSideEffects, semanticTools: semanticAuthorizedTools, semanticConfidence
+                }
             ))
             analysis = await abortable(intentSubmission.pending, signal)
             const modelToolNames = Array.isArray(analysis?.tools) ? analysis.tools.map(call => call?.name).filter(Boolean) : []
-            logMobileStage(traceId, 'mobile_tool_intent', intentStartedAt, `candidates=${candidateToolNames.join(',')}, model_tools=${modelToolNames.join(',') || 'none'}`)
+            logMobileStage(traceId, 'mobile_tool_intent', intentStartedAt, `candidates=${authorizedToolNames.join(',')}, model_tools=${modelToolNames.join(',') || 'none'}`)
         } catch (error) {
             if (signal.aborted) throw error
             logger.warn(`[AI-Plugin] 移动端工具意图分析失败，继续普通对话: request=${traceId}, ${mobileErrorDiagnostic(error)}`)
@@ -1009,7 +1017,6 @@ export class MobileWsServer {
             recordOutcome({ name: 'tool_routing', args: { stage: 'mobile_tool_intent' } }, 'failed', 'model_unavailable')
         }
         if (signal.aborted || socket.readyState !== 1) return { observations: [], outcomes: outcomeLedger.values(), successfulToolCount: 0 }
-        const authorizedToolNames = candidateToolNames.slice(0, MAX_MOBILE_TOOL_CALLS)
         const authorizedMasterToolNames = isAdmin
             ? authorizedToolNames.filter(name => this.toolRegistry.get(name)?.permission === 'master')
             : []
@@ -1018,7 +1025,8 @@ export class MobileWsServer {
             : call) : []
         const guarded = filterToolCallsByIntent(plannedCalls, text, {
             hasImages, candidateUrls: urls, enforceToolScope: true, authorizedToolNames,
-            allowModelPlannedLowRisk: authorizedToolNames.length > 0
+            allowModelPlannedLowRisk: authorizedToolNames.length > 0,
+            allowSemanticSideEffects, semanticTools: semanticAuthorizedTools, semanticConfidence
         })
         for (const item of [...(analysis?.blockedTools || []), ...(guarded.blockedDetails || [])]) {
             if (item?.name) recordOutcome(item, 'blocked', item.reason || 'intent_not_authorized')
