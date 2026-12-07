@@ -198,6 +198,22 @@ function sanitizeMobileModelId(value) {
     const text = typeof value === 'string' ? value.trim() : ''
     return text && text.length <= MAX_MOBILE_MODEL_ID_CHARS && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(text) ? text : ''
 }
+function sanitizeNonNegativeInt(value) {
+    if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null
+    const num = Number(value)
+    return Number.isFinite(num) && num >= 0 && num <= Number.MAX_SAFE_INTEGER ? Math.trunc(num) : null
+}
+function parseHistoryTimestampMs(meta, createdAtStr) {
+    const fromMeta = sanitizeNonNegativeInt(meta?.created_at_ms)
+    if (fromMeta !== null && fromMeta >= 946684800000) return fromMeta
+    if (typeof createdAtStr !== 'string') return null
+    const raw = createdAtStr.trim()
+    if (!raw) return null
+    const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T')
+    const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized)
+    const parsed = Date.parse(hasZone ? normalized : `${normalized}Z`)
+    return Number.isFinite(parsed) && parsed >= 946684800000 ? Math.trunc(parsed) : null
+}
 function extractFastChatTriggerText(raw = '') {
     const text = String(raw || '')
     const marker = '\n触发消息：'
@@ -235,7 +251,14 @@ function formatMobileHistoryRow(row, maxChars = 24000) {
     text = text.trim()
     if (!text) return null
     if (text.length > maxChars) text = `${text.slice(0, maxChars)}\n\n（历史消息过长，已截断）`
-    const modelId = isAssistant ? sanitizeMobileModelId(row?.meta?.model_id) : ''
+    const meta = row?.meta && typeof row.meta === 'object' ? row.meta : {}
+    const modelId = isAssistant ? sanitizeMobileModelId(meta.model_id) : ''
+    const elapsedMs = isAssistant ? sanitizeNonNegativeInt(meta.elapsed_ms) : null
+    const inputTokens = isAssistant ? sanitizeNonNegativeInt(meta.input_tokens) : null
+    const outputTokens = isAssistant ? sanitizeNonNegativeInt(meta.output_tokens) : null
+    const usageIncomplete = isAssistant && meta.usage_incomplete === true
+    const hasUsage = inputTokens !== null || outputTokens !== null || usageIncomplete
+    const createdAtMs = parseHistoryTimestampMs(meta, row?.created_at)
     return {
         id,
         role: isAssistant ? 'assistant' : 'user',
@@ -243,8 +266,17 @@ function formatMobileHistoryRow(row, maxChars = 24000) {
         format: isAssistant ? 'markdown' : 'plain',
         date: typeof row?.date_str === 'string' ? row.date_str.slice(0, 16) : '',
         created_at: typeof row?.created_at === 'string' ? row.created_at.slice(0, 32) : '',
-        source: mobileHistorySourceCode(row?.meta),
-        ...(modelId ? { model_id: modelId } : {})
+        ...(createdAtMs !== null ? { created_at_ms: createdAtMs } : {}),
+        source: mobileHistorySourceCode(meta),
+        ...(modelId ? { model_id: modelId } : {}),
+        ...(elapsedMs !== null ? { elapsed_ms: elapsedMs } : {}),
+        ...(hasUsage ? {
+            usage: {
+                input_tokens: inputTokens,
+                output_tokens: outputTokens,
+                incomplete: usageIncomplete
+            }
+        } : {})
     }
 }
 function mobileTraceId(requestId) { return `mobile-${String(requestId || '').replace(/[^\w-]/g, '').slice(0, 64) || 'unknown'}` }
@@ -1368,15 +1400,8 @@ export class MobileWsServer {
                 task.phase = 'committing'
                 const safeModelId = sanitizeMobileModelId(result.modelId)
                 const todayDate = getTodayDateStr()
-                const turns = [
-                    { role: 'user', parts: [{ text: images.length ? `${promptText}\n[本轮附带 ${images.length} 张图片；图片本体未持久化到对话历史。]` : promptText }], meta: buildSpeakerMeta({ userId: current.account.qqUserId || owner, nickname: current.account.username, scope: 'private', source: 'mobile_chat' }) },
-                    { role: 'model', parts: [{ text: boundedOutput }], meta: { ...buildSpeakerMeta({ nickname: Config.AI_NAME, isBot: true, scope: 'private', source: 'mobile_chat' }), ...(safeModelId ? { model_id: safeModelId } : {}) } }
-                ].map(turn => compactConversationHistory([turn])[0] || {
-                    ...turn, parts: [{ text: '[本轮文本在记忆清理时已省略]' }]
-                })
-                await this.conversationManager.appendUserHistory(owner, turns)
-                logMobileStage(traceId, 'mobile_memory_save', stageStartedAt, `turns=${turns.length}, output_chars=${boundedOutput.length}`)
-                const elapsedMs = Date.now() - requestStartedAt
+                const completedAt = Date.now()
+                const elapsedMs = Math.max(0, completedAt - requestStartedAt)
                 const inputTokens = usageTracker?.promptReportedCalls
                     ? usageTracker.prompt_tokens
                     : result.usage?.prompt_tokens ?? result.usage?.input_tokens ?? null
@@ -1384,8 +1409,38 @@ export class MobileWsServer {
                     ? usageTracker.completion_tokens
                     : result.usage?.completion_tokens ?? result.usage?.output_tokens ?? null
                 const usageIncomplete = Number(usageTracker?.missingUsageCalls || 0) > 0
+                const persistedInputTokens = sanitizeNonNegativeInt(inputTokens)
+                const persistedOutputTokens = sanitizeNonNegativeInt(outputTokens)
+                const turns = [
+                    {
+                        role: 'user',
+                        parts: [{ text: images.length ? `${promptText}\n[本轮附带 ${images.length} 张图片；图片本体未持久化到对话历史。]` : promptText }],
+                        meta: {
+                            ...buildSpeakerMeta({ userId: current.account.qqUserId || owner, nickname: current.account.username, scope: 'private', source: 'mobile_chat' }),
+                            created_at_ms: requestStartedAt
+                        }
+                    },
+                    {
+                        role: 'model',
+                        parts: [{ text: boundedOutput }],
+                        meta: {
+                            ...buildSpeakerMeta({ nickname: Config.AI_NAME, isBot: true, scope: 'private', source: 'mobile_chat' }),
+                            created_at_ms: completedAt,
+                            ...(safeModelId ? { model_id: safeModelId } : {}),
+                            elapsed_ms: elapsedMs,
+                            ...(persistedInputTokens !== null ? { input_tokens: persistedInputTokens } : {}),
+                            ...(persistedOutputTokens !== null ? { output_tokens: persistedOutputTokens } : {}),
+                            ...(usageIncomplete ? { usage_incomplete: true } : {})
+                        }
+                    }
+                ].map(turn => compactConversationHistory([turn])[0] || {
+                    ...turn, parts: [{ text: '[本轮文本在记忆清理时已省略]' }]
+                })
+                await this.conversationManager.appendUserHistory(owner, turns)
+                logMobileStage(traceId, 'mobile_memory_save', stageStartedAt, `turns=${turns.length}, output_chars=${boundedOutput.length}`)
                 const delivered = send(socket, {
                     type: 'chat.done', request_id: requestId, text: boundedOutput, format: 'markdown', saved: true, date: todayDate,
+                    created_at_ms: completedAt,
                     ...(safeModelId ? { model_id: safeModelId } : {}),
                     elapsed_ms: elapsedMs,
                     usage: {

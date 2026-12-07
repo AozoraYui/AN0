@@ -678,9 +678,19 @@ try {
                 date_str: '2026-12-05'
             }
         ])
+        // Explicitly set a legacy UTC timestamp on the seeded QQ rows (no meta.created_at_ms) to test fallback parsing
+        // Including a Beijing post-midnight UTC row (2026-12-04 16:30:00Z == 2026-12-05 00:30:00 CST)
+        await historyFixture.db._run(
+            "UPDATE user_histories SET created_at = ? WHERE user_id = ? AND date_str = ?",
+            ['2026-12-04 16:30:00', '55667788', '2026-12-05']
+        )
+        // Re-running initMigrationStatus must preserve Beijing post-midnight UTC created_at instead of overwriting to 12:00:00
+        await new Promise((resolve, reject) => historyFixture.db.initMigrationStatus(resolve, reject))
+
         // Send two mobile turns (4 rows)
         const turn1 = await chat(phone, '移动端第一句', 'hist-m1')
         assert.match(turn1.date, /^\d{4}-\d{2}-\d{2}$/)
+        assert.ok(Number.isSafeInteger(turn1.created_at_ms) && turn1.created_at_ms > 1700000000000)
         await chat(phone, '移动端第二句', 'hist-m2')
 
         // Reject invalid pagination arguments
@@ -697,13 +707,21 @@ try {
         assert.equal(page1.items[0].role, 'user')
         assert.equal(page1.items[0].text, '移动端第二句')
         assert.equal(page1.items[0].source, 'mobile')
+        assert.ok(Number.isSafeInteger(page1.items[0].created_at_ms) && page1.items[0].created_at_ms > 1700000000000)
+        assert.equal(page1.items[0].usage, undefined)
         assert.equal(page1.items[1].role, 'assistant')
         assert.equal(page1.items[1].model_id, 'vendor/final-chat-model')
+        assert.equal(typeof page1.items[1].elapsed_ms, 'number')
+        assert.ok(page1.items[1].elapsed_ms >= 0)
+        assert.deepEqual(page1.items[1].usage, { input_tokens: 20, output_tokens: 6, incomplete: false })
+        assert.ok(Number.isSafeInteger(page1.items[1].created_at_ms) && page1.items[1].created_at_ms >= page1.items[0].created_at_ms)
         assert.ok(page1.next_before_id === page1.items[0].id)
 
         const page2 = await phone.request({ type: 'chat.history', before_id: page1.next_before_id, limit: 2, scope: 'mobile', request_id: 'hist-p2' }, 'chat.history')
         assert.equal(page2.items.length, 2)
         assert.equal(page2.items[0].text, '移动端第一句')
+        assert.equal(page2.items[1].model_id, 'vendor/final-chat-model')
+        assert.deepEqual(page2.items[1].usage, { input_tokens: 20, output_tokens: 6, incomplete: false })
         assert.equal(page2.has_more, false)
         assert.equal(page2.next_before_id, null)
 
@@ -715,8 +733,13 @@ try {
         assert.equal(allPage.items[0].text, '今天晚饭吃啥')
         assert.equal(allPage.items[0].source, 'qq_group')
         assert.equal(allPage.items[0].date, '2026-12-05')
+        assert.equal(allPage.items[0].created_at, '2026-12-04 16:30:00')
+        assert.equal(allPage.items[0].created_at_ms, Date.parse('2026-12-04T16:30:00Z'))
         assert.equal(allPage.items[1].text, '试试咖喱猪排饭吧！')
         assert.equal(allPage.items[1].source, 'qq_group')
+        assert.equal(allPage.items[1].created_at_ms, Date.parse('2026-12-04T16:30:00Z'))
+        assert.equal(allPage.items[1].usage, undefined)
+        assert.equal(allPage.items[1].model_id, undefined)
 
         // Another user cannot see histuser's history
         const stranger = await historyFixture.connect()

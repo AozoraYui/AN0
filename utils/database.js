@@ -455,8 +455,8 @@ export class AIDatabase {
                     else this.db.run("ALTER TABLE user_histories ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'", () => resolve())
                 })
             } else {
-                // 修复旧数据的 created_at，使其跟随 date_str 的日期（使用中午 12 点作为默认时间）
-                this.db.run("UPDATE user_histories SET created_at = date_str || ' 12:00:00' WHERE created_at IS NULL OR strftime('%Y-%m-%d', created_at) != date_str", (err) => {
+                // 修复旧数据的 created_at，使其跟随 date_str 的日期（同时兼容 UTC created_at 与北京时间 date_str 跨零点 8 小时差）
+                this.db.run("UPDATE user_histories SET created_at = date_str || ' 12:00:00' WHERE created_at IS NULL OR (strftime('%Y-%m-%d', created_at) != date_str AND strftime('%Y-%m-%d', datetime(created_at, '+8 hours')) != date_str)", (err) => {
                     if (err) {
                         // 忽略更新错误
                     }

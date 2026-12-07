@@ -2389,11 +2389,16 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
             })
             logger.info(`[AI-Plugin] [畅聊] Agent任务已收尾: ${fastAgentTask.taskId}, status=${fastAgentTask.status}`)
         }
-        await this.saveFastChatToPersonalHistory(e, { ...normalized, memoryUserId }, replyText)
+        await this.saveFastChatToPersonalHistory(e, { ...normalized, memoryUserId }, replyText, {
+            startedAt: replyStartedAt,
+            completedAt: Date.now(),
+            modelId: typeof result?.modelId === 'string' ? result.modelId.trim() : '',
+            usage: result?.usage || null
+        })
 
     }
 
-    async saveFastChatToPersonalHistory(e, normalized, replyText) {
+    async saveFastChatToPersonalHistory(e, normalized, replyText, metrics = {}) {
         const userId = String(normalized.memoryUserId || normalized.userId)
         try {
             const groupName = e.group_name || e.group?.name || e.sender?.group_name || `群 ${normalized.groupId}`
@@ -2406,28 +2411,44 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
                 '群聊中其他人的发言保存在群级流水，不属于本用户的个人事实；不得把其他群成员的发言归入本用户。'
             ].filter(Boolean).join('\n')
 
+            const completedAt = Number.isFinite(metrics?.completedAt) ? Math.trunc(metrics.completedAt) : Date.now()
+            const startedAt = Number.isFinite(metrics?.startedAt) ? Math.trunc(metrics.startedAt) : completedAt
+            const elapsedMs = Math.max(0, completedAt - startedAt)
+            const modelId = typeof metrics?.modelId === 'string' ? metrics.modelId.trim() : ''
+            const inputTokens = metrics?.usage?.prompt_tokens ?? metrics?.usage?.input_tokens ?? null
+            const outputTokens = metrics?.usage?.completion_tokens ?? metrics?.usage?.output_tokens ?? null
             const updatedHistory = [
                 {
                     role: 'user',
                     parts: [{ text: memoryText }],
-                    meta: buildEventSpeakerMeta(e, {
-                        userId,
-                        nickname: normalized.nickname,
-                        scope: 'group',
-                        source: isQQOfficialBot(e) ? 'qq_official_bot' : 'fast_chat'
-                    })
+                    meta: {
+                        ...buildEventSpeakerMeta(e, {
+                            userId,
+                            nickname: normalized.nickname,
+                            scope: 'group',
+                            source: isQQOfficialBot(e) ? 'qq_official_bot' : 'fast_chat'
+                        }),
+                        created_at_ms: startedAt
+                    }
                 },
                 {
                     role: 'model',
                     parts: [{ text: replyText }],
-                    meta: buildSpeakerMeta({
-                        userId: getBotUin(e),
-                        nickname: Config.AI_NAME,
-                        isBot: true,
-                        scope: 'group',
-                        source: isQQOfficialBot(e) ? 'qq_official_bot' : 'fast_chat',
-                        groupId: normalized.groupId
-                    })
+                    meta: {
+                        ...buildSpeakerMeta({
+                            userId: getBotUin(e),
+                            nickname: Config.AI_NAME,
+                            isBot: true,
+                            scope: 'group',
+                            source: isQQOfficialBot(e) ? 'qq_official_bot' : 'fast_chat',
+                            groupId: normalized.groupId
+                        }),
+                        created_at_ms: completedAt,
+                        ...(modelId ? { model_id: modelId } : {}),
+                        elapsed_ms: elapsedMs,
+                        ...(Number.isFinite(Number(inputTokens)) && inputTokens !== null ? { input_tokens: Math.trunc(Number(inputTokens)) } : {}),
+                        ...(Number.isFinite(Number(outputTokens)) && outputTokens !== null ? { output_tokens: Math.trunc(Number(outputTokens)) } : {})
+                    }
                 }
             ]
             await this.conversationManager.appendUserHistory(userId, compactConversationHistory(updatedHistory))

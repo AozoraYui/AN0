@@ -4418,23 +4418,44 @@ ${visualDescription}`
                     throwIfExecutionCancelled()
                     const cleanHistoryText = historyUserMessage || (allImages.length > 0 ? '【用户发送了图片】' : '')
                     const historyUserTurnParts = cleanHistoryText ? [{ text: cleanHistoryText }] : []
+                    const historyCompletedAt = Date.now()
+                    const historyElapsedMs = Math.max(0, historyCompletedAt - startTime)
+                    const historyModelId = typeof result?.modelId === 'string' ? result.modelId.trim() : ''
+                    const historyInputTokens = totalUsage?.promptReportedCalls
+                        ? totalUsage.prompt_tokens
+                        : result?.usage?.prompt_tokens ?? result?.usage?.input_tokens ?? null
+                    const historyOutputTokens = totalUsage?.completionReportedCalls
+                        ? totalUsage.completion_tokens
+                        : result?.usage?.completion_tokens ?? result?.usage?.output_tokens ?? null
+                    const historyUsageIncomplete = Number(totalUsage?.missingUsageCalls || 0) > 0
                     const compactedHistory = compactConversationHistory([
                         {
                             role: 'user',
                             parts: historyUserTurnParts,
-                            meta: buildEventSpeakerMeta(e, { userId: memoryUserId, source: isQQOfficialBot(e) ? 'qq_official_bot' : 'direct_chat' })
+                            meta: {
+                                ...buildEventSpeakerMeta(e, { userId: memoryUserId, source: isQQOfficialBot(e) ? 'qq_official_bot' : 'direct_chat' }),
+                                created_at_ms: startTime
+                            }
                         },
                         {
                             role: 'model',
                             parts: [{ text: finalResponseText }],
-                            meta: buildSpeakerMeta({
-                                userId: botUserId,
-                                nickname: Config.AI_NAME,
-                                isBot: true,
-                                scope: e.group_id ? 'group' : 'private',
-                                source: isQQOfficialBot(e) ? 'qq_official_bot' : 'direct_chat',
-                                groupId: e.group_id || ''
-                            })
+                            meta: {
+                                ...buildSpeakerMeta({
+                                    userId: botUserId,
+                                    nickname: Config.AI_NAME,
+                                    isBot: true,
+                                    scope: e.group_id ? 'group' : 'private',
+                                    source: isQQOfficialBot(e) ? 'qq_official_bot' : 'direct_chat',
+                                    groupId: e.group_id || ''
+                                }),
+                                created_at_ms: historyCompletedAt,
+                                ...(historyModelId ? { model_id: historyModelId } : {}),
+                                elapsed_ms: historyElapsedMs,
+                                ...(Number.isFinite(Number(historyInputTokens)) && historyInputTokens !== null ? { input_tokens: Math.trunc(Number(historyInputTokens)) } : {}),
+                                ...(Number.isFinite(Number(historyOutputTokens)) && historyOutputTokens !== null ? { output_tokens: Math.trunc(Number(historyOutputTokens)) } : {}),
+                                ...(historyUsageIncomplete ? { usage_incomplete: true } : {})
+                            }
                         }
                     ])
                     await this.conversationManager.appendUserHistory(memoryUserId, compactedHistory)

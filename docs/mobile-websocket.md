@@ -220,7 +220,7 @@ QQ 字段必须是字符串，不能只凭 QQ 号绑定。绑定码只能成功�
 完成时先将用户和 AI 两条消息作为同一批追加到 SQLite，再返回：
 
 ```json
-{"type":"chat.done","request_id":"chat-1","text":"## 回复标题\n\n**AI 的最终回复**","format":"markdown","saved":true,"model_id":"example-chat-model"}
+{"type":"chat.done","request_id":"chat-1","text":"## 回复标题\n\n**AI 的最终回复**","format":"markdown","saved":true,"date":"2026-12-07","created_at_ms":1796608800123,"model_id":"example-chat-model","elapsed_ms":1420,"usage":{"input_tokens":320,"output_tokens":128,"incomplete":false}}
 ```
 
 `chat.done.model_id` 是可选字段，表示插件在最终回复的成功请求中使用的模型 ID（故障切换时是成功的候选模型），不是 `model_group`，也不是审核、工具调用或绘图模型的 ID。旧版服务端可能不返回此字段，客户端此时隐藏模型名，仍正常显示其他数据。
@@ -241,7 +241,15 @@ QQ 字段必须是字符串，不能只凭 QQ 号绑定。绑定码只能成功�
 {"type":"chat.cancel","request_id":"chat-1"}
 ```
 
-成功返回 `chat.cancelled`。已经进入记忆提交阶段时返回 `chat.error` / `request_already_finishing`；已保存的消息不能再通过取消撤回。若连接恰在提交后断开，服务端可能已保存但客户端尚未收到 `chat.done`。同一 ID 在 30 分钟内会被拒绝，无法用它查询之前的结果；改用新 ID 会作为另一轮对话处理，因此断线后的未知结果应交由用户确认，避免自动重复扣额度或写入记忆。目前没有请求结果查询/历史分页接口。已占用的请求 ID 在取消、失败或额度拒绝后也需换新 ID 重试。
+成功返回 `chat.cancelled`。已经进入记忆提交阶段时返回 `chat.error` / `request_already_finishing`；已保存的消息不能再通过取消撤回。若连接恰在提交后断开，服务端可能已保存但客户端尚未收到 `chat.done`。同一 ID 在 30 分钟内会被拒绝，无法用它查询之前的结果；改用新 ID 会作为另一轮对话处理，因此断线后的未知结果应交由用户确认，避免自动重复扣额度或写入记忆。已占用的请求 ID 在取消、失败或额度拒绝后也需换新 ID 重试。
+
+拉取聊天历史（`features.history_pagination: true`）：
+
+```json
+{"type":"chat.history","request_id":"hist-1","limit":30,"scope":"mobile","before_id":120}
+```
+
+`scope` 支持 `mobile`（默认，仅移动客户端消息）和 `all`（包含同记忆身份下的 QQ 对话）；省略 `before_id` 返回最新一页。返回 `chat.history`，`items` 按时间升序排列，每条包含 `id`、`role`、`text`、`format`、`date`、`created_at`、`created_at_ms`（优先取记录写入时的毫秒 UTC 时间戳，旧记录由数据库 UTC `created_at` 换算）和 `source`；助手回复在有记录时还会携带 `model_id`、`elapsed_ms` 和 `usage`（`input_tokens`、`output_tokens`、`incomplete`）。
 
 应用心跳（传输层也每 30 秒发送 WebSocket ping）：
 
