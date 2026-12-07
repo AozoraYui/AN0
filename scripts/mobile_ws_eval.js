@@ -75,7 +75,7 @@ function gate() {
     return { promise: new Promise(resolve => { release = resolve }), entered: new Promise(resolve => { enter = resolve }), release: () => release(), enter: () => enter() }
 }
 function fakeClient() {
-    const state = { calls: [], toolDiscoveryCalls: [], toolDiscovery: null, toolIntentCalls: [], toolExecutions: [], toolPlan: null, toolIntentError: null, decision: 'allow', output: '移动端回复正常。', reviewGate: null, chatGate: null, failed: false }
+    const state = { calls: [], toolDiscoveryCalls: [], toolDiscovery: null, toolIntentCalls: [], toolExecutions: [], toolPlan: null, toolIntentError: null, decision: 'allow', output: '移动端回复正常。', imageOutput: null, reviewGate: null, chatGate: null, failed: false }
     const usageContext = new AsyncLocalStorage()
     state.client = {
         activeModelPools: {
@@ -89,10 +89,13 @@ function fakeClient() {
             return usageContext.run(tracker, () => callback(tracker))
         },
         async makeRequest(type, payload, group, maxTokens, options) {
-            state.calls.push({ payload, group, maxTokens, options })
-            const review = options.stage === 'mobile_chat_input_safety', pending = review ? state.reviewGate : state.chatGate
+            state.calls.push({ type, payload, group, maxTokens, options })
+            const review = options.stage === 'mobile_chat_input_safety' || options.stage === 'mobile_draw_only_input_safety'
+            const pending = review ? state.reviewGate : state.chatGate
             if (pending) { pending.enter(); await pending.promise }
-            const usage = review ? { prompt_tokens: 3, completion_tokens: 1 } : { prompt_tokens: 17, completion_tokens: 5 }
+            const usage = review
+                ? { prompt_tokens: 3, completion_tokens: 1 }
+                : (type === 'image' ? { prompt_tokens: 11, completion_tokens: 22 } : { prompt_tokens: 17, completion_tokens: 5 })
             const success = review || !state.failed
             const tracker = usageContext.getStore()
             if (success && tracker) {
@@ -104,6 +107,7 @@ function fakeClient() {
                 tracker.completionReportedCalls++
             }
             if (review) return { success: true, data: JSON.stringify({ decision: state.decision, confidence: 0.99, categories: [] }), usage, modelId: 'fixture-review-model' }
+            if (type === 'image') return { success, data: state.imageOutput ?? state.output, usage, modelId: 'vendor/draw-model', platform: 'fixture (vendor/draw-model)' }
             return { success, data: state.output, usage, modelId: 'vendor/final-chat-model' }
         }
     }
@@ -792,6 +796,20 @@ try {
         const fetchedAiImg = await fetchMedia(phone, imgTurn.assistant_images[0].id, 'media-a1')
         assert.equal(fetchedAiImg.mimeType, 'image/png')
         assert.deepEqual(fetchedAiImg.buffer, Buffer.from([1, 2, 3, 4]))
+        // Verify user image is stored in pictures/ while AI generated image is stored separately in ai_pictures/
+        const userPicDir = historyFixture.server._ownerPictureDir('55667788', 'user')
+        const aiPicDir = historyFixture.server._ownerPictureDir('55667788', 'assistant')
+        assert.notEqual(userPicDir, aiPicDir)
+        assert.equal(path.basename(historyFixture.server.aiPicturesDir), 'ai_pictures')
+        await fs.access(path.join(userPicDir, `${imgTurn.user_images[0].id}.png`))
+        await assert.rejects(() => fs.access(path.join(aiPicDir, `${imgTurn.user_images[0].id}.png`)))
+        await fs.access(path.join(aiPicDir, `${imgTurn.assistant_images[0].id}.png`))
+        await assert.rejects(() => fs.access(path.join(userPicDir, `${imgTurn.assistant_images[0].id}.png`)))
+        // Legacy AI image sitting in pictures/ remains fetchable via chat.media.get
+        const legacyMediaId = '11111111-2222-4333-8444-555555555555'
+        await fs.writeFile(path.join(userPicDir, `${legacyMediaId}.png`), uploadedPng)
+        const fetchedLegacyImg = await fetchMedia(phone, legacyMediaId, 'media-legacy-1')
+        assert.deepEqual(fetchedLegacyImg.buffer, uploadedPng)
 
         // Invalid media_id rejected
         assert.equal((await phone.request({ type: 'chat.media.get', media_id: '../../etc/passwd', request_id: 'media-bad' }, 'chat.error')).code, 'invalid_media_id')
@@ -803,6 +821,7 @@ try {
         assert.deepEqual(strangerHist.items, [])
         assert.equal(strangerHist.has_more, false)
         assert.equal((await stranger.request({ type: 'chat.media.get', media_id: imgTurn.user_images[0].id, request_id: 'media-stranger' }, 'chat.error')).code, 'media_not_found')
+        assert.equal((await stranger.request({ type: 'chat.media.get', media_id: imgTurn.assistant_images[0].id, request_id: 'media-stranger-ai' }, 'chat.error')).code, 'media_not_found')
 
         // Legacy +8 hours schema detection: old DB with DEFAULT (datetime('now', '+8 hours')) must parse created_at as +08:00
         const legacyDbPath = path.join(dir, 'legacy-plus8.db')
@@ -855,6 +874,170 @@ try {
         }
         assert.ok(auth.account.id)
     } finally { await historyFixture.cleanup() }
+    // Dedicated draw_only (zero context pollution), ai_pictures separation, and 600s timeout tests
+    const { buildHistoryRowVectorDocs } = await import('../utils/vector_memory.js')
+    const defaultTimeoutFixture = await fixture({ draw_image_enabled: false })
+    try {
+        const w = await defaultTimeoutFixture.connect()
+        const h = await w.wait('server.hello')
+        assert.equal(h.limits.request_timeout_seconds, 600)
+        assert.equal(h.features.draw_image, false)
+        assert.equal(h.features.draw_only, false)
+        await register(w, 'nodrawuser')
+        const denied = await w.request({ type: 'chat.send', request_id: 'do-disabled', text: '画一只狗', draw_only: true }, 'chat.error')
+        assert.equal(denied.code, 'draw_image_unavailable')
+    } finally { await defaultTimeoutFixture.cleanup() }
+
+    const clampedTimeoutFixture = await fixture({ request_timeout_seconds: 9999 })
+    try {
+        assert.equal(clampedTimeoutFixture.server.config.requestTimeoutSeconds, 600)
+    } finally { await clampedTimeoutFixture.cleanup() }
+
+    const drawOnlyFixture = await fixture({ draw_image_enabled: true, request_timeout_seconds: 120 })
+    try {
+        // Legacy 120s config preserves 120s for normal flash chat, auto-extends to 600s for allow_draw / draw_only / ultra
+        assert.equal(drawOnlyFixture.server._resolveRequestTimeoutSeconds('flash', false, false), 120)
+        assert.equal(drawOnlyFixture.server._resolveRequestTimeoutSeconds('pro', false, false), 120)
+        assert.equal(drawOnlyFixture.server._resolveRequestTimeoutSeconds('flash', true, false), 600)
+        assert.equal(drawOnlyFixture.server._resolveRequestTimeoutSeconds('flash', false, true), 600)
+        assert.equal(drawOnlyFixture.server._resolveRequestTimeoutSeconds('ultra', false, false), 600)
+
+        const w = await drawOnlyFixture.connect()
+        const h = await w.wait('server.hello')
+        assert.equal(h.limits.request_timeout_seconds, 120)
+        assert.equal(h.features.draw_only, true)
+        const reg = await register(w, 'drawonlyuser')
+        const owner = `mobile_${reg.account.id}`
+
+        // Seed prior normal chat so we can prove draw_only does NOT read it
+        await chat(w, '普通历史上下文暗号ALPHA', 'do-seed-chat')
+        const beforeCount = await drawOnlyFixture.db.getUserMessageCount(owner)
+        assert.equal(beforeCount, 2)
+        const seedDate = (await drawOnlyFixture.db.getConversationHistory(owner))[0].date_str
+
+        // Invalid draw_model_group rejected
+        const badGroup = await w.request({ type: 'chat.send', request_id: 'do-bad-group', text: '画猫', draw_only: true, draw_model_group: 'ultra' }, 'chat.error')
+        assert.equal(badGroup.code, 'draw_model_group_unavailable')
+
+        // Content safety block writes nothing
+        drawOnlyFixture.ai.decision = 'block'
+        w.send({ type: 'chat.send', request_id: 'do-blocked', text: '违规绘图请求', draw_only: true, draw_model_group: 'pro' })
+        await w.wait('chat.started', 'do-blocked')
+        await w.wait('chat.blocked', 'do-blocked')
+        drawOnlyFixture.ai.decision = 'allow'
+
+        // Valid draw_only with reference PNG and data-URI PNG output
+        const refPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64')
+        const outPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64')
+        drawOnlyFixture.ai.imageOutput = `data:image/png;base64,${outPng.toString('base64')}`
+        drawOnlyFixture.ai.calls.length = 0
+        drawOnlyFixture.ai.toolDiscoveryCalls.length = 0
+        drawOnlyFixture.ai.toolIntentCalls.length = 0
+        drawOnlyFixture.ai.toolExecutions.length = 0
+
+        w.send({
+            type: 'chat.send',
+            request_id: 'do-ok-1',
+            text: '秘密仅绘图口令XYZ',
+            images: [{ mime_type: 'image/png', data: refPng.toString('base64') }],
+            draw_only: true,
+            allow_draw: false,
+            draw_model_group: 'pro'
+        })
+        await w.wait('chat.started', 'do-ok-1')
+        const imgStart = await w.wait('chat.image.start', 'do-ok-1')
+        const imgChunks = []
+        while (true) {
+            const f = await w.waitAny(['chat.image.chunk', 'chat.image.end'], 'do-ok-1')
+            if (f.type === 'chat.image.end') break
+            imgChunks.push(Buffer.from(f.data, 'base64'))
+        }
+        assert.equal(imgStart.mime_type, 'image/png')
+        assert.deepEqual(Buffer.concat(imgChunks), outPng)
+        const done = await w.wait('chat.done', 'do-ok-1')
+        assert.equal(done.draw_only, true)
+        assert.equal(done.saved, true)
+        assert.equal(done.text, '')
+        assert.equal(done.model_id, 'vendor/draw-model')
+        assert.equal(typeof done.elapsed_ms, 'number')
+        assert.equal(done.usage.input_tokens, 14)
+        assert.equal(done.usage.output_tokens, 23)
+        assert.equal(done.user_images.length, 1)
+        assert.equal(done.assistant_images.length, 1)
+
+        // Verify zero tool routing / zero chat follow-up / zero prior context leaked into image call
+        assert.equal(drawOnlyFixture.ai.toolDiscoveryCalls.length, 0)
+        assert.equal(drawOnlyFixture.ai.toolIntentCalls.length, 0)
+        assert.equal(drawOnlyFixture.ai.toolExecutions.length, 0)
+        const imageCalls = drawOnlyFixture.ai.calls.filter(c => c.type === 'image')
+        assert.equal(imageCalls.length, 1)
+        assert.equal(imageCalls[0].group, 'pro')
+        assert.equal(imageCalls[0].options.stage, 'mobile_draw_only')
+        assert.equal(imageCalls[0].payload.contents.length, 1)
+        assert.ok(!JSON.stringify(imageCalls[0].payload).includes('普通历史上下文暗号ALPHA'))
+        assert.equal(drawOnlyFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').length, 0)
+
+        // Verify separate storage in pictures/ vs ai_pictures/
+        const doUserDir = drawOnlyFixture.server._ownerPictureDir(owner, 'user')
+        const doAiDir = drawOnlyFixture.server._ownerPictureDir(owner, 'assistant')
+        await fs.access(path.join(doUserDir, `${done.user_images[0].id}.png`))
+        await fs.access(path.join(doAiDir, `${done.assistant_images[0].id}.png`))
+        await assert.rejects(() => fs.access(path.join(doUserDir, `${done.assistant_images[0].id}.png`)))
+
+        // Verify visible in mobile chat.history with draw_only: true & stripped placeholder
+        const hist = await w.request({ type: 'chat.history', limit: 10, scope: 'mobile', request_id: 'do-hist-1' }, 'chat.history')
+        assert.equal(hist.items.length, 4)
+        assert.equal(hist.items[2].text, '秘密仅绘图口令XYZ')
+        assert.equal(hist.items[2].draw_only, true)
+        assert.equal(hist.items[2].images[0].id, done.user_images[0].id)
+        assert.equal(hist.items[3].text, '')
+        assert.equal(hist.items[3].draw_only, true)
+        assert.equal(hist.items[3].model_id, 'vendor/draw-model')
+        assert.equal(hist.items[3].images[0].id, done.assistant_images[0].id)
+        assert.deepEqual(hist.items[3].usage, { input_tokens: 14, output_tokens: 23, incomplete: false })
+
+        // Verify strictly excluded from ALL AI context, counts, and vector indexing
+        assert.equal((await drawOnlyFixture.db.getConversationHistory(owner)).length, 2)
+        assert.equal((await drawOnlyFixture.db.getConversationHistoryByDate(owner, seedDate)).length, 2)
+        assert.equal((await drawOnlyFixture.db.getConversationHistoryByDateRange(owner, null, seedDate)).length, 2)
+        assert.equal(await drawOnlyFixture.db.getUserMessageCount(owner), 2)
+        assert.equal(await drawOnlyFixture.db.getTodayMessageCount(owner, seedDate), 2)
+        assert.equal((await drawOnlyFixture.manager.getUserHistory(owner)).length, 2)
+        assert.deepEqual(buildHistoryRowVectorDocs({ id: 99, user_id: owner, role: 'user', parts: [{ text: '这是一段很长的仅绘图提示词内容，确保不会被向量索引写入' }], meta: { draw_only: true }, date_str: seedDate }), [])
+
+        // saveConversation with normal turns preserves draw_only rows on the same date
+        const normalOnly = await drawOnlyFixture.db.getConversationHistory(owner)
+        await drawOnlyFixture.db.saveConversation(owner, normalOnly)
+        const histAfterSave = await w.request({ type: 'chat.history', limit: 10, scope: 'all', request_id: 'do-hist-2' }, 'chat.history')
+        assert.equal(histAfterSave.items.filter(item => item.draw_only === true).length, 2)
+
+        // Subsequent normal chat does NOT receive draw_only prompt in model context
+        drawOnlyFixture.ai.calls.length = 0
+        await chat(w, '继续正常聊天', 'do-next-chat')
+        const nextChatCall = drawOnlyFixture.ai.calls.find(c => c.options.stage === 'mobile_chat')
+        assert.ok(nextChatCall)
+        assert.ok(!JSON.stringify(nextChatCall.payload).includes('秘密仅绘图口令XYZ'))
+        assert.ok(JSON.stringify(nextChatCall.payload).includes('普通历史上下文暗号ALPHA'))
+
+        // Text refusal starting with 'http' is returned as text, not misclassified as an image URL
+        drawOnlyFixture.ai.imageOutput = 'http protocol explanation instead of image'
+        const textRefusal = await chat(w, '解释一下', 'do-text-refusal', undefined, { draw_only: true, draw_model_group: 'flash' })
+        assert.equal(textRefusal.draw_only, true)
+        assert.equal(textRefusal.text, 'http protocol explanation instead of image')
+        assert.equal(textRefusal.assistant_images, undefined)
+
+        // A brand-new user with ONLY draw_only history must NOT appear in AI summary/export user/date queries
+        const pureDrawWire = await drawOnlyFixture.connect()
+        await pureDrawWire.wait('server.hello')
+        const pureReg = await register(pureDrawWire, 'puredrawuser')
+        const pureOwner = `mobile_${pureReg.account.id}`
+        drawOnlyFixture.ai.imageOutput = `data:image/png;base64,${outPng.toString('base64')}`
+        await chat(pureDrawWire, '仅画一张图', 'pure-do-1', undefined, { draw_only: true, draw_model_group: 'flash' })
+        assert.deepEqual(await drawOnlyFixture.db.getDistinctDates(pureOwner), [])
+        assert.ok(!(await drawOnlyFixture.db.getAllUserIds()).includes(pureOwner))
+        assert.ok(!(await drawOnlyFixture.db.getAllUserIdsByDateRange('2000-01-01', '2099-12-31')).includes(pureOwner))
+    } finally { await drawOnlyFixture.cleanup() }
+
     console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {
     process.chdir(cwd)

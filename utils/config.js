@@ -127,9 +127,9 @@ const defaultConfig = {
     // 模型请求默认超时（毫秒）：普通对话/工具规划，避免上游长时间无响应
     MODEL_CHAT_REQUEST_TIMEOUT_MS: 90000,
     // 模型请求默认超时（毫秒）：绘图请求通常更慢
-    MODEL_IMAGE_REQUEST_TIMEOUT_MS: 180000,
+    MODEL_IMAGE_REQUEST_TIMEOUT_MS: 600000,
     // 模型请求默认超时（毫秒）：长摘要/大输出请求
-    MODEL_LONG_REQUEST_TIMEOUT_MS: 240000,
+    MODEL_LONG_REQUEST_TIMEOUT_MS: 600000,
     // 单轮模型组最多尝试的候选模型数量
     MODEL_MAX_ATTEMPTS: 4,
     // tmux 持久 Shell 会话开关（默认关闭，主人专用）

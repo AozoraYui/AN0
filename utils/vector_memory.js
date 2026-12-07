@@ -296,6 +296,7 @@ export function buildGroupMessageVectorDocs(log = {}) {
 }
 
 export function buildHistoryRowVectorDocs(row = {}) {
+    if (row?.meta?.draw_only === true) return []
     const role = row?.role === 'model' ? 'model' : 'user'
     const dateStr = row?.date_str || getTodayDateStr()
     const rawText = getTurnText(row)

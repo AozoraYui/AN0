@@ -514,7 +514,7 @@ export const imageGenTool = {
             }
         } catch (err) {
             if (isAgentCancellationError(err, signal)) {
-                logger.info('[AI-Plugin] 画图工具请求已取消：触发消息已撤回')
+                logger.info(mobileMode ? '[AI-Plugin] 移动端画图工具请求已取消或超时' : '[AI-Plugin] 画图工具请求已取消：触发消息已撤回')
                 throw err
             }
             try { await react(10) } catch { /* ignore */ }

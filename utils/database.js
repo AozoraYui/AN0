@@ -87,6 +87,12 @@ function parseJsonArray(value) {
     }
 }
 
+const SQL_EXCLUDE_DRAW_ONLY = "(CASE WHEN json_valid(meta) = 1 THEN CASE WHEN json_type(meta, '$.draw_only') = 'true' THEN 0 ELSE 1 END ELSE 1 END = 1)"
+
+function isContextExcludedTurn(meta) {
+    return meta?.draw_only === true
+}
+
 function parseJsonObject(value) {
     try {
         const parsed = JSON.parse(value || '{}')
@@ -501,7 +507,7 @@ export class AIDatabase {
                     parts: JSON.parse(row.parts),
                     meta: parseJsonObject(row.meta),
                     date_str: row.date_str
-                })))
+                })).filter(row => !isContextExcludedTurn(row.meta)))
             })
         })
     }
@@ -598,7 +604,11 @@ export class AIDatabase {
             try {
                 await this._run('BEGIN IMMEDIATE')
                 inTx = true
-                await this._run('DELETE FROM user_histories WHERE user_id = ? AND date_str = ?', [userIdStr, dateStr])
+                const includesExcluded = historyWithDate.some(turn => isContextExcludedTurn(turn.meta))
+                const deleteSql = includesExcluded
+                    ? 'DELETE FROM user_histories WHERE user_id = ? AND date_str = ?'
+                    : `DELETE FROM user_histories WHERE user_id = ? AND date_str = ? AND ${SQL_EXCLUDE_DRAW_ONLY}`
+                await this._run(deleteSql, [userIdStr, dateStr])
 
                 const batchSize = 64
                 for (let offset = 0; offset < historyWithDate.length; offset += batchSize) {
@@ -653,7 +663,10 @@ export class AIDatabase {
             `INSERT INTO user_histories (user_id, role, parts, meta, date_str) VALUES ${placeholders}`,
             args
         ))
-        queueHistoryRowsVectorIndex(rows.map((row, index) => ({ ...row, id: lastID - rows.length + index + 1 })))
+        const indexableRows = rows
+            .map((row, index) => ({ ...row, id: lastID - rows.length + index + 1 }))
+            .filter(row => !isContextExcludedTurn(row.meta))
+        if (indexableRows.length > 0) queueHistoryRowsVectorIndex(indexableRows)
     }
 
     async saveConversationEntry(userId, role, parts, dateStr, meta = {}) {
@@ -662,14 +675,16 @@ export class AIDatabase {
             INSERT INTO user_histories (user_id, role, parts, meta, date_str)
             VALUES (?, ?, ?, ?, ?)
         `, [String(userId), role, JSON.stringify(parts), JSON.stringify(meta || {}), dateStr]))
-        queueHistoryRowsVectorIndex([{
-            id: lastID,
-            user_id: String(userId),
-            role,
-            parts,
-            meta,
-            date_str: dateStr
-        }])
+        if (!isContextExcludedTurn(meta)) {
+            queueHistoryRowsVectorIndex([{
+                id: lastID,
+                user_id: String(userId),
+                role,
+                parts,
+                meta,
+                date_str: dateStr
+            }])
+        }
     }
 
     saveGroupMessageLog(log) {
@@ -1456,7 +1471,7 @@ export class AIDatabase {
 
     getUserMessageCount(userId) {
         return new Promise((resolve, reject) => {
-            this.db.get('SELECT COUNT(*) as count FROM user_histories WHERE user_id = ?', [String(userId)], (err, row) => {
+            this.db.get(`SELECT COUNT(*) as count FROM user_histories WHERE user_id = ? AND ${SQL_EXCLUDE_DRAW_ONLY}`, [String(userId)], (err, row) => {
                 if (err) reject(err)
                 else resolve(row ? row.count : 0)
             })
@@ -1465,7 +1480,7 @@ export class AIDatabase {
 
     getTodayMessageCount(userId, dateStr) {
         return new Promise((resolve, reject) => {
-            this.db.get('SELECT COUNT(*) as count FROM user_histories WHERE user_id = ? AND date_str = ?', [String(userId), dateStr], (err, row) => {
+            this.db.get(`SELECT COUNT(*) as count FROM user_histories WHERE user_id = ? AND date_str = ? AND ${SQL_EXCLUDE_DRAW_ONLY}`, [String(userId), dateStr], (err, row) => {
                 if (err) reject(err)
                 else resolve(row ? row.count : 0)
             })
@@ -1795,7 +1810,7 @@ export class AIDatabase {
 
     getAllUserIds() {
         return new Promise((resolve, reject) => {
-            this.db.all('SELECT DISTINCT user_id FROM user_histories', [], (err, rows) => {
+            this.db.all(`SELECT DISTINCT user_id FROM user_histories WHERE ${SQL_EXCLUDE_DRAW_ONLY}`, [], (err, rows) => {
                 if (err) {
                     reject(err)
                     return
@@ -1998,7 +2013,7 @@ export class AIDatabase {
                     parts: JSON.parse(row.parts),
                     meta: parseJsonObject(row.meta),
                     date_str: row.date_str
-                })))
+                })).filter(row => !isContextExcludedTurn(row.meta)))
             })
         })
     }
@@ -2015,14 +2030,14 @@ export class AIDatabase {
                         role: row.role,
                         parts: JSON.parse(row.parts),
                         meta: parseJsonObject(row.meta)
-                    })))
+                    })).filter(row => !isContextExcludedTurn(row.meta)))
                 })
         })
     }
 
     getAllUserIdsByDateRange(startDate, endDate) {
         return new Promise((resolve, reject) => {
-            let query = 'SELECT DISTINCT user_id FROM user_histories WHERE 1=1'
+            let query = `SELECT DISTINCT user_id FROM user_histories WHERE ${SQL_EXCLUDE_DRAW_ONLY}`
             const params = []
 
             if (startDate) {
@@ -2046,7 +2061,7 @@ export class AIDatabase {
 
     getDistinctDates(userId) {
         return new Promise((resolve, reject) => {
-            this.db.all('SELECT DISTINCT date_str FROM user_histories WHERE user_id = ? ORDER BY date_str ASC',
+            this.db.all(`SELECT DISTINCT date_str FROM user_histories WHERE user_id = ? AND ${SQL_EXCLUDE_DRAW_ONLY} ORDER BY date_str ASC`,
                 [String(userId)], (err, rows) => {
                     if (err) {
                         reject(err)

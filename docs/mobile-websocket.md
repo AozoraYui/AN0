@@ -59,8 +59,8 @@ Authorization: Bearer <43-character-server-access-key>
   "type":"server.hello","protocol":3,"registration_enabled":true,
   "model_groups":{"default":"flash","available":["flash","pro"],"draw_default":"flash","draw_available":["flash","pro"]},
   "authentication":["account.login","account.session","account.password_reset","account.register"],
-  "limits":{"max_text_chars":12000,"auth_timeout_seconds":30,"request_timeout_seconds":120,"max_message_bytes":104857600,"max_frame_bytes":8388608,"max_image_chunk_bytes":4194304},
-  "features":{"text_chat":true,"markdown":true,"qq_binding":true,"image_input":true,"chunked_image_upload":true,"tool_calling":true,"role_scoped_tools":true,"chat_options":true,"password_reset":true,"draw_image":false,"output_images":false,"admin_enrollment":true,"admin_tools":true,"streaming":false,"history_pagination":true,"history_images":true,"request_id_required":true}
+  "limits":{"max_text_chars":12000,"auth_timeout_seconds":30,"request_timeout_seconds":600,"max_message_bytes":104857600,"max_frame_bytes":8388608,"max_image_chunk_bytes":4194304},
+  "features":{"text_chat":true,"markdown":true,"qq_binding":true,"image_input":true,"chunked_image_upload":true,"tool_calling":true,"role_scoped_tools":true,"chat_options":true,"password_reset":true,"draw_image":false,"draw_only":false,"output_images":false,"admin_enrollment":true,"admin_tools":true,"streaming":false,"history_pagination":true,"history_images":true,"request_id_required":true}
 }
 ```
 
@@ -227,7 +227,7 @@ QQ 字段必须是字符串，不能只凭 QQ 号绑定。绑定码只能成功�
 
 `server.hello.features.markdown: true` 声明 Markdown 输出能力，`chat.done.format: "markdown"` 表示 `text` 是 Markdown 源文本，由客户端解析和渲染。JSON 中的 `\n` 会在解析后成为真正的换行，不要再次转义，也不要把整段答复包成代码块。移动端可支持标题、加粗、斜体、列表、引用、表格、链接和带语言标记的代码块；普通文字也能作为 Markdown 显示。错误、绑定和状态提示的 `message` 字段按普通文字展示。
 
-当 `features.chat_options` 为 true 时，`model_groups.available` 是本连接允许选择的对话模型组，`model_groups.default` 是默认组；`model_groups.draw_available` 是实际配置了可用绘图模型的组，`model_groups.draw_default` 是默认绘图组。客户端可在 `chat.send` 增加 `model_group`、布尔值 `allow_draw` 和 `draw_model_group`；未提供时分别回退到默认对话组、关闭绘图和默认绘图组。服务端会再次校验模型组，绘图组还会校验必须存在于 `draw_available`。绘图还必须由服务端 `draw_image_enabled: true` 开启、存在可用绘图模型、客户端本轮勾选，并由服务端确认用户明确提出绘图请求。绘图组内配置多个模型时仍按服务端故障转移顺序选择具体模型。绘图结果通过 `chat.image.start`、`chat.image.chunk`、`chat.image.end` 分块返回；单张输出上限由 `limits.max_output_image_bytes` 声明。
+当 `features.chat_options` 为 true 时，`model_groups.available` 是本连接允许选择的对话模型组，`model_groups.default` 是默认组；`model_groups.draw_available` 是实际配置了可用绘图模型的组，`model_groups.draw_default` 是默认绘图组。客户端可在 `chat.send` 增加 `model_group`、布尔值 `allow_draw`、`draw_only` 和 `draw_model_group`；未提供时分别回退到默认对话组、关闭绘图、关闭仅绘图和默认绘图组。当 `draw_only: true`（需 `features.draw_only: true`）时，服务端走无上下文污染的独立绘图直通链路：不读取历史对话、记忆摘要或向量记忆，不触发意图路由或二次聊天模型，直接将本轮文本与参考图送往 `draw_model_group`；落库记录带 `draw_only: true` 标记，仅用于移动端 `chat.history` 回看，不写入向量索引、不触发记忆摘要，且在所有 AI 上下文与记忆读取路径中被排除。整轮 `request_timeout_seconds` 默认与上限均为 600 秒；即使旧配置设为较小值，`allow_draw`、`draw_only` 与 `ultra` 对话组也会在运行时自动保底至少 600 秒。服务端会再次校验模型组，绘图组还会校验必须存在于 `draw_available`。绘图还必须由服务端 `draw_image_enabled: true` 开启、存在可用绘图模型、客户端本轮勾选，并由服务端确认用户明确提出绘图请求。绘图组内配置多个模型时仍按服务端故障转移顺序选择具体模型。绘图结果通过 `chat.image.start`、`chat.image.chunk`、`chat.image.end` 分块返回；单张输出上限由 `limits.max_output_image_bytes` 声明。
 
 移动端提示词明确允许 Markdown，QQ 的纯文本限制只在 QQ 渠道生效。已有 `ai_prompt.yaml` 中旧模板的 QQ 格式要求会在构造移动端人设时限定作用范围，无需重写已有配置；其他自定义人设继续保留。共享记忆保留移动端的 Markdown 源文本及来源标记，当前回复格式由当前渠道决定，不随历史消息的来源变化。
 
@@ -249,7 +249,7 @@ QQ 字段必须是字符串，不能只凭 QQ 号绑定。绑定码只能成功�
 {"type":"chat.history","request_id":"hist-1","limit":30,"scope":"mobile","before_id":120}
 ```
 
-`scope` 支持 `mobile`（默认，仅移动客户端消息）和 `all`（包含同记忆身份下的 QQ 对话）；省略 `before_id` 返回最新一页。返回 `chat.history`，`items` 按时间升序排列，每条包含 `id`、`role`、`text`、`format`、`date`、`created_at`、`created_at_ms`（优先取记录写入时的毫秒 UTC 时间戳，旧记录由数据库 UTC `created_at` 换算）和 `source`；助手回复在有记录时还会携带 `model_id`、`elapsed_ms` 和 `usage`（`input_tokens`、`output_tokens`、`incomplete`）；附带或生成的图片保存在 `plugins/AI-Plugin/data/mobile_client/pictures/<owner-hash>/` 目录下（不做自动清理），并在历史条目中携带 `images` 元数据列表。
+`scope` 支持 `mobile`（默认，仅移动客户端消息）和 `all`（包含同记忆身份下的 QQ 对话）；省略 `before_id` 返回最新一页。返回 `chat.history`，`items` 按时间升序排列，每条包含 `id`、`role`、`text`、`format`、`date`、`created_at`、`created_at_ms`（优先取记录写入时的毫秒 UTC 时间戳，旧记录由数据库 UTC `created_at` 换算）和 `source`；助手回复在有记录时还会携带 `model_id`、`elapsed_ms` 和 `usage`（`input_tokens`、`output_tokens`、`incomplete`）；用户发送的原图保存在 `plugins/AI-Plugin/data/mobile_client/pictures/<owner-hash>/`，AI 回复/生成的原图独立保存在 `plugins/AI-Plugin/data/mobile_client/ai_pictures/<owner-hash>/`（均不做自动清理；`chat.media.get` 兼容读取历史遗留在 `pictures/` 中的 AI 图片），并在历史条目中携带 `images` 元数据列表；仅绘图条目额外携带 `draw_only: true`。
 
 按 `media_id` 拉取历史原图（`features.history_images: true`，按当前账号记忆身份严格隔离）：
 
