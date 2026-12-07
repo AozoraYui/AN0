@@ -50,6 +50,7 @@ try {
         await fsp.mkdir(path.join(workspaceDir, 'config'), { recursive: true })
         await fsp.mkdir(path.join(workspaceDir, 'config_template'), { recursive: true })
         await fsp.mkdir(path.join(workspaceDir, 'data', 'mobile_client_db'), { recursive: true })
+        await fsp.mkdir(path.join(workspaceDir, 'data', 'mobile_client', 'pictures'), { recursive: true })
         await fsp.mkdir(outsideDir, { recursive: true })
 
         const safeReadme = path.join(workspaceDir, 'README.md')
@@ -58,6 +59,7 @@ try {
         const secretModels = path.join(workspaceDir, 'config', 'models_config.yaml')
         const secretMobileWs = path.join(workspaceDir, 'config', 'mobile_ws.yaml')
         const secretAccountDb = path.join(workspaceDir, 'data', 'mobile_client_db', 'account.db')
+        const secretPicture = path.join(workspaceDir, 'data', 'mobile_client', 'pictures', 'user-photo.png')
         const secretEnv = path.join(workspaceDir, '.env')
         const secretKey = path.join(workspaceDir, 'private.key')
         const outsideFile = path.join(outsideDir, 'host_secret.txt')
@@ -69,6 +71,7 @@ try {
             fsp.writeFile(secretModels, 'api_key: super-secret\n', 'utf8'),
             fsp.writeFile(secretMobileWs, 'access_key: mobile-secret\n', 'utf8'),
             fsp.writeFile(secretAccountDb, 'sqlite-bytes', 'utf8'),
+            fsp.writeFile(secretPicture, 'png-bytes', 'utf8'),
             fsp.writeFile(secretEnv, 'SECRET_TOKEN=123\n', 'utf8'),
             fsp.writeFile(secretKey, 'PRIVATE KEY\n', 'utf8'),
             fsp.writeFile(outsideFile, 'outside secret\n', 'utf8')
@@ -103,6 +106,7 @@ try {
             secretModels,
             secretMobileWs,
             secretAccountDb,
+            secretPicture,
             secretEnv,
             secretKey,
             secretSymlink

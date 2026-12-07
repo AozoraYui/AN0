@@ -115,6 +115,7 @@ export class AIDatabase {
         this.db.run('PRAGMA journal_mode = WAL')
         this.db.run('PRAGMA foreign_keys = ON')
         this.db.run('PRAGMA wal_autocheckpoint = 1000')
+        this.userHistoriesCreatedAtOffset = 'Z'
         this._txQueue = Promise.resolve()
         this._initPromise = this.initTables()
     }
@@ -447,12 +448,30 @@ export class AIDatabase {
         })
     }
 
+    detectUserHistoriesCreatedAtOffset(done) {
+        this.db.all('PRAGMA table_info(user_histories)', (err, cols) => {
+            if (!err && Array.isArray(cols)) {
+                const createdAtCol = cols.find(col => col?.name === 'created_at')
+                const dflt = String(createdAtCol?.dflt_value || '')
+                this.userHistoriesCreatedAtOffset = /\+\s*8\s*hours/i.test(dflt) ? '+08:00' : 'Z'
+            } else {
+                this.userHistoriesCreatedAtOffset = 'Z'
+            }
+            done()
+        })
+    }
+
+    getUserHistoriesCreatedAtOffset() {
+        return this.userHistoriesCreatedAtOffset || 'Z'
+    }
+
     initMigrationStatus(resolve, reject) {
+        const finishInit = () => this.detectUserHistoriesCreatedAtOffset(resolve)
         this.db.get('SELECT json_migrated FROM migration_status WHERE id = 1', (err, row) => {
             if (err || !row) {
                 this.db.run('INSERT INTO migration_status (id, json_migrated, checkpoints_migrated, summary_migrated) VALUES (1, 0, 0, 0)', (err) => {
                     if (err) reject(err)
-                    else this.db.run("ALTER TABLE user_histories ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'", () => resolve())
+                    else this.db.run("ALTER TABLE user_histories ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'", finishInit)
                 })
             } else {
                 // 修复旧数据的 created_at，使其跟随 date_str 的日期（同时兼容 UTC created_at 与北京时间 date_str 跨零点 8 小时差）
@@ -462,9 +481,7 @@ export class AIDatabase {
                     }
                     // 添加 message_count 列（如果不存在）
                     this.db.run('ALTER TABLE memory_checkpoints ADD COLUMN message_count INTEGER DEFAULT 0', () => {
-                        this.db.run("ALTER TABLE user_histories ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'", () => {
-                            resolve()
-                        })
+                        this.db.run("ALTER TABLE user_histories ADD COLUMN meta TEXT NOT NULL DEFAULT '{}'", finishInit)
                     })
                 })
             }
@@ -559,7 +576,7 @@ export class AIDatabase {
         const nextBeforeId = hasMore
             ? (hasExtraMatch ? (items[0]?.id ?? null) : cursor)
             : null
-        return { items, hasMore, nextBeforeId }
+        return { items, hasMore, nextBeforeId, createdAtOffset: this.getUserHistoriesCreatedAtOffset() }
     }
 
     async saveConversation(userId, history) {

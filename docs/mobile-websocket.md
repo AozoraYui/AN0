@@ -60,7 +60,7 @@ Authorization: Bearer <43-character-server-access-key>
   "model_groups":{"default":"flash","available":["flash","pro"],"draw_default":"flash","draw_available":["flash","pro"]},
   "authentication":["account.login","account.session","account.password_reset","account.register"],
   "limits":{"max_text_chars":12000,"auth_timeout_seconds":30,"request_timeout_seconds":120,"max_message_bytes":104857600,"max_frame_bytes":8388608,"max_image_chunk_bytes":4194304},
-  "features":{"text_chat":true,"markdown":true,"qq_binding":true,"image_input":true,"chunked_image_upload":true,"tool_calling":true,"role_scoped_tools":true,"chat_options":true,"password_reset":true,"draw_image":false,"output_images":false,"admin_enrollment":true,"admin_tools":true,"streaming":false,"history_pagination":true,"request_id_required":true}
+  "features":{"text_chat":true,"markdown":true,"qq_binding":true,"image_input":true,"chunked_image_upload":true,"tool_calling":true,"role_scoped_tools":true,"chat_options":true,"password_reset":true,"draw_image":false,"output_images":false,"admin_enrollment":true,"admin_tools":true,"streaming":false,"history_pagination":true,"history_images":true,"request_id_required":true}
 }
 ```
 
@@ -249,7 +249,15 @@ QQ 字段必须是字符串，不能只凭 QQ 号绑定。绑定码只能成功�
 {"type":"chat.history","request_id":"hist-1","limit":30,"scope":"mobile","before_id":120}
 ```
 
-`scope` 支持 `mobile`（默认，仅移动客户端消息）和 `all`（包含同记忆身份下的 QQ 对话）；省略 `before_id` 返回最新一页。返回 `chat.history`，`items` 按时间升序排列，每条包含 `id`、`role`、`text`、`format`、`date`、`created_at`、`created_at_ms`（优先取记录写入时的毫秒 UTC 时间戳，旧记录由数据库 UTC `created_at` 换算）和 `source`；助手回复在有记录时还会携带 `model_id`、`elapsed_ms` 和 `usage`（`input_tokens`、`output_tokens`、`incomplete`）。
+`scope` 支持 `mobile`（默认，仅移动客户端消息）和 `all`（包含同记忆身份下的 QQ 对话）；省略 `before_id` 返回最新一页。返回 `chat.history`，`items` 按时间升序排列，每条包含 `id`、`role`、`text`、`format`、`date`、`created_at`、`created_at_ms`（优先取记录写入时的毫秒 UTC 时间戳，旧记录由数据库 UTC `created_at` 换算）和 `source`；助手回复在有记录时还会携带 `model_id`、`elapsed_ms` 和 `usage`（`input_tokens`、`output_tokens`、`incomplete`）；附带或生成的图片保存在 `plugins/AI-Plugin/data/mobile_client/pictures/<owner-hash>/` 目录下（不做自动清理），并在历史条目中携带 `images` 元数据列表。
+
+按 `media_id` 拉取历史原图（`features.history_images: true`，按当前账号记忆身份严格隔离）：
+
+```json
+{"type":"chat.media.get","request_id":"media-1","media_id":"<uuid>"}
+```
+
+服务端校验归属后依次分块返回 `chat.media.start`、多个 `chat.media.chunk`（每块 64 KiB Base64）和 `chat.media.end`；文件不存在或不属于当前账号时统一返回 `chat.error`（`media_not_found`）。
 
 应用心跳（传输层也每 30 秒发送 WebSocket ping）：
 

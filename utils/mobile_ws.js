@@ -26,6 +26,25 @@ const MAX_MOBILE_WS_FRAME_BYTES = 8 * 1024 * 1024
 const MAX_MOBILE_IMAGE_CHUNK_BYTES = 4 * 1024 * 1024
 const MAX_MOBILE_OUTPUT_IMAGE_BYTES = 16 * 1024 * 1024
 const MOBILE_OUTPUT_IMAGE_CHUNK_BYTES = 24 * 1024
+const MAX_MOBILE_HISTORY_IMAGE_BYTES = 64 * 1024 * 1024
+const MOBILE_MEDIA_CHUNK_BYTES = 64 * 1024
+const MOBILE_MEDIA_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+const MOBILE_IMAGE_MIME_TO_EXT = Object.freeze({
+    'image/jpeg': 'jpg',
+    'image/png': 'png',
+    'image/webp': 'webp',
+    'image/gif': 'gif'
+})
+const MOBILE_IMAGE_EXT_TO_MIME = Object.freeze({
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    webp: 'image/webp',
+    gif: 'image/gif'
+})
+function defaultMobilePicturesDir() {
+    return path.join(process.cwd(), 'plugins', 'AI-Plugin', 'data', 'mobile_client', 'pictures')
+}
 const MOBILE_IMAGE_UPLOAD_TTL_MS = 5 * 60 * 1000
 const MAX_MOBILE_IMAGES_PER_REQUEST = 20
 const MAX_MOBILE_TOOL_CALLS = 4
@@ -58,7 +77,8 @@ const FIELDS = {
     'chat.image_upload.chunk': ['upload_id', 'image_index', 'offset', 'data'],
     'chat.send': ['text', 'images', 'upload_id', 'model_group', 'allow_draw', 'draw_model_group'],
     'chat.cancel': [],
-    'chat.history': ['before_id', 'limit', 'scope']
+    'chat.history': ['before_id', 'limit', 'scope'],
+    'chat.media.get': ['media_id']
 }
 function decodeCanonicalBase64(value) {
     if (typeof value !== 'string' || value.length < 4 || value.length % 4 !== 0) return null
@@ -165,6 +185,39 @@ async function sendMobileOutputImage(socket, requestId, buffer, mimeType, captio
     }
     return imageId
 }
+async function sendMobileMediaImage(socket, requestId, mediaId, buffer, mimeType, signal) {
+    if (!Buffer.isBuffer(buffer) || buffer.length === 0) throw new Error('历史图片为空')
+    if (!send(socket, {
+        type: 'chat.media.start',
+        ...(requestId ? { request_id: requestId } : {}),
+        media_id: mediaId,
+        mime_type: mimeType,
+        size_bytes: buffer.length
+    })) throw new Error('移动端图片传输通道不可用')
+    for (let offset = 0; offset < buffer.length; offset += MOBILE_MEDIA_CHUNK_BYTES) {
+        if (signal?.aborted) throw new Error('移动端图片传输已取消')
+        while (socket.readyState === 1 && socket.bufferedAmount > 128 * 1024) {
+            await new Promise(resolve => setTimeout(resolve, 10))
+            if (signal?.aborted) throw new Error('移动端图片传输已取消')
+        }
+        if (socket.readyState !== 1) throw new Error('移动端连接已断开')
+        const chunk = buffer.subarray(offset, Math.min(offset + MOBILE_MEDIA_CHUNK_BYTES, buffer.length))
+        if (!send(socket, {
+            type: 'chat.media.chunk',
+            ...(requestId ? { request_id: requestId } : {}),
+            media_id: mediaId,
+            offset,
+            data: chunk.toString('base64')
+        })) throw new Error('移动端图片分块发送失败')
+    }
+    if (signal?.aborted) throw new Error('移动端图片传输已取消')
+    if (!send(socket, {
+        type: 'chat.media.end',
+        ...(requestId ? { request_id: requestId } : {}),
+        media_id: mediaId,
+        size_bytes: buffer.length
+    })) throw new Error('移动端图片传输未能完成')
+}
 function close(socket, code = 1008, reason = 'policy violation') {
     if (socket.readyState <= 1) {
         const timer = setTimeout(() => socket.terminate(), 1000)
@@ -203,7 +256,7 @@ function sanitizeNonNegativeInt(value) {
     const num = Number(value)
     return Number.isFinite(num) && num >= 0 && num <= Number.MAX_SAFE_INTEGER ? Math.trunc(num) : null
 }
-function parseHistoryTimestampMs(meta, createdAtStr) {
+function parseHistoryTimestampMs(meta, createdAtStr, defaultZone = 'Z') {
     const fromMeta = sanitizeNonNegativeInt(meta?.created_at_ms)
     if (fromMeta !== null && fromMeta >= 946684800000) return fromMeta
     if (typeof createdAtStr !== 'string') return null
@@ -211,8 +264,29 @@ function parseHistoryTimestampMs(meta, createdAtStr) {
     if (!raw) return null
     const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T')
     const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized)
-    const parsed = Date.parse(hasZone ? normalized : `${normalized}Z`)
+    const zone = defaultZone === '+08:00' ? '+08:00' : 'Z'
+    const parsed = Date.parse(hasZone ? normalized : `${normalized}${zone}`)
     return Number.isFinite(parsed) && parsed >= 946684800000 ? Math.trunc(parsed) : null
+}
+function sanitizeHistoryImages(rawImages) {
+    if (!Array.isArray(rawImages)) return []
+    const items = []
+    for (const entry of rawImages.slice(0, MAX_MOBILE_IMAGES_PER_REQUEST)) {
+        const id = typeof entry?.id === 'string' ? entry.id.trim().toLowerCase() : ''
+        const mimeType = typeof entry?.mime_type === 'string' ? entry.mime_type.trim().toLowerCase() : ''
+        const sizeBytes = sanitizeNonNegativeInt(entry?.size_bytes)
+        if (!MOBILE_MEDIA_ID_PATTERN.test(id) || !Object.hasOwn(MOBILE_IMAGE_MIME_TO_EXT, mimeType) || sizeBytes === null || sizeBytes <= 0) {
+            continue
+        }
+        const caption = typeof entry?.caption === 'string' ? entry.caption.trim().slice(0, 240) : ''
+        items.push({
+            id,
+            mime_type: mimeType,
+            size_bytes: sizeBytes,
+            ...(caption ? { caption } : {})
+        })
+    }
+    return items
 }
 function extractFastChatTriggerText(raw = '') {
     const text = String(raw || '')
@@ -240,25 +314,32 @@ function mobileHistorySourceCode(meta = {}) {
     }
     return scope === 'group' ? 'qq_group' : 'other'
 }
-function formatMobileHistoryRow(row, maxChars = 24000) {
+function formatMobileHistoryRow(row, maxChars = 24000, createdAtOffset = 'Z') {
     const id = Number(row?.id)
     if (!Number.isSafeInteger(id) || id <= 0) return null
     const isAssistant = row.role === 'model'
+    const meta = row?.meta && typeof row.meta === 'object' ? row.meta : {}
+    const images = sanitizeHistoryImages(meta.images)
     let text = stripLeadingHistorySourceMarker(getTurnText(row))
     if (!isAssistant && text.startsWith('【畅聊模式记录】')) {
         text = extractFastChatTriggerText(text) || '（群聊消息）'
     }
     text = text.trim()
-    if (!text) return null
+    if (!isAssistant && images.length > 0) {
+        text = text.replace(/(?:^|\n)\[本轮附带 \d+ 张图片(?:；[^\]\n]*)?\]$/u, '').trim()
+        if (meta.image_only === true && (text === '[图片]' || text === '请观察我附带的图片，并根据图片内容回答。')) {
+            text = ''
+        }
+    }
+    if (!text && images.length === 0) return null
     if (text.length > maxChars) text = `${text.slice(0, maxChars)}\n\n（历史消息过长，已截断）`
-    const meta = row?.meta && typeof row.meta === 'object' ? row.meta : {}
     const modelId = isAssistant ? sanitizeMobileModelId(meta.model_id) : ''
     const elapsedMs = isAssistant ? sanitizeNonNegativeInt(meta.elapsed_ms) : null
     const inputTokens = isAssistant ? sanitizeNonNegativeInt(meta.input_tokens) : null
     const outputTokens = isAssistant ? sanitizeNonNegativeInt(meta.output_tokens) : null
     const usageIncomplete = isAssistant && meta.usage_incomplete === true
     const hasUsage = inputTokens !== null || outputTokens !== null || usageIncomplete
-    const createdAtMs = parseHistoryTimestampMs(meta, row?.created_at)
+    const createdAtMs = parseHistoryTimestampMs(meta, row?.created_at, createdAtOffset)
     return {
         id,
         role: isAssistant ? 'assistant' : 'user',
@@ -268,6 +349,7 @@ function formatMobileHistoryRow(row, maxChars = 24000) {
         created_at: typeof row?.created_at === 'string' ? row.created_at.slice(0, 32) : '',
         ...(createdAtMs !== null ? { created_at_ms: createdAtMs } : {}),
         source: mobileHistorySourceCode(meta),
+        ...(images.length > 0 ? { images } : {}),
         ...(modelId ? { model_id: modelId } : {}),
         ...(elapsedMs !== null ? { elapsed_ms: elapsedMs } : {}),
         ...(hasUsage ? {
@@ -312,7 +394,7 @@ function boundedHistory(history, maxMessages, maxChars = 16000) {
 }
 
 export class MobileWsServer {
-    constructor({ client, config = {}, configFile = MOBILE_WS_CONFIG_FILE, host = BIND_HOST, accountStore, conversationManager, toolRegistry = defaultToolRegistry, stdout = process.stdout } = {}) {
+    constructor({ client, config = {}, configFile = MOBILE_WS_CONFIG_FILE, picturesDir, host = BIND_HOST, accountStore, conversationManager, toolRegistry = defaultToolRegistry, stdout = process.stdout } = {}) {
         if (!client || typeof client.makeRequest !== 'function') throw new TypeError('MobileWsServer requires an AI client')
         if (host !== BIND_HOST) throw new Error('移动端 WebSocket 服务只允许绑定 127.0.0.1')
         this.stdout = stdout
@@ -326,6 +408,7 @@ export class MobileWsServer {
         this.toolRegistry = toolRegistry
         this.config = normalizeConfig(config)
         this.configFile = path.resolve(configFile)
+        this.picturesDir = path.resolve(picturesDir || defaultMobilePicturesDir())
         this.adminAccountIds = new Set(this.config.adminAccountIds)
         this.adminChallenges = new Map()
         this.host = host
@@ -485,7 +568,7 @@ export class MobileWsServer {
     }
     _acceptConnection(socket, peer) {
         if (this.stopping || this.connections.size >= this.config.maxConnections) { close(socket, 1013, 'server busy'); return }
-        const state = { session: null, queue: Promise.resolve(), queuedFrames: 0, activeRequests: new Map(), imageUploads: new Map(), alive: true, lastActivity: Date.now(), peer,
+        const state = { session: null, queue: Promise.resolve(), queuedFrames: 0, activeRequests: new Map(), activeMediaTransfers: new Map(), imageUploads: new Map(), alive: true, lastActivity: Date.now(), peer,
             accessVersion: this.accessKey.version, failedAuth: 0, rateId: randomUUID() }
         this.connections.add(socket); this.connectionStates.set(socket, state)
         state.authTimer = setTimeout(() => {
@@ -510,6 +593,8 @@ export class MobileWsServer {
         socket.on('close', () => {
             clearTimeout(state.authTimer)
             for (const task of state.activeRequests.values()) task.controller.abort()
+            for (const controller of state.activeMediaTransfers.values()) controller.abort()
+            state.activeMediaTransfers.clear()
             for (const uploadId of state.imageUploads.keys()) this._releaseImageUpload(state, uploadId)
             if (state.session) {
                 const challenge = this.adminChallenges.get(state.session.account.id)
@@ -527,7 +612,7 @@ export class MobileWsServer {
                 draw_available: this.availableDrawModelGroups
             },
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
-            features: { text_chat: true, markdown: true, qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: true, draw_image: this.drawImageAvailable, output_images: this.drawImageAvailable, admin_enrollment: true, admin_tools: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', request_id_required: true } })
+            features: { text_chat: true, markdown: true, qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: true, draw_image: this.drawImageAvailable, output_images: this.drawImageAvailable, admin_enrollment: true, admin_tools: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_images: true, request_id_required: true } })
     }
     _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
     isAdminAccount(accountId) { return this.adminAccountIds.has(String(accountId || '').toLowerCase()) }
@@ -596,6 +681,8 @@ export class MobileWsServer {
     _invalidateSocket(socket, code) {
         const state = this.connectionStates.get(socket)
         for (const task of state?.activeRequests.values() || []) task.controller.abort()
+        for (const controller of state?.activeMediaTransfers.values() || []) controller.abort()
+        state?.activeMediaTransfers.clear()
         send(socket, { type: 'account.invalidated', code })
         close(socket, 1008, code)
     }
@@ -700,6 +787,7 @@ export class MobileWsServer {
                 case 'chat.image_upload.chunk': this._appendImageUploadChunk(socket, state, session, message); return
                 case 'chat.send': await this._startChat(socket, state, message, { ...session, account: { ...session.account } }); return
                 case 'chat.history': await this._handleHistory(socket, state, session, message); return
+                case 'chat.media.get': await this._handleMediaGet(socket, state, session, message); return
                 case 'admin.enrollment.request': this._requestAdminEnrollment(socket, state, session, message); return
                 case 'admin.enrollment.confirm': this._confirmAdminEnrollment(socket, state, session, message); return
                 case 'account.info': reply({ type: 'account.info', account: this._accountPayload(session.account), memory: memoryPayload(session.account) }); return
@@ -1044,8 +1132,11 @@ export class MobileWsServer {
         const owner = mobileMemoryUserId(session.account)
         const page = await loader(owner, { beforeId, limit, source: scope })
         if (socket.readyState !== 1) return
+        const createdAtOffset = page?.createdAtOffset
+            || this.conversationManager?.db?.getUserHistoriesCreatedAtOffset?.()
+            || 'Z'
         const formattedAll = (Array.isArray(page?.items) ? page.items : [])
-            .map(row => formatMobileHistoryRow(row, this.config.maxOutputChars))
+            .map(row => formatMobileHistoryRow(row, this.config.maxOutputChars, createdAtOffset))
             .filter(Boolean)
         const boundedDesc = []
         let totalChars = 0
@@ -1072,6 +1163,94 @@ export class MobileWsServer {
             next_before_id: nextBeforeId,
             scope
         })
+    }
+    _ownerPictureDir(owner) {
+        const ownerHash = createHash('sha256').update(String(owner)).digest('hex').slice(0, 32)
+        return path.join(this.picturesDir, ownerHash)
+    }
+    async _savePictureForOwner(owner, buffer, mimeType, caption = '') {
+        const normalizedMime = String(mimeType || '').trim().toLowerCase()
+        const ext = MOBILE_IMAGE_MIME_TO_EXT[normalizedMime]
+        if (!ext || !Buffer.isBuffer(buffer) || buffer.length === 0) return null
+        const id = randomUUID()
+        const ownerDir = this._ownerPictureDir(owner)
+        await fs.promises.mkdir(ownerDir, { recursive: true, mode: 0o700 })
+        const targetPath = path.join(ownerDir, `${id}.${ext}`)
+        const tempPath = path.join(ownerDir, `.${id}.${process.pid}.${randomUUID()}.tmp`)
+        try {
+            await fs.promises.writeFile(tempPath, buffer, { mode: 0o600 })
+            await fs.promises.rename(tempPath, targetPath)
+        } catch (error) {
+            await fs.promises.unlink(tempPath).catch(() => {})
+            throw error
+        }
+        const safeCaption = typeof caption === 'string' ? caption.trim().slice(0, 240) : ''
+        return {
+            id,
+            mime_type: normalizedMime,
+            size_bytes: buffer.length,
+            ...(safeCaption ? { caption: safeCaption } : {})
+        }
+    }
+    async _readPictureForOwner(owner, mediaId) {
+        const cleanId = String(mediaId || '').trim().toLowerCase()
+        if (!MOBILE_MEDIA_ID_PATTERN.test(cleanId)) return { error: 'invalid_media_id' }
+        const ownerDir = this._ownerPictureDir(owner)
+        const maxBytes = Math.min(MAX_MOBILE_HISTORY_IMAGE_BYTES, Math.max(MAX_MOBILE_OUTPUT_IMAGE_BYTES, this.config.maxMessageBytes))
+        for (const ext of ['jpg', 'png', 'webp', 'gif']) {
+            const candidate = path.join(ownerDir, `${cleanId}.${ext}`)
+            let stat
+            try {
+                stat = await fs.promises.lstat(candidate)
+            } catch (error) {
+                if (error?.code === 'ENOENT') continue
+                throw error
+            }
+            if (!stat.isFile() || stat.isSymbolicLink()) return { error: 'media_not_found' }
+            if (stat.size <= 0 || stat.size > maxBytes) return { error: 'media_too_large' }
+            const buffer = await fs.promises.readFile(candidate)
+            const detected = getImageMimeType(buffer) || MOBILE_IMAGE_EXT_TO_MIME[ext]
+            if (!Object.hasOwn(MOBILE_IMAGE_MIME_TO_EXT, detected)) return { error: 'media_not_found' }
+            return { buffer, mimeType: detected, sizeBytes: buffer.length }
+        }
+        return { error: 'media_not_found' }
+    }
+    async _handleMediaGet(socket, state, session, message) {
+        if (!this._limit('media-account', session.account.id, 120)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+        const mediaId = typeof message.media_id === 'string' ? message.media_id.trim().toLowerCase() : ''
+        if (!MOBILE_MEDIA_ID_PATTERN.test(mediaId)) {
+            this._error(socket, message, 'invalid_media_id'); return
+        }
+        if (state.activeMediaTransfers.size >= 2) {
+            this._error(socket, message, 'media_busy'); return
+        }
+        const owner = mobileMemoryUserId(session.account)
+        let loaded
+        try {
+            loaded = await this._readPictureForOwner(owner, mediaId)
+        } catch (error) {
+            logger.warn(`[AI-Plugin] 读取移动端历史图片失败: media_id=${mediaId}, ${mobileErrorDiagnostic(error)}`)
+            this._error(socket, message, 'media_read_failed'); return
+        }
+        if (socket.readyState !== 1) return
+        if (loaded.error) {
+            this._error(socket, message, loaded.error); return
+        }
+        const transferKey = message.request_id || `${mediaId}-${randomUUID()}`
+        const controller = new AbortController()
+        state.activeMediaTransfers.set(transferKey, controller)
+        void sendMobileMediaImage(socket, message.request_id || null, mediaId, loaded.buffer, loaded.mimeType, controller.signal)
+            .catch(error => {
+                if (!controller.signal.aborted && socket.readyState === 1) {
+                    logger.warn(`[AI-Plugin] 发送移动端历史图片失败: media_id=${mediaId}, ${mobileErrorDiagnostic(error)}`)
+                    this._error(socket, message, 'media_transfer_failed')
+                }
+            })
+            .finally(() => {
+                state.activeMediaTransfers.delete(transferKey)
+            })
     }
     _cancelRequest(socket, state, message) {
         const task = state.activeRequests.get(message.request_id)
@@ -1187,6 +1366,7 @@ export class MobileWsServer {
         }
         logger.info(`[AI-Plugin] 移动端工具路由决定: request=${traceId}, planned=${plannedCalls.map(call => call?.name).filter(Boolean).join(',') || 'none'}, authorized=${toolCalls.map(call => call.name).join(',') || 'none'}, count=${toolCalls.length}`)
         if (!toolCalls.length) return { observations: [], outcomes: outcomeLedger.values(), successfulToolCount: 0 }
+        const generatedImages = []
         const executionStartedAt = Date.now()
         const executionSubmission = await this._submit(session, socket, signal, () => executeAgentRound({
             registry: this.toolRegistry, toolCalls, isMaster: false,
@@ -1197,7 +1377,11 @@ export class MobileWsServer {
                 mobileImages: images.map(image => ({ mimeType: image.mimeType, buffer: image.buffer })),
                 modelGroup, allowedModelGroups: this.availableModelGroups,
                 drawModelGroup, allowedDrawModelGroups: this.availableDrawModelGroups,
-                sendImage: (buffer, mimeType, caption) => sendMobileOutputImage(socket, requestId, buffer, mimeType, caption, signal)
+                sendImage: async (buffer, mimeType, caption) => {
+                    const sentId = await sendMobileOutputImage(socket, requestId, buffer, mimeType, caption, signal)
+                    generatedImages.push({ buffer: Buffer.from(buffer), mimeType, caption: String(caption || '').slice(0, 240) })
+                    return sentId
+                }
             },
             onExecution: execution => logger.info(`[AI-Plugin] 移动端工具执行: request=${traceId}, tool=${execution.call.name}, status=${execution.status}, elapsed=${execution.metrics?.elapsedMs ?? 'n/a'}ms, result_chars=${String(execution.formattedResult || '').length}`)
         }))
@@ -1215,7 +1399,8 @@ export class MobileWsServer {
         return {
             observations,
             outcomes: outcomeLedger.values(),
-            successfulToolCount: execution.executions.filter(item => item.status === 'ok' && item.protocol?.ok === true && !item.pending).length
+            successfulToolCount: execution.executions.filter(item => item.status === 'ok' && item.protocol?.ok === true && !item.pending).length,
+            generatedImages
         }
     }
     async _runChat(socket, state, requestId, text, images, session, task) {
@@ -1411,13 +1596,41 @@ export class MobileWsServer {
                 const usageIncomplete = Number(usageTracker?.missingUsageCalls || 0) > 0
                 const persistedInputTokens = sanitizeNonNegativeInt(inputTokens)
                 const persistedOutputTokens = sanitizeNonNegativeInt(outputTokens)
+                const savedUserImages = []
+                for (const image of images) {
+                    try {
+                        const saved = await this._savePictureForOwner(owner, image.buffer, image.mimeType)
+                        if (saved) savedUserImages.push(saved)
+                    } catch (error) {
+                        logger.warn(`[AI-Plugin] 保存移动端用户图片失败: request=${traceId}, ${mobileErrorDiagnostic(error)}`)
+                    }
+                }
+                const savedAssistantImages = []
+                for (const image of (toolResult.generatedImages || [])) {
+                    try {
+                        const saved = await this._savePictureForOwner(owner, image.buffer, image.mimeType, image.caption)
+                        if (saved) savedAssistantImages.push(saved)
+                    } catch (error) {
+                        logger.warn(`[AI-Plugin] 保存移动端生成图片失败: request=${traceId}, ${mobileErrorDiagnostic(error)}`)
+                    }
+                }
+                const trimmedUserText = text.trim()
+                const isImageOnlyUserTurn = !trimmedUserText && savedUserImages.length > 0
+                const imageHistorySuffix = savedUserImages.length > 0
+                    ? `[本轮附带 ${savedUserImages.length} 张图片]`
+                    : (images.length ? `[本轮附带 ${images.length} 张图片；图片本体未持久化到对话历史。]` : '')
+                const userHistoryText = trimmedUserText
+                    ? (imageHistorySuffix ? `${trimmedUserText}\n${imageHistorySuffix}` : trimmedUserText)
+                    : (imageHistorySuffix || promptText)
                 const turns = [
                     {
                         role: 'user',
-                        parts: [{ text: images.length ? `${promptText}\n[本轮附带 ${images.length} 张图片；图片本体未持久化到对话历史。]` : promptText }],
+                        parts: [{ text: userHistoryText }],
                         meta: {
                             ...buildSpeakerMeta({ userId: current.account.qqUserId || owner, nickname: current.account.username, scope: 'private', source: 'mobile_chat' }),
-                            created_at_ms: requestStartedAt
+                            created_at_ms: requestStartedAt,
+                            ...(isImageOnlyUserTurn ? { image_only: true } : {}),
+                            ...(savedUserImages.length > 0 ? { images: savedUserImages } : {})
                         }
                     },
                     {
@@ -1426,6 +1639,7 @@ export class MobileWsServer {
                         meta: {
                             ...buildSpeakerMeta({ nickname: Config.AI_NAME, isBot: true, scope: 'private', source: 'mobile_chat' }),
                             created_at_ms: completedAt,
+                            ...(savedAssistantImages.length > 0 ? { images: savedAssistantImages } : {}),
                             ...(safeModelId ? { model_id: safeModelId } : {}),
                             elapsed_ms: elapsedMs,
                             ...(persistedInputTokens !== null ? { input_tokens: persistedInputTokens } : {}),
@@ -1437,10 +1651,12 @@ export class MobileWsServer {
                     ...turn, parts: [{ text: '[本轮文本在记忆清理时已省略]' }]
                 })
                 await this.conversationManager.appendUserHistory(owner, turns)
-                logMobileStage(traceId, 'mobile_memory_save', stageStartedAt, `turns=${turns.length}, output_chars=${boundedOutput.length}`)
+                logMobileStage(traceId, 'mobile_memory_save', stageStartedAt, `turns=${turns.length}, output_chars=${boundedOutput.length}, saved_user_images=${savedUserImages.length}, saved_assistant_images=${savedAssistantImages.length}`)
                 const delivered = send(socket, {
                     type: 'chat.done', request_id: requestId, text: boundedOutput, format: 'markdown', saved: true, date: todayDate,
                     created_at_ms: completedAt,
+                    ...(savedUserImages.length > 0 ? { user_images: savedUserImages } : {}),
+                    ...(savedAssistantImages.length > 0 ? { assistant_images: savedAssistantImages } : {}),
                     ...(safeModelId ? { model_id: safeModelId } : {}),
                     elapsed_ms: elapsedMs,
                     usage: {

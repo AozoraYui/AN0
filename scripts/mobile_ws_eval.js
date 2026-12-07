@@ -42,6 +42,19 @@ class Wire {
     }
     async open() { await once(this.socket, 'open'); return this }
     send(message) { this.socket.send(JSON.stringify(message)) }
+    waitAny(types, requestId) {
+        const allowed = new Set(types)
+        const predicate = message => allowed.has(message.type) && (requestId === undefined || message.request_id === requestId)
+        const index = this.messages.findIndex(predicate)
+        if (index >= 0) return Promise.resolve(this.messages.splice(index, 1)[0])
+        return new Promise((resolve, reject) => {
+            const item = { predicate, resolve, timer: setTimeout(() => {
+                this.waiters = this.waiters.filter(candidate => candidate !== item)
+                reject(new Error(`Timed out waiting for ${[...allowed].join('/')}/${requestId || '*'}; received: ${JSON.stringify(this.messages)}`))
+            }, 4000) }
+            this.waiters.push(item)
+        })
+    }
     wait(type, requestId) {
         const predicate = message => message.type === type && (requestId === undefined || message.request_id === requestId)
         const index = this.messages.findIndex(predicate)
@@ -655,11 +668,12 @@ try {
         assert.equal((await login.request({ type: 'account.login', username: 'recoverable', password: 'recovered-password-123',
             request_id: 'recovered-login' }, 'account.authenticated')).account.username, 'recoverable')
     } finally { await recoveryFixture.cleanup() }
-    const historyFixture = await fixture()
+    const historyFixture = await fixture({ draw_image_enabled: true })
     try {
         const phone = await historyFixture.connect()
         const hello = await phone.wait('server.hello')
         assert.equal(hello.features.history_pagination, true)
+        assert.equal(hello.features.history_images, true)
         const auth = await register(phone, 'histuser')
         const pairing = await historyFixture.store.createPairingToken('55667788')
         await phone.request({ type: 'account.bind_qq', qq: '55667788', token: pairing.token, request_id: 'hist-bind' }, 'account.bound')
@@ -741,12 +755,104 @@ try {
         assert.equal(allPage.items[1].usage, undefined)
         assert.equal(allPage.items[1].model_id, undefined)
 
-        // Another user cannot see histuser's history
+        // User-uploaded image + assistant draw_image are saved to pictures dir and fetchable via chat.media.get
+        const uploadedPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64')
+        historyFixture.ai.toolPlan = [{ name: 'draw_image', args: { prompt: '画一只猫' } }]
+        const imgTurn = await chat(phone, '帮我画一只猫', 'hist-img-turn', [{ mime_type: 'image/png', data: uploadedPng.toString('base64') }], { allow_draw: true })
+        historyFixture.ai.toolPlan = null
+        assert.equal(imgTurn.saved, true)
+        assert.equal(imgTurn.user_images.length, 1)
+        assert.equal(imgTurn.assistant_images.length, 1)
+
+        const imgHist = await phone.request({ type: 'chat.history', limit: 2, scope: 'mobile', request_id: 'hist-img-page' }, 'chat.history')
+        assert.equal(imgHist.items.length, 2)
+        assert.equal(imgHist.items[0].text, '帮我画一只猫')
+        assert.equal(imgHist.items[0].images.length, 1)
+        assert.equal(imgHist.items[0].images[0].id, imgTurn.user_images[0].id)
+        assert.equal(imgHist.items[1].images.length, 1)
+        assert.equal(imgHist.items[1].images[0].id, imgTurn.assistant_images[0].id)
+
+        // Fetch original user image via chat.media.get
+        const fetchMedia = async (wire, mediaId, reqId) => {
+            wire.send({ type: 'chat.media.get', request_id: reqId, media_id: mediaId })
+            const start = await wire.wait('chat.media.start', reqId)
+            const chunks = []
+            while (true) {
+                const frame = await wire.waitAny(['chat.media.chunk', 'chat.media.end'], reqId)
+                if (frame.type === 'chat.media.end') {
+                    assert.equal(frame.size_bytes, start.size_bytes)
+                    return { mimeType: start.mime_type, buffer: Buffer.concat(chunks) }
+                }
+                chunks.push(Buffer.from(frame.data, 'base64'))
+            }
+        }
+        const fetchedUserImg = await fetchMedia(phone, imgTurn.user_images[0].id, 'media-u1')
+        assert.equal(fetchedUserImg.mimeType, 'image/png')
+        assert.deepEqual(fetchedUserImg.buffer, uploadedPng)
+        const fetchedAiImg = await fetchMedia(phone, imgTurn.assistant_images[0].id, 'media-a1')
+        assert.equal(fetchedAiImg.mimeType, 'image/png')
+        assert.deepEqual(fetchedAiImg.buffer, Buffer.from([1, 2, 3, 4]))
+
+        // Invalid media_id rejected
+        assert.equal((await phone.request({ type: 'chat.media.get', media_id: '../../etc/passwd', request_id: 'media-bad' }, 'chat.error')).code, 'invalid_media_id')
+
+        // Another user cannot see histuser's history or fetch histuser's media
         const stranger = await historyFixture.connect()
         await register(stranger, 'strangerhist')
         const strangerHist = await stranger.request({ type: 'chat.history', scope: 'all', request_id: 'hist-stranger' }, 'chat.history')
         assert.deepEqual(strangerHist.items, [])
         assert.equal(strangerHist.has_more, false)
+        assert.equal((await stranger.request({ type: 'chat.media.get', media_id: imgTurn.user_images[0].id, request_id: 'media-stranger' }, 'chat.error')).code, 'media_not_found')
+
+        // Legacy +8 hours schema detection: old DB with DEFAULT (datetime('now', '+8 hours')) must parse created_at as +08:00
+        const legacyDbPath = path.join(dir, 'legacy-plus8.db')
+        const sqlite3 = (await import('sqlite3')).default
+        await new Promise((resolve, reject) => {
+            const rawDb = new sqlite3.Database(legacyDbPath)
+            rawDb.exec(`
+                CREATE TABLE user_histories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    parts TEXT NOT NULL,
+                    meta TEXT NOT NULL DEFAULT '{}',
+                    created_at DATETIME DEFAULT (datetime('now', '+8 hours')),
+                    date_str TEXT NOT NULL
+                );
+                INSERT INTO user_histories (user_id, role, parts, meta, created_at, date_str)
+                VALUES ('99887766', 'user', '[{"text":"中午12点26分"}]', '{"source":"mobile_chat"}', '2026-12-07 12:26:00', '2026-12-07');
+            `, err => rawDb.close(closeErr => (err || closeErr) ? reject(err || closeErr) : resolve()))
+        })
+        const legacyDb = new AIDatabase({ dbPath: legacyDbPath })
+        await legacyDb.waitForReady()
+        assert.equal(legacyDb.getUserHistoriesCreatedAtOffset(), '+08:00')
+        const legacyPage = await legacyDb.getConversationHistoryPage('99887766', { limit: 10, source: 'mobile' })
+        assert.equal(legacyPage.createdAtOffset, '+08:00')
+        assert.equal(legacyPage.items[0].created_at, '2026-12-07 12:26:00')
+        // End-to-end WS verification that legacy +8 hours created_at becomes exact UTC+8 epoch ms (12:26 CST, not 20:26)
+        const legacyManager = new ConversationManager({ db: legacyDb, skipMigration: true })
+        const legacyStore = new MobileAccountStore({ dbPath: path.join(dir, 'legacy-acct.db') })
+        const legacyAi = fakeClient()
+        const legacyServer = new MobileWsServer({ client: legacyAi.client, accountStore: legacyStore, conversationManager: legacyManager,
+            toolRegistry: fakeToolRegistry(legacyAi), configFile: path.join(dir, 'legacy.yaml'), picturesDir: path.join(dir, 'legacy-pics'),
+            config: { enabled: true, port: 0, max_auth_per_minute: 120 } })
+        const legacyAccess = await legacyStore.ensureServerAccessKey()
+        await legacyServer.start()
+        const legacyPair = await legacyStore.createPairingToken('99887766')
+        const legacyWire = await new Wire(`ws://127.0.0.1:${legacyServer.httpServer.address().port}/ai-plugin/mobile`, { headers: { Authorization: `Bearer ${legacyAccess.token}` } }).open()
+        try {
+            await legacyWire.wait('server.hello')
+            await register(legacyWire, 'legacyuser')
+            await legacyWire.request({ type: 'account.bind_qq', qq: '99887766', token: legacyPair.token, request_id: 'leg-bind' }, 'account.bound')
+            const legacyHist = await legacyWire.request({ type: 'chat.history', limit: 10, scope: 'mobile', request_id: 'leg-hist' }, 'chat.history')
+            assert.equal(legacyHist.items.length, 1)
+            assert.equal(legacyHist.items[0].created_at_ms, Date.parse('2026-12-07T12:26:00+08:00'))
+        } finally {
+            legacyWire.terminate()
+            await legacyServer.close()
+            await legacyStore.close()
+            await new Promise(resolve => legacyDb.db.close(() => resolve()))
+        }
         assert.ok(auth.account.id)
     } finally { await historyFixture.cleanup() }
     console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')

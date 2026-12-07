@@ -28,7 +28,7 @@ const SENSITIVE_PLUGIN_CONFIG_PATTERNS = [
     /^mobile_ws(?:_config)?\.ya?ml(?:\..+)?$/i,
     /^access_control\.ya?ml(?:\..+)?$/i
 ]
-const SENSITIVE_PLUGIN_DATA_DIRS = new Set(['mobile_client_db', 'database', 'exports', 'chroma_db'])
+const SENSITIVE_PLUGIN_DATA_DIRS = new Set(['mobile_client', 'mobile_client_db', 'database', 'exports', 'chroma_db'])
 
 export const WORKSPACE_SENSITIVE_RG_EXCLUDES = Object.freeze([
     '!config/models_config.yaml*',
@@ -38,6 +38,7 @@ export const WORKSPACE_SENSITIVE_RG_EXCLUDES = Object.freeze([
     '!config/mobile_ws*.yml*',
     '!config/access_control.yaml*',
     '!config/access_control.yml*',
+    '!**/data/mobile_client/**',
     '!**/data/mobile_client_db/**',
     '!**/data/database/**',
     '!**/data/exports/**',
