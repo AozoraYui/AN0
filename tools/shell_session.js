@@ -8,6 +8,7 @@ import { toolRegistry } from './registry.js'
 import { Config } from '../utils/config.js'
 import { classifyToolCallRisk } from '../utils/agent_policy.js'
 import { formatPendingActionHint, formatPendingTtl, savePendingAction } from '../utils/pending_actions.js'
+import { isDelegatedMobileAdminTool } from '../utils/tool_scope.js'
 import {
     captureShellSession,
     clearShellSession,
@@ -73,17 +74,22 @@ async function executeShellSessionNow(args = {}, context = {}) {
     return { action, actionLabel: ACTION_LABELS[action] || action, ...result }
 }
 
-export async function executePendingShellSession(pending = {}, event = null) {
-    if (global.AIPluginClient?.enableShellSession !== true) {
+export async function executePendingShellSession(pending = {}, event = null, options = {}) {
+    const client = options.client || global.AIPluginClient
+    if (client?.enableShellSession !== true) {
         return { ok: false, error: '持久 Shell 会话已关闭，待确认命令没有执行。' }
     }
     return executeShellSessionNow(pending.args || {}, {
         event,
-        isMaster: true,
-        userId: event?.user_id || pending.userId,
-        groupId: event?.group_id || '',
+        client,
+        isMaster: options.isMaster !== false,
+        userId: options.userId || event?.user_id || pending.userId,
+        groupId: options.groupId !== undefined ? options.groupId : (event?.group_id || ''),
+        platform: options.platform || pending.platform || '',
         userMessage: pending.userMessage || '',
         originalUserMessage: pending.userMessage || '',
+        signal: options.signal,
+        requestId: options.requestId || '',
         confirmedPendingAction: true
     })
 }
@@ -146,19 +152,27 @@ export const shellSessionTool = {
 
     async execute(args = {}, context = {}) {
         const event = context.event
-        if (!context.isMaster && !event?.isMaster) {
+        const isAuthorized = context.isMaster === true
+            || event?.isMaster === true
+            || isDelegatedMobileAdminTool('shell_session', context)
+        if (!isAuthorized) {
             return { ok: false, error: '权限不足：持久 Shell 会话仅限主人使用。' }
         }
-        if (global.AIPluginClient?.enableShellSession !== true) {
+        const client = context.client || global.AIPluginClient
+        if (client?.enableShellSession !== true) {
             return { ok: false, error: '持久 Shell 会话未启用。请先在 models_config.yaml 设置 enable_shell_session: true。' }
         }
 
         const action = normalizeAction(args.action)
         const risk = classifyToolCallRisk({ name: 'shell_session', args: { ...args, action } })
         if (risk === 'high' && context.confirmedPendingAction !== true) {
-            const saveResult = await savePendingAction(context.userId || event?.user_id, {
+            const platform = String(context.platform || '').trim()
+            const pendingUserId = String(context.pendingActionUserId || context.userId || event?.user_id || '').trim()
+            const saveResult = await savePendingAction(pendingUserId, {
                 type: 'shell_session',
                 agentTaskId: context.agentTaskId || '',
+                platform,
+                accountId: context.accountId || '',
                 args: { ...args, action },
                 command: String(args.input || ''),
                 cwd: args.cwd || '',
@@ -173,11 +187,12 @@ export const shellSessionTool = {
                 action,
                 actionLabel: ACTION_LABELS[action],
                 risk,
+                platform,
                 command: String(args.input || ''),
                 cwd: args.cwd || '',
                 pendingId: saveResult.record.id,
                 expiresAt: saveResult.record.expiresAt,
-                confirmationHint: formatPendingActionHint(),
+                confirmationHint: formatPendingActionHint(platform),
                 summary: '高风险 Shell 会话命令等待主人确认'
             }
         }
@@ -197,7 +212,10 @@ export const shellSessionTool = {
         if (!data || typeof data !== 'object') return String(data || '')
         const name = data.sessionName || Config.SHELL_SESSION_NAME
         if (data.pending) {
-            return `\n\n【高风险 Shell 会话待确认】命令尚未发送到 tmux。\n风险: ${data.risk || 'high'}\n命令: ${data.command}\n目录: ${data.cwd || '沿用当前会话目录'}\n请在 ${formatPendingTtl(data)} 内回复「#c确认执行」或「#c取消」。\n${data.confirmationHint || formatPendingActionHint()}`
+            const replyPrompt = data.platform === 'mobile_client'
+                ? '回复「确认执行」或「取消」'
+                : '回复「#c确认执行」或「#c取消」'
+            return `\n\n【高风险 Shell 会话待确认】命令尚未发送到 tmux。\n风险: ${data.risk || 'high'}\n命令: ${data.command}\n目录: ${data.cwd || '沿用当前会话目录'}\n请在 ${formatPendingTtl(data)} 内${replyPrompt}。\n${data.confirmationHint || formatPendingActionHint(data.platform)}`
         }
         if (data.ok === false) {
             let output = `\n\n【Shell会话失败】动作: ${data.actionLabel || data.action || '未知'}\n会话: ${name}\n原因: ${data.error || '未知错误'}`

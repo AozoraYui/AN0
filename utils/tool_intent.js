@@ -7,7 +7,7 @@ const BOT_CALL_PREFIX = '(?:(?:诺亚|noa|喏亚|诺娅)[,，。!！~～\\s]*)?'
 const FORBIDDEN_GROUP_SET_PATTERN = /(?:所有|全部|全体|每个|各个|不友好(?:的)?(?:那些|这些)?|有问题(?:的)?(?:那些|这些)?)/i
 const MODEL_PLANNED_READ_ONLY_TOOLS = new Set([
     'web_fetch', 'web_search', 'weather', 'system_info', 'shell_session',
-    'workspace_list', 'workspace_search', 'workspace_read',
+    'workspace_list', 'workspace_survey', 'workspace_search', 'workspace_read', 'workspace_verify',
     'group_chat_context', 'group_chat_digest', 'group_file_list',
     'group_member_aliases', 'group_member_list', 'group_member_resolve',
     'memory_search', 'config_manage'
@@ -1233,6 +1233,11 @@ function hasModelPlannedLowRiskEvidence(call = {}, instruction = '', options = {
     const args = call.args || call.params || {}
     if (call.name === 'web_search' && Number(args.image_count || 0) > 0 && !hasExplicitImageSearchIntent(instruction)) return false
     if (call.name === 'config_manage' && String(args.action || '').trim().toLowerCase() === 'update') return false
+    if (call.name === 'workspace_verify') {
+        return options.allowContinuation === true
+            || hasExplicitLocalFileMutationIntent(instruction)
+            || /(?:检查|校验|验证|语法检查|diff|变更|测试)/i.test(instruction)
+    }
     if (call.name === 'shell_session') {
         const action = String(args.action || '').trim().toLowerCase()
         if (['read', 'status'].includes(action)) {

@@ -14,7 +14,7 @@ process.chdir(dir)
 const logEntries = []
 globalThis.logger = Object.fromEntries(['debug', 'info', 'warn', 'error'].map(level => [level, (...args) => logEntries.push(`${level} ${args.map(String).join(' ')}`)]))
 const cache = new Map()
-globalThis.redis = { async get(key) { return cache.get(key) }, async set(key, value) { cache.set(key, value) }, async del(key) { cache.delete(key) }, async expire() {} }
+globalThis.redis = { async get(key) { return cache.get(key) }, async set(key, value, opts) { if (opts?.NX && cache.has(key)) return null; cache.set(key, value); return 'OK' }, async del(key) { cache.delete(key) }, async expire() {} }
 const { Config } = await import('../utils/config.js')
 Config.enable_vector_memory = false
 Config.AUTO_SUMMARY_THRESHOLD = 0
@@ -25,6 +25,8 @@ const { AIDatabase } = await import('../utils/database.js')
 const { vectorDB } = await import('../utils/vector_db.js')
 const { buildSpeakerMeta, toModelHistory } = await import('../utils/speaker_context.js')
 const { handleMobileAccountCommand } = await import('../utils/mobile_account_admin.js')
+const { toolRegistry: realToolRegistry } = await import('../tools/index.js')
+const { savePendingAction, loadPendingAction, clearPendingAction } = await import('../utils/pending_actions.js')
 const password = 'test-password-123456789'
 let fixtureNumber = 0
 
@@ -75,7 +77,7 @@ function gate() {
     return { promise: new Promise(resolve => { release = resolve }), entered: new Promise(resolve => { enter = resolve }), release: () => release(), enter: () => enter() }
 }
 function fakeClient() {
-    const state = { calls: [], toolDiscoveryCalls: [], toolDiscovery: null, toolIntentCalls: [], toolExecutions: [], toolPlan: null, toolIntentError: null, decision: 'allow', output: '移动端回复正常。', imageOutput: null, reviewGate: null, chatGate: null, failed: false }
+    const state = { calls: [], toolDiscoveryCalls: [], toolDiscovery: null, toolIntentCalls: [], toolExecutions: [], toolPlan: null, toolPlans: null, toolExecutor: null, toolFormatter: null, toolIntentError: null, decision: 'allow', output: '移动端回复正常。', outputQueue: null, makeRequestHandler: null, imageOutput: null, reviewGate: null, chatGate: null, failed: false }
     const usageContext = new AsyncLocalStorage()
     state.client = {
         activeModelPools: {
@@ -88,7 +90,7 @@ function fakeClient() {
                 promptReportedCalls: 0, completionReportedCalls: 0, calls: 0, missingUsageCalls: 0 }
             return usageContext.run(tracker, () => callback(tracker))
         },
-        async makeRequest(type, payload, group, maxTokens, options) {
+        async makeRequest(type, payload, group, maxTokens, options = {}) {
             state.calls.push({ type, payload, group, maxTokens, options })
             const review = options.stage === 'mobile_chat_input_safety' || options.stage === 'mobile_draw_only_input_safety'
             const pending = review ? state.reviewGate : state.chatGate
@@ -107,36 +109,54 @@ function fakeClient() {
                 tracker.completionReportedCalls++
             }
             if (review) return { success: true, data: JSON.stringify({ decision: state.decision, confidence: 0.99, categories: [] }), usage, modelId: 'fixture-review-model' }
+            if (typeof state.makeRequestHandler === 'function') {
+                const custom = await state.makeRequestHandler({ type, payload, group, maxTokens, options, usage })
+                if (custom !== undefined) return custom
+            }
             if (type === 'image') return { success, data: state.imageOutput ?? state.output, usage, modelId: 'vendor/draw-model', platform: 'fixture (vendor/draw-model)' }
-            return { success, data: state.output, usage, modelId: 'vendor/final-chat-model' }
+            const nextOutput = Array.isArray(state.outputQueue) && state.outputQueue.length > 0 ? state.outputQueue.shift() : state.output
+            return { success, data: nextOutput, usage, modelId: 'vendor/final-chat-model' }
         }
     }
     return state
 }
 function fakeToolRegistry(ai) {
-    const masterTools = new Set(['web_fetch', 'system_info', 'workspace_list', 'workspace_search', 'workspace_read'])
+    const masterTools = new Set([
+        'web_fetch', 'system_info', 'config_manage',
+        'workspace_list', 'workspace_survey', 'workspace_search', 'workspace_read', 'workspace_patch', 'workspace_verify',
+        'shell_exec', 'shell_session',
+        'group_send_message', 'group_leave', 'group_file_list', 'group_file_download', 'qq_user_lookup', 'file_send', 'file_download'
+    ])
     return {
         getToolsForActor(names, isAdmin) { return names.filter(name => !masterTools.has(name) || isAdmin) },
         get(name) { return { permission: masterTools.has(name) ? 'master' : 'user' } },
-        getToolSummaryLines(names) { return names.map(name => `工具 ${name}：模拟只读能力`) },
+        getToolSummaryLines(names) { return names.map(name => `工具 ${name}：模拟能力`) },
         async discoverToolCandidates(text, client, names, options) {
             ai.toolDiscoveryCalls.push({ text, names, options })
             return ai.toolDiscovery || { mode: 'chat', tools: [], confidence: 0 }
         },
         async analyzeToolIntent(text, client, names, history, memory, urls, options) {
-            ai.toolIntentCalls.push({ text, names, options })
+            ai.toolIntentCalls.push({ text, names, urls, options })
             if (ai.toolIntentError) throw ai.toolIntentError
-            return { intent: 'fixture intent', tools: ai.toolPlan || [] }
+            const tools = Array.isArray(ai.toolPlans) && ai.toolPlans.length > 0 ? ai.toolPlans.shift() : (ai.toolPlan || [])
+            return { intent: 'fixture intent', tools }
         },
         async execute(name, args, isMaster, context) {
             ai.toolExecutions.push({ name, args, isMaster, context })
+            if (typeof ai.toolExecutor === 'function') {
+                const custom = await ai.toolExecutor(name, args, isMaster, context)
+                if (custom !== undefined) return custom
+            }
             if (name === 'draw_image') {
                 await context.sendImage(Buffer.from([1, 2, 3, 4]), 'image/png', 'fixture generated image')
                 return { success: true, data: { ok: true, result: 'fixture drawing sent' }, protocol: { ok: true } }
             }
             return { success: true, data: { result: `fixture ${name} result` }, protocol: { ok: true } }
         },
-        formatToolResult(name, data) { return data.result }
+        formatToolResult(name, data) {
+            if (typeof ai.toolFormatter === 'function') return ai.toolFormatter(name, data)
+            return data?.result ?? String(data ?? '')
+        }
     }
 }
 async function fixture(config = {}) {
@@ -1037,6 +1057,391 @@ try {
         assert.ok(!(await drawOnlyFixture.db.getAllUserIds()).includes(pureOwner))
         assert.ok(!(await drawOnlyFixture.db.getAllUserIdsByDateRange('2000-01-01', '2099-12-31')).includes(pureOwner))
     } finally { await drawOnlyFixture.cleanup() }
+
+
+    async function enrollMobileAdmin(fObj, wire, accountId, prefix = 'adm') {
+        const pending = await wire.request({ type: 'admin.enrollment.request', request_id: `${prefix}-req` }, 'admin.enrollment.pending')
+        assert.ok(pending.expires_at > Date.now())
+        const out = fObj.output.join('')
+        const matches = [...out.matchAll(new RegExp(`管理员授权码（账号 ${accountId}，5 分钟有效，一次性）：\n([A-Za-z0-9_-]{12})\n`, 'g'))]
+        const code = matches.at(-1)?.[1]
+        assert.ok(code, 'expected admin enrollment code')
+        const granted = await wire.request({ type: 'admin.enrollment.confirm', code, request_id: `${prefix}-confirm` }, 'admin.enrollment.completed')
+        assert.equal(granted.account.role, 'admin')
+        return granted
+    }
+
+    // 1. Normal user: user_profile_update (explicit + autonomous + real SQLite + QQ log isolation + audit) & admin tool block
+    const profileFixture = await fixture()
+    try {
+        profileFixture.ai.client.enableShellExec = true
+        profileFixture.ai.client.enableShellSession = true
+        profileFixture.ai.client.enableWebFetch = true
+        const prevGlobalClient = globalThis.AIPluginClient
+        const prevGlobalManager = globalThis.AIPluginConversationManager
+        delete globalThis.AIPluginClient
+        delete globalThis.AIPluginConversationManager
+        try {
+            const phone = await profileFixture.connect()
+            await phone.wait('server.hello')
+            const auth = await register(phone, 'profileuser')
+            const owner = `mobile_${auth.account.id}`
+            const profileStages = []
+            profileFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+                if (options.stage === 'mobile_user_profile_update') {
+                    profileStages.push(options)
+                    return { success: true, data: '# 个人档案\n- 饮品偏好：乌龙茶\n- 语言：Rust', usage, modelId: 'vendor/profile-model' }
+                }
+                return undefined
+            }
+            profileFixture.ai.toolExecutor = (name, args, isMaster, context) => realToolRegistry.execute(name, args, isMaster, context)
+            profileFixture.ai.toolFormatter = (name, data) => realToolRegistry.formatToolResult(name, data)
+
+            profileFixture.ai.toolPlan = [{ name: 'user_profile_update', args: { mode: 'source_text', source_text: '用户喜欢乌龙茶和写 Rust' } }]
+            const explicitDone = await chat(phone, '请把我喜欢乌龙茶和写 Rust 记到我的个人档案里', 'profile-explicit')
+            assert.equal(explicitDone.saved, true)
+            assert.equal(profileFixture.ai.toolExecutions.at(-1).name, 'user_profile_update')
+            assert.equal(profileStages.length, 1)
+            assert.ok(profileStages[0].signal)
+            assert.equal(profileStages[0].requestId, 'mobile-profile-explicit')
+            const storedProfile = await profileFixture.db.getUserProfile(owner)
+            assert.match(storedProfile?.info || '', /乌龙茶/)
+            assert.match(storedProfile?.info || '', /Rust/)
+
+            profileFixture.ai.toolPlan = [{ name: 'user_profile_update', args: { mode: 'history', sources: ['all_group_self', 'current_group_context'] } }]
+            await chat(phone, '帮我从最近聊天记录全面提炼并更新我的个人档案', 'profile-history-no-group')
+            const historyCallPayload = JSON.stringify(profileFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1).payload)
+            assert.match(historyCallPayload, /个人档案更新完成/)
+            assert.match(historyCallPayload, /实际来源：普通对话/)
+            assert.doesNotMatch(historyCallPayload, /全部群发言|当前群上下文|全部群上下文/)
+
+            profileFixture.ai.toolPlan = [{ name: 'user_profile_update', args: { mode: 'source_text', source_text: '生日：2001年05月06日' } }]
+            await chat(phone, '我的生日是 2001年05月06日', 'profile-autonomous')
+            assert.equal(profileFixture.ai.toolIntentCalls.at(-1).options.allowAutonomousProfileSync, true)
+            assert.ok(profileFixture.ai.toolIntentCalls.at(-1).names.includes('user_profile_update'))
+            assert.equal(profileFixture.ai.toolExecutions.at(-1).name, 'user_profile_update')
+
+            profileFixture.ai.toolPlan = [{ name: 'user_profile_update', args: { user_id: 'other-victim', mode: 'source_text', source_text: '越权修改' } }]
+            await chat(phone, '请把越权修改写进个人档案', 'profile-cross-user')
+            const crossPayload = JSON.stringify(profileFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1).payload)
+            assert.match(crossPayload, /只能更新自己的个人档案/)
+
+            profileFixture.ai.toolPlan = []
+            profileFixture.ai.outputQueue = ['我已经成功把你的偏好写入个人档案了。', '抱歉，本次尚未更新你的个人档案。']
+            const corrected = await chat(phone, '请把我的新爱好写进个人档案', 'profile-claim-corrected')
+            assert.equal(corrected.text, '抱歉，本次尚未更新你的个人档案。')
+            assert.ok(profileFixture.ai.calls.some(c => c.options.stage === 'mobile_final_answer_correction' && c.options.requestId === 'mobile-profile-claim-corrected'))
+
+            profileFixture.ai.outputQueue = ['我已经把你的偏好写入个人档案了。', '你的个人档案已经更新完成了。']
+            phone.send({ type: 'chat.send', text: '请把我的新爱好写进个人档案', request_id: 'profile-claim-rejected' })
+            await phone.wait('chat.started', 'profile-claim-rejected')
+            const rejectedErr = await phone.wait('chat.error', 'profile-claim-rejected')
+            assert.equal(rejectedErr.code, 'unsafe_model_output')
+
+            profileFixture.ai.outputQueue = null
+            profileFixture.ai.toolDiscovery = { mode: 'chat', tools: [], confidence: 0 }
+            await chat(phone, '帮我随便聊聊架构思路', 'user-role-scope-check')
+            const userEnabled = profileFixture.ai.toolDiscoveryCalls.at(-1).names
+            assert.ok(userEnabled.includes('user_profile_update'))
+            assert.ok(userEnabled.includes('web_search'))
+            assert.ok(userEnabled.includes('weather'))
+            for (const forbidden of ['web_fetch', 'system_info', 'config_manage', 'workspace_list', 'workspace_survey', 'workspace_search', 'workspace_read', 'workspace_patch', 'workspace_verify', 'shell_exec', 'shell_session', 'group_send_message', 'group_leave', 'qq_user_lookup', 'file_send', 'file_download']) {
+                assert.equal(userEnabled.includes(forbidden), false, `normal user must not see ${forbidden}`)
+            }
+        } finally {
+            if (prevGlobalClient !== undefined) globalThis.AIPluginClient = prevGlobalClient
+            if (prevGlobalManager !== undefined) globalThis.AIPluginConversationManager = prevGlobalManager
+        }
+    } finally { await profileFixture.cleanup() }
+
+    // 2. Admin 11 non-QQ tools, global switch parity, 5-tool non-truncation, real config_manage, QQ/file exclusion
+    const adminToolsFixture = await fixture()
+    try {
+        const phone = await adminToolsFixture.connect()
+        await phone.wait('server.hello')
+        const auth = await register(phone, 'admintools')
+        await enrollMobileAdmin(adminToolsFixture, phone, auth.account.id, 'at')
+
+        adminToolsFixture.ai.client.enableWebSearch = false
+        adminToolsFixture.ai.client.enableWebFetch = false
+        adminToolsFixture.ai.client.enableShellExec = false
+        adminToolsFixture.ai.client.enableShellSession = false
+        adminToolsFixture.ai.toolDiscovery = { mode: 'chat', tools: [], confidence: 0 }
+        await chat(phone, '咱们随便聊聊今天的安排', 'at-switches-off')
+        let discovered = adminToolsFixture.ai.toolDiscoveryCalls.at(-1).names
+        assert.ok(discovered.includes('system_info'))
+        assert.ok(discovered.includes('weather'))
+        assert.ok(discovered.includes('user_profile_update'))
+        for (const offTool of ['web_search', 'web_fetch', 'config_manage', 'workspace_read', 'workspace_patch', 'workspace_verify', 'shell_exec', 'shell_session']) {
+            assert.equal(discovered.includes(offTool), false, `expected ${offTool} disabled`)
+        }
+
+        adminToolsFixture.ai.client.enableWebSearch = true
+        adminToolsFixture.ai.client.enableWebFetch = false
+        await chat(phone, '随便聊聊技术路线吧', 'at-websearch-enables-fetch')
+        discovered = adminToolsFixture.ai.toolDiscoveryCalls.at(-1).names
+        assert.ok(discovered.includes('web_search'))
+        assert.ok(discovered.includes('web_fetch'))
+
+        adminToolsFixture.ai.client.enableWebSearch = false
+        adminToolsFixture.ai.client.enableWebFetch = true
+        await chat(phone, '随便聊聊架构设计吧', 'at-webfetch-only')
+        discovered = adminToolsFixture.ai.toolDiscoveryCalls.at(-1).names
+        assert.equal(discovered.includes('web_search'), false)
+        assert.ok(discovered.includes('web_fetch'))
+
+        adminToolsFixture.ai.client.enableWebSearch = true
+        adminToolsFixture.ai.client.enableShellExec = true
+        adminToolsFixture.ai.client.enableShellSession = true
+        await chat(phone, '随便聊聊系统维护吧', 'at-all-on')
+        discovered = adminToolsFixture.ai.toolDiscoveryCalls.at(-1).names
+        for (const onTool of ['web_search', 'weather', 'user_profile_update', 'web_fetch', 'system_info', 'config_manage', 'workspace_list', 'workspace_survey', 'workspace_search', 'workspace_read', 'workspace_patch', 'workspace_verify', 'shell_exec', 'shell_session']) {
+            assert.ok(discovered.includes(onTool), `expected ${onTool} enabled for admin`)
+        }
+        for (const banned of ['group_send_message', 'group_leave', 'group_mute', 'group_kick', 'group_chat_context', 'group_chat_digest', 'group_file_list', 'group_file_download', 'qq_user_lookup', 'file_send', 'file_download']) {
+            assert.equal(discovered.includes(banned), false, `mobile admin must NEVER see ${banned}`)
+        }
+
+        const demoYaml = path.join(dir, 'mobile-demo-config.yaml')
+        await fs.writeFile(demoYaml, 'feature_flag: false\nmode: old\n', 'utf8')
+        adminToolsFixture.ai.toolExecutor = (name, args, isMaster, context) => realToolRegistry.execute(name, args, isMaster, context)
+        adminToolsFixture.ai.toolFormatter = (name, data) => realToolRegistry.formatToolResult(name, data)
+        adminToolsFixture.ai.toolPlan = [{ name: 'config_manage', args: { action: 'update', path: demoYaml, key_path: 'mode', operation: 'set', value: 'new', backup: false } }]
+        await chat(phone, `请帮我修改配置文件 ${demoYaml}，把 mode 改成 new`, 'at-config-manage-and-5-tools')
+        const mutationCandidates = adminToolsFixture.ai.toolIntentCalls.at(-1).names
+        for (const expected of ['workspace_read', 'workspace_patch', 'workspace_verify', 'config_manage', 'shell_exec']) {
+            assert.ok(mutationCandidates.includes(expected), `expected ${expected} not truncated in ${mutationCandidates.join(',')}`)
+        }
+        assert.match(await fs.readFile(demoYaml, 'utf8'), /mode: new/)
+    } finally { await adminToolsFixture.cleanup() }
+
+    // 3. Multi-round Agent loop
+    const agentFixture = await fixture()
+    try {
+        agentFixture.ai.client.enableWebSearch = true
+        agentFixture.ai.client.enableWebFetch = true
+        agentFixture.ai.client.enableShellExec = true
+        const phone = await agentFixture.connect()
+        await phone.wait('server.hello')
+        const auth = await register(phone, 'agentadmin')
+        await enrollMobileAdmin(agentFixture, phone, auth.account.id, 'ag')
+
+        // 3A: web_search -> web_fetch continuation
+        agentFixture.ai.toolPlans = [
+            [{ name: 'web_search', args: { query: 'Node.js 25 release', image_count: 2 } }],
+            [{ name: 'web_fetch', args: { url: 'https://nodejs.org/en/blog/release/v25' } }]
+        ]
+        agentFixture.ai.toolExecutor = async (name) => {
+            if (name === 'web_search') {
+                return { success: true, data: { result: '官方发布页：https://nodejs.org/en/blog/release/v25' }, protocol: { ok: true, verified: true } }
+            }
+            if (name === 'web_fetch') {
+                return { success: true, data: { result: 'Node.js 25 发布正文内容' }, protocol: { ok: true, verified: true } }
+            }
+            return undefined
+        }
+        const intentStartA = agentFixture.ai.toolIntentCalls.length
+        const execStartA = agentFixture.ai.toolExecutions.length
+        await chat(phone, '请联网搜索 Node.js 25 发布说明并打开官网原文核实', 'ag-search-fetch')
+        const execsA = agentFixture.ai.toolExecutions.slice(execStartA)
+        const intentsA = agentFixture.ai.toolIntentCalls.slice(intentStartA)
+        assert.deepEqual(execsA.map(e => e.name), ['web_search', 'web_fetch'])
+        assert.equal(execsA[0].args.image_count, 0)
+        assert.equal(intentsA.length, 2)
+        assert.ok(intentsA[1].urls.includes('https://nodejs.org/en/blog/release/v25'))
+        assert.ok(intentsA[1].names.includes('web_fetch'))
+
+        // 3B: Real workspace_read + deferred workspace_patch -> automatic workspace_verify
+        const demoJs = path.join(dir, 'agent-demo.js')
+        await fs.writeFile(demoJs, "export const greeting = 'oldVal'\n", 'utf8')
+        agentFixture.ai.toolExecutor = (name, args, isMaster, context) => realToolRegistry.execute(name, args, isMaster, context)
+        agentFixture.ai.toolFormatter = (name, data) => realToolRegistry.formatToolResult(name, data)
+        agentFixture.ai.toolPlans = [
+            [
+                { name: 'workspace_read', args: { path: demoJs } },
+                { name: 'workspace_patch', args: { path: demoJs, old_text: 'oldVal', new_text: 'newVal' } }
+            ],
+            [
+                { name: 'workspace_patch', args: { path: demoJs, old_text: 'oldVal', new_text: 'newVal' } }
+            ]
+        ]
+        const intentStartB = agentFixture.ai.toolIntentCalls.length
+        const execStartB = agentFixture.ai.toolExecutions.length
+        await chat(phone, `先读取 ${demoJs}，然后把其中的 oldVal 改成 newVal`, 'ag-read-patch-verify')
+        const execsB = agentFixture.ai.toolExecutions.slice(execStartB)
+        const intentsB = agentFixture.ai.toolIntentCalls.slice(intentStartB)
+        assert.deepEqual(execsB.map(e => e.name), ['workspace_read', 'workspace_patch', 'workspace_verify'])
+        assert.equal(intentsB.length, 2)
+        assert.match(await fs.readFile(demoJs, 'utf8'), /newVal/)
+
+        // 3C: Deferred workspace_patch NOT re-authorized in round 2 -> blocked + safety warning
+        agentFixture.ai.toolPlans = [
+            [
+                { name: 'workspace_read', args: { path: demoJs } },
+                { name: 'workspace_patch', args: { path: demoJs, old_text: 'newVal', new_text: 'neverWritten' } }
+            ],
+            []
+        ]
+        const execStartC = agentFixture.ai.toolExecutions.length
+        await chat(phone, `先读取 ${demoJs}，然后把其中的 newVal 改成 neverWritten`, 'ag-deferred-unreauth')
+        const execsC = agentFixture.ai.toolExecutions.slice(execStartC)
+        assert.deepEqual(execsC.map(e => e.name), ['workspace_read'])
+        assert.match(await fs.readFile(demoJs, 'utf8'), /newVal/)
+        const deferredPayload = JSON.stringify(agentFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1).payload)
+        assert.match(deferredPayload, /deferred_not_reauthorized/)
+        assert.match(deferredPayload, /安全提示/)
+
+        // 3D: Duplicate call skipped cleanly
+        agentFixture.ai.toolExecutor = async () => ({ success: true, data: { result: '结果列表' }, protocol: { ok: true, verified: true } })
+        agentFixture.ai.toolFormatter = null
+        agentFixture.ai.toolPlans = [
+            [{ name: 'web_search', args: { query: 'AI-Plugin-dedup' } }],
+            [{ name: 'web_search', args: { query: 'AI-Plugin-dedup' } }]
+        ]
+        const execStartD = agentFixture.ai.toolExecutions.length
+        await chat(phone, '先联网搜索 AI-Plugin-dedup，然后打开网页核实', 'ag-dedup')
+        assert.equal(agentFixture.ai.toolExecutions.slice(execStartD).length, 1)
+
+        // 3E: Single-step query exits after round 1 with zero continuation calls
+        agentFixture.ai.toolPlans = [[{ name: 'system_info', args: {} }]]
+        const intentStartE = agentFixture.ai.toolIntentCalls.length
+        const execStartE = agentFixture.ai.toolExecutions.length
+        await chat(phone, '查看服务器系统状态', 'ag-single-step')
+        assert.equal(agentFixture.ai.toolIntentCalls.slice(intentStartE).length, 1)
+        assert.equal(agentFixture.ai.toolExecutions.slice(execStartE).length, 1)
+    } finally { await agentFixture.cleanup() }
+
+    // 4. High-risk Shell confirmation: isolated mobile queue, no #c, daily words untouched, cancel, confirm, fallback, switch-off & revoked-admin guards
+    const shellConfirmFixture = await fixture()
+    try {
+        shellConfirmFixture.ai.client.enableShellExec = true
+        shellConfirmFixture.ai.toolExecutor = (name, args, isMaster, context) => realToolRegistry.execute(name, args, isMaster, context)
+        shellConfirmFixture.ai.toolFormatter = (name, data) => realToolRegistry.formatToolResult(name, data)
+        const phone = await shellConfirmFixture.connect()
+        await phone.wait('server.hello')
+        const auth = await register(phone, 'shelladmin')
+        await enrollMobileAdmin(shellConfirmFixture, phone, auth.account.id, 'sh')
+        const pair = await shellConfirmFixture.store.createPairingToken('99887766')
+        await phone.request({ type: 'account.bind_qq', qq: '99887766', token: pair.token, request_id: 'sh-bind' }, 'account.bound')
+        const mobilePendingKey = `mobile_pending:${auth.account.id}`
+        await savePendingAction('99887766', {
+            type: 'shell_exec', platform: 'qq', command: 'echo QQ_ONLY', args: { command: 'echo QQ_ONLY' }, risk: 'high'
+        })
+
+        for (const [idx, word] of ['继续', '确认', '取消'].entries()) {
+            const beforeChatCalls = shellConfirmFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').length
+            const done = await chat(phone, word, `sh-normal-word-${idx}`)
+            assert.equal(done.saved, true)
+            assert.equal(shellConfirmFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').length, beforeChatCalls + 1)
+        }
+        assert.ok(await loadPendingAction('99887766'), 'QQ pending must remain isolated from mobile')
+
+        shellConfirmFixture.ai.toolPlan = [{ name: 'shell_exec', args: { command: 'rm -rf /tmp/nonexistent-mobile-cancel-guard' } }]
+        await chat(phone, '帮我执行命令 rm -rf /tmp/nonexistent-mobile-cancel-guard', 'sh-create-cancel')
+        const pendingPayload = JSON.stringify(shellConfirmFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1).payload)
+        assert.match(pendingPayload, /回复「确认执行」或「取消」/)
+        assert.doesNotMatch(pendingPayload, /#c确认执行|#c取消|请用 #c/)
+        assert.ok(await loadPendingAction(mobilePendingKey))
+        const cancelDone = await chat(phone, '取消', 'sh-do-cancel')
+        assert.match(cancelDone.text, /已取消待确认操作/)
+        assert.equal(await loadPendingAction(mobilePendingKey), null)
+        assert.ok(await loadPendingAction('99887766'), 'cancelling mobile pending must not clear QQ pending')
+
+        const summaryCalls = []
+        shellConfirmFixture.ai.makeRequestHandler = async ({ payload, options, usage }) => {
+            if (options.stage === 'mobile_shell_summary') {
+                summaryCalls.push(JSON.stringify(payload))
+                return { success: true, data: '命令已执行完成，输出为 `MOBILE_CONFIRMED_OK`。', usage, modelId: 'vendor/summary-model', platform: 'fixture-summary' }
+            }
+            return undefined
+        }
+        shellConfirmFixture.ai.toolPlan = [{ name: 'shell_exec', args: { command: "bash -c 'echo MOBILE_CONFIRMED_OK'" } }]
+        await chat(phone, "帮我执行命令 bash -c 'echo MOBILE_CONFIRMED_OK'", 'sh-create-confirm')
+        assert.ok(await loadPendingAction(mobilePendingKey))
+        const confirmDone = await chat(phone, '确认执行', 'sh-do-confirm')
+        assert.equal(confirmDone.saved, true)
+        assert.match(confirmDone.text, /MOBILE_CONFIRMED_OK/)
+        assert.equal(summaryCalls.length, 1)
+        assert.match(summaryCalls[0], /MOBILE_CONFIRMED_OK/)
+        assert.equal(await loadPendingAction(mobilePendingKey), null)
+
+        shellConfirmFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+            if (options.stage === 'mobile_shell_summary') {
+                return { success: true, data: '我会运行该命令查看日志。', usage, modelId: 'vendor/summary-model' }
+            }
+            return undefined
+        }
+        shellConfirmFixture.ai.toolPlan = [{ name: 'shell_exec', args: { command: "bash -c 'echo MOBILE_FALLBACK_OK'" } }]
+        await chat(phone, "帮我运行命令 bash -c 'echo MOBILE_FALLBACK_OK'", 'sh-create-fallback')
+        const fallbackDone = await chat(phone, '确认执行', 'sh-do-fallback')
+        assert.match(fallbackDone.text, /Shell 命令已执行完成/)
+        assert.match(fallbackDone.text, /MOBILE_FALLBACK_OK/)
+        assert.match(fallbackDone.text, /[`]{3}/)
+        shellConfirmFixture.ai.makeRequestHandler = null
+
+        shellConfirmFixture.ai.toolPlan = [{ name: 'shell_exec', args: { command: "bash -c 'echo SHOULD_NOT_RUN_SWITCH'" } }]
+        await chat(phone, "帮我执行命令 bash -c 'echo SHOULD_NOT_RUN_SWITCH'", 'sh-create-switch-off')
+        assert.ok(await loadPendingAction(mobilePendingKey))
+        shellConfirmFixture.ai.client.enableShellExec = false
+        const switchOffDone = await chat(phone, '确认执行', 'sh-confirm-switch-off')
+        assert.match(switchOffDone.text, /Shell 执行工具已关闭/)
+        assert.equal(await loadPendingAction(mobilePendingKey), null)
+
+        shellConfirmFixture.ai.client.enableShellExec = true
+        shellConfirmFixture.ai.toolPlan = [{ name: 'shell_exec', args: { command: "bash -c 'echo SHOULD_NOT_RUN_REVOKED'" } }]
+        await chat(phone, "帮我执行命令 bash -c 'echo SHOULD_NOT_RUN_REVOKED'", 'sh-create-revoked')
+        assert.ok(await loadPendingAction(mobilePendingKey))
+        shellConfirmFixture.server.adminAccountIds.delete(auth.account.id)
+        const revokedDone = await chat(phone, '确认执行', 'sh-confirm-revoked')
+        assert.match(revokedDone.text, /不再具备移动管理员权限/)
+        assert.equal(await loadPendingAction(mobilePendingKey), null)
+        await clearPendingAction('99887766')
+    } finally { await shellConfirmFixture.cleanup() }
+
+    // 5. Vision Relay automatic image summarization for text-only model group (with original image persisted)
+    const visionFixture = await fixture()
+    try {
+        const visionCalls = []
+        let visionShouldFail = false
+        visionFixture.ai.client.enableVisionRelay = true
+        visionFixture.ai.client._checkModelGroupNeedsVisionRelay = group => group === 'pro'
+        visionFixture.ai.client.getVisionRelayModels = () => [{ provider_id: 'vision-p', model_id: 'vision-m' }]
+        visionFixture.ai.client.modelsConfig = [{ id: 'vision-p' }]
+        visionFixture.ai.client._recordModelSuccess = () => {}
+        visionFixture.ai.client._recordModelFail = () => {}
+        visionFixture.ai.client.saveModelStatus = () => {}
+        visionFixture.ai.client.attemptRequest = async (type, payload, provider, modelId, maxTokens, timeout, modelConfig, options) => {
+            visionCalls.push({ type, provider: provider.id, modelId, options })
+            if (visionShouldFail) return { success: false, error: 'vision unavailable' }
+            return { success: true, data: '图片#1：一只橘猫正趴在窗台上晒太阳。' }
+        }
+        const phone = await visionFixture.connect()
+        await phone.wait('server.hello')
+        const auth = await register(phone, 'visionuser')
+        const owner = `mobile_${auth.account.id}`
+        const samplePng = await sharp({ create: { width: 16, height: 16, channels: 3, background: '#f59e0b' } }).png().toBuffer()
+        const imgInput = [{ mime_type: 'image/png', data: samplePng.toString('base64') }]
+
+        const okDone = await chat(phone, '这张图里有什么？', 'vr-ok-1', imgInput, { model_group: 'pro' })
+        assert.equal(okDone.saved, true)
+        assert.equal(okDone.user_images.length, 1)
+        assert.equal(visionCalls.length, 1)
+        assert.equal(visionCalls[0].options.stage, 'mobile_chat_image_summary_batch_1')
+        const mainCallOk = visionFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1)
+        const lastUserPartsOk = mainCallOk.payload.contents.at(-1).parts
+        assert.equal(lastUserPartsOk.some(part => Boolean(part.inline_data)), false, 'text-only model must not receive inline_data')
+        assert.match(JSON.stringify(lastUserPartsOk), /用户发送图片的分批视觉摘要/)
+        assert.match(JSON.stringify(lastUserPartsOk), /一只橘猫正趴在窗台上晒太阳/)
+        await fs.access(path.join(visionFixture.server._ownerPictureDir(owner, 'user'), `${okDone.user_images[0].id}.png`))
+
+        visionShouldFail = true
+        const failDone = await chat(phone, '再看看这张图', 'vr-fail-1', imgInput, { model_group: 'pro' })
+        assert.equal(failDone.saved, true)
+        const mainCallFail = visionFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1)
+        const lastUserPartsFail = mainCallFail.payload.contents.at(-1).parts
+        assert.equal(lastUserPartsFail.some(part => Boolean(part.inline_data)), false)
+        assert.match(JSON.stringify(lastUserPartsFail), /视觉摘要缺失/)
+    } finally { await visionFixture.cleanup() }
 
     console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {

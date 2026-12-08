@@ -81,7 +81,14 @@ export async function updateUserProfileFromSummary(db, client, userId, summaryTe
         })
         const payload = { contents: [{ role: 'user', parts: [{ text: prompt }] }] }
         const modelGroupKey = options.modelGroupKey || 'flash'
-        const result = await client.makeRequest('chat', payload, modelGroupKey, PROFILE_OUTPUT_MAX_TOKENS)
+        const hasRequestOptions = Boolean(options.signal || options.requestId || options.stage)
+        const result = hasRequestOptions
+            ? await client.makeRequest('chat', payload, modelGroupKey, PROFILE_OUTPUT_MAX_TOKENS, {
+                ...(options.signal ? { signal: options.signal } : {}),
+                ...(options.requestId ? { requestId: options.requestId } : {}),
+                stage: options.stage || 'user_profile_update'
+            })
+            : await client.makeRequest('chat', payload, modelGroupKey, PROFILE_OUTPUT_MAX_TOKENS)
 
         if (!result.success || isAIErrorResponse(result.data)) {
             const reason = isAIErrorResponse(result.data) ? 'AI 安全过滤拦截' : (result.error || '模型无返回')

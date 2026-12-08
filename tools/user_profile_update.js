@@ -206,13 +206,15 @@ export const userProfileUpdateTool = {
     },
 
     async execute(args = {}, context = {}) {
-        const manager = global.AIPluginConversationManager
-        const client = global.AIPluginClient
+        const manager = context.conversationManager || global.AIPluginConversationManager
+        const client = context.client || global.AIPluginClient
+        const isMobile = context.platform === 'mobile_client'
+        const isMaster = !isMobile && context.isMaster === true
         const actorUserId = String(context.userId || context.event?.user_id || '').trim()
         const requestedUserId = String(args.user_id || '').trim()
-        const targetUserId = context.isMaster === true && requestedUserId ? requestedUserId : actorUserId
+        const targetUserId = isMaster && requestedUserId ? requestedUserId : actorUserId
         if (!targetUserId) return { ok: false, error: '无法识别要更新档案的用户。' }
-        if (requestedUserId && requestedUserId !== actorUserId && context.isMaster !== true) {
+        if (requestedUserId && requestedUserId !== actorUserId && !isMaster) {
             return { ok: false, error: '权限不足：只能更新自己的个人档案。' }
         }
         if (!manager?.getUserHistoryWithCheckpoint || !manager?.db || !client?.makeRequest) {
@@ -244,7 +246,20 @@ export const userProfileUpdateTool = {
         }
         const historyTurns = normalizeLimit(args.history_turns)
         const groupLogLimit = normalizeGroupLogLimit(args.group_log_limit || args.log_limit)
-        const sourceOptions = inferSourceOptions(args, rawInstruction, context.event)
+        const rawSourceOptions = inferSourceOptions(args, rawInstruction, isMobile ? {} : context.event)
+        const sourceOptions = isMobile
+            ? {
+                ...rawSourceOptions,
+                includeCurrentGroupSelf: false,
+                includeAllGroupSelf: false,
+                includeCurrentGroupContext: false,
+                includeAllGroupContext: false
+            }
+            : rawSourceOptions
+        if (isMobile && !sourceOptions.includeConversation && !sourceOptions.includeMemory) {
+            sourceOptions.includeConversation = true
+            sourceOptions.includeMemory = true
+        }
         const effectiveHistoryTurns = sourceOptions.comprehensive && !args.history_turns ? MAX_HISTORY_TURNS : historyTurns
         const effectiveGroupLogLimit = sourceOptions.comprehensive && !args.group_log_limit && !args.log_limit ? MAX_GROUP_LOG_LIMIT : groupLogLimit
         let historyText = ''
@@ -274,7 +289,7 @@ export const userProfileUpdateTool = {
                     limit: effectiveGroupLogLimit
                 })
             }
-            if (sourceOptions.includeAllGroupContext && context.isMaster === true) {
+            if (sourceOptions.includeAllGroupContext && isMaster) {
                 allGroupContextText = await buildGroupContextLogText(manager.db, { limit: effectiveGroupLogLimit })
             }
         }
@@ -296,7 +311,10 @@ export const userProfileUpdateTool = {
         const result = await updateUserProfileFromSummary(manager.db, client, targetUserId, combinedSource, {
             summaryType: mode === 'source_text' ? 'manual' : 'history',
             dateStr: getTodayDateStr(),
-            modelGroupKey: 'flash'
+            modelGroupKey: 'flash',
+            ...(context.signal ? { signal: context.signal } : {}),
+            ...(context.requestId ? { requestId: context.requestId } : {}),
+            stage: isMobile ? 'mobile_user_profile_update' : 'user_profile_update'
         })
         if (!result.ok) {
             return { ok: false, error: result.reason || '个人档案更新失败。' }

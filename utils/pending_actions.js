@@ -1,6 +1,7 @@
 const DEFAULT_TTL_SECONDS = 180
 const CLAIM_TTL_SECONDS = 15 * 60
 const CONFIRMATION_HINT = '请用 #c 继续回复，明确表示执行或取消这次待确认操作；系统会按这份清单判断，不会重新解析目标。'
+const MOBILE_CONFIRMATION_HINT = '请直接回复「确认执行」或「取消」；系统会按这份清单判断，不会重新解析目标。'
 const pendingLocks = new Map()
 
 function getRedis() {
@@ -210,8 +211,8 @@ export async function releasePendingActionClaim(userId, pendingId) {
     }
 }
 
-export function formatPendingActionHint() {
-    return CONFIRMATION_HINT
+export function formatPendingActionHint(platform = 'qq') {
+    return platform === 'mobile_client' ? MOBILE_CONFIRMATION_HINT : CONFIRMATION_HINT
 }
 
 export function formatPendingTtl(record = {}) {

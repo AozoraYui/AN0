@@ -8,7 +8,7 @@ import { filterToolCallsByIntent, getPrimaryUserInstruction, inferAutonomousUser
 import { normalizeToolResult } from '../utils/tool_result.js'
 import { applyToolExecutionPolicy, formatCentralPendingToolResult } from '../utils/tool_execution_policy.js'
 import { createAgentCancellationError, createAgentExecutionContext, isAgentCancellationError, isCancelledToolResult, throwIfAgentExecutionCancelled } from '../utils/agent_context.js'
-import { checkToolAuthorizationScope, MOBILE_ADMIN_READ_ONLY_TOOLS, normalizeAuthorizedToolNames } from '../utils/tool_scope.js'
+import { checkToolAuthorizationScope, isDelegatedMobileAdminTool, normalizeAuthorizedToolNames } from '../utils/tool_scope.js'
 
 function getToolTraceSuffix(options = {}, defaultStage = '') {
     const requestId = String(options.requestId || '').replace(/[^\w:-]/g, '').slice(0, 100)
@@ -1001,16 +1001,13 @@ ${instruction}
         }
 
         // 权限检查：permission 为 'master' 的工具仅主人可调用
-        const authorizedMasterToolNames = new Set(Array.isArray(executionContext.authorizedMasterToolNames) ? executionContext.authorizedMasterToolNames : [])
-        const delegatedMobileAdminTool = executionContext.platform === 'mobile_client'
-            && MOBILE_ADMIN_READ_ONLY_TOOLS.includes(name)
-            && authorizedMasterToolNames.has(name)
+        const delegatedMobileAdminTool = isDelegatedMobileAdminTool(name, executionContext)
         if (tool.permission === 'master' && !isMaster && !delegatedMobileAdminTool) {
             logger.warn(`[AI-Plugin] 工具 ${name} 权限不足：非主人尝试调用`)
             return { success: false, error: '权限不足：此工具仅限机器人主人使用' }
         }
 
-        const policy = await applyToolExecutionPolicy(name, args, { ...executionContext, isMaster })
+        const policy = await applyToolExecutionPolicy(name, args, { ...executionContext, isMaster, delegatedMobileAdmin: delegatedMobileAdminTool })
         throwIfAgentExecutionCancelled(executionContext.signal)
         if (!policy.allowed) {
             if (policy.pending) {
@@ -1033,7 +1030,7 @@ ${instruction}
         logger.info(`[AI-Plugin] 调用工具: ${name}${traceSuffix}, ${argsSummary}`)
         const startedAt = Date.now()
         try {
-            const result = await tool.execute(args, { ...executionContext, isMaster })
+            const result = await tool.execute(args, { ...executionContext, isMaster, delegatedMobileAdmin: delegatedMobileAdminTool })
             throwIfAgentExecutionCancelled(executionContext.signal)
             if (isCancelledToolResult(result)) {
                 throw createAgentCancellationError(result.error || result.protocol?.error || '工具执行已取消')

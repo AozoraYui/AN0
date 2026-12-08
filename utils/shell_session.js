@@ -43,7 +43,7 @@ function execTmux(args = [], options = {}) {
             timeout: options.timeoutMs || TMUX_TIMEOUT_MS,
             maxBuffer: options.maxBuffer || 1024 * 1024,
             windowsHide: true,
-            signal: options.signal
+            ...(options.signal ? { signal: options.signal } : {})
         }, (error, stdout = '', stderr = '') => {
             if (error) {
                 error.stdout = stdout

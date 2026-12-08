@@ -42,7 +42,7 @@ function runShellCommand(command, options = {}) {
             maxBuffer,
             shell: '/bin/bash',
             windowsHide: true,
-            signal
+            ...(signal ? { signal } : {})
         }, (error, stdout = '', stderr = '') => {
             const elapsed = ((Date.now() - startedAt) / 1000).toFixed(2)
             resolve({
@@ -131,13 +131,21 @@ export async function executeShellExecNow(args = {}, context = {}) {
     }
 }
 
-export async function executePendingShellExec(pending = {}, event = null) {
+export async function executePendingShellExec(pending = {}, event = null, options = {}) {
+    const platform = options.platform || pending.platform || ''
+    const client = options.client || (platform === 'mobile_client' ? global.AIPluginClient : null) || null
+    if (platform === 'mobile_client' ? client?.enableShellExec !== true : (client && client.enableShellExec !== true)) {
+        return { ok: false, success: false, error: 'Shell 执行工具已关闭，待确认命令没有执行。' }
+    }
     return executeShellExecNow(pending.args || {}, {
         event,
-        userId: event?.user_id || pending.userId,
-        groupId: event?.group_id || '',
+        userId: options.userId || event?.user_id || pending.userId,
+        groupId: options.groupId !== undefined ? options.groupId : (event?.group_id || ''),
+        platform: options.platform || pending.platform || '',
         userMessage: pending.userMessage || '',
         originalUserMessage: pending.userMessage || '',
+        signal: options.signal,
+        requestId: options.requestId || '',
         confirmedPendingAction: true
     })
 }
@@ -184,6 +192,10 @@ export const shellExecTool = {
     async execute(args = {}, context = {}) {
         const command = String(args.command || '').trim()
         if (!command) return '【Shell执行失败】未提供 command。'
+        const mobileClient = context.client || global.AIPluginClient || null
+        if (context.platform === 'mobile_client' && mobileClient?.enableShellExec !== true) {
+            return { ok: false, success: false, error: 'Shell 执行工具未启用。请先在 models_config.yaml 设置 enable_shell_exec: true。' }
+        }
         const userMessage = context.userMessage || context.originalUserMessage || ''
         const resolvedDirectory = resolveShellWorkingDirectory({
             cwd: args.cwd,
@@ -197,9 +209,13 @@ export const shellExecTool = {
             : args
         const risk = classifyToolCallRisk({ name: 'shell_exec', args })
         if (risk === 'high' && context.confirmedPendingAction !== true) {
-            const saveResult = await savePendingAction(context.userId || context.event?.user_id, {
+            const platform = String(context.platform || '').trim()
+            const pendingUserId = String(context.pendingActionUserId || context.userId || context.event?.user_id || '').trim()
+            const saveResult = await savePendingAction(pendingUserId, {
                 type: 'shell_exec',
                 agentTaskId: context.agentTaskId || '',
+                platform,
+                accountId: context.accountId || '',
                 args: { ...pendingArgs, command },
                 command,
                 cwd: resolvedDirectory.directory,
@@ -214,11 +230,12 @@ export const shellExecTool = {
                 pending: true,
                 needs_confirmation: true,
                 risk,
+                platform,
                 pendingId: saveResult.record.id,
                 expiresAt: saveResult.record.expiresAt,
                 command,
                 cwd: saveResult.record.cwd,
-                confirmationHint: formatPendingActionHint(),
+                confirmationHint: formatPendingActionHint(platform),
                 summary: '高风险 Shell 命令等待主人确认'
             }
         }
@@ -228,7 +245,10 @@ export const shellExecTool = {
     formatResult(data) {
         if (!data || typeof data !== 'object') return String(data || '')
         if (data.pending) {
-            return `\n\n【高风险 Shell 待确认】命令尚未执行。\n风险: ${data.risk || 'high'}\n命令: ${data.command}\n目录: ${data.cwd}\n请在 ${formatPendingTtl(data)} 内回复「#c确认执行」或「#c取消」。\n${data.confirmationHint || formatPendingActionHint()}\n`
+            const replyPrompt = data.platform === 'mobile_client'
+                ? '回复「确认执行」或「取消」'
+                : '回复「#c确认执行」或「#c取消」'
+            return `\n\n【高风险 Shell 待确认】命令尚未执行。\n风险: ${data.risk || 'high'}\n命令: ${data.command}\n目录: ${data.cwd}\n请在 ${formatPendingTtl(data)} 内${replyPrompt}。\n${data.confirmationHint || formatPendingActionHint(data.platform)}\n`
         }
         const status = data.success ? '成功' : '失败'
         let output = `\n\n【Shell执行结果】\n命令: ${data.command}\n目录: ${data.cwd}\n状态: ${status}`
