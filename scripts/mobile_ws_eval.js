@@ -18,7 +18,7 @@ globalThis.redis = { async get(key) { return cache.get(key) }, async set(key, va
 const { Config } = await import('../utils/config.js')
 Config.enable_vector_memory = false
 Config.AUTO_SUMMARY_THRESHOLD = 0
-const { MobileWsServer } = await import('../utils/mobile_ws.js')
+const { MobileWsServer, selectRecentMobileHistoryImagesToReload } = await import('../utils/mobile_ws.js')
 const { MobileAccountStore, mobileMemoryUserId } = await import('../utils/mobile_account_store.js')
 const { ConversationManager } = await import('../model/conversation.js')
 const { AIDatabase } = await import('../utils/database.js')
@@ -1442,6 +1442,167 @@ try {
         assert.equal(lastUserPartsFail.some(part => Boolean(part.inline_data)), false)
         assert.match(JSON.stringify(lastUserPartsFail), /视觉摘要缺失/)
     } finally { await visionFixture.cleanup() }
+
+    // 6. Default max_tokens=16384, finish_reason=length truncation notice, unrestricted original image dimensions, and follow-up history image auto-reload
+    {
+        const sampleRef = { id: '11111111-1111-4111-8111-111111111111', mime_type: 'image/png', size_bytes: 1234 }
+        const modelRef = { id: '22222222-2222-4222-8222-222222222222', mime_type: 'image/png', size_bytes: 2345 }
+        const dualHistory = [
+            { role: 'user', parts: [{ text: '帮我看看这张长图' }], meta: { images: [sampleRef] } },
+            { role: 'model', parts: [{ text: '好的，我顺手帮你重画了一版' }], meta: { images: [modelRef], truncated: true } }
+        ]
+        assert.equal(selectRecentMobileHistoryImagesToReload('原图里的型号是什么', dualHistory)?.turnRole, 'user')
+        assert.equal(selectRecentMobileHistoryImagesToReload('你刚才画的那张图配色不错', dualHistory)?.turnRole, 'model')
+        assert.equal(selectRecentMobileHistoryImagesToReload('先不说这个了，继续写代码', dualHistory), null)
+        assert.equal(selectRecentMobileHistoryImagesToReload('不用看刚才那张图了，直接回答', dualHistory), null)
+        assert.equal(selectRecentMobileHistoryImagesToReload('帮我画一张赛博朋克猫的图', dualHistory), null)
+        assert.equal(selectRecentMobileHistoryImagesToReload('看看 https://example.com 这个网页里的图', dualHistory), null)
+        assert.equal(selectRecentMobileHistoryImagesToReload('对比刚才那张图和 https://example.com', dualHistory)?.reason, 'explicit_image_ref')
+        assert.equal(selectRecentMobileHistoryImagesToReload('帮我查一下明天上海天气，还有什么需要注意的', dualHistory), null)
+        assert.equal(selectRecentMobileHistoryImagesToReload('那显卡呢', dualHistory)?.reason, 'truncated_reply_followup')
+        assert.equal(selectRecentMobileHistoryImagesToReload('明天继续加班好烦', dualHistory), null)
+        assert.equal(selectRecentMobileHistoryImagesToReload('我耳机线断了怎么办', dualHistory), null)
+        assert.equal(selectRecentMobileHistoryImagesToReload('他刚才没说什么时候来', dualHistory), null)
+        assert.equal(selectRecentMobileHistoryImagesToReload('晚饭吃什么好呢', dualHistory), null)
+    }
+
+    const reloadFixture = await fixture()
+    try {
+        assert.equal(reloadFixture.server.config.maxTokens, 16384)
+        assert.equal(reloadFixture.server._resolveRequestTimeoutSeconds('flash', false, false, true), 600)
+        const phone = await reloadFixture.connect()
+        await phone.wait('server.hello')
+        const auth = await register(phone, 'reloaduser')
+        const owner = `mobile_${auth.account.id}`
+        const tallPng = await sharp({ create: { width: 400, height: 2400, channels: 3, background: '#2563eb' } }).png().toBuffer()
+        const tallPngB64 = tallPng.toString('base64')
+
+        // Turn 1: send tall screenshot, simulate finish_reason="length"
+        reloadFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+            if (options.stage === 'mobile_chat') {
+                return { success: true, data: '第一部分分析：西数 SN580', finishReason: 'length', usage, modelId: 'gemini-3.8-flash-c' }
+            }
+            return undefined
+        }
+        const turn1 = await chat(phone, '你怎么看', 'reload-t1', [{ mime_type: 'image/png', data: tallPngB64 }])
+        assert.equal(turn1.saved, true)
+        assert.equal(turn1.truncated, true)
+        assert.match(turn1.text, /回复触及输出长度上限，可能未说完/)
+        assert.equal(turn1.user_images.length, 1)
+        const t1Call = reloadFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1)
+        assert.equal(t1Call.maxTokens, 16384)
+        const t1Inline = t1Call.payload.contents.at(-1).parts.find(p => p.inline_data)?.inline_data
+        assert.equal(t1Inline?.data, tallPngB64, 'original tall image bytes must be forwarded without resizing or compression')
+        const userPicDir = reloadFixture.server._ownerPictureDir(owner, 'user')
+        const filesAfterT1 = await fs.readdir(userPicDir)
+        assert.equal(filesAfterT1.length, 1)
+        const persistedRaw = await fs.readFile(path.join(userPicDir, filesAfterT1[0]))
+        assert.equal(Buffer.compare(persistedRaw, tallPng), 0)
+
+        // Turn 2: text-only follow-up after truncated reply -> auto-reloads original image without duplicating disk storage or user_images
+        reloadFixture.ai.makeRequestHandler = null
+        const turn2 = await chat(phone, '回复被截断了，你重新说一下', 'reload-t2')
+        assert.equal(turn2.saved, true)
+        assert.equal(turn2.truncated, undefined)
+        assert.equal(turn2.user_images, undefined, 'reloaded history image must not be attached as new user_images')
+        assert.equal((await fs.readdir(userPicDir)).length, 1, 'reloaded history image must not duplicate files on disk')
+        const t2Call = reloadFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1)
+        const t2Parts = t2Call.payload.contents.at(-1).parts
+        assert.equal(t2Parts.find(p => p.inline_data)?.inline_data?.data, tallPngB64)
+        assert.match(JSON.stringify(t2Parts), /已自动从历史记录中重新载入最近一轮用户发送过的历史图片共 1 张原图/)
+
+        // Turn 3: text-only elliptical follow-up ("其他的呢？") 2 turns later -> still reloads original image
+        const turn3 = await chat(phone, '其他的呢？', 'reload-t3')
+        assert.equal(turn3.saved, true)
+        assert.equal(turn3.user_images, undefined)
+        const t3Call = reloadFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1)
+        assert.equal(t3Call.payload.contents.at(-1).parts.find(p => p.inline_data)?.inline_data?.data, tallPngB64)
+
+        // Turn 4: explicit image reference -> reloads original image
+        const turn4 = await chat(phone, '这图里还有其他信息你没说到', 'reload-t4')
+        assert.equal(turn4.saved, true)
+        const t4Call = reloadFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1)
+        assert.equal(t4Call.payload.contents.at(-1).parts.find(p => p.inline_data)?.inline_data?.data, tallPngB64)
+
+        // Turn 5: topic switch / unrelated prompt -> must NOT reload old image
+        const turn5 = await chat(phone, '先不说这个了，帮我写一段 Python 快速排序', 'reload-t5')
+        assert.equal(turn5.saved, true)
+        const t5Call = reloadFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1)
+        assert.equal(t5Call.payload.contents.at(-1).parts.some(p => Boolean(p.inline_data)), false)
+
+        // Verify persisted history does not stamp "[本轮附带 ... 张图片]" on text-only follow-up turns
+        const persistedHistory = await reloadFixture.db.getConversationHistory(owner)
+        const t2UserTurn = persistedHistory.find(t => t.role === 'user' && t.parts?.[0]?.text?.includes('回复被截断了'))
+        assert.ok(t2UserTurn)
+        assert.doesNotMatch(t2UserTurn.parts[0].text, /本轮附带/)
+        assert.equal(t2UserTurn.meta?.images, undefined)
+        const t1ModelTurn = persistedHistory.find(t => t.role === 'model' && t.parts?.[0]?.text?.includes('西数 SN580'))
+        assert.equal(t1ModelTurn?.meta?.truncated, true)
+
+        // Delete persisted image on disk -> follow-up degrades gracefully and injects anti-hallucination warning
+        await fs.unlink(path.join(userPicDir, filesAfterT1[0]))
+        const turn6 = await chat(phone, '刚才那张图里还有什么？', 'reload-t6-missing')
+        assert.equal(turn6.saved, true)
+        const t6Call = reloadFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1)
+        const t6Parts = t6Call.payload.contents.at(-1).parts
+        assert.equal(t6Parts.some(p => Boolean(p.inline_data)), false)
+        assert.match(JSON.stringify(t6Parts), /历史原图已不存在或无法读取/)
+
+        // Persist an assistant image in ai_pictures/ and verify follow-up reloads it cleanly
+        const aiPng = await sharp({ create: { width: 32, height: 32, channels: 3, background: '#9333ea' } }).png().toBuffer()
+        const aiSaved = await reloadFixture.server._savePictureForOwner(owner, aiPng, 'image/png', 'purple cat', 'assistant')
+        await reloadFixture.manager.appendUserHistory(owner, [
+            { role: 'user', parts: [{ text: '画一只紫色小猫' }], meta: buildSpeakerMeta({ userId: owner, nickname: 'reloaduser', scope: 'private', source: 'mobile_chat' }) },
+            { role: 'model', parts: [{ text: '画好了' }], meta: { ...buildSpeakerMeta({ nickname: Config.AI_NAME, isBot: true, scope: 'private', source: 'mobile_chat' }), images: [aiSaved] } }
+        ])
+        const turn7 = await chat(phone, '你刚才画的那张图背景是什么颜色？', 'reload-t7-ai-pic')
+        assert.equal(turn7.saved, true)
+        const t7Call = reloadFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1)
+        assert.equal(t7Call.payload.contents.at(-1).parts.find(p => p.inline_data)?.inline_data?.data, aiPng.toString('base64'))
+
+        // Long reply (>6000 chars, within maxOutputChars=32000) must not be truncated at 6000 when persisted for chat.history
+        const longReply = '长回复内容测试：' + '甲'.repeat(7500) + '【完整结尾】'
+        reloadFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+            if (options.stage === 'mobile_chat') {
+                return { success: true, data: longReply, usage, modelId: 'gemini-3.8-flash-c' }
+            }
+            return undefined
+        }
+        const turn8 = await chat(phone, '输出一段长分析', 'reload-t8-long')
+        assert.equal(turn8.saved, true)
+        assert.equal(turn8.text.endsWith('【完整结尾】'), true)
+        const historyPage = await phone.request({ type: 'chat.history', limit: 4, request_id: 'reload-t8-hist' }, 'chat.history')
+        const savedLongItem = historyPage.items.find(item => item.role === 'assistant' && item.text.includes('长回复内容测试：'))
+        assert.ok(savedLongItem)
+        assert.equal(savedLongItem.text.endsWith('【完整结尾】'), true, 'long reply should remain intact in chat.history')
+        reloadFixture.ai.makeRequestHandler = null
+    } finally { await reloadFixture.cleanup() }
+
+    // 7. draw_only images remain context-isolated and are never reloaded into normal chat follow-ups
+    const drawIsolatedFixture = await fixture({ draw_image_enabled: true })
+    try {
+        drawIsolatedFixture.ai.makeRequestHandler = async ({ type, usage }) => {
+            if (type === 'image') {
+                const png = await sharp({ create: { width: 24, height: 24, channels: 3, background: '#10b981' } }).png().toBuffer()
+                return { success: true, data: `data:image/png;base64,${png.toString('base64')}`, usage, modelId: 'gemini-3.1-flash-image-c' }
+            }
+            return undefined
+        }
+        const phone = await drawIsolatedFixture.connect()
+        await phone.wait('server.hello')
+        await register(phone, 'drawonlyiso')
+        phone.send({ type: 'chat.send', request_id: 'do-iso-1', text: '画一只绿色小猫', draw_only: true, draw_model_group: 'flash' })
+        await phone.wait('chat.started', 'do-iso-1')
+        await phone.wait('chat.image.end', 'do-iso-1')
+        const drawDone = await phone.wait('chat.done', 'do-iso-1')
+        assert.equal(drawDone.draw_only, true)
+
+        drawIsolatedFixture.ai.makeRequestHandler = null
+        const chatDone = await chat(phone, '刚才那张图里有什么？', 'do-iso-2')
+        assert.equal(chatDone.saved, true)
+        const chatCall = drawIsolatedFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1)
+        assert.equal(chatCall.payload.contents.at(-1).parts.some(p => Boolean(p.inline_data)), false, 'draw_only image must not leak into normal chat')
+    } finally { await drawIsolatedFixture.cleanup() }
 
     console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {

@@ -65,7 +65,7 @@ async function relayImagesToVision(imageUrls, context, client, visionModelConfig
         client._prepareModelStatusKey?.(statusKey)
         logger.info(`[AI-Plugin] Vision Relay: 调用 ${modelConfig.provider_id}/${modelConfig.model_id}`)
 
-        const timeout = client._resolveRequestTimeout?.('chat', 2048, 'flash') || 90000
+        const timeout = client._resolveRequestTimeout?.('chat', 2048, 'flash', true) || 90000
         const result = await client.attemptRequest?.(
             'chat',
             payload,

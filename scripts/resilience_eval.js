@@ -808,6 +808,88 @@ await testAllModelTargetsCoverChatAndImage()
 await testAllModelProbeContinuesAfterUnexpectedFailure()
 await testMultimodalVisionRelayDependsOnConfiguration()
 await testVisionRelayAutoDiscoversUnlistedChatFallback()
+async function testTimeoutClassificationAndNoSameModelRetry() {
+    const client = createClient([])
+    const zhTimeout = client._classifyRequestError('请求超时')
+    assert.equal(zhTimeout.retryable, true)
+    assert.equal(zhTimeout.isTimeout, true)
+    assert.equal(zhTimeout.scope, 'provider')
+
+    const gwTimeout = client._classifyRequestError('HTTP状态码: 504，Gateway Timeout')
+    assert.equal(gwTimeout.retryable, true)
+    assert.equal(gwTimeout.isTimeout, true)
+    assert.equal(gwTimeout.scope, 'provider')
+
+    let hitCount = 0
+    const server = http.createServer((_req, _res) => {
+        hitCount++
+        // 故意不回复，触发客户端请求超时
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+    try {
+        const provider = { id: 'slow-provider', name: 'SlowProvider', base_url: `http://127.0.0.1:${port}`, api_key: 'test-key' }
+        const res = await client.attemptRequest(
+            'chat',
+            { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+            provider,
+            'slow-model',
+            256,
+            120,
+            { multimodal: true }
+        )
+        assert.equal(res.success, false)
+        assert.match(res.error, /请求超时/)
+        assert.equal(hitCount, 1, 'timed-out chat request must fail over directly instead of retrying the same hung model')
+    } finally {
+        await new Promise(resolve => server.close(resolve))
+    }
+}
+
+function testFinishReasonAndMultimodalTimeout() {
+    const client = Object.create(AiClient.prototype)
+    const truncated = client.parseResponse({
+        choices: [{ message: { content: '部分回复内容' }, finish_reason: 'length' }]
+    }, 'chat')
+    assert.equal(truncated.success, true)
+    assert.equal(truncated.finishReason, 'length')
+
+    const geminiMax = client.parseResponse({
+        choices: [{ message: { content: '截断内容' } }],
+        candidates: [{ finishReason: 'MAX_TOKENS' }]
+    }, 'chat')
+    assert.equal(geminiMax.success, true)
+    assert.equal(geminiMax.finishReason, 'max_tokens')
+
+    const ssePayload = client.parseStreamResponse(
+        'data: {"choices":[{"delta":{"content":"hello "}}]}\ndata: {"choices":[{"delta":{"content":"world"},"finish_reason":"length"}]}\ndata: [DONE]\n',
+        'chat'
+    )
+    const sseParsed = client.parseResponse(ssePayload, 'chat')
+    assert.equal(sseParsed.success, true)
+    assert.equal(sseParsed.data, 'hello world')
+    assert.equal(sseParsed.finishReason, 'length')
+
+    const prevChat = Config.MODEL_CHAT_REQUEST_TIMEOUT_MS
+    const prevImage = Config.MODEL_IMAGE_REQUEST_TIMEOUT_MS
+    try {
+        Config.MODEL_CHAT_REQUEST_TIMEOUT_MS = 90000
+        Config.MODEL_IMAGE_REQUEST_TIMEOUT_MS = 600000
+        assert.equal(client._resolveRequestTimeout('chat', 16384, 'flash', false), 90000)
+        assert.equal(client._resolveRequestTimeout('chat', 16384, 'flash', true), 180000)
+        Config.MODEL_IMAGE_REQUEST_TIMEOUT_MS = 120000
+        assert.equal(client._resolveRequestTimeout('chat', 16384, 'flash', true), 120000)
+        Config.MODEL_CHAT_REQUEST_TIMEOUT_MS = 240000
+        Config.MODEL_IMAGE_REQUEST_TIMEOUT_MS = 600000
+        assert.equal(client._resolveRequestTimeout('chat', 16384, 'flash', true), 240000)
+    } finally {
+        Config.MODEL_CHAT_REQUEST_TIMEOUT_MS = prevChat
+        Config.MODEL_IMAGE_REQUEST_TIMEOUT_MS = prevImage
+    }
+}
+
 await testAttemptRequestPassesCancellationSignal()
 await testAnimatedImageEndpointOptionsAndMime()
-console.log('Resilience eval: 21 passed, 0 failed')
+await testTimeoutClassificationAndNoSameModelRetry()
+testFinishReasonAndMultimodalTimeout()
+console.log('Resilience eval: 23 passed, 0 failed')

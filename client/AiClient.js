@@ -666,8 +666,21 @@ export class AiClient {
             }
         }
 
-        const isTransient = status === 408 || status === 409 || status === 425 || status === 429 || status >= 500
-            || /aggregateerror|fetch failed|econn|enetunreach|enetdown|ehostunreach|eai_again|etimedout|enotfound|socket|timeout|timed out|连接|网络|代理|网关/.test(lower)
+        const isTimeout = status === 408 || status === 504
+            || /etimedout|timeout|timed out|请求超时|连接超时|响应超时|超时/.test(lower)
+        if (isTimeout) {
+            return {
+                retryable: true,
+                isTimeout: true,
+                scope: 'provider',
+                reason: '请求超时',
+                status,
+                error: text
+            }
+        }
+
+        const isTransient = status === 409 || status === 425 || status === 429 || status >= 500
+            || /aggregateerror|fetch failed|econn|enetunreach|enetdown|ehostunreach|eai_again|enotfound|socket|连接|网络|代理|网关/.test(lower)
         return {
             retryable: true,
             scope: isTransient ? 'provider' : 'model',
@@ -1419,10 +1432,15 @@ export class AiClient {
         const usage = this._normalizeUsage(data.usage)
 
         if (type === 'chat') {
-            const message = data.choices?.[0]?.message || {}
+            const choice = data.choices?.[0] || {}
+            const message = choice.message || {}
             const text = message.content
+            const rawFinishReason = choice.finish_reason ?? choice.finishReason ?? data.candidates?.[0]?.finishReason ?? null
+            const finishReason = typeof rawFinishReason === 'string' && rawFinishReason.trim()
+                ? rawFinishReason.trim().toLowerCase()
+                : null
             if (typeof text === 'string' ? text.trim().length > 0 : Boolean(text)) {
-                return { success: true, data: text, usage: usage }
+                return { success: true, data: text, usage: usage, ...(finishReason ? { finishReason } : {}) }
             }
             return { success: false, error: 'AI返回了空消息。这可能是由于内容安全策略或模型内部错误。' }
         }
@@ -1478,6 +1496,7 @@ export class AiClient {
         let accumulatedContent = ""
         let imageUrlInStream = null
         let usage = null
+        let finishReason = null
 
         for (const line of lines) {
             try {
@@ -1486,7 +1505,12 @@ export class AiClient {
                 const chunk = JSON.parse(jsonStr)
                 if (chunk.usage) usage = this._normalizeUsage(chunk.usage)
 
-                const delta = chunk.choices?.[0]?.delta || {}
+                const choice = chunk.choices?.[0] || {}
+                const chunkFinish = choice.finish_reason ?? choice.finishReason
+                if (typeof chunkFinish === 'string' && chunkFinish.trim()) {
+                    finishReason = chunkFinish.trim().toLowerCase()
+                }
+                const delta = choice.delta || {}
                 const deltaContent = delta.content
                 if (deltaContent) {
                     accumulatedContent += deltaContent
@@ -1508,7 +1532,8 @@ export class AiClient {
 
         return {
             choices: [{
-                message: messageObject
+                message: messageObject,
+                ...(finishReason ? { finish_reason: finishReason } : {})
             }],
             ...(usage ? { usage } : {})
         }
@@ -1539,7 +1564,7 @@ export class AiClient {
                     return { success: false, cancelled: true, error: '请求已取消', code: 'AGENT_CANCELLED' }
                 }
                 const failure = this._classifyRequestError(error?.message || error)
-                if (type !== 'chat' || !failure.retryable) throw error
+                if (type !== 'chat' || !failure.retryable || failure.isTimeout || error?.code === 'ETIMEDOUT') throw error
                 await this._waitBeforeFailover(1)
                 if (requestOptions.signal?.aborted) {
                     return { success: false, cancelled: true, error: '请求已取消', code: 'AGENT_CANCELLED' }
@@ -1571,7 +1596,7 @@ export class AiClient {
                 data = JSON.parse(responseText)
             } catch (jsonErr) {
                 // 流式 SSE 响应以 "data: " 开头，避免误判 JSON 中包含 "data:" 字段的情况
-                if (responseText.trimStart().startsWith('data: ') && (responseText.includes('[DONE]') || responseText.includes('"finish_reason":"stop"'))) {
+                if (responseText.trimStart().startsWith('data: ') && (responseText.includes('[DONE]') || /"finish_reason"\s*:\s*"(?:stop|length|max_tokens)"/i.test(responseText))) {
                     data = this.parseStreamResponse(responseText, type)
                 } else {
                     throw new Error(`无法解析的响应: ${responseText.slice(0, 200)}...`)
@@ -1582,11 +1607,15 @@ export class AiClient {
 
             if (result.success) {
                 this._recordTrackedUsage(result.usage ?? data.usage)
+                if (result.finishReason === 'length' || result.finishReason === 'max_tokens') {
+                    logger.warn(`[AI-Plugin] 模型${traceSuffix} [${provider.name} - ${modelId}] 响应达到输出上限被截断 (finish_reason=${result.finishReason}, max_tokens=${maxTokens})`)
+                }
                 return {
                     success: true,
                     data: result.data,
                     platform: `${provider.name} (${modelId})`,
-                    usage: result.usage
+                    usage: result.usage,
+                    ...(result.finishReason ? { finishReason: result.finishReason } : {})
                 }
             } else {
                 // 绘图请求：如果错误提示需要 /images/generations，自动重试
@@ -1634,10 +1663,16 @@ export class AiClient {
         return messages.join(' | ').slice(0, 1200) || '未知上游错误（异常未提供错误信息）'
     }
 
-    _resolveRequestTimeout(type, maxTokens = 8192, modelGroupKey = 'flash') {
+    _resolveRequestTimeout(type, maxTokens = 8192, modelGroupKey = 'flash', hasImages = false) {
         if (type === 'image') return Config.MODEL_IMAGE_REQUEST_TIMEOUT_MS
         if (normalizeModelGroup(modelGroupKey, 'flash') === 'ultra') return ULTRA_CHAT_REQUEST_TIMEOUT_MS
         if (Number(maxTokens) > 16384) return Config.MODEL_LONG_REQUEST_TIMEOUT_MS
+        if (hasImages) {
+            return Math.max(
+                Config.MODEL_CHAT_REQUEST_TIMEOUT_MS,
+                Math.min(Config.MODEL_IMAGE_REQUEST_TIMEOUT_MS, 180000)
+            )
+        }
         return Config.MODEL_CHAT_REQUEST_TIMEOUT_MS
     }
 
@@ -1795,8 +1830,9 @@ export class AiClient {
             }
         }
 
+        const hasImages = type === 'chat' && this._payloadHasImages(payload)
         // 有图片的对话请求只交给多模态模型，避免纯文本模型接收图片导致失败
-        if (type === 'chat' && this._payloadHasImages(payload) && modelPool && modelPool.length > 0) {
+        if (hasImages && modelPool && modelPool.length > 0) {
             const multimodalPool = modelPool.filter(item => item.modelConfig?.multimodal !== false)
             if (multimodalPool.length > 0) {
                 modelPool = multimodalPool
@@ -1819,7 +1855,7 @@ export class AiClient {
             logger.debug(`[AI-Plugin] 模型容灾初始顺序: ${poolToTry.map(item => `${item.provider.name}/${item.modelId}`).join(' -> ')}`)
 
             lastError = ''
-            const requestTimeout = this._resolveRequestTimeout(type, maxTokens, modelGroupKey)
+            const requestTimeout = this._resolveRequestTimeout(type, maxTokens, modelGroupKey, hasImages)
             const requestedMaxAttempts = Number(requestOptions.maxAttempts)
             const maxAttempts = Number.isInteger(requestedMaxAttempts) && requestedMaxAttempts > 0
                 ? Math.min(requestedMaxAttempts, Config.MODEL_MAX_ATTEMPTS)

@@ -38,7 +38,7 @@ max_handshakes_per_minute: 30
 # 单轮图片原始字节总预算（32 KiB–1 GiB）；不设置单图/图片数量限制。
 max_message_bytes: 104857600
 max_text_chars: 12000
-max_output_chars: 24000
+max_output_chars: 32000
 # 最近历史条数；摘要和档案另外加载，0 仅关闭最近历史上下文。
 context_messages: 12
 max_requests_per_minute: 20
@@ -51,7 +51,8 @@ max_server_requests_per_day: 2000
 auth_timeout_seconds: 30
 # 单轮整请求超时上限（5–600 秒）；绘图、仅绘图与 ultra 组运行时自动保底至少 600 秒。
 request_timeout_seconds: 600
-max_tokens: 2048
+# 单轮对话回复最大输出 tokens（128–32768），默认 16384 以兼顾思考模型与长回复。
+max_tokens: 16384
 
 # Android 原生客户端不需发送 Origin。存在 Origin 时必须命中精确白名单。
 # 浏览器原生 WebSocket 无法设置 Authorization；仅配置 Origin 不足以接入本协议。
