@@ -1,8 +1,29 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-globalThis.logger = globalThis.logger || { info() {}, warn() {}, error() {}, debug() {} }
+const capturedLogs = []
+globalThis.logger = {
+    info: (...args) => capturedLogs.push(`info ${args.map(String).join(' ')}`),
+    warn: (...args) => capturedLogs.push(`warn ${args.map(String).join(' ')}`),
+    error: (...args) => capturedLogs.push(`error ${args.map(String).join(' ')}`),
+    debug: (...args) => capturedLogs.push(`debug ${args.map(String).join(' ')}`)
+}
 const { Config } = await import('../utils/config.js')
-const { VectorDBClient } = await import('../utils/vector_db.js')
+const { runWithPluginLogContext } = await import('../utils/plugin_logger.js')
+const { VectorDBClient, isChromaCorruptionText, vectorDB } = await import('../utils/vector_db.js')
+const { migrateVectorMemoryFromSQLite, getVectorMemoryStatus } = await import('../utils/vector_memory.js')
+const { isSensitiveWorkspacePath, WORKSPACE_SENSITIVE_RG_EXCLUDES } = await import('../utils/file_access.js')
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
+const PLUGIN_DIR = path.dirname(SCRIPT_DIR)
+const VECTOR_SERVER_PY = path.join(PLUGIN_DIR, 'scripts', 'vector_server.py')
+const VECTOR_STATE_FILE = path.join(PLUGIN_DIR, 'data', 'vector_index_state.json')
 
 const originalFetch = globalThis.fetch
 const originalEnabled = Config.enable_vector_memory
@@ -11,7 +32,35 @@ let searchCalls = 0
 let healthChecks = 0
 let recoveries = 0
 
+function getFreePort() {
+    return new Promise((resolve, reject) => {
+        const srv = net.createServer()
+        srv.unref()
+        srv.on('error', reject)
+        srv.listen(0, '127.0.0.1', () => {
+            const port = srv.address().port
+            srv.close(() => resolve(port))
+        })
+    })
+}
+
+async function waitForChildExit(child, timeoutMs = 15000) {
+    if (child.exitCode !== null) return child.exitCode
+    return await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('python child exit timeout')), timeoutMs)
+        child.once('exit', code => {
+            clearTimeout(timer)
+            resolve(code)
+        })
+    })
+}
+
+const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'ai-vector-eval-'))
+const hadOrigStateFile = fs.existsSync(VECTOR_STATE_FILE)
+const origStateContent = hadOrigStateFile ? await fsp.readFile(VECTOR_STATE_FILE, 'utf8') : null
+
 try {
+    // 1. Existing retry, background recovery, deduplication, non-transient fail-fast tests
     Config.enable_vector_memory = true
     client.waitForReady = async () => true
     client.probeHealth = async () => {
@@ -84,9 +133,361 @@ try {
     assert.equal(initCalls, 1, 'concurrent failures share one background recovery')
     recoveryClient.shutdown()
 
-    console.log('vector_db_eval: passed (transient socket retry, background recovery, recovery deduplication, non-transient fail-fast)')
+    // 2. Exponential init backoff & force bypass
+    const backoffClient = new VectorDBClient({ backoffScheduleMs: [30000, 60000, 120000] })
+    let internalInitAttempts = 0
+    backoffClient._init = async () => {
+        internalInitAttempts++
+        backoffClient.lastError = 'InternalError: Failed to apply logs to the hnsw segment writer'
+        return false
+    }
+    backoffClient.checkHealth = async () => false
+    assert.equal(await backoffClient.init(), false)
+    assert.equal(internalInitAttempts, 1)
+    assert.equal(backoffClient.initFailureCount, 1)
+    assert.equal(backoffClient.isInInitBackoff(), true)
+    const firstRetryAt = backoffClient.nextInitRetryAt
+    assert.equal(await backoffClient.waitForReady(0), false)
+    assert.equal(await backoffClient.init(), false)
+    assert.equal(internalInitAttempts, 1, 'calls during backoff must not re-spawn init')
+    assert.equal(await backoffClient.init({ force: true }), false)
+    assert.equal(internalInitAttempts, 2, 'force=true bypasses backoff')
+    assert.equal(backoffClient.initFailureCount, 1, 'force clears prior failure count before recording fresh failure')
+    assert.ok(backoffClient.nextInitRetryAt >= firstRetryAt)
+    backoffClient._init = async () => { backoffClient.isReady = true; return true }
+    assert.equal(await backoffClient.init({ force: true }), true)
+    assert.equal(backoffClient.initFailureCount, 0)
+    assert.equal(backoffClient.isInInitBackoff(), false)
+    backoffClient.shutdown()
+
+    // 3. ALS log context isolation: vectorDB.init() triggered inside mobile request context must never tag logs with requestId
+    const alsClient = new VectorDBClient({ backoffScheduleMs: [5000] })
+    const alsLogStart = capturedLogs.length
+    alsClient._init = async () => {
+        // Trigger log inside _init via pluginLogger (same logger used by vector_db.js)
+        const { pluginLogger } = await import('../utils/plugin_logger.js')
+        pluginLogger.info('[AI-Plugin] [向量服务] als isolation probe line')
+        return false
+    }
+    await runWithPluginLogContext({ source: 'mobile_client', requestId: 'mobile-als-leak-test-42' }, async () => {
+        await alsClient.init()
+    })
+    const alsLogs = capturedLogs.slice(alsLogStart).join('\n')
+    assert.match(alsLogs, /als isolation probe line/)
+    assert.equal(alsLogs.includes('mobile-als-leak-test-42'), false, 'vector init logs must not inherit mobile request ALS context')
+    assert.equal(alsLogs.includes('source=mobile_client'), false, 'vector init logs must not inherit mobile source ALS context')
+    alsClient.shutdown()
+
+    // 4. Corruption text detection & quarantineAndResetStorage safety + backup retention
+    assert.equal(isChromaCorruptionText('chromadb.errors.InternalError: Error sending backfill request to compactor: Failed to apply logs to the hnsw segment writer'), true)
+    assert.equal(isChromaCorruptionText('sqlite3.DatabaseError: database disk image is malformed'), true)
+    assert.equal(isChromaCorruptionText('normal network timeout'), false)
+
+    const storageParent = path.join(tempRoot, 'storage-test')
+    const chromaDir = path.join(storageParent, 'chroma_db')
+    const sqliteFile = path.join(storageParent, 'memory.db')
+    await fsp.mkdir(chromaDir, { recursive: true })
+    await fsp.writeFile(path.join(chromaDir, 'corrupt.bin'), 'broken-hnsw', 'utf8')
+    await fsp.writeFile(sqliteFile, 'precious-sqlite-data', 'utf8')
+
+    const storageClient = new VectorDBClient({ dataDir: chromaDir })
+    const q1 = await storageClient.quarantineAndResetStorage('hnsw corruption 1')
+    assert.equal(q1.ok, true)
+    assert.ok(q1.backupPath && fs.existsSync(path.join(q1.backupPath, 'corrupt.bin')))
+    assert.equal(fs.existsSync(chromaDir), true)
+    assert.equal((await fsp.readdir(chromaDir)).length, 0, 'clean chroma_db directory recreated')
+    assert.equal(await fsp.readFile(sqliteFile, 'utf8'), 'precious-sqlite-data', 'sibling SQLite file must never be touched')
+
+    // Create 2 more corruptions -> total 3 quarantines -> max 2 retained
+    await fsp.writeFile(path.join(chromaDir, 'corrupt2.bin'), 'b2', 'utf8')
+    await storageClient.quarantineAndResetStorage('hnsw corruption 2')
+    await fsp.writeFile(path.join(chromaDir, 'corrupt3.bin'), 'b3', 'utf8')
+    await storageClient.quarantineAndResetStorage('hnsw corruption 3')
+    const backups = (await fsp.readdir(storageParent)).filter(name => name.startsWith('chroma_db.corrupt.'))
+    assert.equal(backups.length, 2, `should retain at most 2 corrupt backups, got ${backups.length}`)
+
+    // Symlink target must be rejected
+    const symlinkTarget = path.join(tempRoot, 'real-target')
+    const symlinkPath = path.join(tempRoot, 'chroma_link')
+    await fsp.mkdir(symlinkTarget, { recursive: true })
+    await fsp.symlink(symlinkTarget, symlinkPath)
+    const symlinkClient = new VectorDBClient({ dataDir: symlinkPath })
+    await assert.rejects(() => symlinkClient.quarantineAndResetStorage('symlink test'), /符号链接/)
+    storageClient.shutdown()
+    symlinkClient.shutdown()
+
+    // 5. file_access.js sensitive path protection for chroma_db.corrupt.*
+    assert.equal(isSensitiveWorkspacePath(path.join(PLUGIN_DIR, 'data', 'chroma_db.corrupt.20261211-012000', 'chroma.sqlite3')), true)
+    assert.equal(isSensitiveWorkspacePath(path.join(PLUGIN_DIR, 'data', 'chroma_db.corrupt.20261211-012000')), true)
+    assert.ok(WORKSPACE_SENSITIVE_RG_EXCLUDES.includes('!**/data/chroma_db*/**'))
+
+    // 6. #ai向量重建 deadlock recovery & corruption callback clearing stale vector_index_state.json
+    await fsp.mkdir(path.dirname(VECTOR_STATE_FILE), { recursive: true })
+    await fsp.writeFile(VECTOR_STATE_FILE, JSON.stringify({ schemaVersion: 2, lastIds: { user_histories: 999 } }), 'utf8')
+
+    const origInit = vectorDB.init.bind(vectorDB)
+    const origWait = vectorDB.waitForReady.bind(vectorDB)
+    const origQuarantine = vectorDB.quarantineAndResetStorage.bind(vectorDB)
+    const origAddDocs = vectorDB.addDocuments.bind(vectorDB)
+    const origStats = vectorDB.stats.bind(vectorDB)
+    let initFailFirst = true
+    let quarantineCalled = 0
+    let addedDocsCount = 0
+    const fakeDb = {
+        async getVectorSourceCounts() {
+            return {
+                user_histories: { count: 1, maxId: 1 },
+                group_message_logs: { count: 0, maxId: 0 },
+                memory_checkpoints: { count: 0, maxId: 0 },
+                summary_cache: { count: 0, maxId: 0 },
+                user_profiles: { count: 0, maxId: 0 }
+            }
+        },
+        async getVectorHistoryRowsAfter(lastId) {
+            return lastId === 0 ? [{ id: 1, user_id: 'u1', role: 'user', parts: [{ text: '测试向量重建记录' }], created_at: '2026-12-11 01:00:00', meta: {} }] : []
+        },
+        async getVectorGroupMessageRowsAfter() { return [] },
+        async getVectorCheckpointRowsAfter() { return [] },
+        async getVectorSummaryRowsAfter() { return [] },
+        async getVectorProfileRows() { return [] }
+    }
+    try {
+        vectorDB.init = async () => {
+            if (initFailFirst) {
+                vectorDB.lastError = 'chromadb.errors.InternalError: Failed to apply logs to the hnsw segment writer'
+                vectorDB.lastErrorCode = 'chroma_corrupted'
+                return false
+            }
+            vectorDB.isReady = true
+            vectorDB.lastError = ''
+            vectorDB.lastErrorCode = ''
+            return true
+        }
+        vectorDB.waitForReady = async () => !initFailFirst
+        vectorDB.quarantineAndResetStorage = async (reason) => {
+            quarantineCalled++
+            initFailFirst = false
+            vectorDB.recoveredFromCorruption = true
+            vectorDB.recoveryInfo = { backupPath: '/tmp/fake-corrupt-backup', reason }
+            return { ok: true, backupPath: '/tmp/fake-corrupt-backup' }
+        }
+        vectorDB.addDocuments = async (docs) => { addedDocsCount += docs.length; return true }
+        vectorDB.stats = async () => ({
+            enabled: true, ready: true, count: addedDocsCount,
+            recovered: vectorDB.recoveredFromCorruption, recoveryInfo: vectorDB.recoveryInfo
+        })
+
+        const rebuildResult = await migrateVectorMemoryFromSQLite(fakeDb, { rebuild: true })
+        assert.equal(rebuildResult.ok, true, `rebuild should recover from HNSW corruption without deadlocking: ${JSON.stringify(rebuildResult)}`)
+        assert.equal(quarantineCalled, 1)
+        assert.ok(addedDocsCount >= 1, 'SQLite rows should be re-indexed after quarantine')
+
+        const memStatus = await getVectorMemoryStatus(fakeDb)
+        assert.equal(memStatus.recovered, true)
+        assert.equal(memStatus.recoveryInfo?.backupPath, '/tmp/fake-corrupt-backup')
+
+        // Corruption recovery listener must delete stale state file immediately
+        await fsp.writeFile(VECTOR_STATE_FILE, JSON.stringify({ stale: true }), 'utf8')
+        vectorDB._notifyCorruptionRecovered({ backupPath: '/tmp/auto-recover-backup', reason: 'hnsw writer error' })
+        assert.equal(fs.existsSync(VECTOR_STATE_FILE), false, 'corruption recovery callback must immediately remove stale state file')
+    } finally {
+        vectorDB.init = origInit
+        vectorDB.waitForReady = origWait
+        vectorDB.quarantineAndResetStorage = origQuarantine
+        vectorDB.addDocuments = origAddDocs
+        vectorDB.stats = origStats
+        vectorDB.isReady = false
+        vectorDB.recoveredFromCorruption = false
+        vectorDB.recoveryInfo = null
+    }
+
+    // 7. Real Python subprocess verification of scripts/vector_server.py with mock chromadb & sentence_transformers
+    globalThis.fetch = originalFetch
+    const mockSite = path.join(tempRoot, 'mock-python')
+    await fsp.mkdir(path.join(mockSite, 'chromadb', 'api'), { recursive: true })
+    await fsp.writeFile(path.join(mockSite, 'sentence_transformers.py'), `
+import os
+class SentenceTransformer:
+    def __init__(self, model_name):
+        self.model_name = model_name
+        counter_file = os.environ.get("MOCK_MODEL_LOAD_LOG", "")
+        if counter_file:
+            with open(counter_file, "a", encoding="utf-8") as fh:
+                fh.write("load\\n")
+    def encode(self, texts, normalize_embeddings=True, show_progress_bar=False):
+        if isinstance(texts, list):
+            return [[0.1, 0.2, 0.3] for _ in texts]
+        return [0.1, 0.2, 0.3]
+`, 'utf8')
+    await fsp.writeFile(path.join(mockSite, 'chromadb', 'api', '__init__.py'), '', 'utf8')
+    await fsp.writeFile(path.join(mockSite, 'chromadb', 'api', 'shared_system_client.py'), `
+class SharedSystemClient:
+    cleared = 0
+    @classmethod
+    def clear_system_cache(cls):
+        cls.cleared += 1
+`, 'utf8')
+    await fsp.writeFile(path.join(mockSite, 'chromadb', '__init__.py'), `
+import os
+from chromadb.api.shared_system_client import SharedSystemClient
+
+class InternalError(Exception):
+    pass
+
+class _FakeSystem:
+    def __init__(self, state):
+        self._state = state
+    def stop(self):
+        self._state["stopped"] += 1
+
+class _FakeCollection:
+    def __init__(self, db_path, system_state):
+        self.db_path = db_path
+        self._system_state = system_state
+    def count(self):
+        if os.path.exists(os.path.join(self.db_path, "CORRUPT_MARKER")):
+            raise InternalError("Error executing plan: Error sending backfill request to compactor: Failed to apply logs to the hnsw segment writer")
+        return 0
+
+class PersistentClient:
+    _cache = {}
+    def __init__(self, path):
+        # Simulate ChromaDB SharedSystemClient caching: if cache wasn't cleared, reuse stale path!
+        if path in PersistentClient._cache:
+            self._effective_path, self._state = PersistentClient._cache[path]
+        else:
+            self._state = {"stopped": 0}
+            self._effective_path = path
+            PersistentClient._cache[path] = (path, self._state)
+        self._system = _FakeSystem(self._state)
+    @classmethod
+    def clear_system_cache(cls):
+        cls._cache.clear()
+        SharedSystemClient.clear_system_cache()
+    def get_or_create_collection(self, name):
+        return _FakeCollection(self._effective_path, self._state)
+`, 'utf8')
+
+    // Scenario 7A: Auto-recover ON -> single model load, quarantines corrupt dir, serves healthy /health with recovered=true
+    const pyAutoDir = path.join(tempRoot, 'py-auto', 'chroma_db')
+    const loadLog = path.join(tempRoot, 'py-auto', 'loads.txt')
+    await fsp.mkdir(pyAutoDir, { recursive: true })
+    await fsp.writeFile(path.join(pyAutoDir, 'CORRUPT_MARKER'), 'boom', 'utf8')
+    const portAuto = await getFreePort()
+    const token = 'vector-eval-secret-token-1234567890'
+    const pyAuto = spawn('python3', [VECTOR_SERVER_PY, pyAutoDir, '127.0.0.1', String(portAuto), 'mock-model'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+            ...process.env,
+            PYTHONUNBUFFERED: '1',
+            PYTHONPATH: mockSite,
+            AI_PLUGIN_VECTOR_AUTH_TOKEN: token,
+            AI_PLUGIN_VECTOR_AUTO_RECOVER: '1',
+            MOCK_MODEL_LOAD_LOG: loadLog
+        }
+    })
+    let pyAutoOut = ''
+    pyAuto.stdout.on('data', d => { pyAutoOut += d.toString() })
+    pyAuto.stderr.on('data', d => { pyAutoOut += d.toString() })
+    try {
+        let healthData = null
+        const deadline = Date.now() + 10000
+        while (Date.now() < deadline) {
+            try {
+                const res = await fetch(`http://127.0.0.1:${portAuto}/health`, {
+                    headers: { Authorization: `Bearer ${token}` },
+                    signal: AbortSignal.timeout(2000)
+                })
+                if (res.ok) {
+                    const data = await res.json()
+                    if (data.ready) { healthData = data; break }
+                }
+            } catch { /* waiting for server startup */ }
+            await new Promise(r => setTimeout(r, 100))
+        }
+        assert.ok(healthData, `vector_server.py should auto-recover and become ready; output:\n${pyAutoOut}`)
+        assert.equal(healthData.ready, true)
+        assert.equal(healthData.recovered, true)
+        assert.equal(healthData.server_version, '2026-12-11.1')
+        assert.ok(healthData.recovery_backup && fs.existsSync(path.join(healthData.recovery_backup, 'CORRUPT_MARKER')))
+        assert.equal(fs.existsSync(path.join(pyAutoDir, 'CORRUPT_MARKER')), false, 'clean chroma_db must not have corrupt marker')
+        const modelLoads = (await fsp.readFile(loadLog, 'utf8')).trim().split('\n').filter(Boolean)
+        assert.equal(modelLoads.length, 1, 'embedding model must be loaded only once during corruption auto-recovery')
+        const statsRes = await fetch(`http://127.0.0.1:${portAuto}/stats`, { headers: { Authorization: `Bearer ${token}` } })
+        const statsJson = await statsRes.json()
+        assert.equal(statsJson.ready, true)
+        assert.equal(statsJson.recovered, true)
+        assert.equal(statsJson.count, 0)
+    } finally {
+        pyAuto.kill('SIGTERM')
+        await waitForChildExit(pyAuto, 5000).catch(() => pyAuto.kill('SIGKILL'))
+    }
+
+    // Scenario 7B: Auto-recover OFF -> must exit with non-zero exit code (1), not 0
+    const pyNoRecDir = path.join(tempRoot, 'py-norec', 'chroma_db')
+    await fsp.mkdir(pyNoRecDir, { recursive: true })
+    await fsp.writeFile(path.join(pyNoRecDir, 'CORRUPT_MARKER'), 'boom', 'utf8')
+    const portNoRec = await getFreePort()
+    const pyNoRec = spawn('python3', [VECTOR_SERVER_PY, pyNoRecDir, '127.0.0.1', String(portNoRec), 'mock-model'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+            ...process.env,
+            PYTHONUNBUFFERED: '1',
+            PYTHONPATH: mockSite,
+            AI_PLUGIN_VECTOR_AUTH_TOKEN: token,
+            AI_PLUGIN_VECTOR_AUTO_RECOVER: '0'
+        }
+    })
+    let pyNoRecOut = ''
+    pyNoRec.stdout.on('data', d => { pyNoRecOut += d.toString() })
+    pyNoRec.stderr.on('data', d => { pyNoRecOut += d.toString() })
+    const noRecCode = await waitForChildExit(pyNoRec, 10000)
+    assert.equal(noRecCode, 1, `init failure must exit with code 1 instead of 0; got ${noRecCode}\n${pyNoRecOut}`)
+    assert.match(pyNoRecOut, /Failed to apply logs to the hnsw segment writer/)
+
+
+    // Scenario 7C: Full Node VectorDBClient <-> vector_server.py auto-recovery + real child ALS log isolation
+    const pyE2eDir = path.join(tempRoot, 'py-e2e', 'chroma_db')
+    await fsp.mkdir(pyE2eDir, { recursive: true })
+    await fsp.writeFile(path.join(pyE2eDir, 'CORRUPT_MARKER'), 'boom-e2e', 'utf8')
+    const portE2e = await getFreePort()
+    const origPort = Config.VECTOR_SERVER_PORT
+    const origPythonPath = process.env.PYTHONPATH
+    const e2eClient = new VectorDBClient({ dataDir: pyE2eDir })
+    const recoveredEvents = []
+    e2eClient.onCorruptionRecovered(info => recoveredEvents.push(info))
+    const e2eLogStart = capturedLogs.length
+    try {
+        Config.VECTOR_SERVER_PORT = portE2e
+        process.env.PYTHONPATH = origPythonPath ? `${mockSite}${path.delimiter}${origPythonPath}` : mockSite
+        const ok = await runWithPluginLogContext({ source: 'mobile_client', requestId: 'mobile-e2e-als-777' }, () => e2eClient.init())
+        assert.equal(ok, true, `VectorDBClient <-> vector_server.py E2E recovery failed: ${e2eClient.lastError}`)
+        assert.equal(e2eClient.recoveredFromCorruption, true)
+        assert.equal(recoveredEvents.length, 1, 'onCorruptionRecovered must fire exactly once (deduplicated across stdout + /health)')
+        assert.ok(recoveredEvents[0].backupPath && fs.existsSync(path.join(recoveredEvents[0].backupPath, 'CORRUPT_MARKER')))
+        const e2eStats = await e2eClient.stats()
+        assert.equal(e2eStats.ready, true)
+        assert.equal(e2eStats.recovered, true)
+        const e2eLogs = capturedLogs.slice(e2eLogStart).join('\n')
+        assert.match(e2eLogs, /Vector database ready/)
+        assert.equal(e2eLogs.includes('mobile-e2e-als-777'), false, 'real child stdout/exit logs must not carry mobile requestId')
+        assert.equal(e2eLogs.includes('source=mobile_client'), false, 'real child stdout/exit logs must not carry mobile source')
+    } finally {
+        e2eClient.shutdown()
+        Config.VECTOR_SERVER_PORT = origPort
+        if (origPythonPath === undefined) delete process.env.PYTHONPATH
+        else process.env.PYTHONPATH = origPythonPath
+    }
+
+    console.log('vector_db_eval: passed (transient retry, backoff, ALS log isolation, quarantine & retention, rebuild deadlock fix, sensitive path guard, python HNSW auto-recovery & non-zero exit)')
 } finally {
     globalThis.fetch = originalFetch
     Config.enable_vector_memory = originalEnabled
     client.shutdown()
+    if (hadOrigStateFile && origStateContent !== null) {
+        await fsp.writeFile(VECTOR_STATE_FILE, origStateContent, 'utf8')
+    } else {
+        await fsp.rm(VECTOR_STATE_FILE, { force: true }).catch(() => {})
+    }
+    await fsp.rm(tempRoot, { recursive: true, force: true }).catch(() => {})
 }

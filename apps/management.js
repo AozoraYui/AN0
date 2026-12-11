@@ -295,6 +295,12 @@ export class ManagementHandler extends plugin {
                 `目录: ${status.dataDir}`,
                 `向量片段: ${status.vectorStats?.count ?? 0}${status.vectorStats?.cached ? '（缓存）' : ''}`,
                 status.vectorStats?.busy ? '状态: 正在写入/迁移，状态查询已返回缓存计数。' : '',
+                (status.recovered || status.vectorStats?.recovered)
+                    ? `自愈状态: 已自动隔离损坏索引并重建${status.recoveryInfo?.backupPath ? `（备份: ${status.recoveryInfo.backupPath}）` : ''}`
+                    : '',
+                (status.inBackoff && status.nextRetryAt > Date.now())
+                    ? `重试退避: 初始化失败冷却中，约 ${Math.max(1, Math.ceil((status.nextRetryAt - Date.now()) / 1000))} 秒后自动重试（可发 #ai向量重建 立即修复）`
+                    : '',
                 status.vectorStats?.error ? `错误: ${status.vectorStats.error}` : '',
                 `SQLite 数据: ${this._formatVectorCounts(status.sqliteCounts)}`,
                 `索引版本: ${status.schemaVersion}`,
@@ -319,7 +325,7 @@ export class ManagementHandler extends plugin {
                 if (progress.phase === 'reset' || progress.phase === 'source_done' || now - lastProgressAt > 20000) {
                     lastProgressAt = now
                     if (progress.phase === 'reset') {
-                        await e.reply('正在清空向量索引...', true)
+                        await e.reply(progress.label ? `${progress.label}...` : '正在清空向量索引...', true)
                     } else {
                         await e.reply(`${progress.label}: 已处理 ${progress.processedRows || 0}/${progress.totalCount ?? '?'} 行，生成 ${progress.processedDocs || 0} 个向量片段`, true)
                     }

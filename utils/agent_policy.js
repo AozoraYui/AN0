@@ -45,6 +45,196 @@ export function decideAgentContinuation(options = {}) {
 
 const RISK_RANK = { low: 0, medium: 1, high: 2 }
 
+const SMARTCTL_NO_ARG_LONG = new Set([
+    '--scan', '--scan-open', '--info', '--health', '--capabilities', '--attributes',
+    '--all', '--xall', '--json', '--version', '--help', '--identify', '--devstat'
+])
+const SMARTCTL_VALUE_LONG = new Set([
+    '--log', '--device', '--nocheck', '--format', '--quietmode',
+    '--vendorattribute', '--get', '--json', '--tolerance'
+])
+const SMARTCTL_READ_LONG = new Set([
+    '--scan', '--scan-open', '--info', '--health', '--capabilities', '--attributes',
+    '--all', '--xall', '--version', '--help', '--identify', '--devstat', '--log', '--get'
+])
+const SMARTCTL_NO_ARG_SHORT = new Set(['a', 'A', 'c', 'H', 'i', 'I', 'j', 'V', 'x', 'h'])
+const SMARTCTL_VALUE_SHORT = new Set(['d', 'l', 'n', 'f', 'q', 'v', 'g', 'T'])
+const SMARTCTL_READ_SHORT = new Set(['a', 'A', 'c', 'H', 'i', 'I', 'V', 'x', 'h', 'l', 'g'])
+const NVME_READ_SUBCOMMANDS = new Set([
+    'list', 'list-subsys', 'id-ctrl', 'id-ns', 'smart-log', 'smart-log-add',
+    'error-log', 'fw-log', 'show-regs', 'version'
+])
+const SENSORS_NO_ARG_FLAGS = new Set([
+    '-f', '--fahrenheit', '-A', '--no-adapter', '-u', '-j', '-v', '--version', '-h', '--help', '--bus-list'
+])
+
+function tokenizeSimpleShellSegment(segment = '') {
+    const text = String(segment || '').trim()
+    if (!text || /[\r\n\0`$<>&|;]/.test(text)) return null
+    const tokens = []
+    let current = ''
+    let quote = ''
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i]
+        if (quote) {
+            if (ch === '\\' && quote === '"') return null
+            if (ch === quote) {
+                quote = ''
+            } else {
+                current += ch
+            }
+            continue
+        }
+        if (ch === '\\') return null
+        if (ch === '"' || ch === "'") {
+            quote = ch
+            continue
+        }
+        if (/\s/.test(ch)) {
+            if (current) {
+                tokens.push(current)
+                current = ''
+            }
+            continue
+        }
+        current += ch
+    }
+    if (quote) return null
+    if (current) tokens.push(current)
+    return tokens.length > 0 ? tokens : null
+}
+
+function isSafeDevPath(value = '') {
+    return /^\/dev\/[A-Za-z0-9._\/-]+$/.test(value) && !value.includes('..')
+}
+
+function isReadOnlyHardwareDiagnosticSegment(segment = '') {
+    const tokens = tokenizeSimpleShellSegment(segment)
+    if (!tokens || tokens.length === 0) return false
+    let index = 0
+    while (index < tokens.length) {
+        const token = tokens[index]
+        if (token === 'sudo') {
+            index += 1
+            if (tokens[index] === '-n') index += 1
+            if (tokens[index] === '--') index += 1
+            continue
+        }
+        if (token === 'env') {
+            index += 1
+            while (index < tokens.length && /^(?:LC_ALL|LANG|TZ)=[A-Za-z0-9._\/@:+-]+$/.test(tokens[index])) {
+                index += 1
+            }
+            continue
+        }
+        if (/^(?:LC_ALL|LANG|TZ)=[A-Za-z0-9._\/@:+-]+$/.test(token)) {
+            index += 1
+            continue
+        }
+        break
+    }
+    if (index >= tokens.length) return false
+    const command = tokens[index].replace(/^(?:\/usr)?\/s?bin\//, '').toLowerCase()
+    const args = tokens.slice(index + 1)
+
+    if (command === 'sensors') {
+        for (const arg of args) {
+            if (arg === '-s' || arg === '--set') return false
+            if (arg.startsWith('-')) {
+                if (!SENSORS_NO_ARG_FLAGS.has(arg)) return false
+            } else if (!/^[A-Za-z0-9_.*-]+$/.test(arg)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    if (command === 'nvme') {
+        if (args.length === 0) return false
+        const sub = args[0].toLowerCase()
+        if (!NVME_READ_SUBCOMMANDS.has(sub)) return false
+        for (let i = 1; i < args.length; i++) {
+            const arg = args[i]
+            if (arg === '-b' || arg === '--raw-binary' || arg === '--output-file' || arg.startsWith('--output-file=')) {
+                return false
+            }
+            if (arg === '-H' || arg === '--human-readable' || arg === '-v' || arg === '--verbose'
+                || arg === '-x' || arg === '--retain-async-event' || arg === '-h' || arg === '--help') {
+                continue
+            }
+            if (arg === '-o' || arg === '--output-format') {
+                const val = args[++i]
+                if (!val || !/^(?:normal|json)$/i.test(val)) return false
+                continue
+            }
+            if (arg.startsWith('--output-format=')) {
+                const val = arg.slice('--output-format='.length)
+                if (!/^(?:normal|json)$/i.test(val)) return false
+                continue
+            }
+            if (arg === '-n' || arg === '--namespace-id' || arg === '-e' || arg === '--log-entries') {
+                const val = args[++i]
+                if (!val || !/^(?:0x[0-9a-f]+|\d+)$/i.test(val)) return false
+                continue
+            }
+            if (/^--(?:namespace-id|log-entries)=(?:0x[0-9a-f]+|\d+)$/i.test(arg)) {
+                continue
+            }
+            if (arg.startsWith('-')) return false
+            if (!isSafeDevPath(arg)) return false
+        }
+        return true
+    }
+
+    if (command === 'smartctl') {
+        if (args.length === 0) return false
+        let hasReadFlag = false
+        for (let i = 0; i < args.length; i++) {
+            const arg = args[i]
+            if (arg.startsWith('--')) {
+                const eqIndex = arg.indexOf('=')
+                if (eqIndex > 0) {
+                    const flag = arg.slice(0, eqIndex)
+                    const val = arg.slice(eqIndex + 1)
+                    if (!SMARTCTL_VALUE_LONG.has(flag) || !val || !/^[A-Za-z0-9_,.:+-]+$/.test(val)) return false
+                    if (SMARTCTL_READ_LONG.has(flag)) hasReadFlag = true
+                } else if (SMARTCTL_NO_ARG_LONG.has(arg)) {
+                    if (SMARTCTL_READ_LONG.has(arg)) hasReadFlag = true
+                } else if (SMARTCTL_VALUE_LONG.has(arg)) {
+                    const val = args[++i]
+                    if (!val || !/^[A-Za-z0-9_,.:+-]+$/.test(val)) return false
+                    if (SMARTCTL_READ_LONG.has(arg)) hasReadFlag = true
+                } else {
+                    return false
+                }
+                continue
+            }
+            if (arg.startsWith('-') && arg.length > 1) {
+                const flags = arg.slice(1)
+                for (let j = 0; j < flags.length; j++) {
+                    const ch = flags[j]
+                    if (SMARTCTL_NO_ARG_SHORT.has(ch)) {
+                        if (SMARTCTL_READ_SHORT.has(ch)) hasReadFlag = true
+                    } else if (SMARTCTL_VALUE_SHORT.has(ch)) {
+                        const inlineVal = flags.slice(j + 1)
+                        const val = inlineVal || args[++i]
+                        if (!val || !/^[A-Za-z0-9_,.:+-]+$/.test(val)) return false
+                        if (SMARTCTL_READ_SHORT.has(ch)) hasReadFlag = true
+                        break
+                    } else {
+                        return false
+                    }
+                }
+                continue
+            }
+            if (!isSafeDevPath(arg)) return false
+        }
+        return hasReadFlag
+    }
+
+    return false
+}
+
 function classifyShellCommandRisk(command = '') {
     const value = String(command || '').trim()
     if (!value) return 'high'
@@ -72,7 +262,7 @@ function classifyShellCommandRisk(command = '') {
         .map(item => item.trim())
         .filter(Boolean)
     const readOnly = /^(?:(?:sudo|env)\s+)*(?:(?:\/usr)?\/bin\/)?(?:pwd|ls|find|rg|grep|cat|head|tail|less|more|stat|file|wc|du|df|free|uname|hostname|hostnamectl|whoami|id|echo|printf|which|whereis|type|realpath|readlink|date|uptime|fastfetch|neofetch|inxi|lscpu|lspci|lsusb|lsblk|blkid|loginctl|timedatectl|locale|localectl|ps|pgrep|ip|ss|netstat|lsof|jq|yq|awk|sed\b(?!.*\s-i)|git\s+(?:status|log|diff|show|branch|rev-parse|remote|ls-files|grep)|npm\s+(?:list|view)|pnpm\s+list|yarn\s+list)\b/i
-    return segments.length > 0 && segments.every(segment => readOnly.test(segment)) ? 'low' : 'medium'
+    return segments.length > 0 && segments.every(segment => readOnly.test(segment) || isReadOnlyHardwareDiagnosticSegment(segment)) ? 'low' : 'medium'
 }
 
 export function classifyToolCallRisk(call = {}) {

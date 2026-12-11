@@ -29,6 +29,13 @@ const SENSITIVE_PLUGIN_CONFIG_PATTERNS = [
     /^access_control\.ya?ml(?:\..+)?$/i
 ]
 const SENSITIVE_PLUGIN_DATA_DIRS = new Set(['mobile_client', 'mobile_client_db', 'database', 'exports', 'chroma_db'])
+const SENSITIVE_PLUGIN_DATA_DIR_PATTERNS = [/^chroma_db(?:\.corrupt\..+)?$/i]
+
+function isSensitivePluginDataDir(name = '') {
+    const value = String(name || '').toLowerCase()
+    return SENSITIVE_PLUGIN_DATA_DIRS.has(value)
+        || SENSITIVE_PLUGIN_DATA_DIR_PATTERNS.some(pattern => pattern.test(value))
+}
 
 export const WORKSPACE_SENSITIVE_RG_EXCLUDES = Object.freeze([
     '!config/models_config.yaml*',
@@ -43,6 +50,7 @@ export const WORKSPACE_SENSITIVE_RG_EXCLUDES = Object.freeze([
     '!**/data/database/**',
     '!**/data/exports/**',
     '!**/data/chroma_db/**',
+    '!**/data/chroma_db*/**',
     '!**/.env',
     '!**/.env.*',
     '!**/*.pem',
@@ -125,11 +133,11 @@ export function isSensitiveWorkspacePath(filePath) {
         return true
     }
     for (let index = 0; index < segments.length - 1; index++) {
-        if (segments[index] === 'data' && SENSITIVE_PLUGIN_DATA_DIRS.has(segments[index + 1])) {
+        if (segments[index] === 'data' && isSensitivePluginDataDir(segments[index + 1])) {
             return true
         }
     }
-    if (parentName === 'data' && SENSITIVE_PLUGIN_DATA_DIRS.has(baseName)) {
+    if (parentName === 'data' && isSensitivePluginDataDir(baseName)) {
         return true
     }
 
@@ -226,7 +234,7 @@ export function findFuzzyPathInRuntimeRoots(inputPath) {
                 if (name === query) { exactMatch = fullPath; return }
                 considerFuzzyMatch(fullPath, name)
             } else if (entry.isDirectory()) {
-                if (ignoredDirs.has(entry.name)) continue
+                if (ignoredDirs.has(entry.name) || /^chroma_db(?:\.corrupt\..+)?$/i.test(entry.name)) continue
                 visited++
                 if (name === query) { exactMatch = fullPath; return }
                 considerFuzzyMatch(fullPath, name)

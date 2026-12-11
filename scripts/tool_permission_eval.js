@@ -2,7 +2,9 @@ const capturedLogs = []
 globalThis.logger = Object.fromEntries(['info', 'warn', 'error', 'debug'].map(level => [level, (...args) => capturedLogs.push(`${level} ${args.map(String).join(' ')}`)]))
 globalThis.Config = globalThis.Config || {}
 const { toolRegistry } = await import('../tools/index.js')
-const { filterToolCallsByIntent } = await import('../utils/tool_intent.js')
+const { filterToolCallsByIntent, hasExplicitShellIntent, isExplicitToolIntent, selectToolCandidates } = await import('../utils/tool_intent.js')
+const { classifyToolCallRisk } = await import('../utils/agent_policy.js')
+const { shouldContinueAgentRound } = await import('../utils/agent_runtime.js')
 
 const failures = []
 let passed = 0
@@ -171,6 +173,170 @@ const unrequestedSideEffect = filterToolCallsByIntent([
     { name: 'group_send_message', args: { message: 'hello' } }
 ], '那还能补充其他相关线索吗？', { allowModelPlannedLowRisk: true })
 check('只读候选兜底不能放行未明确请求的副作用工具', unrequestedSideEffect.tools.length === 0 && unrequestedSideEffect.blocked[0]?.name === 'group_send_message')
+
+
+// Hardware/SMART shell intent & how-to exclusion checks
+const smartPrompt = '你读一下服务器信息还有硬盘smart信息'
+check('读取服务器信息+硬盘SMART触发显式 Shell 意图', hasExplicitShellIntent(smartPrompt) === true)
+check('读取服务器信息+硬盘SMART候选同时包含 system_info 和 shell_exec', (() => {
+    const selected = selectToolCandidates(['system_info', 'shell_exec', 'weather'], smartPrompt).tools
+    return selected.includes('system_info') && selected.includes('shell_exec')
+})())
+check('读取服务器信息+硬盘SMART允许 filterToolCallsByIntent 放行 shell_exec', (() => {
+    const res = filterToolCallsByIntent([
+        { name: 'system_info', args: {} },
+        { name: 'shell_exec', args: { command: 'smartctl --scan' } }
+    ], smartPrompt, { enforceToolScope: true, authorizedToolNames: ['system_info', 'shell_exec'] })
+    return res.tools.length === 2 && res.blocked.length === 0
+})())
+check('委派查询 NVMe 硬盘健康与 CPU 温度触发显式 Shell 意图', hasExplicitShellIntent('帮我查一下 NVMe 硬盘健康状态和 CPU 温度') === true)
+check('带明确委派动作的温度异常排查不被误判为教程问句', hasExplicitShellIntent('你帮我查一下这台服务器硬盘温度怎么这么高') === true)
+
+for (const howTo of [
+    '怎么查硬盘SMART？',
+    'smartctl是什么？',
+    '硬盘温度多少算正常？',
+    '用什么命令看服务器硬盘健康度'
+]) {
+    check(`教程/概念问句拦截显式 Shell 意图: ${howTo}`, hasExplicitShellIntent(howTo) === false)
+    check(`教程/概念问句拦截 system_info 意图: ${howTo}`, isExplicitToolIntent('system_info', howTo) === false)
+    const cands = selectToolCandidates(['system_info', 'shell_exec'], howTo).tools
+    check(`教程/概念问句不召回 system_info/shell_exec: ${howTo}`, cands.length === 0, cands.join(','))
+}
+
+// Read-only hardware diagnostic risk classification
+for (const lowCmd of [
+    'smartctl --scan',
+    'sudo smartctl -H /dev/sda',
+    'smartctl -a /dev/nvme0n1',
+    'smartctl -A -d sat /dev/sda',
+    'smartctl --all --json=c /dev/nvme0',
+    'nvme list',
+    'sudo nvme smart-log /dev/nvme0',
+    'sensors',
+    'sensors -j',
+    'lsblk -d -o NAME,MODEL,SIZE,TYPE && smartctl -H /dev/sda'
+]) {
+    const risk = classifyToolCallRisk({ name: 'shell_exec', args: { command: lowCmd } })
+    check(`只读硬件诊断命令判为 low 风险: ${lowCmd}`, risk === 'low', `got ${risk}`)
+}
+
+for (const [cmd, expectedRisk] of [
+    ['smartctl -t short /dev/sda', 'medium'],
+    ['smartctl -s on /dev/sda', 'medium'],
+    ['smartctl -X /dev/sda', 'medium'],
+    ['smartctl -a /dev/../etc/passwd', 'medium'],
+    ['smartctl -a /etc/shadow', 'medium'],
+    ['nvme format /dev/nvme0n1', 'medium'],
+    ['nvme smart-log /dev/nvme0 --output-file=/tmp/x', 'medium'],
+    ['sensors -s', 'medium'],
+    ['bash -c "smartctl -a /dev/sda"', 'high'],
+    ['smartctl -a $(cat /tmp/dev)', 'high']
+]) {
+    const risk = classifyToolCallRisk({ name: 'shell_exec', args: { command: cmd } })
+    check(`非只读/危险硬件命令风险分级(${expectedRisk}): ${cmd}`, risk === expectedRisk, `got ${risk}`)
+}
+
+// Agent round continuation heuristics for compound read-only requests
+check('复合只读句「还有」触发多轮续接判断', shouldContinueAgentRound({
+    toolCalls: [{ name: 'system_info', args: {} }],
+    protocols: [{ ok: true }],
+    instruction: smartPrompt,
+    accumulatedText: '系统信息正常'
+}) === true)
+check('单步系统查询不触发多余续接判断', shouldContinueAgentRound({
+    toolCalls: [{ name: 'system_info', args: {} }],
+    protocols: [{ ok: true }],
+    instruction: '查看服务器系统状态',
+    accumulatedText: '系统信息正常'
+}) === false)
+
+// Registry discoverToolCandidates / resolveAmbiguousToolIntent / compileToolPlan signal & log redaction
+const badDiscovery = await toolRegistry.discoverToolCandidates('查硬盘', {
+    webSearchIntentModels: [],
+    async makeRequest() { return { success: true, data: 'not json at all' } }
+}, ['system_info', 'shell_exec'], { requestId: 'reg-disc-fail', stage: 'mobile_tool_discovery' })
+check('discoverToolCandidates 解析失败时返回 failed=true', badDiscovery.failed === true)
+
+let abortCaught = false
+const abortedController = new AbortController()
+abortedController.abort()
+try {
+    await toolRegistry.discoverToolCandidates('查硬盘', {
+        webSearchIntentModels: [],
+        async makeRequest() { throw new Error('aborted') }
+    }, ['system_info'], { signal: abortedController.signal, requestId: 'reg-disc-abort', stage: 'mobile_tool_discovery' })
+} catch {
+    abortCaught = true
+}
+check('discoverToolCandidates 在 signal.aborted 时重抛中止异常', abortCaught === true)
+
+const adjLogStart = capturedLogs.length
+let adjSignalSeen = null
+let adjSuppressSeen = null
+const adjResult = await toolRegistry.resolveAmbiguousToolIntent('帮我处理一下', {
+    async makeRequest(type, payload, group, maxTokens, opts) {
+        adjSignalSeen = opts.signal
+        adjSuppressSeen = opts.suppressErrorDetails
+        throw new Error('SENSITIVE_UPSTREAM_BODY_12345')
+    }
+}, ['system_info'], { mode: 'ambiguous', confidence: 0.4, tools: [] }, {
+    requestId: 'reg-adj-test',
+    stage: 'mobile_tool_intent_adjudication',
+    signal: new AbortController().signal
+})
+const adjLogs = capturedLogs.slice(adjLogStart).join('\n')
+check('resolveAmbiguousToolIntent 透传 signal 且移动端日志脱敏', adjResult === null
+    && Boolean(adjSignalSeen)
+    && adjSuppressSeen === true
+    && adjLogs.includes('[request=reg-adj-test/mobile_tool_intent_adjudication]')
+    && !adjLogs.includes('SENSITIVE_UPSTREAM_BODY_12345'), adjLogs)
+
+const compileLogStart = capturedLogs.length
+let compileSignalSeen = null
+const compileRes = await toolRegistry.compileToolPlan({
+    need_tools: true,
+    reason: '查询天气',
+    resolved_request: '查东京天气',
+    tool_plan: [{ tool: 'weather', purpose: '查天气', params: {} }]
+}, {
+    async makeRequest(type, payload, group, maxTokens, opts) {
+        compileSignalSeen = opts.signal
+        return { success: true, platform: 'fixture/compile', data: JSON.stringify({ intent: '查天气', tools: [{ tool: 'weather', params: { city: 'SECRET_COMPILE_CITY_TOKEN' } }] }) }
+    }
+}, ['weather'], {
+    userMessage: '查一下东京天气',
+    currentInstruction: '查一下东京天气',
+    requestId: 'reg-compile-test',
+    stage: 'mobile_tool_compile',
+    signal: new AbortController().signal,
+    enforceToolScope: true,
+    authorizedToolNames: ['weather']
+})
+const compileLogs = capturedLogs.slice(compileLogStart).join('\n')
+check('compileToolPlan 兼容缺省 webSearchIntentModels、透传 signal 且移动端不打印原始参数', compileRes.tools[0]?.name === 'weather'
+    && Boolean(compileSignalSeen)
+    && compileLogs.includes('[request=reg-compile-test/mobile_tool_compile]')
+    && !compileLogs.includes('SECRET_COMPILE_CITY_TOKEN'), compileLogs)
+
+const directCompileRes = await toolRegistry.compileToolPlan({
+    need_tools: true,
+    reason: '查系统信息',
+    resolved_request: '查系统信息',
+    tool_plan: [{ tool: 'system_info', purpose: '查系统', params: {} }]
+}, {
+    async makeRequest() { throw new Error('should skip LLM compile on valid direct plan') }
+}, ['system_info'], {
+    userMessage: '查一下服务器状态',
+    currentInstruction: '查一下服务器状态',
+    requestId: 'reg-compile-direct',
+    stage: 'mobile_tool_compile',
+    enforceToolScope: true,
+    authorizedToolNames: ['system_info']
+})
+check('compileToolPlan 直通路径跳过二次编译并返回 blockedTools 数组', directCompileRes.routedBy === 'main_model_direct'
+    && directCompileRes.tools[0]?.name === 'system_info'
+    && Array.isArray(directCompileRes.blockedTools))
 
 if (failures.length > 0) {
     console.error(`Tool permission eval: ${passed} passed, ${failures.length} failed`)

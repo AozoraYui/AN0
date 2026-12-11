@@ -6,14 +6,17 @@ This service keeps all embeddings and ChromaDB data on the local machine.
 Node talks to it over 127.0.0.1 only.
 """
 
+import gc
 import hmac
 import json
 import os
+import shutil
 import sys
 import threading
 import time
 import traceback
 import faulthandler
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # huggingface_hub reads HF_ENDPOINT during import in some versions, so set it
@@ -28,7 +31,9 @@ from sentence_transformers import SentenceTransformer
 CHROMA_DB_PATH = sys.argv[1] if len(sys.argv) > 1 else "./chroma_db"
 SERVER_HOST = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"
 SERVER_PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 9901
-SERVER_VERSION = "2026-12-05.10"
+SERVER_VERSION = "2026-12-11.1"
+AUTO_RECOVER_CORRUPTED = os.environ.get("AI_PLUGIN_VECTOR_AUTO_RECOVER", "1").strip().lower() not in ("0", "false", "no", "off")
+MAX_CORRUPT_BACKUPS = 2
 AUTH_TOKEN = os.environ.get("AI_PLUGIN_VECTOR_AUTH_TOKEN", "").strip()
 MIN_AUTH_TOKEN_LEN = 16
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
@@ -46,7 +51,12 @@ chroma_client = None
 collection = None
 is_ready = False
 init_error = ""
+init_error_code = ""
 init_failed = False
+recovered_from_corruption = False
+recovery_backup_path = ""
+recovery_reason = ""
+server_exit_code = 0
 last_count = 0
 embedding_lock = threading.RLock()
 collection_lock = threading.RLock()
@@ -129,8 +139,9 @@ def write_json(handler, status, payload):
         handler.send_header("Content-Length", str(len(body)))
         handler.end_headers()
         handler.wfile.write(body)
-    except BrokenPipeError:
-        print("Client disconnected before response could be sent", flush=True)
+    except (BrokenPipeError, ConnectionResetError):
+        if getattr(handler, "path", "") != "/health":
+            print("Client disconnected before response could be sent", flush=True)
 
 
 def compact_error(exc):
@@ -167,13 +178,128 @@ def encode_texts_resilient(ids, texts):
     return embeddings, failures
 
 
+def is_corrupted_chroma_error(exc):
+    text = compact_error(exc).lower()
+    if not text:
+        return False
+    direct_markers = (
+        "failed to apply logs to the hnsw segment writer",
+        "error sending backfill request to compactor",
+        "hnsw segment writer",
+        "database disk image is malformed",
+        "file is not a database",
+        "sqlite3.databaseerror",
+        "unpicklingerror",
+    )
+    if any(marker in text for marker in direct_markers):
+        return True
+    if "hnsw" in text and any(word in text for word in ("corrupt", "failed", "invalid", "malformed", "eof", "cannot open", "deserialize", "segment", "panic")):
+        return True
+    if "compactor" in text and any(word in text for word in ("backfill", "failed", "corrupt", "panic")):
+        return True
+    if "segment" in text and any(word in text for word in ("corrupt", "malformed", "panic")):
+        return True
+    return False
+
+
+def prune_old_corrupt_backups(parent_dir, base_name, keep=MAX_CORRUPT_BACKUPS):
+    prefix = f"{base_name}.corrupt."
+    backups = []
+    try:
+        for entry in os.scandir(parent_dir):
+            if not entry.name.startswith(prefix):
+                continue
+            if entry.is_symlink():
+                continue
+            try:
+                mtime = entry.stat(follow_symlinks=False).st_mtime
+            except OSError:
+                mtime = 0
+            backups.append((mtime, entry.name, entry.path))
+    except OSError:
+        return
+    backups.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    for _, _, old_path in backups[max(0, keep):]:
+        try:
+            shutil.rmtree(old_path, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def quarantine_corrupted_chroma_dir(db_path):
+    raw = str(db_path or "").strip()
+    if not raw:
+        raise RuntimeError("empty chroma db path")
+    if os.path.islink(raw):
+        raise RuntimeError(f"refusing to quarantine symlink path: {raw}")
+    target = os.path.abspath(raw)
+    if os.path.islink(target):
+        raise RuntimeError(f"refusing to quarantine symlink path: {target}")
+    parent_dir = os.path.dirname(target)
+    base_name = os.path.basename(target)
+    home_dir = os.path.abspath(os.path.expanduser("~"))
+    if not base_name or base_name in (".", "..") or parent_dir == target or target == home_dir:
+        raise RuntimeError(f"refusing to quarantine unsafe path: {target}")
+
+    backup_path = ""
+    if os.path.exists(target):
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        candidate = os.path.join(parent_dir, f"{base_name}.corrupt.{stamp}")
+        suffix = 1
+        while os.path.exists(candidate):
+            candidate = os.path.join(parent_dir, f"{base_name}.corrupt.{stamp}-{suffix}")
+            suffix += 1
+        os.rename(target, candidate)
+        backup_path = candidate
+        prune_old_corrupt_backups(parent_dir, base_name, MAX_CORRUPT_BACKUPS)
+    os.makedirs(target, exist_ok=True)
+    return backup_path
+
+
+def release_chroma_client():
+    global chroma_client, collection
+    with collection_lock:
+        client = chroma_client
+        collection = None
+        chroma_client = None
+    if client is not None:
+        try:
+            system = getattr(client, "_system", None)
+            if system is not None and hasattr(system, "stop"):
+                system.stop()
+        except Exception:
+            pass
+        try:
+            clear_cache = getattr(client, "clear_system_cache", None)
+            if callable(clear_cache):
+                clear_cache()
+        except Exception:
+            pass
+    try:
+        from chromadb.api.shared_system_client import SharedSystemClient
+        if hasattr(SharedSystemClient, "clear_system_cache"):
+            SharedSystemClient.clear_system_cache()
+    except Exception:
+        pass
+    gc.collect()
+
+
+def open_chroma_collection():
+    global chroma_client, collection, last_count
+    chroma_client = chromadb.PersistentClient(path=CHROMA_DB_PATH)
+    with collection_lock:
+        collection = chroma_client.get_or_create_collection(name=COLLECTION_NAME)
+        last_count = int(collection.count())
+
+
 def shutdown_after_init_failure(server):
     time.sleep(0.5)
     server.shutdown()
 
 
 def init_model(server=None):
-    global embedding_model, chroma_client, collection, is_ready, init_error, init_failed, last_count
+    global embedding_model, chroma_client, collection, is_ready, init_error, init_error_code
+    global init_failed, recovered_from_corruption, recovery_backup_path, recovery_reason, server_exit_code, last_count
     try:
         print(f"HuggingFace endpoint: {os.environ.get('HF_ENDPOINT', '')}", flush=True)
         print(f"Loading embedding model: {MODEL_NAME}", flush=True)
@@ -182,15 +308,30 @@ def init_model(server=None):
         print(f"Embedding model loaded, dimension={len(test_embedding)}", flush=True)
 
         print(f"Opening ChromaDB: {CHROMA_DB_PATH}", flush=True)
-        chroma_client = chromadb.PersistentClient(path=CHROMA_DB_PATH)
-        with collection_lock:
-            collection = chroma_client.get_or_create_collection(name=COLLECTION_NAME)
-            last_count = int(collection.count())
+        try:
+            open_chroma_collection()
+        except Exception as open_exc:
+            if not (AUTO_RECOVER_CORRUPTED and is_corrupted_chroma_error(open_exc)):
+                raise
+            reason = compact_error(open_exc)
+            print(f"Detected corrupted ChromaDB index ({reason}), quarantining and recreating clean index...", flush=True)
+            release_chroma_client()
+            backup_path = quarantine_corrupted_chroma_dir(CHROMA_DB_PATH)
+            open_chroma_collection()
+            recovered_from_corruption = True
+            recovery_backup_path = backup_path
+            recovery_reason = reason
+            print(f"Vector database corrupted ({reason}), quarantined to {backup_path} and recreated clean index", flush=True)
+
         is_ready = True
+        init_error = ""
+        init_error_code = ""
         print("Vector database ready", flush=True)
     except Exception as exc:
         init_failed = True
         init_error = compact_error(exc)
+        init_error_code = "chroma_corrupted" if is_corrupted_chroma_error(exc) else "init_failed"
+        server_exit_code = 1
         print(f"Vector database init failed: {init_error}", flush=True)
         print(traceback.format_exc(), flush=True)
         if server is not None:
@@ -285,8 +426,9 @@ class VectorDBHandler(BaseHTTPRequestHandler):
             self.handle_exception(exc)
 
     def handle_exception(self, exc):
-        if isinstance(exc, BrokenPipeError):
-            print("Client disconnected during request handling", flush=True)
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+            if getattr(self, "path", "") != "/health":
+                print("Client disconnected during request handling", flush=True)
             return
         error = compact_error(exc)
         print(f"Request failed: {error}", flush=True)
@@ -301,6 +443,10 @@ class VectorDBHandler(BaseHTTPRequestHandler):
             "ready": is_ready,
             "failed": init_failed,
             "error": init_error,
+            "error_code": init_error_code,
+            "recovered": recovered_from_corruption,
+            "recovery_backup": recovery_backup_path,
+            "recovery_reason": recovery_reason,
             "model": MODEL_NAME,
             "collection": COLLECTION_NAME,
             "server_version": SERVER_VERSION,
@@ -329,6 +475,9 @@ class VectorDBHandler(BaseHTTPRequestHandler):
                 "collection": COLLECTION_NAME,
                 "server_version": SERVER_VERSION,
                 "path": CHROMA_DB_PATH,
+                "recovered": recovered_from_corruption,
+                "recovery_backup": recovery_backup_path,
+                "recovery_reason": recovery_reason,
             })
         except Exception as exc:
             write_json(self, 500, {"success": False, "error": str(exc)})
@@ -510,6 +659,10 @@ def main():
         server.serve_forever()
     except KeyboardInterrupt:
         server.shutdown()
+    finally:
+        server.server_close()
+    if init_failed or server_exit_code != 0:
+        sys.exit(server_exit_code or 1)
 
 
 if __name__ == "__main__":

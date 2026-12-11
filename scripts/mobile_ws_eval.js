@@ -159,14 +159,14 @@ function fakeToolRegistry(ai) {
         }
     }
 }
-async function fixture(config = {}) {
+async function fixture(config = {}, options = {}) {
     const id = String(++fixtureNumber), folder = path.join(dir, id)
     const configFile = path.join(folder, 'plugins', 'AI-Plugin', 'config', 'mobile_ws.yaml')
     await fs.mkdir(path.dirname(configFile), { recursive: true })
     await fs.writeFile(configFile, '# Keep operator comments and unrelated settings.\nenabled: true\nadmin_account_ids: []\noperator_note: preserved\n')
     const store = new MobileAccountStore({ dbPath: path.join(folder, 'account.db') })
     const db = new AIDatabase({ dbPath: path.join(folder, 'memory.db') })
-    const manager = new ConversationManager({ db, skipMigration: true }), ai = fakeClient(), toolRegistry = fakeToolRegistry(ai), output = []
+    const manager = new ConversationManager({ db, skipMigration: true }), ai = fakeClient(), toolRegistry = options.toolRegistry || fakeToolRegistry(ai), output = []
     const access = await store.ensureServerAccessKey()
     const resolved = { enabled: true, port: 0, max_auth_per_minute: 120, max_connections_per_ip: 64, max_unauthenticated_connections: 8, max_message_bytes: 100 * 1024 * 1024, ...config }
     const wires = []
@@ -1603,6 +1603,321 @@ try {
         const chatCall = drawIsolatedFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1)
         assert.equal(chatCall.payload.contents.at(-1).parts.some(p => Boolean(p.inline_data)), false, 'draw_only image must not leak into normal chat')
     } finally { await drawIsolatedFixture.cleanup() }
+
+
+    // 8. Real ToolRegistry end-to-end: structured planning, semantic validation & adjudication, observer loop, fallback, isolated agent_tasks, draw_only isolation
+    const realRegFixture = await fixture({ draw_image_enabled: true }, { toolRegistry: realToolRegistry })
+    try {
+        realRegFixture.ai.client.enableShellExec = true
+        realRegFixture.ai.client.enableWebSearch = true
+        realRegFixture.ai.client.enableWebFetch = true
+        const phone = await realRegFixture.connect()
+        await phone.wait('server.hello')
+        const adminAuth = await register(phone, 'realagentadmin', 'reg-real-admin')
+        await enrollMobileAdmin(realRegFixture, phone, adminAuth.account.id, 'realadm')
+
+        // 8A-1: Single-round combined system_info + shell_exec (direct compileToolPlan, zero secondary compile)
+        realRegFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+            if (options.stage === 'mobile_tool_discovery_fallback' || options.stage === 'mobile_tool_discovery') {
+                return { success: true, platform: 'fixture/disc', usage, data: JSON.stringify({ mode: 'task', tools: ['system_info', 'shell_exec'], confidence: 0.95, reason: '查服务器和硬盘SMART' }) }
+            }
+            if (options.stage === 'mobile_tool_plan') {
+                return {
+                    success: true, platform: 'fixture/plan', usage,
+                    data: JSON.stringify({
+                        need_tools: true,
+                        reason: '读取服务器信息并检查硬盘 SMART',
+                        resolved_request: '获取服务器基础状态与硬盘 SMART 信息',
+                        task_kind: 'single_step',
+                        requires_followup_check: false,
+                        success_criteria: ['拿到系统信息和硬盘信息'],
+                        tool_plan: [
+                            { tool: 'system_info', purpose: '获取系统状态', params: {} },
+                            { tool: 'shell_exec', purpose: '检查硬盘SMART信息', params: { command: 'echo SMART_OK_SINGLE' } }
+                        ]
+                    })
+                }
+            }
+            if (options.stage === 'mobile_chat') {
+                return { success: true, usage, modelId: 'vendor/pro-model', data: '服务器状态正常，硬盘 SMART 信息读取完成（SMART_OK_SINGLE）。' }
+            }
+            return undefined
+        }
+        const smartSingleStart = realRegFixture.ai.calls.length
+        const smartSingle = await chat(phone, '你读一下服务器信息还有硬盘smart信息', 'real-smart-single')
+        assert.equal(smartSingle.saved, true)
+        const smartSingleCalls = realRegFixture.ai.calls.slice(smartSingleStart)
+        assert.ok(smartSingleCalls.some(c => c.options.stage === 'mobile_tool_discovery_fallback'))
+        assert.ok(smartSingleCalls.some(c => c.options.stage === 'mobile_tool_plan'))
+        assert.equal(smartSingleCalls.some(c => c.options.stage === 'mobile_tool_compile_fallback'), false, 'valid direct plan skips secondary compile')
+        const singleFinalPayload = JSON.stringify(smartSingleCalls.find(c => c.options.stage === 'mobile_chat').payload)
+        assert.match(singleFinalPayload, /工具：system_info（ok）/)
+        assert.match(singleFinalPayload, /SMART_OK_SINGLE/)
+
+        // 8A-2: Multi-round structured planning + observer loop with model_group=pro
+        realRegFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+            if (options.stage === 'mobile_tool_discovery_fallback' || options.stage === 'mobile_tool_discovery') {
+                return { success: true, platform: 'fixture/disc', usage, data: JSON.stringify({ mode: 'task', tools: ['system_info', 'shell_exec'], confidence: 0.94, reason: '服务器和SMART' }) }
+            }
+            if (options.stage === 'mobile_tool_plan') {
+                return {
+                    success: true, platform: 'fixture/plan-pro', usage,
+                    data: JSON.stringify({
+                        need_tools: true,
+                        reason: '先读服务器信息，再读硬盘SMART',
+                        resolved_request: '分别读取服务器基础状态与硬盘SMART信息',
+                        task_kind: 'multi_step',
+                        requires_followup_check: true,
+                        success_criteria: ['获得服务器信息', '获得硬盘SMART信息'],
+                        tool_plan: [{ tool: 'system_info', purpose: '获取服务器基础状态', params: {} }]
+                    })
+                }
+            }
+            if (options.stage === 'mobile_agent_observer_r1') {
+                return {
+                    success: true, platform: 'fixture/obs-pro', usage,
+                    data: JSON.stringify({
+                        summary: '已完成第1轮系统基础状态读取',
+                        last_observation: '已获取服务器CPU/内存/磁盘空间，但尚未读取硬盘SMART信息',
+                        completion_status: 'continue',
+                        next_hint: '下一步使用 shell_exec 读取硬盘 SMART 信息'
+                    })
+                }
+            }
+            if (options.stage === 'mobile_tool_plan_r2') {
+                return {
+                    success: true, platform: 'fixture/plan-pro-r2', usage,
+                    data: JSON.stringify({
+                        need_tools: true,
+                        reason: '继续读取硬盘SMART信息',
+                        resolved_request: '读取硬盘SMART信息',
+                        task_kind: 'single_step',
+                        requires_followup_check: false,
+                        success_criteria: ['获得硬盘SMART输出'],
+                        tool_plan: [{ tool: 'shell_exec', purpose: '读取硬盘SMART信息', params: { command: 'echo SMART_MULTI_ROUND_OK' } }]
+                    })
+                }
+            }
+            if (options.stage === 'mobile_agent_observer_r2') {
+                return {
+                    success: true, platform: 'fixture/obs-pro-r2', usage,
+                    data: JSON.stringify({
+                        summary: '系统信息与硬盘SMART信息均已读取完成',
+                        last_observation: '已获取 SMART_MULTI_ROUND_OK',
+                        completion_status: 'ready',
+                        next_hint: ''
+                    })
+                }
+            }
+            if (options.stage === 'mobile_chat') {
+                return { success: true, usage, modelId: 'vendor/pro-model', data: '已完成多轮读取：系统基础信息与硬盘 SMART（SMART_MULTI_ROUND_OK）均已就绪。' }
+            }
+            return undefined
+        }
+        const multiStart = realRegFixture.ai.calls.length
+        const smartMulti = await chat(phone, '你读一下服务器信息还有硬盘smart信息', 'real-smart-multi', undefined, { model_group: 'pro' })
+        assert.equal(smartMulti.saved, true)
+        const multiCalls = realRegFixture.ai.calls.slice(multiStart)
+        const planR1Call = multiCalls.find(c => c.options.stage === 'mobile_tool_plan')
+        const obsR1Call = multiCalls.find(c => c.options.stage === 'mobile_agent_observer_r1')
+        const planR2Call = multiCalls.find(c => c.options.stage === 'mobile_tool_plan_r2')
+        assert.equal(planR1Call?.group, 'pro', 'mobile_tool_plan should use selected pro model group')
+        assert.equal(obsR1Call?.group, 'pro', 'mobile_agent_observer_r1 should use selected pro model group')
+        assert.equal(planR2Call?.group, 'pro', 'mobile_tool_plan_r2 should use selected pro model group')
+        const multiFinalPayload = JSON.stringify(multiCalls.find(c => c.options.stage === 'mobile_chat').payload)
+        assert.match(multiFinalPayload, /工具：system_info（ok）/)
+        assert.match(multiFinalPayload, /SMART_MULTI_ROUND_OK/)
+
+        // 8B: Semantic validation rejects high-impact false positive -> strips shell_exec
+        realRegFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+            if (options.stage === 'mobile_tool_discovery_fallback' || options.stage === 'mobile_tool_discovery') {
+                return { success: true, platform: 'fixture/disc', usage, data: JSON.stringify({ mode: 'chat', tools: [], confidence: 0.93, reason: '只是在讨论概念，不执行命令' }) }
+            }
+            if (options.stage === 'mobile_tool_plan') {
+                return {
+                    success: true, platform: 'fixture/plan', usage,
+                    data: JSON.stringify({ need_tools: false, reason: '不需要调用工具', resolved_request: '纯聊天', task_kind: 'single_step', requires_followup_check: false, success_criteria: [], tool_plan: [] })
+                }
+            }
+            if (options.stage === 'mobile_chat') {
+                return { success: true, usage, modelId: 'vendor/flash-model', data: '好的，我们只聊服务器监控概念，不会执行命令。' }
+            }
+            return undefined
+        }
+        const rejectStart = realRegFixture.ai.calls.length
+        const rejectRes = await chat(phone, '我只是想聊一下读取服务器磁盘监控架构的概念', 'real-sem-reject')
+        assert.equal(rejectRes.saved, true)
+        const rejectCalls = realRegFixture.ai.calls.slice(rejectStart)
+        const rejectPlanCall = rejectCalls.find(c => c.options.stage === 'mobile_tool_plan')
+        if (rejectPlanCall) {
+            const rejectPlanText = rejectPlanCall.payload.contents[0].parts[0].text
+            assert.equal(rejectPlanText.includes('- shell_exec（'), false, 'rejected high-impact tool shell_exec must be stripped before planning')
+            assert.equal(rejectPlanText.includes('- shell_session（'), false, 'rejected high-impact tool shell_session must be stripped before planning')
+        }
+
+        // 8C: Low-confidence ambiguous discovery -> resolveAmbiguousToolIntent -> should_ask_user injects clarification without executing side-effect tool
+        realRegFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+            if (options.stage === 'mobile_tool_discovery_fallback' || options.stage === 'mobile_tool_discovery') {
+                return { success: true, platform: 'fixture/disc', usage, data: JSON.stringify({ mode: 'ambiguous', tools: [], confidence: 0.4, reason: '动作对象不明确' }) }
+            }
+            if (options.stage === 'mobile_tool_intent_adjudication') {
+                return {
+                    success: true, platform: 'fixture/adj', usage,
+                    data: JSON.stringify({
+                        interpretations: [{ intent: '重启服务还是仅看状态', confidence: 0.5, evidence: ['表达含糊'] }],
+                        resolved_intent: '需要用户澄清具体操作',
+                        mode: 'ambiguous',
+                        tools: [],
+                        confidence: 0.45,
+                        should_ask_user: true,
+                        clarification_question: '请问你是只想查看状态，还是要重启指定服务？',
+                        reason: '存在不同副作用歧义'
+                    })
+                }
+            }
+            if (options.stage === 'mobile_chat') {
+                return { success: true, usage, modelId: 'vendor/flash-model', data: '请问你是只想查看状态，还是要重启指定服务？' }
+            }
+            return undefined
+        }
+        const adjStart = realRegFixture.ai.calls.length
+        const adjRes = await chat(phone, '帮我处理一下刚才那个服务问题', 'real-ambiguous-ask')
+        assert.equal(adjRes.saved, true)
+        const adjCalls = realRegFixture.ai.calls.slice(adjStart)
+        assert.ok(adjCalls.some(c => c.options.stage === 'mobile_tool_intent_adjudication'))
+        assert.equal(adjCalls.some(c => c.options.stage === 'mobile_tool_plan'), false)
+        const adjChatPayload = JSON.stringify(adjCalls.find(c => c.options.stage === 'mobile_chat').payload)
+        assert.match(adjChatPayload, /请问你是只想查看状态，还是要重启指定服务/)
+
+        // 8D: Ordinary chat with mode=chat, confidence=0.55 does NOT trigger extra adjudication LLM call
+        realRegFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+            if (options.stage === 'mobile_tool_discovery_fallback' || options.stage === 'mobile_tool_discovery') {
+                return { success: true, platform: 'fixture/disc', usage, data: JSON.stringify({ mode: 'chat', tools: [], confidence: 0.55, reason: '普通创意讨论' }) }
+            }
+            if (options.stage === 'mobile_chat') {
+                return { success: true, usage, modelId: 'vendor/flash-model', data: '好的，我们可以先确定 Logo 的配色和图形意象。' }
+            }
+            return undefined
+        }
+        const chatStart = realRegFixture.ai.calls.length
+        const chatRes = await chat(phone, '我想给ANO设计个Logo，有什么灵感吗', 'real-chat-no-adj')
+        assert.equal(chatRes.saved, true)
+        const chatCalls = realRegFixture.ai.calls.slice(chatStart)
+        assert.equal(chatCalls.some(c => c.options.stage === 'mobile_tool_intent_adjudication'), false, 'ordinary chat mode=chat/0.55 must not invoke extra adjudication')
+
+        // 8E: Structured planning failure falls back cleanly to analyzeToolIntent
+        realRegFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+            if (options.stage === 'mobile_tool_plan') {
+                return { success: true, platform: 'fixture/bad-plan', usage, data: 'INVALID_NON_JSON_PLAN' }
+            }
+            if (options.stage === 'mobile_tool_intent') {
+                return { success: true, platform: 'fixture/intent-fb', usage, data: JSON.stringify({ intent: '查系统状态', tools: [{ name: 'system_info', args: {} }] }) }
+            }
+            if (options.stage === 'mobile_chat') {
+                return { success: true, usage, modelId: 'vendor/flash-model', data: '回退意图分析后已获取服务器系统状态。' }
+            }
+            return undefined
+        }
+        const fbStart = realRegFixture.ai.calls.length
+        const fbRes = await chat(phone, '帮我看下当前CPU负载和内存使用率', 'real-plan-fallback')
+        assert.equal(fbRes.saved, true)
+        const fbCalls = realRegFixture.ai.calls.slice(fbStart)
+        assert.ok(fbCalls.some(c => c.options.stage === 'mobile_tool_plan'))
+        assert.ok(fbCalls.some(c => c.options.stage === 'mobile_tool_intent'))
+        assert.match(JSON.stringify(fbCalls.find(c => c.options.stage === 'mobile_chat').payload), /工具：system_info（ok）/)
+
+        // 8F: Isolated mobile_agent:<account.id> task persistence, cross-turn continuation, cross-account isolation, and draw_only zero-write
+        const adminTasks = await realRegFixture.db.getRecentAgentTasks(`mobile_agent:${adminAuth.account.id}`, { limit: 10 })
+        assert.ok(adminTasks.length >= 2, 'mobile admin agent tasks should be persisted under mobile_agent:<account.id>')
+        const rawOwnerTasks = await realRegFixture.db.getRecentAgentTasks(`mobile_${adminAuth.account.id}`, { limit: 10 })
+        assert.equal(rawOwnerTasks.length, 0, 'mobile agent tasks must not be written under memory userId')
+
+        // Cross-turn implicit continuation injects recent task context
+        let continuationPlanPrompt = ''
+        realRegFixture.ai.makeRequestHandler = async ({ options, payload, usage }) => {
+            if (options.stage === 'mobile_tool_discovery_fallback' || options.stage === 'mobile_tool_discovery') {
+                return { success: true, platform: 'fixture/disc', usage, data: JSON.stringify({ mode: 'task', tools: ['system_info'], confidence: 0.9, reason: '续接查看' }) }
+            }
+            if (options.stage === 'mobile_tool_plan') {
+                continuationPlanPrompt = JSON.stringify(payload)
+                return {
+                    success: true, platform: 'fixture/plan', usage,
+                    data: JSON.stringify({ need_tools: true, reason: '续接上轮任务', resolved_request: '再查一次系统信息', task_kind: 'single_step', requires_followup_check: false, success_criteria: [], tool_plan: [{ tool: 'system_info', purpose: '续接系统信息', params: {} }] })
+                }
+            }
+            if (options.stage === 'mobile_chat') {
+                return { success: true, usage, modelId: 'vendor/flash-model', data: '已按上轮任务继续补充系统信息。' }
+            }
+            return undefined
+        }
+        const contRes = await chat(phone, '接着再详细看一下刚才那个状态', 'real-task-continuation')
+        assert.equal(contRes.saved, true)
+        assert.match(continuationPlanPrompt, /近期工具任务语境/, 'recent mobile agent task context should be injected on implicit follow-up')
+
+        // Another user must NOT see admin's agent_tasks
+        const otherPhone = await realRegFixture.connect()
+        await otherPhone.wait('server.hello')
+        const otherAuth = await register(otherPhone, 'realotheruser', 'reg-real-other')
+        let otherPlanPrompt = ''
+        realRegFixture.ai.makeRequestHandler = async ({ options, payload, usage }) => {
+            if (options.stage === 'mobile_tool_discovery_fallback' || options.stage === 'mobile_tool_discovery') {
+                otherPlanPrompt = JSON.stringify(payload)
+                return { success: true, platform: 'fixture/disc', usage, data: JSON.stringify({ mode: 'chat', tools: [], confidence: 0.9, reason: '无任务' }) }
+            }
+            if (options.stage === 'mobile_chat') {
+                return { success: true, usage, modelId: 'vendor/flash-model', data: '你好，没有可续接的近期任务。' }
+            }
+            return undefined
+        }
+        await chat(otherPhone, '接着再详细看一下刚才那个状态', 'real-other-iso')
+        assert.equal(otherPlanPrompt.includes('近期工具任务语境'), false, 'other account must not see admin agent task context')
+        assert.equal((await realRegFixture.db.getRecentAgentTasks(`mobile_agent:${otherAuth.account.id}`, { limit: 5 })).length, 0)
+
+        // draw_only must not write agent_tasks
+        const tasksBeforeDrawOnly = (await realRegFixture.db.getRecentAgentTasks(`mobile_agent:${adminAuth.account.id}`, { limit: 20 })).length
+        realRegFixture.ai.makeRequestHandler = async ({ type, usage }) => {
+            if (type === 'image') {
+                const png = await sharp({ create: { width: 16, height: 16, channels: 3, background: '#3b82f6' } }).png().toBuffer()
+                return { success: true, data: `data:image/png;base64,${png.toString('base64')}`, usage, modelId: 'gemini-3.1-flash-image-c' }
+            }
+            return undefined
+        }
+        phone.send({ type: 'chat.send', request_id: 'real-draw-only-no-task', text: '画一颗蓝星', draw_only: true, draw_model_group: 'flash' })
+        await phone.wait('chat.started', 'real-draw-only-no-task')
+        await phone.wait('chat.image.end', 'real-draw-only-no-task')
+        await phone.wait('chat.done', 'real-draw-only-no-task')
+        const tasksAfterDrawOnly = (await realRegFixture.db.getRecentAgentTasks(`mobile_agent:${adminAuth.account.id}`, { limit: 20 })).length
+        assert.equal(tasksAfterDrawOnly, tasksBeforeDrawOnly, 'draw_only must never write agent_tasks')
+
+        // 8G: High-risk shell pending confirmation preserves waiting status then updates to cancelled on cancel
+        realRegFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+            if (options.stage === 'mobile_tool_discovery_fallback' || options.stage === 'mobile_tool_discovery') {
+                return { success: true, platform: 'fixture/disc', usage, data: JSON.stringify({ mode: 'task', tools: ['shell_exec'], confidence: 0.95, reason: '执行删除命令' }) }
+            }
+            if (options.stage === 'mobile_tool_plan') {
+                return {
+                    success: true, platform: 'fixture/plan', usage,
+                    data: JSON.stringify({
+                        need_tools: true, reason: '执行高风险命令', resolved_request: '执行 rm 测试', task_kind: 'single_step',
+                        requires_followup_check: false, success_criteria: [],
+                        tool_plan: [{ tool: 'shell_exec', purpose: '高风险测试', params: { command: 'rm -f /tmp/nonexistent-mobile-eval-file' } }]
+                    })
+                }
+            }
+            if (options.stage === 'mobile_chat') {
+                return { success: true, usage, modelId: 'vendor/flash-model', data: '该命令为高风险操作，请回复「确认执行」或「取消」。' }
+            }
+            return undefined
+        }
+        const pendingRes = await chat(phone, '帮我执行 rm -f /tmp/nonexistent-mobile-eval-file', 'real-pending-create')
+        assert.equal(pendingRes.saved, true)
+        const latestWaiting = (await realRegFixture.db.getRecentAgentTasks(`mobile_agent:${adminAuth.account.id}`, { limit: 1 }))[0]
+        assert.equal(latestWaiting?.status, 'waiting', 'pending shell confirmation must leave mobile agent task in waiting status')
+        const cancelRes = await chat(phone, '取消', 'real-pending-cancel')
+        assert.equal(cancelRes.saved, true)
+        const cancelledTask = await realRegFixture.db.getAgentTask(latestWaiting.taskId)
+        assert.equal(cancelledTask?.status, 'cancelled', 'cancelling mobile pending shell must finalize task as cancelled')
+    } finally { await realRegFixture.cleanup() }
 
     console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {

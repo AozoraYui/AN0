@@ -4,7 +4,7 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import yaml from 'yaml'
 import { toolRegistry } from './registry.js'
-import { checkPathAllowed, checkPathAllowedForWrite, normalizeFuzzyFileName, rememberResolvedPath, resolvePathInput, WORKSPACE_SENSITIVE_RG_EXCLUDES } from '../utils/file_access.js'
+import { checkPathAllowed, checkPathAllowedForWrite, isSensitiveWorkspacePath, normalizeFuzzyFileName, rememberResolvedPath, resolvePathInput, WORKSPACE_SENSITIVE_RG_EXCLUDES } from '../utils/file_access.js'
 
 const IGNORED_DIRS = new Set(['.git', 'node_modules', 'data/chroma_db'])
 
@@ -337,7 +337,7 @@ async function walkWorkspaceFiles(root, options = {}) {
             if (child.isDirectory() && (child.name === '.git' || child.name === 'node_modules')) continue
             const fullPath = path.join(directory, child.name)
             const relativePath = path.relative(root, fullPath).split(path.sep).join('/')
-            if (child.isDirectory() && (relativePath === 'data/chroma_db' || relativePath.startsWith('data/chroma_db/'))) continue
+            if (child.isDirectory() && (relativePath === 'data/chroma_db' || relativePath.startsWith('data/chroma_db/') || isSensitiveWorkspacePath(fullPath))) continue
             if (child.isDirectory()) {
                 await walk(fullPath)
                 continue

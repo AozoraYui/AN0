@@ -1,4 +1,5 @@
-import { pluginLogger as logger } from './plugin_logger.js'
+import { pluginLogger as logger, runWithPluginLogContext } from './plugin_logger.js'
+import os from 'node:os'
 import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -12,13 +13,67 @@ const PYTHON_SCRIPT = path.join(PLUGIN_DIR, 'scripts', 'vector_server.py')
 const REQUIREMENTS_FILE = path.join(PLUGIN_DIR, 'scripts', 'requirements.txt')
 const DEFAULT_HOST = '127.0.0.1'
 const DEFAULT_PORT = 9901
-const HEALTH_TIMEOUT_MS = 2500
+const HEALTH_TIMEOUT_MS = 5000
 const STARTUP_TIMEOUT_MS = 180000
 const VECTOR_WRITE_TIMEOUT_MS = 300000
 const VECTOR_WRITE_RETRY_COUNT = 3
 const VECTOR_WRITE_RETRY_BASE_MS = 1500
 const VECTOR_WRITE_CHUNK_SIZE = 32
-const VECTOR_SERVER_PROTOCOL_VERSION = '2026-12-05.10'
+const VECTOR_SERVER_PROTOCOL_VERSION = '2026-12-11.1'
+const INIT_BACKOFF_SCHEDULE_MS = [30000, 60000, 120000, 300000]
+const MAX_CORRUPT_BACKUPS = 2
+
+export function isChromaCorruptionText(value = '') {
+    const text = String(value || '').toLowerCase()
+    if (!text) return false
+    if (text.includes('chroma_corrupted')) return true
+    const directMarkers = [
+        'failed to apply logs to the hnsw segment writer',
+        'error sending backfill request to compactor',
+        'hnsw segment writer',
+        'database disk image is malformed',
+        'file is not a database',
+        'sqlite3.databaseerror',
+        'unpicklingerror'
+    ]
+    if (directMarkers.some(marker => text.includes(marker))) return true
+    if (text.includes('hnsw') && /(corrupt|failed|invalid|malformed|eof|cannot open|deserialize|segment|panic)/.test(text)) return true
+    if (text.includes('compactor') && /(backfill|failed|corrupt|panic)/.test(text)) return true
+    if (text.includes('segment') && /(corrupt|malformed|panic)/.test(text)) return true
+    return false
+}
+
+function formatBackupTimestamp(date = new Date()) {
+    const pad = value => String(value).padStart(2, '0')
+    return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
+}
+
+function pruneOldCorruptBackups(parentDir, baseName, keep = MAX_CORRUPT_BACKUPS) {
+    const prefix = `${baseName}.corrupt.`
+    const backups = []
+    for (const entry of readDirEntries(parentDir)) {
+        if (!entry.name.startsWith(prefix)) continue
+        if (entry.isSymbolicLink()) continue
+        const fullPath = path.join(parentDir, entry.name)
+        let mtimeMs = 0
+        try {
+            const st = fs.lstatSync(fullPath)
+            if (st.isSymbolicLink()) continue
+            mtimeMs = st.mtimeMs || 0
+        } catch {
+            continue
+        }
+        backups.push({ mtimeMs, name: entry.name, fullPath })
+    }
+    backups.sort((left, right) => (right.mtimeMs - left.mtimeMs) || right.name.localeCompare(left.name))
+    for (const item of backups.slice(Math.max(0, keep))) {
+        try {
+            fs.rmSync(item.fullPath, { recursive: true, force: true })
+        } catch {
+            // ignore cleanup error
+        }
+    }
+}
 
 function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms))
@@ -254,6 +309,7 @@ function formatFetchError(err) {
 
 function isTransientRequestError(err) {
     const text = formatFetchError(err).toLowerCase()
+    if (isChromaCorruptionText(text)) return false
     return /fetch failed|socket|connect|connection|econn|etimedout|timeout|aborted|terminated|reset|refused|broken pipe|network|und_err|other side closed|http 5\d{2}/.test(text)
 }
 
@@ -264,16 +320,76 @@ function chunkArray(items, size) {
 }
 
 export class VectorDBClient {
-    constructor() {
+    constructor(options = {}) {
         this.pythonProcess = null
         this.isReady = false
         this.initStarted = false
         this.initPromise = null
         this.lastError = ''
+        this.lastErrorCode = ''
+        this.initFailureCount = 0
+        this.nextInitRetryAt = 0
+        this.recoveredFromCorruption = false
+        this.recoveryInfo = null
+        this._notifiedRecoveryKeys = new Set()
+        this._corruptionListeners = new Set()
+        this._customDataDir = options.dataDir ? path.resolve(options.dataDir) : ''
+        this._backoffScheduleMs = Array.isArray(options.backoffScheduleMs) && options.backoffScheduleMs.length > 0
+            ? options.backoffScheduleMs
+            : INIT_BACKOFF_SCHEDULE_MS
         this.writeQueue = Promise.resolve()
         this.recoveryPromise = null
         const configuredToken = String(process.env.AI_PLUGIN_VECTOR_AUTH_TOKEN || '').trim()
         this.authToken = configuredToken.length >= 16 ? configuredToken : randomBytes(32).toString('hex')
+    }
+
+    onCorruptionRecovered(listener) {
+        if (typeof listener !== 'function') return () => {}
+        this._corruptionListeners.add(listener)
+        return () => this._corruptionListeners.delete(listener)
+    }
+
+    _notifyCorruptionRecovered(info = {}) {
+        const backupPath = String(info.backupPath || '').trim()
+        const reason = String(info.reason || '').trim()
+        const key = `${backupPath}|${reason}`
+        this.recoveredFromCorruption = true
+        this.recoveryInfo = {
+            backupPath,
+            reason,
+            recoveredAt: info.recoveredAt || new Date().toISOString()
+        }
+        if (this._notifiedRecoveryKeys.has(key)) return
+        this._notifiedRecoveryKeys.add(key)
+        for (const listener of [...this._corruptionListeners]) {
+            runWithPluginLogContext(null, () => {
+                try {
+                    const res = listener(this.recoveryInfo)
+                    if (res && typeof res.catch === 'function') {
+                        res.catch(err => logger.warn(`[AI-Plugin] 向量库自愈回调失败: ${err?.message || err}`))
+                    }
+                } catch (err) {
+                    logger.warn(`[AI-Plugin] 向量库自愈回调异常: ${err?.message || err}`)
+                }
+            })
+        }
+    }
+
+    isInInitBackoff(now = Date.now()) {
+        return Number(this.nextInitRetryAt) > now
+    }
+
+    clearInitBackoff() {
+        this.initFailureCount = 0
+        this.nextInitRetryAt = 0
+    }
+
+    _recordInitFailure() {
+        this.initFailureCount = Math.max(0, Number(this.initFailureCount) || 0) + 1
+        const index = Math.min(this.initFailureCount - 1, this._backoffScheduleMs.length - 1)
+        const delayMs = Math.max(1000, Number(this._backoffScheduleMs[index]) || INIT_BACKOFF_SCHEDULE_MS[0])
+        this.nextInitRetryAt = Date.now() + delayMs
+        return delayMs
     }
 
     getAuthHeaders() {
@@ -301,7 +417,7 @@ export class VectorDBClient {
     }
 
     get dataDir() {
-        return VECTOR_DB_DIR
+        return this._customDataDir || VECTOR_DB_DIR
     }
 
     get modelName() {
@@ -344,14 +460,37 @@ export class VectorDBClient {
             }
             const ready = data?.ready === true
             const errorText = typeof data?.error === 'string' ? data.error.trim() : ''
+            const rawErrorCode = typeof data?.error_code === 'string' ? data.error_code.trim() : ''
+            const recovered = data?.recovered === true
+            const recoveryBackup = typeof data?.recovery_backup === 'string' ? data.recovery_backup.trim() : ''
+            const recoveryReason = typeof data?.recovery_reason === 'string' ? data.recovery_reason.trim() : ''
             if (!ready && (data?.failed === true || errorText)) {
                 this.isReady = false
                 this.lastError = errorText || '向量服务初始化失败'
-                return { reachable: true, compatible: true, ready: false, failed: true, error: this.lastError, model, collection }
+                this.lastErrorCode = rawErrorCode || (isChromaCorruptionText(this.lastError) ? 'chroma_corrupted' : 'init_failed')
+                return { reachable: true, compatible: true, ready: false, failed: true, error: this.lastError, errorCode: this.lastErrorCode, model, collection }
             }
             this.isReady = ready
             this.lastError = errorText
-            return { reachable: true, compatible: true, ready, failed: false, error: this.lastError, model, collection }
+            if (ready) {
+                this.lastErrorCode = ''
+                this.clearInitBackoff()
+                if (recovered) {
+                    this._notifyCorruptionRecovered({ backupPath: recoveryBackup, reason: recoveryReason })
+                }
+            }
+            return {
+                reachable: true,
+                compatible: true,
+                ready,
+                failed: false,
+                error: this.lastError,
+                errorCode: this.lastErrorCode,
+                recovered: recovered || this.recoveredFromCorruption,
+                recoveryInfo: this.recoveryInfo,
+                model,
+                collection
+            }
         } catch (err) {
             return { reachable: false, compatible: false, ready: false, error: err.message }
         }
@@ -414,24 +553,42 @@ export class VectorDBClient {
         return true
     }
 
-    async init() {
+    async init(options = {}) {
+        const force = options?.force === true
         if (!this.enabled) {
             logger.info('[AI-Plugin] 向量记忆未启用，跳过初始化')
             return false
         }
         if (this.initPromise) return this.initPromise
+        if (force) {
+            this.clearInitBackoff()
+        } else if (this.isInInitBackoff()) {
+            const waitSec = Math.max(1, Math.ceil((this.nextInitRetryAt - Date.now()) / 1000))
+            logger.debug(`[AI-Plugin] 向量记忆服务处于初始化退避期，约 ${waitSec}s 后自动重试`)
+            return false
+        }
         this.initStarted = true
-        this.initPromise = this._init().then(ok => {
-            if (!ok) {
+        this.initPromise = runWithPluginLogContext(null, () => this._init()).then(ok => {
+            if (ok) {
+                this.clearInitBackoff()
+            } else {
+                const delayMs = this._recordInitFailure()
                 this.initPromise = null
                 this.initStarted = false
+                runWithPluginLogContext(null, () => {
+                    logger.warn(`[AI-Plugin] 向量记忆服务初始化失败（连续 ${this.initFailureCount} 次），进入 ${Math.round(delayMs / 1000)}s 退避冷却${this.lastError ? `: ${this.lastError}` : ''}`)
+                })
             }
             return ok
         }).catch(err => {
             this.lastError = err.message
+            if (isChromaCorruptionText(err.message)) this.lastErrorCode = 'chroma_corrupted'
+            const delayMs = this._recordInitFailure()
             this.initPromise = null
             this.initStarted = false
-            logger.warn(`[AI-Plugin] 向量记忆初始化异常: ${err.message}`)
+            runWithPluginLogContext(null, () => {
+                logger.warn(`[AI-Plugin] 向量记忆初始化异常（连续 ${this.initFailureCount} 次，退避 ${Math.round(delayMs / 1000)}s）: ${err.message}`)
+            })
             return false
         })
         return this.initPromise
@@ -483,7 +640,8 @@ export class VectorDBClient {
             logger.warn(`[AI-Plugin] ${this.lastError}`)
             return false
         }
-        fs.mkdirSync(VECTOR_DB_DIR, { recursive: true })
+        const dbDir = this.dataDir
+        fs.mkdirSync(dbDir, { recursive: true })
 
         const depsReady = await this.checkPythonDeps()
         if (!depsReady) {
@@ -492,7 +650,7 @@ export class VectorDBClient {
         }
 
         logger.info(`[AI-Plugin] 正在启动本地向量记忆服务: model=${this.modelName}, url=${this.serverUrl}`)
-        this.pythonProcess = spawn(this.pythonBin, [PYTHON_SCRIPT, VECTOR_DB_DIR, this.host, String(this.port), this.modelName], {
+        const child = runWithPluginLogContext(null, () => spawn(this.pythonBin, [PYTHON_SCRIPT, dbDir, this.host, String(this.port), this.modelName], {
             stdio: ['ignore', 'pipe', 'pipe'],
             env: {
                 ...process.env,
@@ -500,33 +658,48 @@ export class VectorDBClient {
                 AI_PLUGIN_VECTOR_MODEL: this.modelName,
                 AI_PLUGIN_VECTOR_AUTH_TOKEN: this.authToken
             }
-        })
+        }))
+        this.pythonProcess = child
 
-        this.pythonProcess.stdout.on('data', data => {
-            const msg = data.toString().trim()
-            if (!msg) return
-            logger.info(`[AI-Plugin] [向量服务] ${msg}`)
-            if (msg.includes('Vector database ready')) this.isReady = true
-            const failedMatch = msg.match(/Vector database init failed:\s*(.+)$/m)
-            if (failedMatch) this.lastError = failedMatch[1].trim()
-        })
-        this.pythonProcess.stderr.on('data', data => {
-            const msg = data.toString().trim()
-            if (msg) logger.warn(`[AI-Plugin] [向量服务] ${msg}`)
-        })
-        this.pythonProcess.on('exit', code => {
-            this.isReady = false
-            if (code !== 0 && !this.lastError) this.lastError = `向量记忆服务已退出: code=${code}`
-            this.initPromise = null
-            this.initStarted = false
-            logger.warn(`[AI-Plugin] 向量记忆服务已退出: code=${code}`)
-        })
-        this.pythonProcess.on('error', err => {
-            this.lastError = err.message
-            this.isReady = false
-            this.initPromise = null
-            this.initStarted = false
-            logger.warn(`[AI-Plugin] 向量记忆服务启动失败: ${err.message}`)
+        runWithPluginLogContext(null, () => {
+            child.stdout.on('data', data => runWithPluginLogContext(null, () => {
+                const msg = data.toString().trim()
+                if (!msg) return
+                logger.info(`[AI-Plugin] [向量服务] ${msg}`)
+                if (msg.includes('Vector database ready')) this.isReady = true
+                const recoveredMatch = msg.match(/Vector database corrupted \((.+?)\), quarantined to (.+?) and recreated clean index/m)
+                if (recoveredMatch) {
+                    this._notifyCorruptionRecovered({
+                        reason: recoveredMatch[1].trim(),
+                        backupPath: recoveredMatch[2].trim()
+                    })
+                }
+                const failedMatch = msg.match(/Vector database init failed:\s*(.+)$/m)
+                if (failedMatch) {
+                    this.lastError = failedMatch[1].trim()
+                    if (isChromaCorruptionText(this.lastError)) this.lastErrorCode = 'chroma_corrupted'
+                }
+            }))
+            child.stderr.on('data', data => runWithPluginLogContext(null, () => {
+                const msg = data.toString().trim()
+                if (msg) logger.warn(`[AI-Plugin] [向量服务] ${msg}`)
+            }))
+            child.on('exit', code => runWithPluginLogContext(null, () => {
+                if (this.pythonProcess === child) this.pythonProcess = null
+                this.isReady = false
+                if (code !== 0 && !this.lastError) this.lastError = `向量记忆服务已退出: code=${code}`
+                this.initPromise = null
+                this.initStarted = false
+                logger.warn(`[AI-Plugin] 向量记忆服务已退出: code=${code}`)
+            }))
+            child.on('error', err => runWithPluginLogContext(null, () => {
+                if (this.pythonProcess === child) this.pythonProcess = null
+                this.lastError = err.message
+                this.isReady = false
+                this.initPromise = null
+                this.initStarted = false
+                logger.warn(`[AI-Plugin] 向量记忆服务启动失败: ${err.message}`)
+            }))
         })
 
         const deadline = Date.now() + STARTUP_TIMEOUT_MS
@@ -535,7 +708,7 @@ export class VectorDBClient {
                 logger.info(`[AI-Plugin] 向量记忆服务启动完成: ${this.serverUrl}`)
                 return true
             }
-            if (this.pythonProcess?.exitCode !== null && !this.isReady) break
+            if (child.exitCode !== null && !this.isReady) break
             await sleep(1500)
         }
         if (!this.lastError) this.lastError = '向量记忆服务启动超时'
@@ -543,19 +716,87 @@ export class VectorDBClient {
         return false
     }
 
-    async waitForReady(timeoutMs = 0) {
+    async waitForReady(timeoutMs = 0, options = {}) {
+        const force = options?.force === true
         if (this.isReady || await this.checkHealth()) return true
-        if (!this.initPromise && this.enabled) this.init().catch(err => {
-            this.lastError = err.message
-            logger.warn(`[AI-Plugin] 向量记忆初始化异常: ${err.message}`)
-        })
+        if (!force && !this.initPromise && this.isInInitBackoff()) return false
+        if (!this.initPromise && this.enabled) {
+            runWithPluginLogContext(null, () => this.init({ force })).catch(err => {
+                this.lastError = err.message
+                runWithPluginLogContext(null, () => logger.warn(`[AI-Plugin] 向量记忆初始化异常: ${err.message}`))
+            })
+        }
         if (!timeoutMs) return false
         const deadline = Date.now() + timeoutMs
         while (Date.now() < deadline) {
             if (this.isReady || await this.checkHealth()) return true
+            if (!this.initPromise && !this.isReady && this.isInInitBackoff()) return false
             await sleep(1000)
         }
         return false
+    }
+
+    async quarantineAndResetStorage(reason = '') {
+        return await runWithPluginLogContext(null, async () => {
+            const rawDir = String(this.dataDir || '').trim()
+            if (!rawDir) throw new Error('向量库目录路径为空')
+            const target = path.resolve(rawDir)
+            const parentDir = path.dirname(target)
+            const baseName = path.basename(target)
+            const homeDir = path.resolve(os.homedir())
+            if (!baseName || baseName === '.' || baseName === '..' || parentDir === target || target === homeDir) {
+                throw new Error(`拒绝隔离不安全的向量库目录: ${target}`)
+            }
+            try {
+                const rawStat = fs.lstatSync(rawDir)
+                if (rawStat.isSymbolicLink()) throw new Error(`拒绝隔离符号链接目录: ${rawDir}`)
+            } catch (err) {
+                if (err?.code !== 'ENOENT') throw err
+            }
+            try {
+                const targetStat = fs.lstatSync(target)
+                if (targetStat.isSymbolicLink()) throw new Error(`拒绝隔离符号链接目录: ${target}`)
+            } catch (err) {
+                if (err?.code !== 'ENOENT') throw err
+            }
+
+            const managedChild = this.pythonProcess
+            this.shutdown()
+            if (managedChild?.pid) {
+                await terminatePid(managedChild.pid).catch(() => {})
+            }
+            if (getListeningSocketInodes(this.port).size > 0) {
+                await this.stopOwnedVectorServer(reason || '隔离损坏向量库目录前停止旧进程')
+            }
+
+            let backupPath = ''
+            if (fs.existsSync(target)) {
+                const stamp = formatBackupTimestamp(new Date())
+                let candidate = path.join(parentDir, `${baseName}.corrupt.${stamp}`)
+                let suffix = 1
+                while (fs.existsSync(candidate)) {
+                    candidate = path.join(parentDir, `${baseName}.corrupt.${stamp}-${suffix++}`)
+                }
+                fs.renameSync(target, candidate)
+                backupPath = candidate
+                pruneOldCorruptBackups(parentDir, baseName, MAX_CORRUPT_BACKUPS)
+            }
+            fs.mkdirSync(target, { recursive: true })
+            this.isReady = false
+            this.initPromise = null
+            this.initStarted = false
+            this.lastError = ''
+            this.lastErrorCode = ''
+            this.clearInitBackoff()
+            this.recoveredFromCorruption = true
+            this.recoveryInfo = {
+                backupPath,
+                reason: String(reason || '').trim(),
+                recoveredAt: new Date().toISOString()
+            }
+            logger.warn(`[AI-Plugin] 已隔离损坏的向量库目录并重建空目录: backup=${backupPath || 'none'}, target=${target}`)
+            return { ok: true, backupPath, dataDir: target }
+        })
     }
 
     enqueueWrite(task) {
@@ -566,7 +807,7 @@ export class VectorDBClient {
 
     recoverAfterRequestFailure(err) {
         if (this.recoveryPromise) return this.recoveryPromise
-        this.recoveryPromise = this._recoverAfterRequestFailure(err).finally(() => {
+        this.recoveryPromise = runWithPluginLogContext(null, () => this._recoverAfterRequestFailure(err)).finally(() => {
             this.recoveryPromise = null
         })
         return this.recoveryPromise
@@ -698,7 +939,12 @@ export class VectorDBClient {
                 model: this.modelName,
                 url: this.serverUrl,
                 dataDir: this.dataDir,
-                error: this.lastError
+                error: this.lastError,
+                errorCode: this.lastErrorCode,
+                inBackoff: this.isInInitBackoff(),
+                nextRetryAt: this.nextInitRetryAt,
+                recovered: this.recoveredFromCorruption,
+                recoveryInfo: this.recoveryInfo
             }
         }
         try {
@@ -714,7 +960,9 @@ export class VectorDBClient {
                 collection: data?.collection || '',
                 serverVersion: data?.server_version || VECTOR_SERVER_PROTOCOL_VERSION,
                 url: this.serverUrl,
-                dataDir: this.dataDir
+                dataDir: this.dataDir,
+                recovered: data?.recovered === true || this.recoveredFromCorruption,
+                recoveryInfo: this.recoveryInfo || (data?.recovery_backup ? { backupPath: data.recovery_backup, reason: data.recovery_reason || '' } : null)
             }
         } catch (err) {
             this.lastError = formatFetchError(err)
@@ -725,7 +973,12 @@ export class VectorDBClient {
                 model: this.modelName,
                 url: this.serverUrl,
                 dataDir: this.dataDir,
-                error: this.lastError
+                error: this.lastError,
+                errorCode: this.lastErrorCode,
+                inBackoff: this.isInInitBackoff(),
+                nextRetryAt: this.nextInitRetryAt,
+                recovered: this.recoveredFromCorruption,
+                recoveryInfo: this.recoveryInfo
             }
         }
     }
@@ -736,7 +989,7 @@ export class VectorDBClient {
     }
 
     async resetNow() {
-        const ready = await this.waitForReady(60000)
+        const ready = await this.waitForReady(60000, { force: true })
         if (!ready) return false
         try {
             const data = await this.requestWithRetries('重置索引', () => postJson(`${this.serverUrl}/reset`, {}, 120000, this.getAuthHeaders()), 2)

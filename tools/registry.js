@@ -805,27 +805,29 @@ ${instruction}
         const payload = { contents: [{ role: 'user', parts: [{ text: prompt }] }] }
         let result = null
         try {
-            if (Array.isArray(client.webSearchIntentModels) && client.webSearchIntentModels.length > 0 && client.quickIntentRequest) {
+            const discoveryStage = options.stage || 'tool_discovery'
+            const discoveryFallbackStage = options.stage ? `${options.stage}_fallback` : 'tool_discovery_fallback'
+            if (Array.isArray(client.webSearchIntentModels) && client.webSearchIntentModels.length > 0 && typeof client.quickIntentRequest === 'function') {
                 result = await client.quickIntentRequest(payload, {
                     requestId: options.requestId,
-                    stage: 'tool_discovery', signal: options.signal, suppressErrorDetails: true
+                    stage: discoveryStage, signal: options.signal, suppressErrorDetails: true
                 })
             }
             if (!result?.success && client.makeRequest) {
                 if (result) logger.warn(`[AI-Plugin] 语义工具发现专用模型不可用，降级到 Flash 模型组${traceSuffix}`)
                 result = await client.makeRequest('chat', payload, 'flash', 768, {
                     requestId: options.requestId,
-                    stage: 'tool_discovery_fallback', signal: options.signal, suppressErrorDetails: true
+                    stage: discoveryFallbackStage, signal: options.signal, suppressErrorDetails: true
                 })
             }
             if (!result?.success || !result.data) {
                 logger.warn(`[AI-Plugin] 语义工具发现无有效模型响应${traceSuffix}`)
-                return { mode: 'ambiguous', tools: [], confidence: 0, reason: result?.error || '语义工具发现模型无返回' }
+                return { mode: 'ambiguous', tools: [], confidence: 0, failed: true, reason: result?.error || '语义工具发现模型无返回' }
             }
             const parsed = this._parseJsonFromText(result.data)
             if (!parsed || typeof parsed !== 'object') {
                 logger.warn(`[AI-Plugin] 语义工具发现结果解析失败${traceSuffix}: 响应字符数=${String(result.data).length}`)
-                return { mode: 'ambiguous', tools: [], confidence: 0, reason: '语义工具发现结果无法解析' }
+                return { mode: 'ambiguous', tools: [], confidence: 0, failed: true, reason: '语义工具发现结果无法解析' }
             }
             const allowed = new Set(available)
             const tools = [...new Set(Array.isArray(parsed.tools) ? parsed.tools : [])]
@@ -846,14 +848,17 @@ ${instruction}
                 model: result.platform || ''
             }
         } catch (err) {
+            if (options.signal?.aborted || isAgentCancellationError(err)) throw err
             logger.warn(`[AI-Plugin] 语义工具发现失败${traceSuffix}: error_type=${safeErrorType(err)}`)
-            return { mode: 'ambiguous', tools: [], confidence: 0, reason: err.message }
+            return { mode: 'ambiguous', tools: [], confidence: 0, failed: true, reason: err.message }
         }
     }
 
     /** 对低置信度工具发现进行一次独立批判和裁决。 */
     async resolveAmbiguousToolIntent(userMessage, client, enabledTools = [], discovery = {}, options = {}) {
         const available = [...new Set(enabledTools)].filter(name => this.tools.has(name))
+        const traceSuffix = getToolTraceSuffix(options, 'tool_intent_adjudication')
+        const suppressDetails = options.suppressErrorDetails === true || String(options.stage || '').startsWith('mobile_')
         const instruction = getPrimaryUserInstruction(options.currentInstruction || userMessage)
         if (!instruction || available.length === 0 || !client?.makeRequest) return null
         const catalog = this.getToolSummaryLines(available).join('\n')
@@ -884,7 +889,9 @@ ${instruction}
         try {
             const result = await client.makeRequest('chat', payload, 'flash', 1200, {
                 requestId: options.requestId,
-                stage: 'tool_intent_adjudication'
+                stage: options.stage || 'tool_intent_adjudication',
+                signal: options.signal,
+                suppressErrorDetails: suppressDetails
             })
             if (!result?.success || !result.data) return null
             const parsed = this._parseJsonFromText(result.data)
@@ -909,7 +916,10 @@ ${instruction}
                 model: result.platform || ''
             }
         } catch (err) {
-            logger.warn(`[AI-Plugin] 意图批判裁决失败: ${err.message}`)
+            if (options.signal?.aborted || isAgentCancellationError(err)) throw err
+            logger.warn(suppressDetails
+                ? `[AI-Plugin] 意图批判裁决失败${traceSuffix}: error_type=${safeErrorType(err)}`
+                : `[AI-Plugin] 意图批判裁决失败${traceSuffix}: ${err.message}`)
             return null
         }
     }
@@ -1188,6 +1198,8 @@ ${instruction}
         }
 
         const now = new Date()
+        const traceSuffix = getToolTraceSuffix(options, 'tool_compile')
+        const suppressDetails = options.suppressErrorDetails === true || String(options.stage || '').startsWith('mobile_')
         const functionSchemas = this.getFunctionSchemasFor(enabledTools)
         const toolDescriptions = this.getToolDetailedLines(enabledTools)
         const toolDescriptionText = toolDescriptions.join('\n\n')
@@ -1235,18 +1247,19 @@ ${instruction}
                 validCalls = validCalls.filter(call => call.name !== 'web_search')
             }
             if (validCalls.length === directCalls.length) {
-                logger.info(`[AI-Plugin] 主模型计划参数已通过 Schema 与意图校验，跳过二次工具编译: ${validCalls.map(call => call.name).join(', ')}`)
+                logger.info(`[AI-Plugin] 主模型计划参数已通过 Schema 与意图校验，跳过二次工具编译${traceSuffix}: ${validCalls.map(call => call.name).join(', ')}`)
                 return {
                     intent: mainPlan.resolved_request || mainPlan.reason || '',
                     tools: validCalls,
+                    blockedTools: guarded.blockedDetails,
                     routedBy: 'main_model_direct',
                     routeStatus: 'completed'
                 }
             }
-            logger.warn(`[AI-Plugin] 主模型直接参数被安全过滤，转入工具编译器复核: ${guarded.blocked.map(call => call.name).join(', ')}`)
+            logger.warn(`[AI-Plugin] 主模型直接参数被安全过滤，转入工具编译器复核${traceSuffix}: ${guarded.blocked.map(call => call.name).join(', ')}`)
         }
 
-        logger.info(`[AI-Plugin] 工具计划编译开始: 主模型计划=${plannedToolNames.join(', ') || '无'}, 可用工具=${enabledTools.join(', ')}, 详细说明=${toolDescriptionText.length}字, 有图片=${hasImages}, 有近期图片=${hasRecentImages}, @成员=${mentionedUserIds.join(', ') || '无'}`)
+        logger.info(`[AI-Plugin] 工具计划编译开始${traceSuffix}: 主模型计划=${plannedToolNames.join(', ') || '无'}, 可用工具=${enabledTools.join(', ')}, 详细说明=${toolDescriptionText.length}字, 有图片=${hasImages}, 有近期图片=${hasRecentImages}, @成员=${mentionedUserIds.join(', ') || '无'}`)
 
         const compilePrompt = `当前时间：${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日。
 你是工具调用编译器，相当于主模型的协处理器。主模型已经读取完整上下文并决定了是否需要工具；你不要重新判断用户真实意图，只把主模型的工具计划编译成可执行 JSON。
@@ -1311,35 +1324,43 @@ ${JSON.stringify(mainPlan, null, 2)}
             }
 
             let result = null
-            if (client.webSearchIntentModels.length > 0) {
+            const compileStage = options.stage || 'tool_compile'
+            const compileFallbackStage = options.stage ? `${options.stage}_fallback` : 'tool_compile_fallback'
+            if (Array.isArray(client.webSearchIntentModels) && client.webSearchIntentModels.length > 0 && typeof client.quickIntentRequest === 'function') {
                 result = await client.quickIntentRequest(payload, {
                     requestId: options.requestId,
-                    stage: 'tool_compile'
+                    stage: compileStage,
+                    signal: options.signal,
+                    suppressErrorDetails: suppressDetails
                 })
                 if (!result?.success) {
-                    logger.warn('[AI-Plugin] 工具计划编译专用模型失败，降级到 Flash 模型组')
+                    logger.warn(`[AI-Plugin] 工具计划编译专用模型失败，降级到 Flash 模型组${traceSuffix}`)
                 }
             }
 
             if (!result?.success) {
                 result = await client.makeRequest('chat', payload, 'flash', 1024, {
                     requestId: options.requestId,
-                    stage: 'tool_compile_fallback'
+                    stage: compileFallbackStage,
+                    signal: options.signal,
+                    suppressErrorDetails: suppressDetails
                 })
             }
 
             if (!result.success || !result.data) {
-                logger.warn('[AI-Plugin] 工具计划编译 LLM 调用失败')
+                logger.warn(`[AI-Plugin] 工具计划编译 LLM 调用失败${traceSuffix}`)
                 return { intent: mainPlan.reason || '', tools: [], routeStatus: 'failed' }
             }
 
             const analysisText = String(result.data || '').trim()
             const modelInfo = result.platform ? ` [${result.platform}]` : ''
-            logger.info(`[AI-Plugin] 工具计划编译${modelInfo} 返回: "${analysisText.slice(0, 300)}"`)
+            logger.info(suppressDetails
+                ? `[AI-Plugin] 工具计划编译${modelInfo}${traceSuffix} 收到模型响应: 字符数=${analysisText.length}`
+                : `[AI-Plugin] 工具计划编译${modelInfo}${traceSuffix} 返回: "${analysisText.slice(0, 300)}"`)
 
             const parsed = this._parseJsonFromText(analysisText)
             if (!parsed) {
-                logger.warn('[AI-Plugin] 工具计划编译 JSON 解析失败')
+                logger.warn(`[AI-Plugin] 工具计划编译 JSON 解析失败${traceSuffix}: 响应字符数=${analysisText.length}`)
                 return { intent: mainPlan.reason || '', tools: [], routeStatus: 'failed' }
             }
 
@@ -1362,7 +1383,7 @@ ${JSON.stringify(mainPlan, null, 2)}
                 authorizedToolNames: normalizeAuthorizedToolNames(options.authorizedToolNames)
             })
             if (guarded.blocked.length > 0) {
-                logger.warn(`[AI-Plugin] 工具计划编译安全过滤: ${guarded.blocked.map(call => call.name).join(', ')}`)
+                logger.warn(`[AI-Plugin] 工具计划编译安全过滤${traceSuffix}: ${guarded.blocked.map(call => call.name).join(', ')}`)
             }
             validCalls = guarded.tools
 
@@ -1375,10 +1396,15 @@ ${JSON.stringify(mainPlan, null, 2)}
             }
 
             const intent = parsed.intent || mainPlan.resolved_request || mainPlan.reason || ''
-            logger.info(`[AI-Plugin] 工具计划编译决定调用 ${validCalls.length} 个工具: ${validCalls.map(t => t.name).join(', ')}`)
+            logger.info(`[AI-Plugin] 工具计划编译决定调用 ${validCalls.length} 个工具${traceSuffix}: ${validCalls.map(t => t.name).join(', ')}`)
             return { intent, tools: validCalls, blockedTools: guarded.blockedDetails, routedBy: 'main_model_plan', routeStatus: 'completed' }
         } catch (err) {
-            logger.warn('[AI-Plugin] 工具计划编译失败:', err)
+            if (options.signal?.aborted || isAgentCancellationError(err)) throw err
+            if (suppressDetails) {
+                logger.warn(`[AI-Plugin] 工具计划编译失败${traceSuffix}: error_type=${safeErrorType(err)}`)
+            } else {
+                logger.warn(`[AI-Plugin] 工具计划编译失败${traceSuffix}:`, err)
+            }
             return { intent: mainPlan.reason || '', tools: [], routeStatus: 'failed' }
         }
     }

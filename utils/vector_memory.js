@@ -1,4 +1,4 @@
-import { pluginLogger as logger } from './plugin_logger.js'
+import { pluginLogger as logger, runWithPluginLogContext } from './plugin_logger.js'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { Config } from './config.js'
 import { buildSpeakerMeta, getTurnChannelLabel, getTurnSpeakerLabel, getTurnText, normalizeTurnMeta } from './speaker_context.js'
 import { ensureDir, formatDBTimestampToBeijing, getDBTimestamp, getTodayDateStr } from './common.js'
-import { vectorDB } from './vector_db.js'
+import { isChromaCorruptionText, vectorDB } from './vector_db.js'
 
 const VECTOR_DOC_MAX_CHARS = 4000
 const AUTO_CONTEXT_TOP_K = 6
@@ -21,6 +21,8 @@ const VECTOR_TEXT_CHUNK_CHARS = 1600
 const VECTOR_TEXT_CHUNK_OVERLAP = 180
 const VECTOR_STATE_SOURCES = ['user_histories', 'group_message_logs', 'memory_checkpoints', 'summary_cache', 'user_profiles']
 let activeMigration = null
+let managedDb = null
+let pendingCorruptionRebuild = false
 
 function stripLoneSurrogates(value) {
     const text = String(value ?? '')
@@ -163,6 +165,51 @@ function writeVectorState(state) {
     fs.writeFileSync(VECTOR_STATE_FILE, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
     return next
 }
+
+function clearVectorStateFile() {
+    try {
+        if (fs.existsSync(VECTOR_STATE_FILE)) fs.unlinkSync(VECTOR_STATE_FILE)
+        return true
+    } catch (err) {
+        logger.warn(`[AI-Plugin] 清理旧向量索引状态文件失败: ${err.message}`)
+        return false
+    }
+}
+
+function scheduleCorruptionAutoRebuild(info = {}) {
+    runWithPluginLogContext(null, () => {
+        clearVectorStateFile()
+        const backupNote = info?.backupPath ? `，旧索引已隔离至 ${info.backupPath}` : ''
+        logger.warn(`[AI-Plugin] 向量库已从损坏自动重建空索引${backupNote}，旧索引进度已重置`)
+        if (!managedDb || Config.enable_vector_memory === false) return
+        if (activeMigration || pendingCorruptionRebuild) {
+            logger.info('[AI-Plugin] 已有向量重建/迁移任务在运行或排队，跳过重复自动重建')
+            return
+        }
+        pendingCorruptionRebuild = true
+        const timer = setTimeout(() => {
+            runWithPluginLogContext(null, () => {
+                pendingCorruptionRebuild = false
+                if (!managedDb || Config.enable_vector_memory === false || activeMigration) return
+                logger.info('[AI-Plugin] 开始后台自动从 SQLite 重建向量索引（损坏自愈）')
+                migrateVectorMemoryFromSQLite(managedDb, { rebuild: false })
+                    .then(res => {
+                        if (res?.ok) {
+                            logger.info(`[AI-Plugin] 向量库损坏自愈自动重建完成: rows=${res.rows || 0}, docs=${res.docs || 0}`)
+                        } else if (!res?.running) {
+                            logger.warn(`[AI-Plugin] 向量库损坏自愈自动重建未完成: ${res?.error || '未知原因'}`)
+                        }
+                    })
+                    .catch(err => {
+                        logger.warn(`[AI-Plugin] 向量库损坏自愈自动重建异常: ${err?.message || err}`)
+                    })
+            })
+        }, 1000)
+        timer.unref?.()
+    })
+}
+
+vectorDB.onCorruptionRecovered(info => scheduleCorruptionAutoRebuild(info))
 
 function textFromParts(parts = []) {
     if (!Array.isArray(parts)) return ''
@@ -520,6 +567,7 @@ export function formatSemanticMemoryContext(hits = [], options = {}) {
 }
 
 export async function buildSemanticMemoryContext(db, query, options = {}) {
+    if (db && !managedDb) managedDb = db
     if (Config.enable_vector_memory === false) return ''
     const text = String(query || '').trim()
     if (text.length < 3) return ''
@@ -564,15 +612,16 @@ async function notifyProgress(onProgress, payload) {
     }
 }
 
-async function ensureVectorReadyForMigration() {
+async function ensureVectorReadyForMigration(options = {}) {
+    const force = options?.force === true
     if (Config.enable_vector_memory === false) {
         return { ok: false, error: '本地向量记忆未启用，请先在 models_config.yaml 设置 enable_vector_memory: true。' }
     }
-    const started = await vectorDB.init()
+    const started = await vectorDB.init({ force })
     if (!started) {
         return { ok: false, error: vectorDB.lastError || '本地向量服务启动失败。' }
     }
-    const ready = await vectorDB.waitForReady(60000)
+    const ready = await vectorDB.waitForReady(60000, { force })
     if (!ready) {
         return { ok: false, error: vectorDB.lastError || '本地向量服务尚未就绪。' }
     }
@@ -675,11 +724,27 @@ async function migrateProfiles({ db, state, onProgress }) {
 
 async function runVectorMigration(db, options = {}) {
     if (!db) return { ok: false, error: '数据库未就绪。' }
-    const ready = await ensureVectorReadyForMigration()
-    if (!ready.ok) return ready
-
+    managedDb = db
     const rebuild = options.rebuild === true
     const onProgress = options.onProgress
+    let ready = await ensureVectorReadyForMigration({ force: true })
+    let quarantinedCorruptIndex = false
+    if (!ready.ok && rebuild && (
+        vectorDB.lastErrorCode === 'chroma_corrupted'
+        || isChromaCorruptionText(ready.error)
+        || isChromaCorruptionText(vectorDB.lastError)
+    )) {
+        await notifyProgress(onProgress, { phase: 'reset', label: '检测到向量索引损坏，正在隔离损坏目录并重建' })
+        try {
+            await vectorDB.quarantineAndResetStorage(ready.error || vectorDB.lastError)
+            clearVectorStateFile()
+            quarantinedCorruptIndex = true
+            ready = await ensureVectorReadyForMigration({ force: true })
+        } catch (err) {
+            return { ok: false, error: `隔离损坏向量库目录失败: ${err.message}` }
+        }
+    }
+    if (!ready.ok) return ready
     const batchSize = Math.max(10, Math.min(Number(options.batchSize) || VECTOR_MIGRATION_BATCH_SIZE, 500))
     const startedAt = Date.now()
     const sqliteCounts = await db.getVectorSourceCounts()
@@ -694,9 +759,17 @@ async function runVectorMigration(db, options = {}) {
     }
 
     if (rebuild) {
-        await notifyProgress(onProgress, { phase: 'reset', label: '清空向量索引' })
-        const resetOk = await vectorDB.reset()
-        if (!resetOk) return { ok: false, error: vectorDB.lastError || '向量索引重置失败。' }
+        if (!quarantinedCorruptIndex) {
+            await notifyProgress(onProgress, { phase: 'reset', label: '清空向量索引' })
+            let resetOk = await vectorDB.reset()
+            if (!resetOk && isChromaCorruptionText(vectorDB.lastError)) {
+                await vectorDB.quarantineAndResetStorage(vectorDB.lastError)
+                clearVectorStateFile()
+                const recoveredReady = await ensureVectorReadyForMigration({ force: true })
+                resetOk = recoveredReady.ok
+            }
+            if (!resetOk) return { ok: false, error: vectorDB.lastError || '向量索引重置失败。' }
+        }
         state = createVectorState({ mode: 'rebuild' })
     } else if (!state) {
         state = createVectorState({ mode: 'migrate' })
@@ -817,6 +890,7 @@ export async function migrateVectorMemoryFromSQLite(db, options = {}) {
 }
 
 export async function getVectorMemoryStatus(db) {
+    if (db && !managedDb) managedDb = db
     const sqliteCounts = db?.getVectorSourceCounts ? await db.getVectorSourceCounts().catch(err => ({ error: err.message })) : null
     const stats = await vectorDB.stats()
     return {
@@ -828,19 +902,28 @@ export async function getVectorMemoryStatus(db) {
         stateFile: VECTOR_STATE_FILE,
         state: readVectorState(),
         sqliteCounts,
-        vectorStats: stats
+        vectorStats: stats,
+        recovered: stats?.recovered === true || vectorDB.recoveredFromCorruption === true,
+        recoveryInfo: stats?.recoveryInfo || vectorDB.recoveryInfo || null,
+        inBackoff: stats?.inBackoff === true,
+        nextRetryAt: Number(stats?.nextRetryAt || 0)
     }
 }
 
 export const vectorMemory = {
     async init({ db } = {}) {
+        if (db) managedDb = db
         if (Config.enable_vector_memory === false) return false
         const ok = await vectorDB.init()
         if (!ok) return false
-        if (db) {
-            setTimeout(() => this.backfillRecent(db).catch(err => {
-                logger.warn(`[AI-Plugin] 向量记忆后台回填失败: ${err.message}`)
-            }), 5000)
+        if (db && !activeMigration && !pendingCorruptionRebuild) {
+            const timer = setTimeout(() => {
+                if (activeMigration || pendingCorruptionRebuild) return
+                this.backfillRecent(db).catch(err => {
+                    logger.warn(`[AI-Plugin] 向量记忆后台回填失败: ${err.message}`)
+                })
+            }, 5000)
+            timer.unref?.()
         }
         return true
     },

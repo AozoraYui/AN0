@@ -12,7 +12,7 @@ const MODEL_PLANNED_READ_ONLY_TOOLS = new Set([
     'group_member_aliases', 'group_member_list', 'group_member_resolve',
     'memory_search', 'config_manage'
 ])
-const SHELL_COMMAND_LITERAL_PATTERN = '(?:sudo\\s+)?(?:rm|cp|mv|mkdir|touch|ln|chmod|chown|dd|kill|pkill|reboot|shutdown|mount|umount|apt(?:-get)?|dpkg|pacman|dnf|yum|zypper|snap|flatpak|git|npm|pnpm|yarn|bun|node|python3?|pip3?|cargo|rustc|go|make|bash|sh|zsh|systemctl|service|journalctl|docker|podman|pm2|grep|rg|find|ls|cat|tail|head|less|more|nmap|ip|ss|netstat|ufw|iptables|tmux|sqlite3?|curl|wget|jq|sed|awk|tar|gzip|xz|zip|unzip|rsync|ssh|scp|df|du|ps|top|free|whoami|pwd|env|xargs|tee|sort|uniq|cut|tr|wc|file|stat)\\b'
+const SHELL_COMMAND_LITERAL_PATTERN = '(?:sudo\\s+)?(?:rm|cp|mv|mkdir|touch|ln|chmod|chown|dd|kill|pkill|reboot|shutdown|mount|umount|apt(?:-get)?|dpkg|pacman|dnf|yum|zypper|snap|flatpak|git|npm|pnpm|yarn|bun|node|python3?|pip3?|cargo|rustc|go|make|bash|sh|zsh|systemctl|service|journalctl|docker|podman|pm2|grep|rg|find|ls|cat|tail|head|less|more|nmap|ip|ss|netstat|ufw|iptables|tmux|sqlite3?|curl|wget|jq|sed|awk|tar|gzip|xz|zip|unzip|rsync|ssh|scp|df|du|ps|top|free|whoami|pwd|env|xargs|tee|sort|uniq|cut|tr|wc|file|stat|smartctl|lsblk|nvme|sensors|blkid|hdparm|lscpu|lspci|lsusb|dmesg)\\b'
 const SHELL_CODE_LITERAL_PATTERN = '`[^`\\n]+`'
 const SHELL_TOOL_NAMES = new Set(['shell_exec', 'shell_session'])
 
@@ -809,6 +809,19 @@ function isPortDiagnosticHowToQuestion(text) {
     return /(?:怎么|如何|怎样).{0,12}(?:查看|查询|检查|检测|诊断|确认|看|查).{0,20}(?:端口|监听|占用|连接|socket|TCP|UDP)|(?:端口|监听|占用|连接|socket|TCP|UDP).{0,24}(?:怎么|如何|怎样)(?:查看|查询|检查|检测|诊断|确认|看|查)|(?:查看|查询|检查|检测|诊断)(?:端口|监听|占用|连接).{0,16}(?:教程|方法|步骤|命令)|(?:什么|哪条|哪个|用什么).{0,8}命令.{0,20}(?:端口|监听|占用|连接)/i.test(value)
 }
 
+function isHardwareOrSystemHowToQuestion(text) {
+    const value = getPrimaryUserInstruction(text)
+    if (!value) return false
+    const hasDirectLiveInspection = /(?:帮我|替我|代我|给我|麻烦你?|拜托你?|请你?(?!问|教)|你(?:帮我|给我)?)\s*(?:读(?:一下|下|一读)?|读取|查(?:一下|下|查)?|查看|查询|看(?:一下|下|看|一眼)?|检查|检测|诊断|排查|获取|扫描|拉取|拉(?:一下|下))\s*(?:一下|下)?\s*(?:(?:这台|当前|本机|我(?:们)?的)?(?:服务器|主机|系统|机器|硬盘|磁盘|固态|机械盘|存储|块设备|分区|smart|S\.M\.A\.R\.T|nvme|ssd|hdd|传感器|硬件|温度))/i.test(value)
+    if (hasDirectLiveInspection) return false
+    return /(?:怎么|如何|怎样).{0,14}(?:查(?:看|询)?|看|读(?:取)?|检测|检查|诊断|获取|解读|判断|看懂|用).{0,24}(?:硬盘|磁盘|固态|机械盘|存储|块设备|分区|\bsmart\b|S\.M\.A\.R\.T|\bnvme\b|\bssd\b|\bhdd\b|传感器|硬件|温度|健康|smartctl|lsblk|sensors|hdparm|blkid|服务器|系统|主机)/i.test(value)
+        || /(?:硬盘|磁盘|固态|机械盘|存储|块设备|分区|\bsmart\b|S\.M\.A\.R\.T|\bnvme\b|\bssd\b|\bhdd\b|传感器|硬件|温度|健康|smartctl|lsblk|sensors|hdparm|blkid|服务器(?:信息|状态)|系统(?:信息|状态)|主机(?:信息|状态)).{0,24}(?:怎么|如何|怎样)(?:查(?:看|询)?|看|读(?:取)?|检测|检查|诊断|获取|解读|判断|看懂|用)/i.test(value)
+        || /(?:smartctl|lsblk|nvme|sensors|blkid|hdparm|lscpu|lspci|lsusb|dmesg|\bsmart\b|S\.M\.A\.R\.T).{0,16}(?:是什么|是啥|什么意思|什么含义|干嘛的|做什么用|有什么用|怎么用|如何用|用法|教程|参数说明|选项说明|区别)/i.test(value)
+        || /(?:查(?:看|询)?|检测|检查|诊断|读取)(?:硬盘|磁盘|固态|机械盘|\bsmart\b|S\.M\.A\.R\.T|\bnvme\b|传感器|硬件|温度|服务器信息|系统信息).{0,16}(?:教程|方法|步骤|命令|指南)/i.test(value)
+        || /(?:什么|哪条|哪个|用什么).{0,10}(?:命令|工具).{0,20}(?:查(?:看|询)?|看|检测|检查|诊断|读取).{0,16}(?:硬盘|磁盘|\bsmart\b|S\.M\.A\.R\.T|\bnvme\b|传感器|硬件|温度|健康|服务器|系统|主机)/i.test(value)
+        || /(?:硬盘|磁盘|固态|机械盘|\bnvme\b|\bssd\b|\bhdd\b|CPU|GPU|主板|服务器|传感器).{0,12}温度.{0,12}(?:多少|几度|多大|一般|通常).{0,10}(?:正常|合适|算高|偏高|危险|安全)/i.test(value)
+}
+
 export function hasExplicitPortDiagnosticIntent(text) {
     const value = getPrimaryUserInstruction(text)
     if (!value) return false
@@ -836,7 +849,7 @@ export function hasExplicitShellIntent(text, toolName = '') {
     const value = getPrimaryUserInstruction(text)
     if (!value || isShellCommandDiscussion(value)) return false
     if (toolName === 'shell_exec' && parsePluginUpdateRequest(value)) return true
-    const commandKeywords = 'ssh|scp|rsync|git|npm|pnpm|node|python3?|bash|sh|zsh|systemctl|docker|pm2|grep|rg|find|ls|cat|tail|head|nmap|ip|tmux|sqlite3|sqlite|curl|wget|jq|sed|awk'
+    const commandKeywords = 'ssh|scp|rsync|git|npm|pnpm|node|python3?|bash|sh|zsh|systemctl|docker|pm2|grep|rg|find|ls|cat|tail|head|nmap|ip|tmux|sqlite3|sqlite|curl|wget|jq|sed|awk|smartctl|lsblk|nvme|sensors|blkid|hdparm|lscpu|lspci|lsusb|dmesg|journalctl|df|du|free|uptime'
     const shellKeywords = `${commandKeywords}|shell|命令|终端`
     const sessionWords = '(?:tmux|ai-shell|shell\\s*session|shell会话|shell窗口|独立shell|终端会话)'
     if (toolName === 'shell_session'
@@ -850,6 +863,7 @@ export function hasExplicitShellIntent(text, toolName = '') {
     }
     if (isQuestionAboutTool(value, shellKeywords)) return false
     if (isPortDiagnosticHowToQuestion(value)) return false
+    if (isHardwareOrSystemHowToQuestion(value)) return false
     if (hasExplicitLocalFileMutationIntent(value)) return true
     if (hasExplicitLocalFileDiscoveryIntent(value)) return true
     if (hasExplicitSystemOperationIntent(value)) return true
@@ -871,8 +885,13 @@ export function hasExplicitShellIntent(text, toolName = '') {
     if (new RegExp(`(?:${commandKeywords}).{0,10}(?:命令).{0,16}(?:查|看|读取|查询|检查|列出)`, 'i').test(value)) return true
     if (/(?:git|commit|提交|提交记录|变更记录|更新记录|改动记录|changelog|change\s*log).{0,40}(?:记录|历史|日志|log|提交|commit|变更|改动|更新|最近|最新|前\s*\d{1,4}\s*条)|(?:记录|历史|日志|log|提交|commit|变更|改动|更新|最近|最新|前\s*\d{1,4}\s*条).{0,40}(?:git|commit|提交|提交记录|变更记录|更新记录|改动记录|changelog|change\s*log)/i.test(value)) return true
     if (/(?:插件|AI-Plugin|仓库|repo|repository|代码).{0,40}(?:git|commit|提交|提交记录|变更记录|更新记录|改动记录|changelog|change\s*log|历史|日志)|(?:git|commit|提交|提交记录|变更记录|更新记录|改动记录|changelog|change\s*log|历史|日志).{0,40}(?:插件|AI-Plugin|仓库|repo|repository|代码)/i.test(value)) return true
-    if (/(?:更新|拉取|重启|启动|停止|检查|诊断|搜索|查|看).{0,16}(?:插件|仓库|代码|服务|进程|容器|日志|服务器|系统|主机)/i.test(value)) return true
-    if (/(?:插件|仓库|代码|服务|进程|容器|日志|服务器|系统|主机).{0,16}(?:更新|拉取|重启|启动|停止|检查|诊断|搜索|查|看)/i.test(value)) return true
+    if (!isHardwareOrSystemHowToQuestion(value)) {
+        if (/(?:更新|拉取|重启|启动|停止|检查|检测|诊断|排查|搜索|查(?:一下|下|查)?|查看|查询|看(?:一下|下|看|一眼)?|读(?:一下|下|一读)?|读取|获取).{0,24}(?:插件|仓库|代码|服务|进程|容器|日志|服务器|系统|主机)/i.test(value)) return true
+        if (/(?:插件|仓库|代码|服务|进程|容器|日志|服务器|系统|主机).{0,24}(?:更新|拉取|重启|启动|停止|检查|检测|诊断|排查|搜索|查(?:一下|下|查)?|查看|查询|看(?:一下|下|看|一眼)?|读(?:一下|下|一读)?|读取|获取)/i.test(value)) return true
+        const hardwareReadAction = '(?:读(?:一下|下|一读)?|读取|查(?:一下|下|查)?|查看|查询|看(?:一下|下|看|一眼)?|检查|检测|诊断|排查|获取|扫描|拉取|拉(?:一下|下))'
+        const hardwareTarget = '(?:硬盘|磁盘|固态|机械盘|存储|块设备|分区|\\bsmart\\b|S\\.M\\.A\\.R\\.T|\\bnvme\\b|\\bssd\\b|\\bhdd\\b|\\bsmartctl\\b|\\blsblk\\b|\\bsensors\\b|\\bhdparm\\b|\\bblkid\\b|传感器|硬件(?:信息|状态)?|健康(?:度|状态)|阵列|\\braid\\b|(?:CPU|GPU|主板|硬盘|磁盘|服务器|主机|系统|传感器|硬件)\\s*温度)'
+        if (new RegExp(`${hardwareReadAction}.{0,24}${hardwareTarget}|${hardwareTarget}.{0,24}${hardwareReadAction}`, 'i').test(value)) return true
+    }
     return false
 }
 
@@ -1088,7 +1107,7 @@ export function detectToolIntentFamilies(text, options = {}) {
     add(Boolean(parseGroupSendRequest(value)), 'group_send')
     add(Boolean(parseGroupLeaveRequest(value)), 'group_leave')
     add(hasExplicitWeatherIntent(value), 'weather')
-    add(/(?:系统(?:信息|状态)|服务器(?:信息|状态)|主机(?:信息|状态)|运行状态|磁盘|内存|CPU|负载|进程|服务状态|系统时间|当前时间|现在几点|几点了)/i.test(value), 'system')
+    add(!isHardwareOrSystemHowToQuestion(value) && /(?:系统(?:信息|状态)|服务器(?:信息|状态)|主机(?:信息|状态)|运行状态|磁盘|硬盘|固态|机械盘|块设备|内存|CPU|负载|进程|服务状态|系统时间|当前时间|现在几点|几点了|\bsmart\b|S\.M\.A\.R\.T|\bnvme\b|smartctl|lsblk|sensors|传感器|硬件(?:信息|状态)|(?:CPU|GPU|主板|硬盘|磁盘|服务器|主机|系统|传感器|硬件)\s*温度)/i.test(value), 'system')
     add(/(?:这个人是谁|这人是谁|他是谁|她是谁|@.{0,12}是谁|外号|绰号|群里.{0,12}叫|谁(?:被)?叫|称呼记录|群内称呼)/i.test(value), 'member_alias')
     add(hasExplicitGroupRequestListIntent(value), 'group_request_list')
     add(['group_mute', 'group_whole_mute', 'group_kick', 'group_set_card', 'group_set_title', 'group_essence', 'group_request_handle']
@@ -1302,7 +1321,8 @@ export function isExplicitToolIntent(toolName, text, options = {}) {
         case 'weather':
             return hasExplicitWeatherIntent(text)
         case 'system_info':
-            return /(?:系统(?:信息|状态)|服务器(?:信息|状态)|主机(?:信息|状态)|运行状态|磁盘|内存|CPU|负载|进程|服务状态|系统时间|当前时间|现在几点|几点了)/i.test(getPrimaryUserInstruction(text))
+            return !isHardwareOrSystemHowToQuestion(text)
+                && /(?:系统(?:信息|状态)|服务器(?:信息|状态)|主机(?:信息|状态)|运行状态|磁盘|硬盘|内存|CPU|负载|进程|服务状态|系统时间|当前时间|现在几点|几点了|传感器|硬件(?:信息|状态)|(?:CPU|GPU|主板|硬盘|磁盘|服务器|主机|系统|传感器|硬件)\s*温度)/i.test(getPrimaryUserInstruction(text))
         case 'group_chat_context':
             return hasExplicitGroupChatContextIntent(text)
         case 'group_chat_digest':

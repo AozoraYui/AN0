@@ -1729,7 +1729,7 @@ export class AIDatabase {
                 sql += ' AND group_id = ?'
                 params.push(groupIdStr)
             }
-            sql += ' ORDER BY updated_at DESC LIMIT 1'
+            sql += ' ORDER BY updated_at DESC, rowid DESC LIMIT 1'
             this.db.get(sql, params, (err, row) => {
                 if (err) reject(err)
                 else resolve(this.normalizeAgentTaskRow(row))
@@ -1758,7 +1758,7 @@ export class AIDatabase {
                 SELECT *
                 FROM agent_tasks
                 WHERE ${where.join(' AND ')}
-                ORDER BY updated_at DESC
+                ORDER BY updated_at DESC, rowid DESC
                 LIMIT ?
             `, params, (err, rows) => {
                 if (err) reject(err)
