@@ -219,7 +219,9 @@ try {
     // 5. file_access.js sensitive path protection for chroma_db.corrupt.*
     assert.equal(isSensitiveWorkspacePath(path.join(PLUGIN_DIR, 'data', 'chroma_db.corrupt.20261211-012000', 'chroma.sqlite3')), true)
     assert.equal(isSensitiveWorkspacePath(path.join(PLUGIN_DIR, 'data', 'chroma_db.corrupt.20261211-012000')), true)
+    assert.equal(isSensitiveWorkspacePath(path.join(PLUGIN_DIR, 'data', '.chroma_db.lock')), true)
     assert.ok(WORKSPACE_SENSITIVE_RG_EXCLUDES.includes('!**/data/chroma_db*/**'))
+    assert.ok(WORKSPACE_SENSITIVE_RG_EXCLUDES.includes('!**/data/.chroma_db.lock'))
 
     // 6. #ai向量重建 deadlock recovery & corruption callback clearing stale vector_index_state.json
     await fsp.mkdir(path.dirname(VECTOR_STATE_FILE), { recursive: true })
@@ -334,20 +336,39 @@ from chromadb.api.shared_system_client import SharedSystemClient
 class InternalError(Exception):
     pass
 
+import time
+
+def _append_event(name):
+    log_path = os.environ.get("MOCK_EVENT_LOG", "")
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(f"{name}\\n")
+            fh.flush()
+
 class _FakeSystem:
     def __init__(self, state):
         self._state = state
     def stop(self):
         self._state["stopped"] += 1
+        _append_event("system_stop")
 
 class _FakeCollection:
     def __init__(self, db_path, system_state):
         self.db_path = db_path
         self._system_state = system_state
+        self._docs = {}
     def count(self):
         if os.path.exists(os.path.join(self.db_path, "CORRUPT_MARKER")):
             raise InternalError("Error executing plan: Error sending backfill request to compactor: Failed to apply logs to the hnsw segment writer")
-        return 0
+        return len(self._docs)
+    def upsert(self, ids, embeddings=None, documents=None, metadatas=None):
+        _append_event("upsert_start")
+        delay_ms = int(os.environ.get("MOCK_UPSERT_DELAY_MS", "0") or "0")
+        if delay_ms > 0:
+            time.sleep(delay_ms / 1000.0)
+        for doc_id in ids:
+            self._docs[doc_id] = True
+        _append_event("upsert_done")
 
 class PersistentClient:
     _cache = {}
@@ -408,7 +429,7 @@ class PersistentClient:
         assert.ok(healthData, `vector_server.py should auto-recover and become ready; output:\n${pyAutoOut}`)
         assert.equal(healthData.ready, true)
         assert.equal(healthData.recovered, true)
-        assert.equal(healthData.server_version, '2026-12-11.1')
+        assert.equal(healthData.server_version, '2026-12-11.2')
         assert.ok(healthData.recovery_backup && fs.existsSync(path.join(healthData.recovery_backup, 'CORRUPT_MARKER')))
         assert.equal(fs.existsSync(path.join(pyAutoDir, 'CORRUPT_MARKER')), false, 'clean chroma_db must not have corrupt marker')
         const modelLoads = (await fsp.readFile(loadLog, 'utf8')).trim().split('\n').filter(Boolean)
@@ -479,7 +500,210 @@ class PersistentClient:
         else process.env.PYTHONPATH = origPythonPath
     }
 
-    console.log('vector_db_eval: passed (transient retry, backoff, ALS log isolation, quarantine & retention, rebuild deadlock fix, sensitive path guard, python HNSW auto-recovery & non-zero exit)')
+
+    // Scenario 7D: Graceful SIGTERM mid-write finishes in-flight upsert, sends HTTP 200, then flushes _system.stop() and exits 0
+    const pyGraceDir = path.join(tempRoot, 'py-grace', 'chroma_db')
+    const graceEventLog = path.join(tempRoot, 'py-grace', 'events.log')
+    await fsp.mkdir(pyGraceDir, { recursive: true })
+    const portGrace = await getFreePort()
+    const pyGrace = spawn('python3', [VECTOR_SERVER_PY, pyGraceDir, '127.0.0.1', String(portGrace), 'mock-model'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+            ...process.env,
+            PYTHONUNBUFFERED: '1',
+            PYTHONPATH: mockSite,
+            AI_PLUGIN_VECTOR_AUTH_TOKEN: token,
+            MOCK_UPSERT_DELAY_MS: '350',
+            MOCK_EVENT_LOG: graceEventLog
+        }
+    })
+    let pyGraceOut = ''
+    pyGrace.stdout.on('data', d => { pyGraceOut += d.toString() })
+    pyGrace.stderr.on('data', d => { pyGraceOut += d.toString() })
+    try {
+        let ready = false
+        const deadline = Date.now() + 10000
+        while (Date.now() < deadline) {
+            try {
+                const res = await fetch(`http://127.0.0.1:${portGrace}/health`, {
+                    headers: { Authorization: `Bearer ${token}` },
+                    signal: AbortSignal.timeout(2000)
+                })
+                if (res.ok && (await res.json()).ready) { ready = true; break }
+            } catch { /* wait */ }
+            await new Promise(r => setTimeout(r, 80))
+        }
+        assert.equal(ready, true, `pyGrace should become ready; output:\n${pyGraceOut}`)
+
+        const addPromise = fetch(`http://127.0.0.1:${portGrace}/add`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ id: 'grace-doc-1', text: 'in-flight write during SIGTERM' }),
+            signal: AbortSignal.timeout(5000)
+        })
+        const waitStartDeadline = Date.now() + 5000
+        while (Date.now() < waitStartDeadline) {
+            if (fs.existsSync(graceEventLog) && (await fsp.readFile(graceEventLog, 'utf8')).includes('upsert_start')) break
+            await new Promise(r => setTimeout(r, 20))
+        }
+        pyGrace.kill('SIGTERM')
+        const addRes = await addPromise
+        assert.equal(addRes.status, 200, 'in-flight write started before SIGTERM must finish and return HTTP 200')
+        const addJson = await addRes.json()
+        assert.equal(addJson.success, true)
+        const graceCode = await waitForChildExit(pyGrace, 10000)
+        assert.equal(graceCode, 0, `graceful SIGTERM shutdown must exit 0; got ${graceCode}\n${pyGraceOut}`)
+        const events = (await fsp.readFile(graceEventLog, 'utf8')).trim().split('\n').filter(Boolean)
+        assert.deepEqual(events, ['upsert_start', 'upsert_done', 'system_stop'], `expected strict flush order, got ${JSON.stringify(events)}`)
+        assert.match(pyGraceOut, /Received SIGTERM, shutting down vector server gracefully/)
+        assert.match(pyGraceOut, /Vector database flushed and closed cleanly/)
+    } finally {
+        if (pyGrace.exitCode === null) pyGrace.kill('SIGKILL')
+    }
+
+    // Scenario 7E: Exclusive single-instance storage lock blocks concurrent open AND hands off cleanly across restart
+    const pyLockParent = path.join(tempRoot, 'py-lock')
+    const pyLockDir = path.join(pyLockParent, 'chroma_db')
+    const lockEventLog = path.join(pyLockParent, 'events.log')
+    await fsp.mkdir(pyLockDir, { recursive: true })
+    const portLock1 = await getFreePort()
+    const portLock2 = await getFreePort()
+    const portLock3 = await getFreePort()
+    const waitReady = async (port) => {
+        const deadline = Date.now() + 10000
+        while (Date.now() < deadline) {
+            try {
+                const res = await fetch(`http://127.0.0.1:${port}/health`, {
+                    headers: { Authorization: `Bearer ${token}` },
+                    signal: AbortSignal.timeout(2000)
+                })
+                if (res.ok && (await res.json()).ready) return true
+            } catch { /* wait */ }
+            await new Promise(r => setTimeout(r, 80))
+        }
+        return false
+    }
+    const pyLock1 = spawn('python3', [VECTOR_SERVER_PY, pyLockDir, '127.0.0.1', String(portLock1), 'mock-model'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+            ...process.env,
+            PYTHONUNBUFFERED: '1',
+            PYTHONPATH: mockSite,
+            AI_PLUGIN_VECTOR_AUTH_TOKEN: token,
+            MOCK_UPSERT_DELAY_MS: '350',
+            MOCK_EVENT_LOG: lockEventLog
+        }
+    })
+    let pyLock1Out = ''
+    pyLock1.stdout.on('data', d => { pyLock1Out += d.toString() })
+    pyLock1.stderr.on('data', d => { pyLock1Out += d.toString() })
+    let pyLock3 = null
+    try {
+        assert.equal(await waitReady(portLock1), true, `pyLock1 failed to start:\n${pyLock1Out}`)
+
+        // Second process on same chroma_db must fail with storage_locked without touching or quarantining chroma_db
+        const pyLock2 = spawn('python3', [VECTOR_SERVER_PY, pyLockDir, '127.0.0.1', String(portLock2), 'mock-model'], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: {
+                ...process.env,
+                PYTHONUNBUFFERED: '1',
+                PYTHONPATH: mockSite,
+                AI_PLUGIN_VECTOR_AUTH_TOKEN: token,
+                AI_PLUGIN_VECTOR_LOCK_WAIT_SECONDS: '0.4'
+            }
+        })
+        let pyLock2Out = ''
+        pyLock2.stdout.on('data', d => { pyLock2Out += d.toString() })
+        pyLock2.stderr.on('data', d => { pyLock2Out += d.toString() })
+        const lock2Code = await waitForChildExit(pyLock2, 10000)
+        assert.equal(lock2Code, 1, `concurrent process must exit 1 when lock held; got ${lock2Code}\n${pyLock2Out}`)
+        assert.match(pyLock2Out, /Another vector_server process holds the ChromaDB lock/)
+        const corruptDirs = (await fsp.readdir(pyLockParent)).filter(name => name.startsWith('chroma_db.corrupt.'))
+        assert.equal(corruptDirs.length, 0, 'lock contention must NOT trigger corruption quarantine')
+
+        // Graceful handoff: start slow write on pyLock1, send SIGTERM, immediately launch pyLock3 -> pyLock3 waits for flush & starts cleanly
+        const handoffWrite = fetch(`http://127.0.0.1:${portLock1}/add`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ id: 'handoff-doc-1', text: 'handoff write' }),
+            signal: AbortSignal.timeout(5000)
+        })
+        const waitStart = Date.now() + 5000
+        while (Date.now() < waitStart) {
+            if (fs.existsSync(lockEventLog) && (await fsp.readFile(lockEventLog, 'utf8')).includes('upsert_start')) break
+            await new Promise(r => setTimeout(r, 20))
+        }
+        pyLock1.kill('SIGTERM')
+        pyLock3 = spawn('python3', [VECTOR_SERVER_PY, pyLockDir, '127.0.0.1', String(portLock3), 'mock-model'], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: {
+                ...process.env,
+                PYTHONUNBUFFERED: '1',
+                PYTHONPATH: mockSite,
+                AI_PLUGIN_VECTOR_AUTH_TOKEN: token,
+                AI_PLUGIN_VECTOR_LOCK_WAIT_SECONDS: '5'
+            }
+        })
+        let pyLock3Out = ''
+        pyLock3.stdout.on('data', d => { pyLock3Out += d.toString() })
+        pyLock3.stderr.on('data', d => { pyLock3Out += d.toString() })
+        const handoffRes = await handoffWrite
+        assert.equal(handoffRes.status, 200)
+        assert.equal(await waitForChildExit(pyLock1, 10000), 0)
+        assert.equal(await waitReady(portLock3), true, `pyLock3 should wait for lock release and start cleanly:\n${pyLock3Out}`)
+        pyLock3.kill('SIGTERM')
+        assert.equal(await waitForChildExit(pyLock3, 10000), 0)
+    } finally {
+        if (pyLock1.exitCode === null) pyLock1.kill('SIGKILL')
+        if (pyLock3 && pyLock3.exitCode === null) pyLock3.kill('SIGKILL')
+    }
+
+    // Scenario 7F: Closed stdout/stderr pipes during SIGTERM (simulating parent Node process.exit() on #重启) still flushes cleanly without BrokenPipeError
+    const pyPipeDir = path.join(tempRoot, 'py-pipe', 'chroma_db')
+    const pipeEventLog = path.join(tempRoot, 'py-pipe', 'events.log')
+    await fsp.mkdir(pyPipeDir, { recursive: true })
+    const portPipe = await getFreePort()
+    const pyPipe = spawn('python3', [VECTOR_SERVER_PY, pyPipeDir, '127.0.0.1', String(portPipe), 'mock-model'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+            ...process.env,
+            PYTHONUNBUFFERED: '1',
+            PYTHONPATH: mockSite,
+            AI_PLUGIN_VECTOR_AUTH_TOKEN: token,
+            MOCK_UPSERT_DELAY_MS: '350',
+            MOCK_EVENT_LOG: pipeEventLog
+        }
+    })
+    pyPipe.stdout.resume()
+    pyPipe.stderr.resume()
+    try {
+        assert.equal(await waitReady(portPipe), true, 'pyPipe should become ready')
+        const pipeAddPromise = fetch(`http://127.0.0.1:${portPipe}/add`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ id: 'pipe-doc-1', text: 'in-flight write with closed stdout pipe' }),
+            signal: AbortSignal.timeout(5000)
+        })
+        const pipeWaitStart = Date.now() + 5000
+        while (Date.now() < pipeWaitStart) {
+            if (fs.existsSync(pipeEventLog) && (await fsp.readFile(pipeEventLog, 'utf8')).includes('upsert_start')) break
+            await new Promise(r => setTimeout(r, 20))
+        }
+        // Close parent-side read ends of stdout/stderr right before SIGTERM to trigger EPIPE on naive print()
+        pyPipe.stdout.destroy()
+        pyPipe.stderr.destroy()
+        pyPipe.kill('SIGTERM')
+        const pipeAddRes = await pipeAddPromise
+        assert.equal(pipeAddRes.status, 200, 'in-flight write must still return HTTP 200 even when stdout/stderr pipes are closed')
+        const pipeExitCode = await waitForChildExit(pyPipe, 10000)
+        assert.equal(pipeExitCode, 0, `closed-pipe SIGTERM shutdown must still exit 0, got ${pipeExitCode}`)
+        const pipeEvents = (await fsp.readFile(pipeEventLog, 'utf8')).trim().split('\n').filter(Boolean)
+        assert.deepEqual(pipeEvents, ['upsert_start', 'upsert_done', 'system_stop'], `expected strict flush order on closed pipe, got ${JSON.stringify(pipeEvents)}`)
+    } finally {
+        if (pyPipe.exitCode === null) pyPipe.kill('SIGKILL')
+    }
+
+    console.log('vector_db_eval: passed (transient retry, backoff, ALS log isolation, quarantine & retention, rebuild deadlock fix, sensitive path guard, python HNSW auto-recovery, graceful SIGTERM flush, closed-pipe safety & exclusive storage lock)')
 } finally {
     globalThis.fetch = originalFetch
     Config.enable_vector_memory = originalEnabled

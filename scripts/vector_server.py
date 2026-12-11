@@ -10,7 +10,9 @@ import gc
 import hmac
 import json
 import os
+import queue
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -18,6 +20,11 @@ import traceback
 import faulthandler
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 # huggingface_hub reads HF_ENDPOINT during import in some versions, so set it
 # before importing sentence-transformers/chromadb.
@@ -31,9 +38,17 @@ from sentence_transformers import SentenceTransformer
 CHROMA_DB_PATH = sys.argv[1] if len(sys.argv) > 1 else "./chroma_db"
 SERVER_HOST = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"
 SERVER_PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 9901
-SERVER_VERSION = "2026-12-11.1"
+SERVER_VERSION = "2026-12-11.2"
 AUTO_RECOVER_CORRUPTED = os.environ.get("AI_PLUGIN_VECTOR_AUTO_RECOVER", "1").strip().lower() not in ("0", "false", "no", "off")
 MAX_CORRUPT_BACKUPS = 2
+try:
+    LOCK_WAIT_SECONDS = max(0.0, float(os.environ.get("AI_PLUGIN_VECTOR_LOCK_WAIT_SECONDS", "15")))
+except ValueError:
+    LOCK_WAIT_SECONDS = 15.0
+try:
+    SHUTDOWN_FLUSH_TIMEOUT_SECONDS = max(1.0, float(os.environ.get("AI_PLUGIN_VECTOR_SHUTDOWN_TIMEOUT_SECONDS", "15")))
+except ValueError:
+    SHUTDOWN_FLUSH_TIMEOUT_SECONDS = 15.0
 AUTH_TOKEN = os.environ.get("AI_PLUGIN_VECTOR_AUTH_TOKEN", "").strip()
 MIN_AUTH_TOKEN_LEN = 16
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
@@ -50,6 +65,7 @@ embedding_model = None
 chroma_client = None
 collection = None
 is_ready = False
+is_shutting_down = False
 init_error = ""
 init_error_code = ""
 init_failed = False
@@ -58,8 +74,18 @@ recovery_backup_path = ""
 recovery_reason = ""
 server_exit_code = 0
 last_count = 0
+storage_lock_file = None
+storage_lock_path = ""
+storage_lock_guard = threading.Lock()
 embedding_lock = threading.RLock()
 collection_lock = threading.RLock()
+shutdown_requested = threading.Event()
+active_write_cond = threading.Condition()
+active_write_requests = 0
+
+
+class StorageLockError(RuntimeError):
+    pass
 
 try:
     sys.stdout.reconfigure(errors="backslashreplace")
@@ -68,6 +94,14 @@ except Exception:
     pass
 
 faulthandler.enable()
+
+
+def safe_log(message, *, stream=None):
+    target = sys.stdout if stream is None else stream
+    try:
+        print(message, file=target, flush=True)
+    except (BrokenPipeError, OSError, ValueError):
+        pass
 
 
 def strip_surrogates(value):
@@ -141,7 +175,7 @@ def write_json(handler, status, payload):
         handler.wfile.write(body)
     except (BrokenPipeError, ConnectionResetError):
         if getattr(handler, "path", "") != "/health":
-            print("Client disconnected before response could be sent", flush=True)
+            safe_log("Client disconnected before response could be sent")
 
 
 def compact_error(exc):
@@ -160,7 +194,7 @@ def encode_texts_resilient(ids, texts):
             embeddings = embeddings.tolist()
         return embeddings, []
     except Exception as exc:
-        print(f"Batch embedding failed, falling back to single-item encode: {compact_error(exc)}", flush=True)
+        safe_log(f"Batch embedding failed, falling back to single-item encode: {compact_error(exc)}")
 
     embeddings = []
     failures = []
@@ -256,38 +290,148 @@ def quarantine_corrupted_chroma_dir(db_path):
     return backup_path
 
 
+def get_storage_lock_path(db_path):
+    target = os.path.abspath(str(db_path or "").strip() or "./chroma_db")
+    parent_dir = os.path.dirname(target)
+    base_name = os.path.basename(target) or "chroma_db"
+    return os.path.join(parent_dir, f".{base_name}.lock")
+
+
+def _unlock_and_close_file(fh):
+    if fh is None:
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        fh.close()
+    except OSError:
+        pass
+
+
+def acquire_storage_lock(db_path, wait_seconds=LOCK_WAIT_SECONDS):
+    global storage_lock_file, storage_lock_path
+    if fcntl is None:
+        return ""
+    with storage_lock_guard:
+        if storage_lock_file is not None:
+            return storage_lock_path
+    lock_path = get_storage_lock_path(db_path)
+    parent_dir = os.path.dirname(lock_path)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    if os.path.islink(lock_path):
+        raise StorageLockError(f"refusing to use symlink lock file: {lock_path}")
+    fh = open(lock_path, "a+", encoding="utf-8")
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    while True:
+        if shutdown_requested.is_set() or is_shutting_down:
+            fh.close()
+            return ""
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                fh.close()
+                raise StorageLockError(f"Another vector_server process holds the ChromaDB lock: {lock_path}")
+            time.sleep(0.1)
+        except Exception:
+            fh.close()
+            raise
+    with storage_lock_guard:
+        if shutdown_requested.is_set() or is_shutting_down:
+            _unlock_and_close_file(fh)
+            return ""
+        try:
+            fh.seek(0)
+            fh.truncate(0)
+            fh.write(f"pid={os.getpid()} port={SERVER_PORT} acquired_at={datetime.now().isoformat()}\n")
+            fh.flush()
+        except OSError:
+            pass
+        storage_lock_file = fh
+        storage_lock_path = lock_path
+    return lock_path
+
+
+def release_storage_lock():
+    global storage_lock_file, storage_lock_path
+    with storage_lock_guard:
+        fh = storage_lock_file
+        storage_lock_file = None
+        storage_lock_path = ""
+    _unlock_and_close_file(fh)
+
+
 def release_chroma_client():
     global chroma_client, collection
     with collection_lock:
         client = chroma_client
         collection = None
         chroma_client = None
-    if client is not None:
+        if client is not None:
+            try:
+                system = getattr(client, "_system", None)
+                if system is not None and hasattr(system, "stop"):
+                    system.stop()
+            except Exception:
+                pass
+            try:
+                clear_cache = getattr(client, "clear_system_cache", None)
+                if callable(clear_cache):
+                    clear_cache()
+            except Exception:
+                pass
         try:
-            system = getattr(client, "_system", None)
-            if system is not None and hasattr(system, "stop"):
-                system.stop()
+            from chromadb.api.shared_system_client import SharedSystemClient
+            if hasattr(SharedSystemClient, "clear_system_cache"):
+                SharedSystemClient.clear_system_cache()
         except Exception:
             pass
-        try:
-            clear_cache = getattr(client, "clear_system_cache", None)
-            if callable(clear_cache):
-                clear_cache()
-        except Exception:
-            pass
-    try:
-        from chromadb.api.shared_system_client import SharedSystemClient
-        if hasattr(SharedSystemClient, "clear_system_cache"):
-            SharedSystemClient.clear_system_cache()
-    except Exception:
-        pass
     gc.collect()
+
+
+def wait_for_active_writes(timeout_seconds=SHUTDOWN_FLUSH_TIMEOUT_SECONDS):
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    with active_write_cond:
+        while active_write_requests > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            active_write_cond.wait(timeout=remaining)
+    return True
+
+
+def graceful_close_chroma():
+    global is_ready, is_shutting_down, server_exit_code
+    is_shutting_down = True
+    is_ready = False
+    if not wait_for_active_writes(SHUTDOWN_FLUSH_TIMEOUT_SECONDS):
+        safe_log("Timed out waiting for in-flight write requests during shutdown")
+    acquired = collection_lock.acquire(timeout=SHUTDOWN_FLUSH_TIMEOUT_SECONDS)
+    if not acquired:
+        safe_log("Timed out waiting for active ChromaDB write lock during shutdown; skipping unsafe close")
+        if server_exit_code == 0:
+            server_exit_code = 1
+        return
+    try:
+        had_client = chroma_client is not None or collection is not None
+        if had_client:
+            release_chroma_client()
+            safe_log("Vector database flushed and closed cleanly")
+    finally:
+        collection_lock.release()
 
 
 def open_chroma_collection():
     global chroma_client, collection, last_count
-    chroma_client = chromadb.PersistentClient(path=CHROMA_DB_PATH)
     with collection_lock:
+        if shutdown_requested.is_set() or is_shutting_down:
+            return
+        chroma_client = chromadb.PersistentClient(path=CHROMA_DB_PATH)
         collection = chroma_client.get_or_create_collection(name=COLLECTION_NAME)
         last_count = int(collection.count())
 
@@ -301,39 +445,61 @@ def init_model(server=None):
     global embedding_model, chroma_client, collection, is_ready, init_error, init_error_code
     global init_failed, recovered_from_corruption, recovery_backup_path, recovery_reason, server_exit_code, last_count
     try:
-        print(f"HuggingFace endpoint: {os.environ.get('HF_ENDPOINT', '')}", flush=True)
-        print(f"Loading embedding model: {MODEL_NAME}", flush=True)
+        safe_log(f"HuggingFace endpoint: {os.environ.get('HF_ENDPOINT', '')}")
+        safe_log(f"Loading embedding model: {MODEL_NAME}")
         embedding_model = SentenceTransformer(MODEL_NAME)
         test_embedding = get_embedding("AI-Plugin vector self test")
-        print(f"Embedding model loaded, dimension={len(test_embedding)}", flush=True)
+        safe_log(f"Embedding model loaded, dimension={len(test_embedding)}")
 
-        print(f"Opening ChromaDB: {CHROMA_DB_PATH}", flush=True)
+        if shutdown_requested.is_set() or is_shutting_down:
+            return
+        acquire_storage_lock(CHROMA_DB_PATH)
+        if shutdown_requested.is_set() or is_shutting_down:
+            return
+
+        safe_log(f"Opening ChromaDB: {CHROMA_DB_PATH}")
         try:
             open_chroma_collection()
         except Exception as open_exc:
+            if shutdown_requested.is_set() or is_shutting_down:
+                return
             if not (AUTO_RECOVER_CORRUPTED and is_corrupted_chroma_error(open_exc)):
                 raise
             reason = compact_error(open_exc)
-            print(f"Detected corrupted ChromaDB index ({reason}), quarantining and recreating clean index...", flush=True)
-            release_chroma_client()
-            backup_path = quarantine_corrupted_chroma_dir(CHROMA_DB_PATH)
-            open_chroma_collection()
-            recovered_from_corruption = True
-            recovery_backup_path = backup_path
-            recovery_reason = reason
-            print(f"Vector database corrupted ({reason}), quarantined to {backup_path} and recreated clean index", flush=True)
+            safe_log(f"Detected corrupted ChromaDB index ({reason}), quarantining and recreating clean index...")
+            with collection_lock:
+                if shutdown_requested.is_set() or is_shutting_down:
+                    return
+                release_chroma_client()
+                backup_path = quarantine_corrupted_chroma_dir(CHROMA_DB_PATH)
+                open_chroma_collection()
+                if shutdown_requested.is_set() or is_shutting_down:
+                    return
+                recovered_from_corruption = True
+                recovery_backup_path = backup_path
+                recovery_reason = reason
+            safe_log(f"Vector database corrupted ({reason}), quarantined to {backup_path} and recreated clean index")
 
+        if shutdown_requested.is_set() or is_shutting_down:
+            return
         is_ready = True
         init_error = ""
         init_error_code = ""
-        print("Vector database ready", flush=True)
+        safe_log("Vector database ready")
     except Exception as exc:
+        if shutdown_requested.is_set() or is_shutting_down:
+            return
         init_failed = True
         init_error = compact_error(exc)
-        init_error_code = "chroma_corrupted" if is_corrupted_chroma_error(exc) else "init_failed"
+        if isinstance(exc, StorageLockError):
+            init_error_code = "storage_locked"
+        elif is_corrupted_chroma_error(exc):
+            init_error_code = "chroma_corrupted"
+        else:
+            init_error_code = "init_failed"
         server_exit_code = 1
-        print(f"Vector database init failed: {init_error}", flush=True)
-        print(traceback.format_exc(), flush=True)
+        safe_log(f"Vector database init failed: {init_error}")
+        safe_log(traceback.format_exc())
         if server is not None:
             threading.Thread(target=shutdown_after_init_failure, args=(server,), daemon=True).start()
 
@@ -341,6 +507,8 @@ def init_model(server=None):
 def reset_collection():
     global collection, last_count
     with collection_lock:
+        if is_shutting_down or chroma_client is None:
+            raise RuntimeError("service shutting down")
         try:
             chroma_client.delete_collection(name=COLLECTION_NAME)
         except Exception:
@@ -399,24 +567,39 @@ class VectorDBHandler(BaseHTTPRequestHandler):
         try:
             if not self._require_auth():
                 return
-            if self.path == "/health":
-                self.handle_health()
-            elif self.path in ("/add", "/upsert"):
-                self.handle_add()
-            elif self.path in ("/add_many", "/upsert_many"):
-                self.handle_add_many()
-            elif self.path == "/search":
-                self.handle_search()
-            elif self.path == "/delete":
-                self.handle_delete()
-            elif self.path == "/delete_where":
-                self.handle_delete_where()
-            elif self.path == "/stats":
-                self.handle_stats()
-            elif self.path == "/reset":
-                self.handle_reset()
-            else:
-                write_json(self, 404, {"error": "not found"})
+            is_write = self.path in ("/add", "/upsert", "/add_many", "/upsert_many", "/delete", "/delete_where", "/reset")
+            if is_write:
+                global active_write_requests
+                with active_write_cond:
+                    if is_shutting_down:
+                        write_json(self, 503, {"error": "service shutting down"})
+                        return
+                    active_write_requests += 1
+            try:
+                if self.path == "/health":
+                    self.handle_health()
+                elif self.path in ("/add", "/upsert"):
+                    self.handle_add()
+                elif self.path in ("/add_many", "/upsert_many"):
+                    self.handle_add_many()
+                elif self.path == "/search":
+                    self.handle_search()
+                elif self.path == "/delete":
+                    self.handle_delete()
+                elif self.path == "/delete_where":
+                    self.handle_delete_where()
+                elif self.path == "/stats":
+                    self.handle_stats()
+                elif self.path == "/reset":
+                    self.handle_reset()
+                else:
+                    write_json(self, 404, {"error": "not found"})
+            finally:
+                if is_write:
+                    with active_write_cond:
+                        active_write_requests = max(0, active_write_requests - 1)
+                        if active_write_requests == 0:
+                            active_write_cond.notify_all()
         except ValueError as exc:
             if "request body exceeds" in str(exc):
                 write_json(self, 413, {"success": False, "error": str(exc)})
@@ -428,11 +611,11 @@ class VectorDBHandler(BaseHTTPRequestHandler):
     def handle_exception(self, exc):
         if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
             if getattr(self, "path", "") != "/health":
-                print("Client disconnected during request handling", flush=True)
+                safe_log("Client disconnected during request handling")
             return
         error = compact_error(exc)
-        print(f"Request failed: {error}", flush=True)
-        print(traceback.format_exc(), flush=True)
+        safe_log(f"Request failed: {error}")
+        safe_log(traceback.format_exc())
         try:
             write_json(self, 500, {"success": False, "error": error})
         except Exception:
@@ -440,7 +623,8 @@ class VectorDBHandler(BaseHTTPRequestHandler):
 
     def handle_health(self):
         write_json(self, 200, {
-            "ready": is_ready,
+            "ready": is_ready and not is_shutting_down,
+            "shutting_down": is_shutting_down,
             "failed": init_failed,
             "error": init_error,
             "error_code": init_error_code,
@@ -462,6 +646,9 @@ class VectorDBHandler(BaseHTTPRequestHandler):
             count = last_count
             if not busy:
                 try:
+                    if is_shutting_down or collection is None:
+                        write_json(self, 503, {"success": False, "error": "service shutting down"})
+                        return
                     count = update_cached_count()
                 finally:
                     collection_lock.release()
@@ -483,6 +670,9 @@ class VectorDBHandler(BaseHTTPRequestHandler):
             write_json(self, 500, {"success": False, "error": str(exc)})
 
     def _ensure_ready(self):
+        if is_shutting_down:
+            write_json(self, 503, {"error": "service shutting down"})
+            return False
         if is_ready:
             return True
         write_json(self, 503, {"error": init_error or "service not ready"})
@@ -503,6 +693,9 @@ class VectorDBHandler(BaseHTTPRequestHandler):
         metadata = sanitize_metadata(data.get("metadata", {}))
         embedding = get_embedding(text)
         with collection_lock:
+            if is_shutting_down or collection is None:
+                write_json(self, 503, {"error": "service shutting down"})
+                return
             collection.upsert(ids=[doc_id], embeddings=[embedding], documents=[text], metadatas=[metadata])
             total_count = last_count
         write_json(self, 200, {"success": True, "count": 1, "total_count": total_count})
@@ -548,10 +741,13 @@ class VectorDBHandler(BaseHTTPRequestHandler):
         total_count = last_count
         if ok_ids:
             with collection_lock:
+                if is_shutting_down or collection is None:
+                    write_json(self, 503, {"error": "service shutting down"})
+                    return
                 collection.upsert(ids=ok_ids, embeddings=ok_embeddings, documents=ok_texts, metadatas=ok_metadatas)
                 total_count = last_count
         if failures:
-            print(f"Skipped {len(failures)} embedding document(s): {safe_json_dumps(failures[:5])}", flush=True)
+            safe_log(f"Skipped {len(failures)} embedding document(s): {safe_json_dumps(failures[:5])}")
         write_json(self, 200, {
             "success": len(ok_ids) > 0,
             "count": len(ok_ids),
@@ -582,6 +778,9 @@ class VectorDBHandler(BaseHTTPRequestHandler):
         if isinstance(where, dict) and where:
             kwargs["where"] = sanitize_metadata(where)
         with collection_lock:
+            if is_shutting_down or collection is None:
+                write_json(self, 503, {"error": "service shutting down"})
+                return
             results = collection.query(**kwargs)
         formatted = []
         ids = results.get("ids", [[]])[0] or []
@@ -605,6 +804,9 @@ class VectorDBHandler(BaseHTTPRequestHandler):
         total_count = last_count
         if ids:
             with collection_lock:
+                if is_shutting_down or collection is None:
+                    write_json(self, 503, {"error": "service shutting down"})
+                    return
                 collection.delete(ids=ids)
                 total_count = last_count
         write_json(self, 200, {"success": True, "count": len(ids), "total_count": total_count})
@@ -618,6 +820,9 @@ class VectorDBHandler(BaseHTTPRequestHandler):
             write_json(self, 400, {"error": "where is required"})
             return
         with collection_lock:
+            if is_shutting_down or collection is None:
+                write_json(self, 503, {"error": "service shutting down"})
+                return
             collection.delete(where=sanitize_metadata(where))
             total_count = last_count
         write_json(self, 200, {"success": True, "total_count": total_count})
@@ -629,7 +834,8 @@ class VectorDBHandler(BaseHTTPRequestHandler):
             count = reset_collection()
             write_json(self, 200, {"success": True, "count": count})
         except Exception as exc:
-            write_json(self, 500, {"success": False, "error": compact_error(exc)})
+            status = 503 if "shutting down" in str(exc).lower() else 500
+            write_json(self, status, {"success": False, "error": compact_error(exc)})
 
     def log_message(self, _format, *args):
         return
@@ -640,27 +846,66 @@ class ReusableHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def handle_error(self, request, client_address):
-        print(f"Unhandled request error from {client_address}", flush=True)
-        print(traceback.format_exc(), flush=True)
+        safe_log(f"Unhandled request error from {client_address}")
+        safe_log(traceback.format_exc())
 
 
 def main():
+    global is_shutting_down, is_ready
     if SERVER_HOST not in LOOPBACK_HOSTS:
-        print(f"Refusing to bind vector server to non-loopback host: {SERVER_HOST}", file=sys.stderr, flush=True)
+        safe_log(f"Refusing to bind vector server to non-loopback host: {SERVER_HOST}", stream=sys.stderr)
         sys.exit(1)
     if len(AUTH_TOKEN) < MIN_AUTH_TOKEN_LEN:
-        print("AI_PLUGIN_VECTOR_AUTH_TOKEN must be set (at least 16 chars) before starting vector_server.py", file=sys.stderr, flush=True)
+        safe_log("AI_PLUGIN_VECTOR_AUTH_TOKEN must be set (at least 16 chars) before starting vector_server.py", stream=sys.stderr)
         sys.exit(1)
     os.makedirs(CHROMA_DB_PATH, exist_ok=True)
     server = ReusableHTTPServer((SERVER_HOST, SERVER_PORT), VectorDBHandler)
-    print(f"HTTP server listening at http://{SERVER_HOST}:{SERVER_PORT}, version={SERVER_VERSION}", flush=True)
+    shutdown_signal_queue = queue.SimpleQueue()
+
+    def shutdown_watcher():
+        global is_shutting_down, is_ready
+        sig_name = shutdown_signal_queue.get()
+        is_shutting_down = True
+        is_ready = False
+        shutdown_requested.set()
+        safe_log(f"Received {sig_name}, shutting down vector server gracefully...")
+        server.shutdown()
+
+    threading.Thread(target=shutdown_watcher, daemon=True).start()
+
+    def trigger_graceful_shutdown(signum, _frame=None):
+        global is_shutting_down, is_ready
+        is_shutting_down = True
+        is_ready = False
+        sig_name = signal.Signals(signum).name if isinstance(signum, int) else str(signum)
+        shutdown_signal_queue.put_nowait(sig_name)
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, trigger_graceful_shutdown)
+            except (OSError, ValueError):
+                pass
+
+    safe_log(f"HTTP server listening at http://{SERVER_HOST}:{SERVER_PORT}, version={SERVER_VERSION}")
     threading.Thread(target=init_model, args=(server,), daemon=True).start()
     try:
-        server.serve_forever()
+        if not is_shutting_down:
+            server.serve_forever()
     except KeyboardInterrupt:
-        server.shutdown()
+        is_shutting_down = True
+        is_ready = False
+        shutdown_requested.set()
     finally:
-        server.server_close()
+        is_shutting_down = True
+        is_ready = False
+        shutdown_requested.set()
+        try:
+            server.server_close()
+        finally:
+            graceful_close_chroma()
+            release_storage_lock()
     if init_failed or server_exit_code != 0:
         sys.exit(server_exit_code or 1)
 

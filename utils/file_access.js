@@ -29,7 +29,7 @@ const SENSITIVE_PLUGIN_CONFIG_PATTERNS = [
     /^access_control\.ya?ml(?:\..+)?$/i
 ]
 const SENSITIVE_PLUGIN_DATA_DIRS = new Set(['mobile_client', 'mobile_client_db', 'database', 'exports', 'chroma_db'])
-const SENSITIVE_PLUGIN_DATA_DIR_PATTERNS = [/^chroma_db(?:\.corrupt\..+)?$/i]
+const SENSITIVE_PLUGIN_DATA_DIR_PATTERNS = [/^\.?chroma_db(?:\.corrupt\..+|\.lock)?$/i]
 
 function isSensitivePluginDataDir(name = '') {
     const value = String(name || '').toLowerCase()
@@ -51,6 +51,7 @@ export const WORKSPACE_SENSITIVE_RG_EXCLUDES = Object.freeze([
     '!**/data/exports/**',
     '!**/data/chroma_db/**',
     '!**/data/chroma_db*/**',
+    '!**/data/.chroma_db.lock',
     '!**/.env',
     '!**/.env.*',
     '!**/*.pem',

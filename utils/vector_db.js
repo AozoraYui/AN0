@@ -19,7 +19,7 @@ const VECTOR_WRITE_TIMEOUT_MS = 300000
 const VECTOR_WRITE_RETRY_COUNT = 3
 const VECTOR_WRITE_RETRY_BASE_MS = 1500
 const VECTOR_WRITE_CHUNK_SIZE = 32
-const VECTOR_SERVER_PROTOCOL_VERSION = '2026-12-11.1'
+const VECTOR_SERVER_PROTOCOL_VERSION = '2026-12-11.2'
 const INIT_BACKOFF_SCHEDULE_MS = [30000, 60000, 120000, 300000]
 const MAX_CORRUPT_BACKUPS = 2
 
@@ -255,7 +255,7 @@ async function terminatePid(pid) {
     } catch (err) {
         return err?.code === 'ESRCH'
     }
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 64; i++) {
         if (!processExists(pid)) return true
         await sleep(250)
     }
@@ -458,12 +458,18 @@ export class VectorDBClient {
                 this.lastError = `端口 ${this.port} 已有向量服务，但模型不匹配: 当前=${model} / 期望=${this.modelName}`
                 return { reachable: true, compatible: false, ready: false, error: this.lastError, model, collection }
             }
-            const ready = data?.ready === true
+            const shuttingDown = data?.shutting_down === true
+            const ready = data?.ready === true && !shuttingDown
             const errorText = typeof data?.error === 'string' ? data.error.trim() : ''
             const rawErrorCode = typeof data?.error_code === 'string' ? data.error_code.trim() : ''
             const recovered = data?.recovered === true
             const recoveryBackup = typeof data?.recovery_backup === 'string' ? data.recovery_backup.trim() : ''
             const recoveryReason = typeof data?.recovery_reason === 'string' ? data.recovery_reason.trim() : ''
+            if (shuttingDown) {
+                this.isReady = false
+                this.lastError = '向量记忆服务正在优雅关闭'
+                return { reachable: true, compatible: true, ready: false, shuttingDown: true, failed: false, error: this.lastError, model, collection }
+            }
             if (!ready && (data?.failed === true || errorText)) {
                 this.isReady = false
                 this.lastError = errorText || '向量服务初始化失败'
@@ -511,6 +517,7 @@ export class VectorDBClient {
                 return false
             }
             if (!health.compatible) return false
+            if (health.shuttingDown) return false
             if (health.failed) return false
             if (health.ready) return true
             lastError = health.error || lastError
@@ -607,6 +614,18 @@ export class VectorDBClient {
                     return await this._init(true)
                 }
                 logger.warn(`[AI-Plugin] 向量记忆跳过启动: ${this.lastError}`)
+                return false
+            }
+            if (health.shuttingDown) {
+                logger.info(`[AI-Plugin] 检测到旧向量记忆服务正在优雅关闭，等待其落盘退出: ${this.serverUrl}`)
+                const waitDeadline = Date.now() + 16000
+                while (Date.now() < waitDeadline) {
+                    await sleep(300)
+                    const check = await this.probeHealth()
+                    if (!check.reachable && getListeningSocketInodes(this.port).size === 0) break
+                }
+                if (!cleanupTried) return await this._init(true)
+                logger.warn(`[AI-Plugin] 旧向量记忆服务关闭超时: ${this.serverUrl}`)
                 return false
             }
             if (health.failed) {
