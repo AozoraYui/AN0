@@ -115,6 +115,11 @@ const MAX_MOBILE_MODEL_ID_CHARS = 160
 const DEFAULT_MOBILE_HISTORY_LIMIT = 30
 const MAX_MOBILE_HISTORY_LIMIT = 50
 const MAX_MOBILE_HISTORY_PAGE_CHARS = 180 * 1024
+const DEFAULT_MOBILE_HISTORY_SEARCH_LIMIT = 20
+const MAX_MOBILE_HISTORY_SEARCH_QUERY_CHARS = 200
+const MAX_MOBILE_HISTORY_SEARCH_SNIPPET_CHARS = 180
+const DEFAULT_MOBILE_HISTORY_AROUND_SIDE = 15
+const MAX_MOBILE_HISTORY_AROUND_SIDE = 25
 const MOBILE_MODEL_GROUPS = ['flash', 'pro', 'ultra']
 const MOBILE_USER_TOOLS = new Set(['web_search', 'weather', 'memory_search', 'user_profile_update'])
 const MOBILE_ADMIN_TOOLS = new Set(MOBILE_ADMIN_DELEGATED_TOOLS)
@@ -151,7 +156,9 @@ const FIELDS = {
     'chat.image_upload.chunk': ['upload_id', 'image_index', 'offset', 'data'],
     'chat.send': ['text', 'images', 'upload_id', 'model_group', 'allow_draw', 'draw_model_group', 'draw_only'],
     'chat.cancel': [],
-    'chat.history': ['before_id', 'limit', 'scope'],
+    'chat.history': ['before_id', 'after_id', 'limit', 'scope'],
+    'chat.history.search': ['query', 'role', 'scope', 'before_id', 'limit'],
+    'chat.history.around': ['target_id', 'scope', 'before', 'after'],
     'chat.media.get': ['media_id']
 }
 function decodeCanonicalBase64(value) {
@@ -578,6 +585,54 @@ function formatMobileHistoryRow(row, maxChars = 24000, createdAtOffset = 'Z') {
         } : {})
     }
 }
+function sliceSafeCodeUnits(text, start, end) {
+    let safeStart = Math.max(0, Math.min(text.length, start))
+    let safeEnd = Math.max(safeStart, Math.min(text.length, end))
+    if (safeStart > 0 && safeStart < text.length) {
+        const code = text.charCodeAt(safeStart)
+        if (code >= 0xDC00 && code <= 0xDFFF) safeStart++
+    }
+    if (safeEnd > safeStart && safeEnd < text.length) {
+        const prev = text.charCodeAt(safeEnd - 1)
+        if (prev >= 0xD800 && prev <= 0xDBFF) safeEnd--
+    }
+    return text.slice(safeStart, safeEnd)
+}
+function buildSnippetAroundMatch(sourceText, tokens, maxChars = MAX_MOBILE_HISTORY_SEARCH_SNIPPET_CHARS) {
+    const compact = String(sourceText || '').replace(/\s+/g, ' ').trim()
+    if (!compact) return ''
+    const lower = compact.toLowerCase()
+    let matchIndex = -1
+    for (const token of tokens) {
+        if (!token) continue
+        const idx = lower.indexOf(token)
+        if (idx >= 0 && (matchIndex < 0 || idx < matchIndex)) matchIndex = idx
+    }
+    if (compact.length <= maxChars) return compact
+    let start = matchIndex >= 0 ? Math.max(0, matchIndex - Math.floor(maxChars * 0.25)) : 0
+    let end = Math.min(compact.length, start + maxChars)
+    if (end === compact.length) start = Math.max(0, end - maxChars)
+    const excerpt = sliceSafeCodeUnits(compact, start, end).trim()
+    return `${start > 0 ? '…' : ''}${excerpt}${end < compact.length ? '…' : ''}`
+}
+function buildHistorySearchSnippet(formatted, tokens, maxChars = MAX_MOBILE_HISTORY_SEARCH_SNIPPET_CHARS) {
+    const text = String(formatted?.text || '').replace(/\s+/g, ' ').trim()
+    const lowerText = text.toLowerCase()
+    const hasMatchInText = text.length > 0 && tokens.some(token => token && lowerText.includes(token))
+    if (hasMatchInText) return buildSnippetAroundMatch(text, tokens, maxChars)
+    const captions = Array.isArray(formatted?.images)
+        ? formatted.images.map(img => String(img?.caption || '').trim()).filter(Boolean)
+        : []
+    for (const caption of captions) {
+        const lowerCaption = caption.toLowerCase()
+        if (tokens.some(token => token && lowerCaption.includes(token))) {
+            return `[图片] ${buildSnippetAroundMatch(caption, tokens, Math.max(40, maxChars - 5))}`
+        }
+    }
+    if (text) return buildSnippetAroundMatch(text, tokens, maxChars)
+    if (captions.length > 0) return `[图片] ${buildSnippetAroundMatch(captions[0], tokens, Math.max(40, maxChars - 5))}`
+    return formatted?.images?.length ? `[图片 ×${formatted.images.length}]` : ''
+}
 function mobileTraceId(requestId) { return `mobile-${String(requestId || '').replace(/[^\w-]/g, '').slice(0, 64) || 'unknown'}` }
 function mobileErrorDiagnostic(error) {
     const text = String(error?.message || error || '')
@@ -910,7 +965,7 @@ export class MobileWsServer {
                 draw_available: this.availableDrawModelGroups
             },
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
-            features: { text_chat: true, markdown: true, qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_images: true, request_id_required: true } })
+            features: { text_chat: true, markdown: true, qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, request_id_required: true } })
     }
     _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
     isAdminAccount(accountId) { return this.adminAccountIds.has(String(accountId || '').toLowerCase()) }
@@ -1022,7 +1077,7 @@ export class MobileWsServer {
         const allowed = new Set(['type', 'request_id', ...FIELDS[message.type]])
         if (Object.keys(message).some(key => !allowed.has(key))) { this._error(socket, message, 'unsupported_fields'); return }
         const arrayFields = new Set(['chat.send.images', 'chat.image_upload.start.images'])
-        const numericFields = new Set(['chat.image_upload.chunk.image_index', 'chat.image_upload.chunk.offset', 'chat.history.before_id', 'chat.history.limit'])
+        const numericFields = new Set(['chat.image_upload.chunk.image_index', 'chat.image_upload.chunk.offset', 'chat.history.before_id', 'chat.history.after_id', 'chat.history.limit', 'chat.history.search.before_id', 'chat.history.search.limit', 'chat.history.around.target_id', 'chat.history.around.before', 'chat.history.around.after'])
         const booleanFields = new Set(['chat.send.allow_draw', 'chat.send.draw_only'])
         if (FIELDS[message.type].some(key => {
             if (message[key] === undefined) return false
@@ -1085,6 +1140,8 @@ export class MobileWsServer {
                 case 'chat.image_upload.chunk': this._appendImageUploadChunk(socket, state, session, message); return
                 case 'chat.send': await this._startChat(socket, state, message, { ...session, account: { ...session.account } }); return
                 case 'chat.history': await this._handleHistory(socket, state, session, message); return
+                case 'chat.history.search': await this._handleHistorySearch(socket, state, session, message); return
+                case 'chat.history.around': await this._handleHistoryAround(socket, state, session, message); return
                 case 'chat.media.get': await this._handleMediaGet(socket, state, session, message); return
                 case 'admin.enrollment.request': this._requestAdminEnrollment(socket, state, session, message); return
                 case 'admin.enrollment.confirm': this._confirmAdminEnrollment(socket, state, session, message); return
@@ -1439,7 +1496,8 @@ export class MobileWsServer {
             this._error(socket, message, 'rate_limited'); return
         }
         const beforeId = message.before_id === undefined ? null : message.before_id
-        if (beforeId !== null && beforeId < 1) {
+        const afterId = message.after_id === undefined ? null : message.after_id
+        if ((beforeId !== null && beforeId < 1) || (afterId !== null && afterId < 1) || (beforeId !== null && afterId !== null)) {
             this._error(socket, message, 'invalid_chat_options'); return
         }
         const limit = message.limit === undefined ? DEFAULT_MOBILE_HISTORY_LIMIT : message.limit
@@ -1459,7 +1517,7 @@ export class MobileWsServer {
             this._error(socket, message, 'history_unavailable'); return
         }
         const owner = mobileMemoryUserId(session.account)
-        const page = await loader(owner, { beforeId, limit, source: scope })
+        const page = await loader(owner, { beforeId, afterId, limit, source: scope })
         if (socket.readyState !== 1) return
         const createdAtOffset = page?.createdAtOffset
             || this.conversationManager?.db?.getUserHistoriesCreatedAtOffset?.()
@@ -1467,6 +1525,35 @@ export class MobileWsServer {
         const formattedAll = (Array.isArray(page?.items) ? page.items : [])
             .map(row => formatMobileHistoryRow(row, this.config.maxOutputChars, createdAtOffset))
             .filter(Boolean)
+        if (afterId !== null) {
+            const boundedAsc = []
+            let totalChars = 0
+            let budgetTrimmed = false
+            for (let i = 0; i < formattedAll.length; i++) {
+                const item = formattedAll[i]
+                if (boundedAsc.length > 0 && totalChars + item.text.length > MAX_MOBILE_HISTORY_PAGE_CHARS) {
+                    budgetTrimmed = true
+                    break
+                }
+                boundedAsc.push(item)
+                totalChars += item.text.length
+            }
+            const hasMore = Boolean(page?.hasMore || budgetTrimmed)
+            const nextAfterId = hasMore
+                ? (budgetTrimmed ? (boundedAsc[boundedAsc.length - 1]?.id ?? null) : (page?.nextAfterId ?? boundedAsc[boundedAsc.length - 1]?.id ?? null))
+                : null
+            send(socket, {
+                type: 'chat.history',
+                ...(message.request_id ? { request_id: message.request_id } : {}),
+                items: boundedAsc,
+                has_more: hasMore,
+                next_before_id: null,
+                next_after_id: nextAfterId,
+                direction: 'after',
+                scope
+            })
+            return
+        }
         const boundedDesc = []
         let totalChars = 0
         let budgetTrimmed = false
@@ -1490,6 +1577,196 @@ export class MobileWsServer {
             items,
             has_more: hasMore,
             next_before_id: nextBeforeId,
+            scope
+        })
+    }
+    async _handleHistorySearch(socket, state, session, message) {
+        if (!this._limit('history-search-account', session.account.id, 60)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+        const rawQuery = typeof message.query === 'string' ? message.query.trim() : ''
+        if (!rawQuery || rawQuery.length > MAX_MOBILE_HISTORY_SEARCH_QUERY_CHARS) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const tokens = rawQuery.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6)
+        if (tokens.length === 0) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const role = message.role === undefined ? 'all' : message.role
+        if (!['all', 'user', 'assistant'].includes(role)) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const scope = message.scope === undefined ? 'mobile' : message.scope
+        if (!['mobile', 'all'].includes(scope)) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const beforeId = message.before_id === undefined ? null : message.before_id
+        if (beforeId !== null && beforeId < 1) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const limit = message.limit === undefined ? DEFAULT_MOBILE_HISTORY_SEARCH_LIMIT : message.limit
+        if (limit < 1 || limit > MAX_MOBILE_HISTORY_LIMIT) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const searcher = typeof this.conversationManager?.searchUserHistory === 'function'
+            ? (owner, opts) => this.conversationManager.searchUserHistory(owner, opts)
+            : typeof this.conversationManager?.db?.searchConversationHistory === 'function'
+                ? (owner, opts) => this.conversationManager.db.searchConversationHistory(owner, opts)
+                : null
+        if (!searcher) {
+            this._error(socket, message, 'history_unavailable'); return
+        }
+        const owner = mobileMemoryUserId(session.account)
+        const formattedCache = new Map()
+        const result = await searcher(owner, {
+            query: rawQuery,
+            role,
+            source: scope,
+            beforeId,
+            limit,
+            matcher: (row, queryTokens, offset) => {
+                const formatted = formatMobileHistoryRow(row, this.config.maxOutputChars, offset)
+                if (!formatted) return false
+                const captionText = Array.isArray(formatted.images)
+                    ? formatted.images.map(img => img?.caption || '').filter(Boolean).join('\n')
+                    : ''
+                const haystack = `${formatted.text}\n${captionText}`.toLowerCase()
+                if (!queryTokens.every(token => haystack.includes(token))) return false
+                formattedCache.set(formatted.id, formatted)
+                return true
+            }
+        })
+        if (socket.readyState !== 1) return
+        const createdAtOffset = result?.createdAtOffset
+            || this.conversationManager?.db?.getUserHistoriesCreatedAtOffset?.()
+            || 'Z'
+        const items = (Array.isArray(result?.items) ? result.items : [])
+            .map(row => {
+                const formatted = formattedCache.get(row.id)
+                    || formatMobileHistoryRow(row, this.config.maxOutputChars, createdAtOffset)
+                if (!formatted) return null
+                return {
+                    id: formatted.id,
+                    role: formatted.role,
+                    snippet: buildHistorySearchSnippet(formatted, tokens),
+                    date: formatted.date,
+                    created_at: formatted.created_at,
+                    ...(formatted.created_at_ms !== undefined ? { created_at_ms: formatted.created_at_ms } : {}),
+                    source: formatted.source,
+                    ...(formatted.draw_only ? { draw_only: true } : {}),
+                    ...(formatted.images?.length ? { image_count: formatted.images.length } : {}),
+                    ...(formatted.model_id ? { model_id: formatted.model_id } : {})
+                }
+            })
+            .filter(Boolean)
+        send(socket, {
+            type: 'chat.history.search',
+            ...(message.request_id ? { request_id: message.request_id } : {}),
+            query: rawQuery,
+            role,
+            scope,
+            items,
+            has_more: Boolean(result?.hasMore),
+            next_before_id: result?.hasMore ? (result?.nextBeforeId ?? items[items.length - 1]?.id ?? null) : null,
+            scanned_limit_reached: Boolean(result?.scannedLimitReached)
+        })
+    }
+    async _handleHistoryAround(socket, state, session, message) {
+        if (!this._limit('history-account', session.account.id, 60)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+        const targetId = message.target_id
+        if (!Number.isSafeInteger(targetId) || targetId < 1) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const scope = message.scope === undefined ? 'mobile' : message.scope
+        if (!['mobile', 'all'].includes(scope)) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const beforeCount = message.before === undefined ? DEFAULT_MOBILE_HISTORY_AROUND_SIDE : message.before
+        const afterCount = message.after === undefined ? DEFAULT_MOBILE_HISTORY_AROUND_SIDE : message.after
+        if (beforeCount < 0 || beforeCount > MAX_MOBILE_HISTORY_AROUND_SIDE || afterCount < 0 || afterCount > MAX_MOBILE_HISTORY_AROUND_SIDE) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const loader = typeof this.conversationManager?.getUserHistoryAround === 'function'
+            ? (owner, id, opts) => this.conversationManager.getUserHistoryAround(owner, id, opts)
+            : typeof this.conversationManager?.db?.getConversationHistoryAround === 'function'
+                ? (owner, id, opts) => this.conversationManager.db.getConversationHistoryAround(owner, id, opts)
+                : null
+        if (!loader) {
+            this._error(socket, message, 'history_unavailable'); return
+        }
+        const owner = mobileMemoryUserId(session.account)
+        const page = await loader(owner, targetId, { source: scope, beforeCount, afterCount })
+        if (socket.readyState !== 1) return
+        const createdAtOffset = page?.createdAtOffset
+            || this.conversationManager?.db?.getUserHistoriesCreatedAtOffset?.()
+            || 'Z'
+        const formattedAll = (Array.isArray(page?.items) ? page.items : [])
+            .map(row => formatMobileHistoryRow(row, this.config.maxOutputChars, createdAtOffset))
+            .filter(Boolean)
+        const targetIndex = formattedAll.findIndex(item => item.id === targetId)
+        if (!page?.found || targetIndex < 0) {
+            send(socket, {
+                type: 'chat.history.around',
+                ...(message.request_id ? { request_id: message.request_id } : {}),
+                target_id: targetId,
+                found: false,
+                items: [],
+                has_older: false,
+                has_newer: false,
+                next_before_id: null,
+                next_after_id: null,
+                scope
+            })
+            return
+        }
+        let left = targetIndex
+        let right = targetIndex
+        let totalChars = formattedAll[targetIndex].text.length
+        let leftBlocked = false
+        let rightBlocked = false
+        while ((left > 0 && !leftBlocked) || (right < formattedAll.length - 1 && !rightBlocked)) {
+            if (left > 0 && !leftBlocked) {
+                const candidate = formattedAll[left - 1]
+                if (totalChars + candidate.text.length <= MAX_MOBILE_HISTORY_PAGE_CHARS) {
+                    left--
+                    totalChars += candidate.text.length
+                } else {
+                    leftBlocked = true
+                }
+            }
+            if (right < formattedAll.length - 1 && !rightBlocked) {
+                const candidate = formattedAll[right + 1]
+                if (totalChars + candidate.text.length <= MAX_MOBILE_HISTORY_PAGE_CHARS) {
+                    right++
+                    totalChars += candidate.text.length
+                } else {
+                    rightBlocked = true
+                }
+            }
+        }
+        const items = formattedAll.slice(left, right + 1)
+        const trimmedOlder = left > 0
+        const trimmedNewer = right < formattedAll.length - 1
+        const hasOlder = Boolean(page.hasOlder || trimmedOlder)
+        const hasNewer = Boolean(page.hasNewer || trimmedNewer)
+        const nextBeforeId = hasOlder
+            ? (trimmedOlder ? (items[0]?.id ?? null) : (page.nextBeforeId ?? items[0]?.id ?? null))
+            : null
+        const nextAfterId = hasNewer
+            ? (trimmedNewer ? (items[items.length - 1]?.id ?? null) : (page.nextAfterId ?? items[items.length - 1]?.id ?? null))
+            : null
+        send(socket, {
+            type: 'chat.history.around',
+            ...(message.request_id ? { request_id: message.request_id } : {}),
+            target_id: targetId,
+            found: true,
+            items,
+            has_older: hasOlder,
+            has_newer: hasNewer,
+            next_before_id: nextBeforeId,
+            next_after_id: nextAfterId,
             scope
         })
     }

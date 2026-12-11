@@ -697,6 +697,8 @@ try {
         const phone = await historyFixture.connect()
         const hello = await phone.wait('server.hello')
         assert.equal(hello.features.history_pagination, true)
+        assert.equal(hello.features.history_search, true)
+        assert.equal(hello.features.history_around, true)
         assert.equal(hello.features.history_images, true)
         const auth = await register(phone, 'histuser')
         const pairing = await historyFixture.store.createPairingToken('55667788')
@@ -842,6 +844,76 @@ try {
         assert.equal(strangerHist.has_more, false)
         assert.equal((await stranger.request({ type: 'chat.media.get', media_id: imgTurn.user_images[0].id, request_id: 'media-stranger' }, 'chat.error')).code, 'media_not_found')
         assert.equal((await stranger.request({ type: 'chat.media.get', media_id: imgTurn.assistant_images[0].id, request_id: 'media-stranger-ai' }, 'chat.error')).code, 'media_not_found')
+
+        // History search & context jump (chat.history.search, chat.history.around, chat.history after_id)
+        assert.equal((await phone.request({ type: 'chat.history.search', query: '   ', request_id: 'hs-empty' }, 'chat.error')).code, 'invalid_chat_options')
+        assert.equal((await phone.request({ type: 'chat.history.search', query: 'a'.repeat(201), request_id: 'hs-long' }, 'chat.error')).code, 'invalid_chat_options')
+        assert.equal((await phone.request({ type: 'chat.history.search', query: '移动', role: 'system', request_id: 'hs-bad-role' }, 'chat.error')).code, 'invalid_chat_options')
+        assert.equal((await phone.request({ type: 'chat.history.search', query: '移动', scope: 'invalid', request_id: 'hs-bad-scope' }, 'chat.error')).code, 'invalid_chat_options')
+        assert.equal((await phone.request({ type: 'chat.history.search', query: '移动', limit: 0, request_id: 'hs-bad-limit' }, 'chat.error')).code, 'invalid_chat_options')
+        assert.equal((await phone.request({ type: 'chat.history.around', target_id: 0, request_id: 'ha-bad-id' }, 'chat.error')).code, 'invalid_chat_options')
+        assert.equal((await phone.request({ type: 'chat.history.around', target_id: 1, before: 99, request_id: 'ha-bad-before' }, 'chat.error')).code, 'invalid_chat_options')
+        assert.equal((await phone.request({ type: 'chat.history', before_id: 10, after_id: 1, request_id: 'h-both-cursors' }, 'chat.error')).code, 'invalid_chat_options')
+
+        // Searching JSON key "text" or internal marker "mobile_chat" must NOT false-match
+        const noJsonMatch = await phone.request({ type: 'chat.history.search', query: 'mobile_chat', scope: 'all', request_id: 'hs-no-json' }, 'chat.history.search')
+        assert.deepEqual(noJsonMatch.items, [])
+        assert.equal(noJsonMatch.has_more, false)
+
+        // Scope isolation: mobile scope excludes QQ-only "咖喱猪排饭", all scope finds it
+        const searchQqInMobile = await phone.request({ type: 'chat.history.search', query: '咖喱猪排饭', scope: 'mobile', request_id: 'hs-qq-mobile' }, 'chat.history.search')
+        assert.deepEqual(searchQqInMobile.items, [])
+        const searchQqInAll = await phone.request({ type: 'chat.history.search', query: '咖喱 猪排饭', scope: 'all', role: 'assistant', request_id: 'hs-qq-all' }, 'chat.history.search')
+        assert.equal(searchQqInAll.items.length, 1)
+        assert.equal(searchQqInAll.items[0].role, 'assistant')
+        assert.equal(searchQqInAll.items[0].source, 'qq_group')
+        assert.ok(searchQqInAll.items[0].snippet.includes('咖喱猪排饭'))
+        const qqMatchId = searchQqInAll.items[0].id
+
+        // Mobile search + pagination (newest first) + role filter
+        const searchMobile1 = await phone.request({ type: 'chat.history.search', query: '移动端', scope: 'mobile', role: 'user', limit: 1, request_id: 'hs-m1' }, 'chat.history.search')
+        assert.equal(searchMobile1.items.length, 1)
+        assert.ok(searchMobile1.items[0].snippet.includes('移动端第二句'))
+        assert.equal(searchMobile1.has_more, true)
+        assert.ok(searchMobile1.next_before_id > 0)
+        const searchMobile2 = await phone.request({ type: 'chat.history.search', query: '移动端', scope: 'mobile', role: 'user', limit: 5, before_id: searchMobile1.next_before_id, request_id: 'hs-m2' }, 'chat.history.search')
+        assert.equal(searchMobile2.items.length, 1)
+        assert.ok(searchMobile2.items[0].snippet.includes('移动端第一句'))
+        assert.equal(searchMobile2.has_more, false)
+        const firstMobileMsgId = searchMobile2.items[0].id
+
+        // chat.history.around returns target with surrounding context and accurate older/newer cursors
+        const aroundFirst = await phone.request({ type: 'chat.history.around', target_id: firstMobileMsgId, scope: 'mobile', before: 5, after: 1, request_id: 'ha-first' }, 'chat.history.around')
+        assert.equal(aroundFirst.found, true)
+        assert.equal(aroundFirst.target_id, firstMobileMsgId)
+        assert.equal(aroundFirst.items.length, 2)
+        assert.equal(aroundFirst.items[0].id, firstMobileMsgId)
+        assert.equal(aroundFirst.has_older, false)
+        assert.equal(aroundFirst.has_newer, true)
+        assert.ok(aroundFirst.next_after_id === aroundFirst.items[1].id)
+
+        // Forward pagination using chat.history after_id loads newer messages chronologically
+        const forwardPage = await phone.request({ type: 'chat.history', after_id: aroundFirst.next_after_id, limit: 2, scope: 'mobile', request_id: 'h-after-1' }, 'chat.history')
+        assert.equal(forwardPage.direction, 'after')
+        assert.equal(forwardPage.items.length, 2)
+        assert.equal(forwardPage.items[0].text, '移动端第二句')
+        assert.equal(forwardPage.has_more, true)
+        assert.ok(forwardPage.next_after_id === forwardPage.items[1].id)
+
+        // QQ message is hidden when requesting around with scope='mobile', visible with scope='all'
+        const aroundQqDeniedScope = await phone.request({ type: 'chat.history.around', target_id: qqMatchId, scope: 'mobile', request_id: 'ha-qq-mobile' }, 'chat.history.around')
+        assert.equal(aroundQqDeniedScope.found, false)
+        const aroundQqAll = await phone.request({ type: 'chat.history.around', target_id: qqMatchId, scope: 'all', before: 2, after: 2, request_id: 'ha-qq-all' }, 'chat.history.around')
+        assert.equal(aroundQqAll.found, true)
+        assert.ok(aroundQqAll.items.some(item => item.id === qqMatchId))
+        assert.equal(aroundQqAll.has_newer, true)
+
+        // Cross-account isolation: stranger cannot search or around-jump into histuser's rows
+        const strangerSearch = await stranger.request({ type: 'chat.history.search', query: '移动端', scope: 'all', request_id: 'hs-stranger' }, 'chat.history.search')
+        assert.deepEqual(strangerSearch.items, [])
+        const strangerAround = await stranger.request({ type: 'chat.history.around', target_id: firstMobileMsgId, scope: 'all', request_id: 'ha-stranger' }, 'chat.history.around')
+        assert.equal(strangerAround.found, false)
+        assert.deepEqual(strangerAround.items, [])
 
         // Legacy +8 hours schema detection: old DB with DEFAULT (datetime('now', '+8 hours')) must parse created_at as +08:00
         const legacyDbPath = path.join(dir, 'legacy-plus8.db')

@@ -310,9 +310,25 @@ export class ConversationManager {
     async getUserHistoryPage(userId, options = {}) {
         const userIdStr = String(userId || '')
         if (!userIdStr || typeof this.db?.getConversationHistoryPage !== 'function') {
-            return { items: [], hasMore: false, nextBeforeId: null }
+            return { items: [], hasMore: false, nextBeforeId: null, nextAfterId: null }
         }
         return this.db.getConversationHistoryPage(userIdStr, options)
+    }
+
+    async searchUserHistory(userId, options = {}) {
+        const userIdStr = String(userId || '')
+        if (!userIdStr || typeof this.db?.searchConversationHistory !== 'function') {
+            return { items: [], hasMore: false, nextBeforeId: null, scannedLimitReached: false }
+        }
+        return this.db.searchConversationHistory(userIdStr, options)
+    }
+
+    async getUserHistoryAround(userId, targetId, options = {}) {
+        const userIdStr = String(userId || '')
+        if (!userIdStr || typeof this.db?.getConversationHistoryAround !== 'function') {
+            return { found: false, targetId: Number(targetId) || null, items: [], hasOlder: false, hasNewer: false, nextBeforeId: null, nextAfterId: null }
+        }
+        return this.db.getConversationHistoryAround(userIdStr, targetId, options)
     }
 
     async saveUserHistory(userId, history) {

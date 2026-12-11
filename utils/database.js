@@ -512,28 +512,50 @@ export class AIDatabase {
         })
     }
 
+    _parseUserHistoryRow(row) {
+        let parts = []
+        try {
+            const parsedParts = JSON.parse(row.parts)
+            if (Array.isArray(parsedParts)) parts = parsedParts
+        } catch { parts = [] }
+        return {
+            id: row.id,
+            role: row.role,
+            parts,
+            meta: parseJsonObject(row.meta),
+            date_str: row.date_str,
+            created_at: row.created_at
+        }
+    }
+
     async getConversationHistoryPage(userId, options = {}) {
         await this.waitForReady()
         const userIdStr = String(userId || '')
-        if (!userIdStr) return { items: [], hasMore: false, nextBeforeId: null }
+        if (!userIdStr) return { items: [], hasMore: false, nextBeforeId: null, nextAfterId: null }
         const limit = Math.max(1, Math.min(50, Math.floor(Number(options.limit) || 30)))
         const beforeId = Number.isSafeInteger(options.beforeId) && options.beforeId > 0
             ? options.beforeId
             : null
+        const afterId = beforeId === null && Number.isSafeInteger(options.afterId) && options.afterId > 0
+            ? options.afterId
+            : null
+        const ascending = afterId !== null
         const source = options.source === 'all' ? 'all' : 'mobile'
         const maxScanRows = Math.max(limit * 4, Math.min(4000, Math.floor(Number(options.maxScanRows) || 2000)))
         const chunkSize = source === 'all' ? limit + 1 : Math.min(200, Math.max(limit * 4, 80))
 
-        const matchedDesc = []
-        let cursor = beforeId
+        const matched = []
+        let cursor = ascending ? afterId : beforeId
         let scanned = 0
         let exhausted = false
 
-        while (matchedDesc.length <= limit && scanned < maxScanRows) {
+        while (matched.length <= limit && scanned < maxScanRows) {
             const fetchCount = Math.min(chunkSize, maxScanRows - scanned + (source === 'all' ? 1 : 0))
-            const sql = cursor !== null
-                ? 'SELECT id, role, parts, meta, date_str, created_at FROM user_histories WHERE user_id = ? AND id < ? ORDER BY id DESC LIMIT ?'
-                : 'SELECT id, role, parts, meta, date_str, created_at FROM user_histories WHERE user_id = ? ORDER BY id DESC LIMIT ?'
+            const sql = ascending
+                ? 'SELECT id, role, parts, meta, date_str, created_at FROM user_histories WHERE user_id = ? AND id > ? ORDER BY id ASC LIMIT ?'
+                : (cursor !== null
+                    ? 'SELECT id, role, parts, meta, date_str, created_at FROM user_histories WHERE user_id = ? AND id < ? ORDER BY id DESC LIMIT ?'
+                    : 'SELECT id, role, parts, meta, date_str, created_at FROM user_histories WHERE user_id = ? ORDER BY id DESC LIMIT ?')
             const params = cursor !== null ? [userIdStr, cursor, fetchCount] : [userIdStr, fetchCount]
             const rows = await new Promise((resolve, reject) => {
                 this.db.all(sql, params, (err, result) => {
@@ -549,21 +571,106 @@ export class AIDatabase {
             for (const row of rows) {
                 scanned++
                 cursor = row.id
-                let parts = []
-                try {
-                    const parsedParts = JSON.parse(row.parts)
-                    if (Array.isArray(parsedParts)) parts = parsedParts
-                } catch { parts = [] }
-                const meta = parseJsonObject(row.meta)
-                if (source === 'mobile' && meta.source !== 'mobile_chat') continue
-                matchedDesc.push({
-                    id: row.id,
-                    role: row.role,
-                    parts,
-                    meta,
-                    date_str: row.date_str,
-                    created_at: row.created_at
+                const parsed = this._parseUserHistoryRow(row)
+                if (source === 'mobile' && parsed.meta.source !== 'mobile_chat') continue
+                matched.push(parsed)
+                if (matched.length > limit) {
+                    brokeEarly = true
+                    break
+                }
+            }
+            if (!brokeEarly && rows.length < fetchCount) {
+                exhausted = true
+                break
+            }
+        }
+
+        const hasExtraMatch = matched.length > limit
+        const pageSlice = hasExtraMatch ? matched.slice(0, limit) : matched
+        const items = ascending ? pageSlice : pageSlice.reverse()
+        const hasMore = hasExtraMatch || !exhausted
+        const nextBeforeId = !ascending && hasMore
+            ? (hasExtraMatch ? (items[0]?.id ?? null) : cursor)
+            : null
+        const nextAfterId = ascending && hasMore
+            ? (hasExtraMatch ? (items[items.length - 1]?.id ?? null) : cursor)
+            : null
+        return { items, hasMore, nextBeforeId, nextAfterId, createdAtOffset: this.getUserHistoriesCreatedAtOffset() }
+    }
+
+    async searchConversationHistory(userId, options = {}) {
+        await this.waitForReady()
+        const userIdStr = String(userId || '')
+        const createdAtOffset = this.getUserHistoriesCreatedAtOffset()
+        const tokens = String(options.query || '').trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6)
+        if (!userIdStr || tokens.length === 0) {
+            return { items: [], hasMore: false, nextBeforeId: null, scannedLimitReached: false, createdAtOffset }
+        }
+        const limit = Math.max(1, Math.min(50, Math.floor(Number(options.limit) || 20)))
+        const beforeId = Number.isSafeInteger(options.beforeId) && options.beforeId > 0
+            ? options.beforeId
+            : null
+        const source = options.source === 'all' ? 'all' : 'mobile'
+        const roleFilter = options.role === 'user'
+            ? 'user'
+            : ((options.role === 'assistant' || options.role === 'model') ? 'model' : null)
+        const maxScanRows = Math.max(limit * 4, Math.min(10000, Math.floor(Number(options.maxScanRows) || 5000)))
+        const chunkSize = 250
+        const customMatcher = typeof options.matcher === 'function' ? options.matcher : null
+
+        const defaultMatcher = (parsed) => {
+            const chunks = []
+            for (const part of parsed.parts || []) {
+                if (typeof part?.text === 'string' && part.text) chunks.push(part.text)
+            }
+            if (Array.isArray(parsed.meta?.images)) {
+                for (const img of parsed.meta.images) {
+                    if (typeof img?.caption === 'string' && img.caption) chunks.push(img.caption)
+                }
+            }
+            const haystack = chunks.join('\n').toLowerCase()
+            if (!haystack) return false
+            return tokens.every(token => haystack.includes(token))
+        }
+
+        const matchedDesc = []
+        let cursor = beforeId
+        let scanned = 0
+        let exhausted = false
+
+        while (matchedDesc.length <= limit && scanned < maxScanRows) {
+            const fetchCount = Math.min(chunkSize, maxScanRows - scanned + 1)
+            const conditions = ['user_id = ?']
+            const params = [userIdStr]
+            if (roleFilter) {
+                conditions.push('role = ?')
+                params.push(roleFilter)
+            }
+            if (cursor !== null) {
+                conditions.push('id < ?')
+                params.push(cursor)
+            }
+            params.push(fetchCount)
+            const sql = `SELECT id, role, parts, meta, date_str, created_at FROM user_histories WHERE ${conditions.join(' AND ')} ORDER BY id DESC LIMIT ?`
+            const rows = await new Promise((resolve, reject) => {
+                this.db.all(sql, params, (err, result) => {
+                    if (err) reject(err)
+                    else resolve(result || [])
                 })
+            })
+            if (rows.length === 0) {
+                exhausted = true
+                break
+            }
+            let brokeEarly = false
+            for (const row of rows) {
+                scanned++
+                cursor = row.id
+                const parsed = this._parseUserHistoryRow(row)
+                if (source === 'mobile' && parsed.meta.source !== 'mobile_chat') continue
+                const matched = customMatcher ? customMatcher(parsed, tokens, createdAtOffset) : defaultMatcher(parsed)
+                if (!matched) continue
+                matchedDesc.push(parsed)
                 if (matchedDesc.length > limit) {
                     brokeEarly = true
                     break
@@ -576,13 +683,69 @@ export class AIDatabase {
         }
 
         const hasExtraMatch = matchedDesc.length > limit
-        const pageDesc = hasExtraMatch ? matchedDesc.slice(0, limit) : matchedDesc
-        const items = pageDesc.reverse()
+        const items = hasExtraMatch ? matchedDesc.slice(0, limit) : matchedDesc
+        const scannedLimitReached = !hasExtraMatch && !exhausted
         const hasMore = hasExtraMatch || !exhausted
         const nextBeforeId = hasMore
-            ? (hasExtraMatch ? (items[0]?.id ?? null) : cursor)
+            ? (hasExtraMatch ? (items[items.length - 1]?.id ?? null) : cursor)
             : null
-        return { items, hasMore, nextBeforeId, createdAtOffset: this.getUserHistoriesCreatedAtOffset() }
+        return { items, hasMore, nextBeforeId, scannedLimitReached, createdAtOffset }
+    }
+
+    async getConversationHistoryAround(userId, targetId, options = {}) {
+        await this.waitForReady()
+        const userIdStr = String(userId || '')
+        const createdAtOffset = this.getUserHistoriesCreatedAtOffset()
+        const id = Number.isSafeInteger(Number(targetId)) && Number(targetId) > 0 ? Number(targetId) : null
+        if (!userIdStr || id === null) {
+            return { found: false, targetId: id, items: [], hasOlder: false, hasNewer: false, nextBeforeId: null, nextAfterId: null, createdAtOffset }
+        }
+        const source = options.source === 'all' ? 'all' : 'mobile'
+        const beforeCount = Math.max(0, Math.min(25, Math.floor(Number(options.beforeCount ?? 15))))
+        const afterCount = Math.max(0, Math.min(25, Math.floor(Number(options.afterCount ?? 15))))
+
+        const targetRow = await new Promise((resolve, reject) => {
+            this.db.get(
+                'SELECT id, role, parts, meta, date_str, created_at FROM user_histories WHERE user_id = ? AND id = ? LIMIT 1',
+                [userIdStr, id],
+                (err, row) => {
+                    if (err) reject(err)
+                    else resolve(row || null)
+                }
+            )
+        })
+        if (!targetRow) {
+            return { found: false, targetId: id, items: [], hasOlder: false, hasNewer: false, nextBeforeId: null, nextAfterId: null, createdAtOffset }
+        }
+        const target = this._parseUserHistoryRow(targetRow)
+        if (source === 'mobile' && target.meta.source !== 'mobile_chat') {
+            return { found: false, targetId: id, items: [], hasOlder: false, hasNewer: false, nextBeforeId: null, nextAfterId: null, createdAtOffset }
+        }
+
+        const olderPage = beforeCount > 0
+            ? await this.getConversationHistoryPage(userIdStr, { beforeId: id, limit: beforeCount, source })
+            : await this.getConversationHistoryPage(userIdStr, { beforeId: id, limit: 1, source })
+        const newerPage = afterCount > 0
+            ? await this.getConversationHistoryPage(userIdStr, { afterId: id, limit: afterCount, source })
+            : await this.getConversationHistoryPage(userIdStr, { afterId: id, limit: 1, source })
+
+        const olderItems = beforeCount > 0 ? olderPage.items : []
+        const newerItems = afterCount > 0 ? newerPage.items : []
+        const hasOlder = beforeCount > 0 ? Boolean(olderPage.hasMore) : (olderPage.items.length > 0 || Boolean(olderPage.hasMore))
+        const hasNewer = afterCount > 0 ? Boolean(newerPage.hasMore) : (newerPage.items.length > 0 || Boolean(newerPage.hasMore))
+        const nextBeforeId = hasOlder ? (beforeCount > 0 ? (olderPage.nextBeforeId ?? olderItems[0]?.id ?? id) : id) : null
+        const nextAfterId = hasNewer ? (afterCount > 0 ? (newerPage.nextAfterId ?? newerItems[newerItems.length - 1]?.id ?? id) : id) : null
+
+        return {
+            found: true,
+            targetId: id,
+            items: [...olderItems, target, ...newerItems],
+            hasOlder,
+            hasNewer,
+            nextBeforeId,
+            nextAfterId,
+            createdAtOffset
+        }
     }
 
     async saveConversation(userId, history) {
