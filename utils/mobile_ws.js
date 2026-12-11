@@ -16,7 +16,8 @@ import { buildFinalAnswerRetryInstruction, hasLeakedInternalAnalysis, hasLeakedT
 import { MOBILE_WS_PROTOCOL, matchesMobileAccessKey, mobilePeer, writeMobileConsoleSecret } from './mobile_ws_security.js'
 import { executeAgentRound, planAgentContinuation, prepareAgentRound } from './agent_orchestrator.js'
 import { agentToolCallKey, buildAgentRoundFingerprint, createAgentBudget, createAgentOutcomeLedger, resolveAgentRoundCompletion, retainAgentContinuationTools, shouldContinueAgentRound, stableAgentStringify, updateAgentStagnationState } from './agent_runtime.js'
-import { classifyAgentRisk, decideAgentContinuation, normalizeAgentPlan, summarizeDeterministicAgentRound } from './agent_policy.js'
+import { classifyAgentRisk, classifyToolCallRisk, decideAgentContinuation, normalizeAgentPlan, summarizeDeterministicAgentRound } from './agent_policy.js'
+import { resolveShellWorkingDirectory } from './shell_safety.js'
 import { findPendingWorkspaceVerification, normalizeAgentCompletionStatus } from './agent_completion.js'
 import { buildAgentTaskPlan, updateAgentTaskPlanFromObservations } from './agent_plan.js'
 import { hasImplicitRecentTaskReference } from './agent_reference.js'
@@ -121,6 +122,27 @@ const MAX_MOBILE_HISTORY_SEARCH_SNIPPET_CHARS = 180
 const DEFAULT_MOBILE_HISTORY_AROUND_SIDE = 15
 const MAX_MOBILE_HISTORY_AROUND_SIDE = 25
 const MOBILE_MODEL_GROUPS = ['flash', 'pro', 'ultra']
+const MOBILE_APPROVAL_MODES = ['ask', 'auto', 'full_access']
+const MOBILE_APPROVAL_TIMEOUT_MS = 180_000
+const MOBILE_ASK_APPROVAL_TOOLS = new Set([
+    'shell_exec',
+    'shell_session',
+    'workspace_patch',
+    'workspace_verify',
+    'web_search',
+    'web_fetch',
+    'weather'
+])
+const MOBILE_APPROVAL_TITLES = Object.freeze({
+    shell_exec: '执行 Shell 命令',
+    shell_session: '操作 Shell 会话',
+    workspace_patch: '修改工作区文件',
+    workspace_verify: '执行工作区校验',
+    config_manage: '修改配置文件',
+    web_fetch: '抓取网页内容',
+    web_search: '联网搜索',
+    weather: '查询联网天气'
+})
 const MOBILE_USER_TOOLS = new Set(['web_search', 'weather', 'memory_search', 'user_profile_update'])
 const MOBILE_ADMIN_TOOLS = new Set(MOBILE_ADMIN_DELEGATED_TOOLS)
 const MOBILE_SHELL_EXEC_GROUP_TOOLS = new Set([
@@ -154,8 +176,9 @@ const FIELDS = {
     'admin.enrollment.confirm': ['code'],
     'chat.image_upload.start': ['images'],
     'chat.image_upload.chunk': ['upload_id', 'image_index', 'offset', 'data'],
-    'chat.send': ['text', 'images', 'upload_id', 'model_group', 'allow_draw', 'draw_model_group', 'draw_only'],
+    'chat.send': ['text', 'images', 'upload_id', 'model_group', 'allow_draw', 'draw_model_group', 'draw_only', 'approval_mode'],
     'chat.cancel': [],
+    'chat.approval.decision': ['approval_id', 'decision'],
     'chat.history': ['before_id', 'after_id', 'limit', 'scope'],
     'chat.history.search': ['query', 'role', 'scope', 'before_id', 'limit'],
     'chat.history.around': ['target_id', 'scope', 'before', 'after'],
@@ -633,6 +656,96 @@ function buildHistorySearchSnippet(formatted, tokens, maxChars = MAX_MOBILE_HIST
     if (captions.length > 0) return `[图片] ${buildSnippetAroundMatch(captions[0], tokens, Math.max(40, maxChars - 5))}`
     return formatted?.images?.length ? `[图片 ×${formatted.images.length}]` : ''
 }
+function evaluateMobileToolApproval(toolName, args = {}, approvalMode = 'auto') {
+    const risk = classifyToolCallRisk({ name: toolName, args })
+    if (approvalMode === 'full_access') {
+        return { needsApproval: false, risk, reason: '' }
+    }
+    const isConfigWrite = toolName === 'config_manage'
+        && ['update', 'set', 'delete', 'patch', 'merge', 'write'].includes(String(args?.action || '').trim().toLowerCase())
+    if (approvalMode === 'ask') {
+        if (MOBILE_ASK_APPROVAL_TOOLS.has(toolName) || isConfigWrite || risk !== 'low') {
+            const reason = risk === 'high'
+                ? '检测到高风险操作，当前为「请求批准」模式'
+                : (['web_search', 'web_fetch', 'weather'].includes(toolName)
+                    ? '当前为「请求批准」模式，使用互联网前需确认'
+                    : '当前为「请求批准」模式，执行命令或修改文件前需确认')
+            return { needsApproval: true, risk, reason }
+        }
+        return { needsApproval: false, risk, reason: '' }
+    }
+    // Default 'auto' (帮我批准): only request approval for risky / mutating operations
+    if (risk === 'high') {
+        return { needsApproval: true, risk: 'high', reason: '检测到高风险操作（含命令替换、管道脚本或系统变更），需要管理员批准' }
+    }
+    if (toolName === 'workspace_patch') {
+        return { needsApproval: true, risk: 'medium', reason: '即将修改服务器工作区文件，需要管理员批准' }
+    }
+    if (isConfigWrite) {
+        return { needsApproval: true, risk: 'medium', reason: '即将修改服务器配置文件，需要管理员批准' }
+    }
+    return { needsApproval: false, risk, reason: '' }
+}
+
+function buildMobileApprovalPreview(toolName, args = {}, userMessage = '') {
+    const title = MOBILE_APPROVAL_TITLES[toolName] || `执行工具 ${toolName}`
+    let preview = ''
+    let cwd = ''
+    if (toolName === 'shell_exec') {
+        preview = String(args?.command || '').trim()
+        const resolved = resolveShellWorkingDirectory({
+            cwd: args?.cwd,
+            currentDirectory: process.cwd(),
+            runtimeDirectory: process.cwd(),
+            command: preview,
+            userMessage
+        })
+        cwd = resolved?.directory || String(args?.cwd || process.cwd())
+    } else if (toolName === 'shell_session') {
+        const action = String(args?.action || 'status').trim()
+        const input = String(args?.input || '').trim()
+        preview = input ? `[${action}] ${input}` : `action=${action}`
+        cwd = String(args?.cwd || '').trim()
+    } else if (toolName === 'workspace_patch') {
+        const filePath = String(args?.path || '').trim()
+        const opsCount = Array.isArray(args?.edits) ? args.edits.length : (args?.content !== undefined ? 1 : 0)
+        const mode = String(args?.mode || (args?.content !== undefined ? 'write' : 'patch')).trim()
+        preview = [
+            filePath ? `文件: ${filePath}` : '',
+            `方式: ${mode}${opsCount > 0 ? `（${opsCount} 处变更）` : ''}`
+        ].filter(Boolean).join('\n')
+    } else if (toolName === 'workspace_verify') {
+        const target = String(args?.path || args?.command || '.').trim()
+        preview = `校验目标: ${target}`
+    } else if (toolName === 'config_manage') {
+        const filePath = String(args?.path || '').trim()
+        const keyPath = String(args?.key_path || '').trim()
+        const op = String(args?.operation || args?.action || '').trim()
+        const val = args?.value !== undefined ? JSON.stringify(args.value) : ''
+        preview = [
+            filePath ? `文件: ${filePath}` : '',
+            keyPath ? `键路径: ${keyPath}` : '',
+            op ? `操作: ${op}` : '',
+            val ? `目标值: ${val.slice(0, 300)}` : ''
+        ].filter(Boolean).join('\n')
+    } else if (toolName === 'web_fetch') {
+        preview = String(args?.url || '').trim()
+    } else if (toolName === 'web_search') {
+        const queries = Array.isArray(args?.queries) ? args.queries.filter(Boolean) : (args?.query ? [String(args.query)] : [])
+        preview = queries.join('\n')
+    } else if (toolName === 'weather') {
+        preview = String(args?.location || args?.city || args?.query || '').trim()
+    }
+    if (!preview) {
+        try { preview = JSON.stringify(args || {}, null, 2) } catch { preview = String(toolName) }
+    }
+    return {
+        title,
+        preview: preview.slice(0, 2000),
+        cwd: cwd.slice(0, 300)
+    }
+}
+
 function mobileTraceId(requestId) { return `mobile-${String(requestId || '').replace(/[^\w-]/g, '').slice(0, 64) || 'unknown'}` }
 function mobileErrorDiagnostic(error) {
     const text = String(error?.message || error || '')
@@ -921,7 +1034,7 @@ export class MobileWsServer {
     }
     _acceptConnection(socket, peer) {
         if (this.stopping || this.connections.size >= this.config.maxConnections) { close(socket, 1013, 'server busy'); return }
-        const state = { session: null, queue: Promise.resolve(), queuedFrames: 0, activeRequests: new Map(), activeMediaTransfers: new Map(), imageUploads: new Map(), alive: true, lastActivity: Date.now(), peer,
+        const state = { session: null, queue: Promise.resolve(), queuedFrames: 0, activeRequests: new Map(), pendingApprovals: new Map(), activeMediaTransfers: new Map(), imageUploads: new Map(), alive: true, lastActivity: Date.now(), peer,
             accessVersion: this.accessKey.version, failedAuth: 0, rateId: randomUUID() }
         this.connections.add(socket); this.connectionStates.set(socket, state)
         state.authTimer = setTimeout(() => {
@@ -945,6 +1058,8 @@ export class MobileWsServer {
         socket.on('pong', () => { if (frameAllowed()) state.alive = true })
         socket.on('close', () => {
             clearTimeout(state.authTimer)
+            for (const pending of state.pendingApprovals.values()) pending.cancel('disconnected')
+            state.pendingApprovals.clear()
             for (const task of state.activeRequests.values()) task.controller.abort()
             for (const controller of state.activeMediaTransfers.values()) controller.abort()
             state.activeMediaTransfers.clear()
@@ -965,7 +1080,7 @@ export class MobileWsServer {
                 draw_available: this.availableDrawModelGroups
             },
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
-            features: { text_chat: true, markdown: true, qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, request_id_required: true } })
+            features: { text_chat: true, markdown: true, qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, request_id_required: true } })
     }
     _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
     isAdminAccount(accountId) { return this.adminAccountIds.has(String(accountId || '').toLowerCase()) }
@@ -1033,6 +1148,8 @@ export class MobileWsServer {
     }
     _invalidateSocket(socket, code) {
         const state = this.connectionStates.get(socket)
+        for (const pending of state?.pendingApprovals?.values() || []) pending.cancel('invalidated')
+        state?.pendingApprovals?.clear()
         for (const task of state?.activeRequests.values() || []) task.controller.abort()
         for (const controller of state?.activeMediaTransfers.values() || []) controller.abort()
         state?.activeMediaTransfers.clear()
@@ -1139,6 +1256,7 @@ export class MobileWsServer {
                 case 'chat.image_upload.start': this._startImageUpload(socket, state, session, message); return
                 case 'chat.image_upload.chunk': this._appendImageUploadChunk(socket, state, session, message); return
                 case 'chat.send': await this._startChat(socket, state, message, { ...session, account: { ...session.account } }); return
+                case 'chat.approval.decision': this._handleApprovalDecision(socket, state, session, message); return
                 case 'chat.history': await this._handleHistory(socket, state, session, message); return
                 case 'chat.history.search': await this._handleHistorySearch(socket, state, session, message); return
                 case 'chat.history.around': await this._handleHistoryAround(socket, state, session, message); return
@@ -1413,6 +1531,19 @@ export class MobileWsServer {
         if ((allowDraw || drawOnly) && !this.availableDrawModelGroups.includes(drawModelGroup)) {
             this._error(socket, message, 'draw_model_group_unavailable'); return
         }
+        const isAdmin = this.isAdminAccount(session.account.id)
+        const requestedApprovalMode = message.approval_mode
+        if (requestedApprovalMode !== undefined) {
+            if (!MOBILE_APPROVAL_MODES.includes(requestedApprovalMode)) {
+                this._error(socket, message, 'invalid_chat_options'); return
+            }
+            if (!isAdmin) {
+                this._audit('non_admin_approval_mode_rejected')
+                this._error(socket, message, 'admin_required', '权限模式仅限管理员账号使用'); return
+            }
+        }
+        const approvalMode = isAdmin ? (requestedApprovalMode || 'auto') : 'user_restricted'
+        const interactiveApproval = isAdmin && requestedApprovalMode !== undefined
         let upload = null
         let images = []
         if (message.upload_id !== undefined) {
@@ -1438,8 +1569,12 @@ export class MobileWsServer {
         let currentTimeoutSeconds = this._resolveRequestTimeoutSeconds(modelGroup, allowDraw, drawOnly, images.length > 0)
         let timer = null
         let timeoutStartedAt = 0
+        let timeoutPaused = false
+        let pausedElapsedMs = 0
         const armRequestTimer = timeoutSeconds => {
             if (timer) clearTimeout(timer)
+            timer = null
+            if (timeoutPaused) return
             const elapsedMs = timeoutStartedAt > 0 ? (Date.now() - timeoutStartedAt) : 0
             const remainingMs = Math.max(1000, timeoutSeconds * 1000 - elapsedMs)
             timer = setTimeout(() => {
@@ -1457,6 +1592,22 @@ export class MobileWsServer {
             allowDraw,
             drawOnly,
             drawModelGroup,
+            approvalMode,
+            interactiveApproval,
+            pauseTimeoutForApproval: () => {
+                if (timeoutPaused) return
+                timeoutPaused = true
+                pausedElapsedMs = timeoutStartedAt > 0 ? Math.max(0, Date.now() - timeoutStartedAt) : 0
+                if (timer) { clearTimeout(timer); timer = null }
+            },
+            resumeTimeoutAfterApproval: () => {
+                if (!timeoutPaused) return
+                timeoutPaused = false
+                timeoutStartedAt = Date.now() - pausedElapsedMs
+                if (task.phase === 'generating' && !controller.signal.aborted) {
+                    armRequestTimer(currentTimeoutSeconds)
+                }
+            },
             extendTimeoutForImages: () => {
                 if (task.phase !== 'generating' || controller.signal.aborted) return
                 const nextSeconds = this._resolveRequestTimeoutSeconds(modelGroup, allowDraw, drawOnly, true)
@@ -1484,7 +1635,7 @@ export class MobileWsServer {
         timeoutStartedAt = Date.now()
         armRequestTimer(currentTimeoutSeconds)
         const imageBytes = images.reduce((total, image) => total + image.buffer.length, 0)
-        logger.info(`[AI-Plugin] 收到移动端消息: 平台=移动客户端, request=${traceId}, message_id=${requestId}, 用户=${session.account.username}(${session.account.id}), role=${this.isAdminAccount(session.account.id) ? 'admin' : 'user'}, qq_bound=${Boolean(session.account.qqUserId)}, mode=${drawOnly ? 'draw_only' : 'chat'}, model_group=${drawOnly ? 'none' : modelGroup}, allow_draw=${allowDraw}, draw_model_group=${(allowDraw || drawOnly) ? drawModelGroup : 'none'}, timeout=${currentTimeoutSeconds}s, 图片=${images.length}, 图片大小=${imageBytes}bytes, 引用=false, 输入=${formatLogPreview(text.trim() || (images.length ? '[纯图片消息]' : ''))}`)
+        logger.info(`[AI-Plugin] 收到移动端消息: 平台=移动客户端, request=${traceId}, message_id=${requestId}, 用户=${session.account.username}(${session.account.id}), role=${isAdmin ? 'admin' : 'user'}, approval_mode=${isAdmin ? approvalMode : 'user'}, qq_bound=${Boolean(session.account.qqUserId)}, mode=${drawOnly ? 'draw_only' : 'chat'}, model_group=${drawOnly ? 'none' : modelGroup}, allow_draw=${allowDraw}, draw_model_group=${(allowDraw || drawOnly) ? drawModelGroup : 'none'}, timeout=${currentTimeoutSeconds}s, 图片=${images.length}, 图片大小=${imageBytes}bytes, 引用=false, 输入=${formatLogPreview(text.trim() || (images.length ? '[纯图片消息]' : ''))}`)
         send(socket, { type: 'chat.started', request_id: requestId })
         const pending = this._runChat(socket, state, requestId, text, images, session, task).finally(() => {
             if (timer) clearTimeout(timer); state.activeRequests.delete(requestId); this.activeOwners.delete(owner); this.inFlight.delete(pending); releaseUpload()
@@ -1928,8 +2079,110 @@ export class MobileWsServer {
             this._error(socket, message, 'request_not_found'); return
         }
         if (task.phase !== 'generating') { this._error(socket, message, 'request_already_finishing'); return }
+        for (const [approvalId, entry] of state.pendingApprovals.entries()) {
+            if (entry.requestId === message.request_id) {
+                state.pendingApprovals.delete(approvalId)
+                entry.cancel('cancelled')
+            }
+        }
         logger.info(`[AI-Plugin] 移动端对话已取消: request=${task.traceId || mobileTraceId(message.request_id)}, phase=${task.phase}`)
         task.controller.abort(); send(socket, { type: 'chat.cancelled', request_id: message.request_id })
+    }
+    _handleApprovalDecision(socket, state, session, message) {
+        if (!this.isAdminAccount(session.account.id)) {
+            this._audit('non_admin_approval_decision_rejected')
+            this._error(socket, message, 'admin_required', '仅管理员账号可审批工具执行'); return
+        }
+        const approvalId = typeof message.approval_id === 'string' ? message.approval_id.trim() : ''
+        const decision = typeof message.decision === 'string' ? message.decision.trim() : ''
+        if (!approvalId || approvalId.length > 64 || !['approve', 'reject'].includes(decision)) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const entry = state.pendingApprovals.get(approvalId)
+        if (!entry || entry.accountId !== session.account.id) {
+            this._error(socket, message, 'approval_not_found', '该审批请求已过期或不存在'); return
+        }
+        state.pendingApprovals.delete(approvalId)
+        entry.decide(decision)
+        send(socket, {
+            type: 'chat.approval.resolved',
+            ...(message.request_id ? { request_id: message.request_id } : {}),
+            approval_id: approvalId,
+            decision
+        })
+    }
+    async _requestInteractiveApproval(socket, state, session, task, requestId, traceId, call, evalResult, userMessage, signal) {
+        if (!this.isAdminAccount(session.account.id)) {
+            return { approved: false, decision: 'reject', error: '当前账号已不再具有管理员权限，已阻止操作执行' }
+        }
+        if (signal.aborted || socket.readyState !== 1) {
+            return { approved: false, decision: 'cancelled', error: '请求已取消' }
+        }
+        const approvalId = randomUUID()
+        const expiresAt = Date.now() + MOBILE_APPROVAL_TIMEOUT_MS
+        const { title, preview, cwd } = buildMobileApprovalPreview(call.name, call.args || {}, userMessage)
+        logger.info(`[AI-Plugin] 移动端交互审批挂起: request=${traceId}, approval_id=${approvalId}, tool=${call.name}, risk=${evalResult.risk}, mode=${task?.approvalMode || 'auto'}`)
+        task?.pauseTimeoutForApproval?.()
+        try {
+            const outcome = await new Promise(resolve => {
+                let settled = false
+                const finish = result => {
+                    if (settled) return
+                    settled = true
+                    clearTimeout(approvalTimer)
+                    signal.removeEventListener('abort', onAbort)
+                    state.pendingApprovals.delete(approvalId)
+                    resolve(result)
+                }
+                const onAbort = () => finish({ decision: 'cancelled' })
+                const approvalTimer = setTimeout(() => {
+                    if (socket.readyState === 1) {
+                        send(socket, { type: 'chat.approval.resolved', request_id: requestId, approval_id: approvalId, decision: 'timeout' })
+                    }
+                    finish({ decision: 'timeout' })
+                }, MOBILE_APPROVAL_TIMEOUT_MS)
+                approvalTimer.unref?.()
+                signal.addEventListener('abort', onAbort, { once: true })
+                state.pendingApprovals.set(approvalId, {
+                    requestId,
+                    accountId: session.account.id,
+                    toolName: call.name,
+                    expiresAt,
+                    decide: decision => finish({ decision }),
+                    cancel: reason => finish({ decision: reason || 'cancelled' })
+                })
+                send(socket, {
+                    type: 'chat.approval.required',
+                    request_id: requestId,
+                    approval_id: approvalId,
+                    tool: call.name,
+                    title,
+                    risk: evalResult.risk || 'high',
+                    reason: evalResult.reason || '此操作需要管理员批准',
+                    preview,
+                    ...(cwd ? { cwd } : {}),
+                    expires_at: expiresAt,
+                    timeout_ms: MOBILE_APPROVAL_TIMEOUT_MS
+                })
+            })
+            if (signal.aborted || socket.readyState !== 1) {
+                return { approved: false, decision: 'cancelled', error: '请求已取消' }
+            }
+            if (!this.isAdminAccount(session.account.id)) {
+                logger.warn(`[AI-Plugin] 移动端交互审批完成时管理员权限已撤销，拒绝执行: request=${traceId}, approval_id=${approvalId}`)
+                return { approved: false, decision: 'reject', error: '管理员权限已撤销，已阻止操作执行' }
+            }
+            logger.info(`[AI-Plugin] 移动端交互审批结果: request=${traceId}, approval_id=${approvalId}, tool=${call.name}, decision=${outcome.decision}`)
+            if (outcome.decision === 'approve') {
+                return { approved: true, decision: 'approve', contextPatch: { confirmedPendingAction: true } }
+            }
+            const errorText = outcome.decision === 'timeout'
+                ? '管理员审批已超时（180 秒未响应），操作未执行。'
+                : '管理员已拒绝执行该操作。'
+            return { approved: false, decision: outcome.decision, error: errorText }
+        } finally {
+            task?.resumeTimeoutAfterApproval?.()
+        }
     }
     _submit(session, socket, signal, callback) {
         return this.accountStore.withSession(session.sessionId, session.tokenVersion, session.account.qqUserId, () => {
@@ -2493,6 +2746,13 @@ ${observationText}
     }
     async _runMobileTools(socket, session, signal, requestId, traceId, text, history, memorySummary, images, modelGroup, allowDraw, drawModelGroup, extra = {}) {
         const isAdmin = this.isAdminAccount(session.account.id)
+        const socketState = extra?.state || this.connectionStates.get(socket) || null
+        const activeTask = extra?.task || null
+        const approvalMode = isAdmin && MOBILE_APPROVAL_MODES.includes(activeTask?.approvalMode)
+            ? activeTask.approvalMode
+            : (isAdmin ? 'auto' : 'user_restricted')
+        const interactiveApproval = Boolean(isAdmin && activeTask?.interactiveApproval && socketState)
+        const mobileFullAccess = Boolean(isAdmin && approvalMode === 'full_access')
         const owner = mobileMemoryUserId(session.account)
         const pendingActionUserId = mobilePendingActionUserId(session.account)
         const agentTaskUserId = mobileAgentTaskUserId(session.account)
@@ -2879,6 +3139,8 @@ ${observationText}
             originalUserMessage: text,
             platform: 'mobile_client',
             contentSafetyAdmin: isAdmin,
+            mobileFullAccess,
+            confirmedPendingAction: mobileFullAccess,
             requestId: traceId,
             enforceToolScope: true,
             authorizedToolNames,
@@ -2923,9 +3185,18 @@ ${observationText}
                 isMaster: false,
                 budget: agentBudget,
                 context: buildToolContext(),
+                beforeExecute: interactiveApproval && !mobileFullAccess
+                    ? async (call) => {
+                        const evalResult = evaluateMobileToolApproval(call.name, call.args || {}, approvalMode)
+                        if (!evalResult.needsApproval) return { approved: true }
+                        return await this._requestInteractiveApproval(
+                            socket, socketState, session, activeTask, requestId, traceId, call, evalResult, text, signal
+                        )
+                    }
+                    : undefined,
                 onExecution: execution => {
                     logger.info(`[AI-Plugin] 移动端工具执行: request=${traceId}, round=${agentRound}, tool=${execution.call.name}, status=${execution.status}, elapsed=${execution.metrics?.elapsedMs ?? 'n/a'}ms, result_chars=${String(execution.formattedResult || '').length}`)
-                    if (execution.pending || execution.budgetExhausted) return { stop: true }
+                    if (execution.pending || execution.budgetExhausted || execution.protocol?.facts?.userRejected === true) return { stop: true }
                 }
             }))
             const execution = await abortable(executionSubmission.pending, signal)
@@ -2966,14 +3237,17 @@ ${observationText}
                         hasSuccessfulProfileUpdate = true
                     }
                 }
-                const outcomeStatus = item.pending ? 'waiting' : succeeded ? 'succeeded' : 'failed'
+                const userRejected = item.protocol?.facts?.userRejected === true
+                const outcomeStatus = item.pending ? 'waiting' : userRejected ? 'blocked' : succeeded ? 'succeeded' : 'failed'
                 const outcomeReason = item.pending
                     ? 'confirmation_required'
-                    : item.budgetExhausted
-                        ? 'budget_exhausted'
-                        : outcomeStatus === 'failed'
-                            ? 'execution_failed'
-                            : ''
+                    : userRejected
+                        ? 'user_rejected'
+                        : item.budgetExhausted
+                            ? 'budget_exhausted'
+                            : outcomeStatus === 'failed'
+                                ? 'execution_failed'
+                                : ''
                 recordOutcome(item.call, outcomeStatus, outcomeReason)
 
                 const obsRecord = {
@@ -3001,15 +3275,16 @@ ${observationText}
             }
 
             const roundSummary = execution.summary || {}
+            const hasUserRejection = roundObservations.some(item => item.protocol?.facts?.userRejected === true)
             const currentPlanMetadata = normalizeAgentPlan(currentAgentPlan || {})
-            const heuristicRequestsContinuation = shouldContinueAgentRound({
+            const heuristicRequestsContinuation = !hasUserRejection && shouldContinueAgentRound({
                 toolCalls: roundToolCalls,
                 protocols: roundObservations.map(item => item.protocol),
                 instruction: text,
                 accumulatedText: accumulatedObservationText,
                 stopTools: MOBILE_AGENT_STOP_TOOLS
             })
-            const roundObserver = await this._summarizeMobileAgentRound(socket, session, signal, {
+            const roundObserver = hasUserRejection ? null : await this._summarizeMobileAgentRound(socket, session, signal, {
                 traceId,
                 modelGroup,
                 objective: agentObjective,
@@ -3032,19 +3307,21 @@ ${observationText}
                     clarificationInstruction
                 }
             }
-            const roundCompletionStatus = roundObserver
-                ? resolveAgentRoundCompletion({
-                    summary: roundSummary,
-                    pending: roundSummary.pending > 0,
-                    verification: roundObserver
-                })
-                : (
-                    roundSummary.pending > 0
-                        ? 'waiting'
-                        : roundSummary.budgetExhausted
-                            ? 'blocked'
-                            : (roundSummary.allFailed && roundSummary.retryableFailures === 0 ? 'blocked' : '')
-                )
+            const roundCompletionStatus = hasUserRejection
+                ? 'blocked'
+                : roundObserver
+                    ? resolveAgentRoundCompletion({
+                        summary: roundSummary,
+                        pending: roundSummary.pending > 0,
+                        verification: roundObserver
+                    })
+                    : (
+                        roundSummary.pending > 0
+                            ? 'waiting'
+                            : roundSummary.budgetExhausted
+                                ? 'blocked'
+                                : (roundSummary.allFailed && roundSummary.retryableFailures === 0 ? 'blocked' : '')
+                    )
             if (roundObserver?.lastObservation || roundObserver?.nextHint) {
                 const observerBlock = `【Agent观察 第${agentRound}轮】${roundObserver.lastObservation || ''}${roundObserver.nextHint ? `\n下一步建议：${roundObserver.nextHint}` : ''}`.trim()
                 accumulatedObservationText = `${accumulatedObservationText}\n\n${observerBlock}`.trim().slice(-MAX_MOBILE_TOTAL_OBSERVATION_CHARS)
@@ -3624,7 +3901,7 @@ ${imageHistorySuffix}` : trimmedUserText)
             const toolResult = await this._runMobileTools(
                 socket, session, signal, requestId, traceId, promptText, history, memory.incrementalCheckpoint || '',
                 effectiveImages, task.modelGroup, task.allowDraw, task.drawModelGroup,
-                { userProfileText: memory.userProfileText || '' }
+                { userProfileText: memory.userProfileText || '', state, task }
             )
             if (signal.aborted || socket.readyState !== 1) return
             let modelImageParts = imageParts

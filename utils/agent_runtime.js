@@ -358,7 +358,30 @@ export async function* executeAgentToolCalls(options = {}) {
                 ? await options.contextFactory(call, index + 1, executionContext)
                 : executionContext
             const context = createAgentToolContext(baseContext, call, index + 1)
-            result = await registry.execute(toolName, args, options.isMaster === true, context)
+            let gate = null
+            if (typeof options.beforeExecute === 'function') {
+                gate = await options.beforeExecute(call, context, index + 1)
+                throwIfAgentExecutionCancelled(executionSignal)
+            }
+            if (gate && gate.approved === false) {
+                const reasonText = String(gate.error || '操作已被管理员拒绝，未执行').trim()
+                result = {
+                    success: false,
+                    error: reasonText,
+                    protocol: normalizeToolResult(toolName, {
+                        ok: false,
+                        status: 'blocked',
+                        error: reasonText,
+                        retryable: false,
+                        facts: { userRejected: true, approvalDecision: gate.decision || 'reject' }
+                    })
+                }
+            } else {
+                if (gate && gate.contextPatch && typeof gate.contextPatch === 'object') {
+                    Object.assign(context, gate.contextPatch)
+                }
+                result = await registry.execute(toolName, args, options.isMaster === true, context)
+            }
             throwIfAgentExecutionCancelled(executionSignal)
             if (!result || typeof result !== 'object' || Array.isArray(result)) {
                 result = { success: false, error: '工具返回了无效结果' }

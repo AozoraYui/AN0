@@ -8,10 +8,15 @@ import { checkPathAllowed, checkPathAllowedForWrite, isSensitiveWorkspacePath, n
 
 const IGNORED_DIRS = new Set(['.git', 'node_modules', 'data/chroma_db'])
 
+function isMobileFullAccess(context = {}) {
+    return context?.platform === 'mobile_client' && context?.mobileFullAccess === true
+}
+
 function buildWorkspacePathPolicy(context = {}) {
+    const fullAccess = isMobileFullAccess(context)
     return {
-        enforceWorkspaceRoots: true,
-        blockSensitive: true,
+        enforceWorkspaceRoots: !fullAccess,
+        blockSensitive: !fullAccess,
         allowedRoots: Array.isArray(context?.allowedWorkspaceRoots) ? context.allowedWorkspaceRoots : undefined
     }
 }
@@ -205,7 +210,9 @@ export const workspaceSearchTool = {
         const limit = normalizeLimit(args.limit, 100, 500)
         const mode = args.mode === 'filename' ? 'filename' : 'content'
         const pathPolicy = buildWorkspacePathPolicy(context)
-        const sensitiveGlobArgs = WORKSPACE_SENSITIVE_RG_EXCLUDES.flatMap(pattern => [`--glob=${pattern}`])
+        const sensitiveGlobArgs = pathPolicy.blockSensitive
+            ? WORKSPACE_SENSITIVE_RG_EXCLUDES.flatMap(pattern => [`--glob=${pattern}`])
+            : []
         const rgArgs = mode === 'filename'
             ? ['--files', '--hidden', '--glob=!node_modules/**', '--glob=!.git/**', ...sensitiveGlobArgs]
             : ['--line-number', '--column', '--no-heading', '--color', 'never', '--hidden', '--glob=!node_modules/**', '--glob=!.git/**', ...sensitiveGlobArgs]
@@ -337,7 +344,7 @@ async function walkWorkspaceFiles(root, options = {}) {
             if (child.isDirectory() && (child.name === '.git' || child.name === 'node_modules')) continue
             const fullPath = path.join(directory, child.name)
             const relativePath = path.relative(root, fullPath).split(path.sep).join('/')
-            if (child.isDirectory() && (relativePath === 'data/chroma_db' || relativePath.startsWith('data/chroma_db/') || isSensitiveWorkspacePath(fullPath))) continue
+            if (child.isDirectory() && (relativePath === 'data/chroma_db' || relativePath.startsWith('data/chroma_db/') || (options.blockSensitive !== false && isSensitiveWorkspacePath(fullPath)))) continue
             if (child.isDirectory()) {
                 await walk(fullPath)
                 continue
@@ -379,12 +386,13 @@ export const workspaceSurveyTool = {
 
         const extensions = (Array.isArray(args.extensions) && args.extensions.length > 0 ? args.extensions : ['js', 'mjs', 'cjs'])
             .map(item => String(item || '').replace(/^\./, '').toLowerCase()).filter(Boolean)
+        const pathPolicy = buildWorkspacePathPolicy(context)
         const walkResult = await walkWorkspaceFiles(target.path, {
             extensions,
             maxFiles: args.max_files,
-            includeHidden: args.include_hidden
+            includeHidden: args.include_hidden,
+            blockSensitive: pathPolicy.blockSensitive
         })
-        const pathPolicy = buildWorkspacePathPolicy(context)
         const paths = walkResult.files.filter(filePath => checkPathAllowed(filePath, pathPolicy).allowed)
         const summaries = []
         for (const filePath of paths) {

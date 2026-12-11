@@ -281,7 +281,7 @@ export async function sendToShellSession(options = {}) {
         directorySafety.autoSelectedDirectory = resolvedDirectory.directory
         directorySafety.autoSelectionReason = resolvedDirectory.autoSelectionReason
     }
-    if (!directorySafety.ok) {
+    if (!directorySafety.ok && options.skipDirectorySafety !== true) {
         return {
             ok: false,
             sessionName,

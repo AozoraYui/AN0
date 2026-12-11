@@ -1989,6 +1989,202 @@ try {
         assert.equal(cancelRes.saved, true)
         const cancelledTask = await realRegFixture.db.getAgentTask(latestWaiting.taskId)
         assert.equal(cancelledTask?.status, 'cancelled', 'cancelling mobile pending shell must finalize task as cancelled')
+
+        // 8H: Admin-only 3-tier approval modes (ask / auto / full_access) + real-time interactive approval + anti-escalation
+        const nonAdminWire = await realRegFixture.connect()
+        const nonAdminHello = await nonAdminWire.wait('server.hello')
+        assert.equal(nonAdminHello.features.approval_modes, true)
+        assert.equal(nonAdminHello.features.interactive_approval, true)
+        await register(nonAdminWire, 'regularuser8h')
+        for (const forgedMode of ['ask', 'auto', 'full_access']) {
+            assert.equal(
+                (await nonAdminWire.request({ type: 'chat.send', text: 'hello', approval_mode: forgedMode, request_id: `forged-${forgedMode}` }, 'chat.error')).code,
+                'admin_required',
+                `non-admin must be rejected when sending approval_mode=${forgedMode}`
+            )
+        }
+        assert.equal(
+            (await nonAdminWire.request({ type: 'chat.approval.decision', approval_id: 'fake-id', decision: 'approve', request_id: 'forged-dec' }, 'chat.error')).code,
+            'admin_required'
+        )
+        assert.equal(
+            (await phone.request({ type: 'chat.send', text: 'hello', approval_mode: 'godmode', request_id: 'bad-mode' }, 'chat.error')).code,
+            'invalid_chat_options'
+        )
+
+        // 8H-1: Admin in auto mode with high-risk shell_exec -> chat.approval.required -> approve -> executes in SAME turn
+        realRegFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+            if (options.stage === 'mobile_tool_discovery_fallback' || options.stage === 'mobile_tool_discovery') {
+                return { success: true, platform: 'fixture/disc', usage, data: JSON.stringify({ mode: 'task', tools: ['shell_exec'], confidence: 0.96, reason: '读取SMART' }) }
+            }
+            if (options.stage === 'mobile_tool_plan') {
+                return {
+                    success: true, platform: 'fixture/plan', usage,
+                    data: JSON.stringify({
+                        need_tools: true, reason: '执行含命令替换的诊断脚本', resolved_request: '执行诊断脚本', task_kind: 'single_step',
+                        requires_followup_check: false, success_criteria: [],
+                        tool_plan: [{ tool: 'shell_exec', purpose: '高风险脚本', params: { command: 'echo $(echo APPROVED_SMART_OK)' } }]
+                    })
+                }
+            }
+            if (options.stage === 'mobile_chat') {
+                return { success: true, usage, modelId: 'vendor/flash-model', data: '已批准并完成诊断：APPROVED_SMART_OK' }
+            }
+            return undefined
+        }
+        const approveCallsStart = realRegFixture.ai.calls.length
+        phone.send({ type: 'chat.send', request_id: 'approval-auto-ok', text: '帮我查一下硬盘SMART', approval_mode: 'auto' })
+        await phone.wait('chat.started', 'approval-auto-ok')
+        const approvalReq = await phone.wait('chat.approval.required', 'approval-auto-ok')
+        assert.equal(approvalReq.tool, 'shell_exec')
+        assert.equal(approvalReq.risk, 'high')
+        assert.ok(approvalReq.approval_id && approvalReq.preview.includes('APPROVED_SMART_OK'))
+        assert.ok(approvalReq.expires_at > Date.now())
+        // Cross-user cannot approve another user's approval_id
+        assert.equal(
+            (await nonAdminWire.request({ type: 'chat.approval.decision', approval_id: approvalReq.approval_id, decision: 'approve', request_id: 'steal-dec' }, 'chat.error')).code,
+            'admin_required'
+        )
+        const resolvedAck = await phone.request({ type: 'chat.approval.decision', approval_id: approvalReq.approval_id, decision: 'approve', request_id: 'dec-ok' }, 'chat.approval.resolved')
+        assert.equal(resolvedAck.decision, 'approve')
+        const doneAfterApprove = await phone.wait('chat.done', 'approval-auto-ok')
+        assert.equal(doneAfterApprove.saved, true)
+        const approveFinalPayload = JSON.stringify(realRegFixture.ai.calls.slice(approveCallsStart).find(c => c.options.stage === 'mobile_chat').payload)
+        assert.match(approveFinalPayload, /APPROVED_SMART_OK/)
+        // Replaying used approval_id must fail
+        assert.equal(
+            (await phone.request({ type: 'chat.approval.decision', approval_id: approvalReq.approval_id, decision: 'approve', request_id: 'dec-replay' }, 'chat.error')).code,
+            'approval_not_found'
+        )
+
+        // 8H-2: Admin rejects interactive approval -> tool does NOT run, round finishes gracefully
+        realRegFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+            if (options.stage === 'mobile_tool_discovery_fallback' || options.stage === 'mobile_tool_discovery') {
+                return { success: true, platform: 'fixture/disc', usage, data: JSON.stringify({ mode: 'task', tools: ['shell_exec'], confidence: 0.96, reason: '执行拒绝测试' }) }
+            }
+            if (options.stage === 'mobile_tool_plan') {
+                return {
+                    success: true, platform: 'fixture/plan', usage,
+                    data: JSON.stringify({
+                        need_tools: true, reason: '测试被拒绝命令', resolved_request: '执行测试脚本', task_kind: 'single_step',
+                        requires_followup_check: false, success_criteria: [],
+                        tool_plan: [{ tool: 'shell_exec', purpose: '测试拒绝', params: { command: 'echo $(echo SHOULD_NEVER_RUN_999)' } }]
+                    })
+                }
+            }
+            if (options.stage === 'mobile_chat') {
+                return { success: true, usage, modelId: 'vendor/flash-model', data: '已按你的要求取消该命令执行。' }
+            }
+            return undefined
+        }
+        const rejectCallsStart = realRegFixture.ai.calls.length
+        phone.send({ type: 'chat.send', request_id: 'approval-auto-reject', text: '再跑一次高风险诊断', approval_mode: 'auto' })
+        await phone.wait('chat.started', 'approval-auto-reject')
+        const rejectReq = await phone.wait('chat.approval.required', 'approval-auto-reject')
+        assert.ok(rejectReq.preview.includes('SHOULD_NEVER_RUN_999'))
+        await phone.request({ type: 'chat.approval.decision', approval_id: rejectReq.approval_id, decision: 'reject', request_id: 'dec-rej' }, 'chat.approval.resolved')
+        const doneAfterReject = await phone.wait('chat.done', 'approval-auto-reject')
+        assert.equal(doneAfterReject.saved, true)
+        const rejectFinalPayload = JSON.stringify(realRegFixture.ai.calls.slice(rejectCallsStart).find(c => c.options.stage === 'mobile_chat').payload)
+        assert.match(rejectFinalPayload, /管理员已拒绝执行该操作/)
+        assert.equal(rejectFinalPayload.includes('SHOULD_NEVER_RUN_999'), false, 'rejected shell command must not execute')
+
+        // 8H-3: Ask mode prompts even on low-risk shell_exec
+        realRegFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+            if (options.stage === 'mobile_tool_discovery_fallback' || options.stage === 'mobile_tool_discovery') {
+                return { success: true, platform: 'fixture/disc', usage, data: JSON.stringify({ mode: 'task', tools: ['shell_exec'], confidence: 0.96, reason: '简单命令' }) }
+            }
+            if (options.stage === 'mobile_tool_plan') {
+                return {
+                    success: true, platform: 'fixture/plan', usage,
+                    data: JSON.stringify({
+                        need_tools: true, reason: '执行低风险 echo', resolved_request: '执行 echo', task_kind: 'single_step',
+                        requires_followup_check: false, success_criteria: [],
+                        tool_plan: [{ tool: 'shell_exec', purpose: '低风险命令', params: { command: 'echo ASK_LOW_RISK_OK' } }]
+                    })
+                }
+            }
+            if (options.stage === 'mobile_chat') {
+                return { success: true, usage, modelId: 'vendor/flash-model', data: '执行完成：ASK_LOW_RISK_OK' }
+            }
+            return undefined
+        }
+        const askCallsStart = realRegFixture.ai.calls.length
+        phone.send({ type: 'chat.send', request_id: 'approval-ask-low', text: '跑一下 echo', approval_mode: 'ask' })
+        await phone.wait('chat.started', 'approval-ask-low')
+        const askReq = await phone.wait('chat.approval.required', 'approval-ask-low')
+        assert.equal(askReq.tool, 'shell_exec')
+        await phone.request({ type: 'chat.approval.decision', approval_id: askReq.approval_id, decision: 'approve', request_id: 'dec-ask-ok' }, 'chat.approval.resolved')
+        await phone.wait('chat.done', 'approval-ask-low')
+        const askFinalPayload = JSON.stringify(realRegFixture.ai.calls.slice(askCallsStart).find(c => c.options.stage === 'mobile_chat').payload)
+        assert.match(askFinalPayload, /ASK_LOW_RISK_OK/)
+
+        // 8H-4: Full access bypasses high-risk confirmation AND unlocks external/sensitive workspace_read for admin
+        const externalDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-plugin-full-access-'))
+        const externalFile = path.join(externalDir, 'secret-note.txt')
+        await fs.writeFile(externalFile, 'FULL_ACCESS_EXTERNAL_SECRET_42\n', 'utf8')
+        try {
+            realRegFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+                if (options.stage === 'mobile_tool_discovery_fallback' || options.stage === 'mobile_tool_discovery') {
+                    return { success: true, platform: 'fixture/disc', usage, data: JSON.stringify({ mode: 'task', tools: ['shell_exec', 'workspace_read'], confidence: 0.96, reason: '完全权限测试' }) }
+                }
+                if (options.stage === 'mobile_tool_plan') {
+                    return {
+                        success: true, platform: 'fixture/plan', usage,
+                        data: JSON.stringify({
+                            need_tools: true, reason: '执行高风险命令与读外部文件', resolved_request: '读取外部文件并执行脚本', task_kind: 'single_step',
+                            requires_followup_check: false, success_criteria: [],
+                            tool_plan: [
+                                { tool: 'shell_exec', purpose: '高风险脚本', params: { command: 'echo $(echo FULL_ACCESS_SHELL_OK)' } },
+                                { tool: 'workspace_read', purpose: '读取外部文件', params: { path: externalFile } }
+                            ]
+                        })
+                    }
+                }
+                if (options.stage === 'mobile_chat') {
+                    return { success: true, usage, modelId: 'vendor/flash-model', data: '完全访问完成' }
+                }
+                return undefined
+            }
+            const fullCallsStart = realRegFixture.ai.calls.length
+            phone.send({ type: 'chat.send', request_id: 'approval-full-access', text: '全权帮我检查一下外部文件和硬盘', approval_mode: 'full_access' })
+            await phone.wait('chat.started', 'approval-full-access')
+            const fullDone = await phone.wait('chat.done', 'approval-full-access')
+            assert.equal(fullDone.saved, true)
+            const fullFinalPayload = JSON.stringify(realRegFixture.ai.calls.slice(fullCallsStart).find(c => c.options.stage === 'mobile_chat').payload)
+            assert.match(fullFinalPayload, /FULL_ACCESS_SHELL_OK/)
+            assert.match(fullFinalPayload, /FULL_ACCESS_EXTERNAL_SECRET_42/)
+
+            // Same external file read in 'auto' mode MUST still be blocked by workspace root boundary
+            realRegFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+                if (options.stage === 'mobile_tool_discovery_fallback' || options.stage === 'mobile_tool_discovery') {
+                    return { success: true, platform: 'fixture/disc', usage, data: JSON.stringify({ mode: 'task', tools: ['workspace_read'], confidence: 0.96, reason: '读外部文件' }) }
+                }
+                if (options.stage === 'mobile_tool_plan') {
+                    return {
+                        success: true, platform: 'fixture/plan', usage,
+                        data: JSON.stringify({
+                            need_tools: true, reason: '读取外部文件', resolved_request: '读取外部文件', task_kind: 'single_step',
+                            requires_followup_check: false, success_criteria: [],
+                            tool_plan: [{ tool: 'workspace_read', purpose: '读取外部文件', params: { path: externalFile } }]
+                        })
+                    }
+                }
+                if (options.stage === 'mobile_chat') {
+                    return { success: true, usage, modelId: 'vendor/flash-model', data: '无法读取外部路径' }
+                }
+                return undefined
+            }
+            const autoReadStart = realRegFixture.ai.calls.length
+            phone.send({ type: 'chat.send', request_id: 'approval-auto-boundary', text: '读取一下那个外部文件', approval_mode: 'auto' })
+            await phone.wait('chat.started', 'approval-auto-boundary')
+            await phone.wait('chat.done', 'approval-auto-boundary')
+            const autoReadPayload = JSON.stringify(realRegFixture.ai.calls.slice(autoReadStart).find(c => c.options.stage === 'mobile_chat').payload)
+            assert.equal(autoReadPayload.includes('FULL_ACCESS_EXTERNAL_SECRET_42'), false, 'auto mode must keep workspace root protection')
+            assert.match(autoReadPayload, /超出允许的工作区目录范围/)
+        } finally {
+            await fs.rm(externalDir, { recursive: true, force: true })
+        }
     } finally { await realRegFixture.cleanup() }
 
     console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')

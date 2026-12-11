@@ -87,7 +87,8 @@ export async function executeShellExecNow(args = {}, context = {}) {
         directorySafety.autoSelectionReason = resolvedDirectory.autoSelectionReason
         logger.info(`[AI-Plugin] shell_exec 根据用户目标自动选择工作目录: ${resolvedDirectory.directory}`)
     }
-    if (!directorySafety.ok) {
+    const skipDirectorySafety = context?.platform === 'mobile_client' && context?.mobileFullAccess === true
+    if (!directorySafety.ok && !skipDirectorySafety) {
         logger.warn(`[AI-Plugin] shell_exec 目录安全拦截: ${directorySafety.reason} command=${command}, cwd=${cwd}, expected=${directorySafety.expectedDirectory}, effective=${directorySafety.effectiveDirectory}`)
         return {
             ok: false,
@@ -208,7 +209,8 @@ export const shellExecTool = {
             ? { ...args, cwd: resolvedDirectory.directory }
             : args
         const risk = classifyToolCallRisk({ name: 'shell_exec', args })
-        if (risk === 'high' && context.confirmedPendingAction !== true) {
+        const fullAccessBypass = context.platform === 'mobile_client' && context.mobileFullAccess === true
+        if (risk === 'high' && context.confirmedPendingAction !== true && !fullAccessBypass) {
             const platform = String(context.platform || '').trim()
             const pendingUserId = String(context.pendingActionUserId || context.userId || context.event?.user_id || '').trim()
             const saveResult = await savePendingAction(pendingUserId, {

@@ -51,6 +51,7 @@ async function executeShellSessionNow(args = {}, context = {}) {
     } else if (action === 'send') {
         result = await sendToShellSession({
             cwd: args.cwd,
+            skipDirectorySafety: context.platform === 'mobile_client' && context.mobileFullAccess === true,
             input: args.input,
             enter: args.enter !== false,
             userMessage: context.userMessage || context.originalUserMessage || '',
@@ -165,7 +166,8 @@ export const shellSessionTool = {
 
         const action = normalizeAction(args.action)
         const risk = classifyToolCallRisk({ name: 'shell_session', args: { ...args, action } })
-        if (risk === 'high' && context.confirmedPendingAction !== true) {
+        const fullAccessBypass = context.platform === 'mobile_client' && context.mobileFullAccess === true
+        if (risk === 'high' && context.confirmedPendingAction !== true && !fullAccessBypass) {
             const platform = String(context.platform || '').trim()
             const pendingUserId = String(context.pendingActionUserId || context.userId || event?.user_id || '').trim()
             const saveResult = await savePendingAction(pendingUserId, {
