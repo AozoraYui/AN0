@@ -2187,6 +2187,50 @@ try {
         }
     } finally { await realRegFixture.cleanup() }
 
+    // 8I. Independent backup transfer session (account.backup_session)
+    const backupFixture = await fixture({ max_connections_per_account: 3 })
+    try {
+        const oldPhone = await backupFixture.connect()
+        const oldHello = await oldPhone.wait('server.hello')
+        assert.equal(oldHello.features.backup_session, true)
+        oldPhone.send({ type: 'account.register', username: 'migrator', password: 'migrator-password-123', device_name: 'Old Package', request_id: 'mig-reg' })
+        const regAuth = await oldPhone.wait('account.authenticated', 'mig-reg')
+
+        // Issue independent backup session
+        oldPhone.send({ type: 'account.backup_session', device_name: 'ANO 配置备份', request_id: 'mig-bak-1' })
+        const backupIssued = await oldPhone.wait('account.backup_session', 'mig-bak-1')
+        assert.equal(backupIssued.account.username, 'migrator')
+        assert.ok(/^[A-Za-z0-9_-]{43}$/.test(backupIssued.session.token))
+        assert.notEqual(backupIssued.session.id, regAuth.session.id)
+        assert.notEqual(backupIssued.session.token, regAuth.session.token)
+
+        // Simulate old package dropping and reconnecting (rotating its own token) + even logging out!
+        oldPhone.terminate()
+        const oldPhoneReconnect = await backupFixture.connect()
+        await oldPhoneReconnect.wait('server.hello')
+        oldPhoneReconnect.send({ type: 'account.session', token: regAuth.session.token, device_name: 'Old Package', request_id: 'mig-old-resume' })
+        await oldPhoneReconnect.wait('account.authenticated', 'mig-old-resume')
+        oldPhoneReconnect.send({ type: 'account.logout', request_id: 'mig-old-logout' })
+        await oldPhoneReconnect.wait('account.logged_out', 'mig-old-logout')
+
+        // New package imports the backup token -> MUST STILL SUCCEED without password!
+        const newPhone = await backupFixture.connect()
+        await newPhone.wait('server.hello')
+        newPhone.send({ type: 'account.session', token: backupIssued.session.token, device_name: 'New Package a01', request_id: 'mig-new-resume' })
+        const newAuth = await newPhone.wait('account.authenticated', 'mig-new-resume')
+        assert.equal(newAuth.account.username, 'migrator')
+        assert.notEqual(newAuth.session.token, backupIssued.session.token)
+
+        // Replaying the consumed backup token must fail (single-use rotation)
+        const replayPhone = await backupFixture.connect()
+        await replayPhone.wait('server.hello')
+        replayPhone.send({ type: 'account.session', token: backupIssued.session.token, device_name: 'Replay', request_id: 'mig-replay' })
+        const replayErr = await replayPhone.wait('error', 'mig-replay')
+        assert.equal(replayErr.code, 'authentication_failed')
+        replayPhone.terminate()
+        newPhone.terminate()
+    } finally { await backupFixture.cleanup() }
+
     console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {
     process.chdir(cwd)

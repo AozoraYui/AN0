@@ -170,6 +170,7 @@ const FIELDS = {
     'account.bind_qq': ['qq', 'token'],
     'account.sessions': [],
     'account.revoke_session': ['session_id'],
+    'account.backup_session': ['device_name'],
     'account.logout': [],
     'account.change_password': ['current_password', 'new_password'],
     'admin.enrollment.request': [],
@@ -1080,7 +1081,7 @@ export class MobileWsServer {
                 draw_available: this.availableDrawModelGroups
             },
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
-            features: { text_chat: true, markdown: true, qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, request_id_required: true } })
+            features: { text_chat: true, markdown: true, qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, request_id_required: true } })
     }
     _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
     isAdminAccount(accountId) { return this.adminAccountIds.has(String(accountId || '').toLowerCase()) }
@@ -1267,6 +1268,28 @@ export class MobileWsServer {
                 case 'account.sessions': {
                     const sessions = await this.accountStore.listSessions(session.sessionId, session.tokenVersion)
                     reply({ type: 'account.sessions', sessions: sessions.map(item => ({ id: item.sessionId, device_name: item.deviceName, created_at: item.createdAt, expires_at: item.expiresAt, current: item.current })) }); return
+                }
+                case 'account.backup_session': {
+                    if (!message.request_id) { this._error(socket, message, 'request_id_required'); return }
+                    if (message.device_name !== undefined && message.device_name.length > 80) {
+                        this._error(socket, message, 'invalid_field_length'); return
+                    }
+                    if (!this._limit('backup-session-account', session.account.id, 5, 10 * 60000)
+                        || !this._limit('backup-session-ip', state.peer, 10, 10 * 60000)) {
+                        this._error(socket, message, 'rate_limited'); return
+                    }
+                    const issued = await this.accountStore.issueBackupSession(
+                        session.sessionId,
+                        session.tokenVersion,
+                        message.device_name || 'ANO 配置备份'
+                    )
+                    this._audit('backup_session_issued')
+                    reply({
+                        type: 'account.backup_session',
+                        account: this._accountPayload(issued.account),
+                        session: { id: issued.sessionId, token: issued.token, expires_at: issued.expiresAt }
+                    })
+                    return
                 }
                 case 'account.revoke_session': {
                     if (typeof message.session_id !== 'string' || message.session_id.length > 64) { this._error(socket, message, 'invalid_session_id'); return }

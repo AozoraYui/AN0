@@ -138,6 +138,30 @@ try {
     assert.equal(await store.getAccountForQq('123456789'), null)
     assert.equal(await store.resumeSession(active.token), null)
     assert.equal(invalidated[0].accountId, alice.account.id)
+    const bobPrimary = await store.login('bob', 'bob-password-123', 'Old Phone')
+    const bobBackup = await store.issueBackupSession(bobPrimary.sessionId, bobPrimary.tokenVersion, 'ANO 配置备份')
+    assert.notEqual(bobBackup.sessionId, bobPrimary.sessionId)
+    assert.notEqual(bobBackup.token, bobPrimary.token)
+    assert.equal(bobBackup.expiresAt - now, 7 * 24 * 60 * 60 * 1000)
+    // Primary session rotating multiple times MUST NOT invalidate the independent backup session
+    const bobPrimaryRotated = await store.resumeSession(bobPrimary.token, 'Old Phone')
+    assert.ok(bobPrimaryRotated && bobPrimaryRotated.token !== bobPrimary.token)
+    // Even issuing 12 backup sessions must never evict caller's active session
+    for (let i = 0; i < 12; i++) {
+        await store.issueBackupSession(bobPrimaryRotated.sessionId, bobPrimaryRotated.tokenVersion, `Backup-${i}`)
+    }
+    assert.ok(await store.getSession(bobPrimaryRotated.sessionId))
+    // Backup session can be resumed cleanly on new device and rotates to single-use
+    const freshBackup = await store.issueBackupSession(bobPrimaryRotated.sessionId, bobPrimaryRotated.tokenVersion, 'ANO 配置备份')
+    const restoredOnNewPhone = await store.resumeSession(freshBackup.token, 'New Phone')
+    assert.ok(restoredOnNewPhone && restoredOnNewPhone.sessionId === freshBackup.sessionId)
+    assert.notEqual(restoredOnNewPhone.token, freshBackup.token)
+    assert.equal(await store.resumeSession(freshBackup.token, 'Replay Phone'), null)
+    // Unused backup session expires after 7 days
+    const expiringBackup = await store.issueBackupSession(bobPrimaryRotated.sessionId, bobPrimaryRotated.tokenVersion, 'Expiring Backup')
+    now += 8 * 24 * 60 * 60 * 1000
+    assert.equal(await store.resumeSession(expiringBackup.token), null)
+
     const expiredSession = await store.login('bob', 'bob-password-123')
     now += 31 * 24 * 60 * 60 * 1000
     assert.equal(await store.resumeSession(expiredSession.token), null)

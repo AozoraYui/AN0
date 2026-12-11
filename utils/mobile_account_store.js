@@ -9,6 +9,7 @@ import { isSupportedPlatformId } from './platform_compat.js'
 
 const scrypt = promisify(scryptCallback)
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
+const BACKUP_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const PAIRING_TTL_MS = 5 * 60 * 1000
 const PASSWORD_RESET_TTL_MS = 10 * 60 * 1000
 const OFFICIAL_BOT_PAIRING_TTL_MS = 5 * 60 * 1000
@@ -192,15 +193,22 @@ export class MobileAccountStore extends EventEmitter {
         const expected = row ? Buffer.from(row.password_hash, 'hex') : Buffer.alloc(64)
         return actual.length === expected.length && timingSafeEqual(actual, expected) && valid && Boolean(row)
     }
-    async _issueSession(accountId, deviceName) {
+    async _issueSession(accountId, deviceName, { ttlMs = SESSION_TTL_MS, keepSessionId = null } = {}) {
         const now = this.clock()
         // Keep a bounded number of device sessions per account, removing old revoked/expired rows.
         await this._run('DELETE FROM mobile_account_sessions WHERE account_id = ? AND (revoked_at IS NOT NULL OR expires_at <= ?)', [accountId, now])
-        await this._run(`UPDATE mobile_account_sessions SET revoked_at = ? WHERE session_id IN (
-            SELECT session_id FROM mobile_account_sessions WHERE account_id = ? AND revoked_at IS NULL
-            ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 9
-        )`, [now, accountId])
-        const sessionId = randomUUID(), token = randomBytes(32).toString('base64url'), expiresAt = now + SESSION_TTL_MS
+        if (keepSessionId) {
+            await this._run(`UPDATE mobile_account_sessions SET revoked_at = ? WHERE session_id IN (
+                SELECT session_id FROM mobile_account_sessions WHERE account_id = ? AND revoked_at IS NULL AND session_id != ?
+                ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 8
+            )`, [now, accountId, keepSessionId])
+        } else {
+            await this._run(`UPDATE mobile_account_sessions SET revoked_at = ? WHERE session_id IN (
+                SELECT session_id FROM mobile_account_sessions WHERE account_id = ? AND revoked_at IS NULL
+                ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 9
+            )`, [now, accountId])
+        }
+        const sessionId = randomUUID(), token = randomBytes(32).toString('base64url'), expiresAt = now + ttlMs
         await this._run(`INSERT INTO mobile_account_sessions
             (session_id, account_id, token_hash, device_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
         [sessionId, accountId, hashToken(token), deviceOf(deviceName), now, expiresAt])
@@ -336,6 +344,19 @@ export class MobileAccountStore extends EventEmitter {
             return (await this._run(`UPDATE mobile_account_sessions SET revoked_at = ?
                 WHERE session_id = ? AND account_id = ? AND revoked_at IS NULL`, [this.clock(), targetId, session.account.id])).changes > 0
         })
+    }
+    issueBackupSession(sessionId, tokenVersion, deviceName = '') {
+        return this._op(() => this._transaction(async () => {
+            const session = await this._requireSession(sessionId, tokenVersion)
+            const label = deviceOf(deviceName) || 'ANO 配置备份'
+            return {
+                account: session.account,
+                ...await this._issueSession(session.account.id, label, {
+                    ttlMs: BACKUP_SESSION_TTL_MS,
+                    keepSessionId: session.sessionId
+                })
+            }
+        }))
     }
     changePassword(sessionId, currentPassword, newPassword, tokenVersion) {
         return this._op(() => this._transaction(async () => {
