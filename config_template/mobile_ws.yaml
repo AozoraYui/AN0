@@ -11,7 +11,12 @@ path: /ai-plugin/mobile
 # 用户在 Android 中按服务器填写接入码，不要硬编码进 APK，也不要放 URL。
 # 通过握手后仍需独立账号注册/登录或会话 token 认证。
 # 账户库：plugins/AI-Plugin/data/mobile_client_db/account.db，与记忆库独立。
-# 创建所需账号后可关闭注册；现有账号仍可登录。
+# 注册模式：
+# - invite_only：仅允许持有管理员在移动端签发的 5 分钟邀请码（及配套 5 分钟临时接入码）注册
+# - open：允许已通过全局接入码握手的客户端自由注册
+# - closed：关闭新账号注册（现有账号仍可登录）
+# 未配置 registration_mode 时向后兼容旧字段 registration_enabled。
+registration_mode: invite_only
 registration_enabled: true
 
 # 仅列入此处的移动账号拥有管理员身份；空列表表示没有移动端管理员。

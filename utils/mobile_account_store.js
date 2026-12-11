@@ -4,13 +4,17 @@ import { promisify } from 'node:util'
 import { randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual, createHash } from 'node:crypto'
 import sqlite3 from 'sqlite3'
 import { EventEmitter } from 'node:events'
-import { digestMobileSecret } from './mobile_ws_security.js'
+import { digestMobileSecret, matchesMobileAccessKey } from './mobile_ws_security.js'
 import { isSupportedPlatformId } from './platform_compat.js'
 
 const scrypt = promisify(scryptCallback)
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const BACKUP_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const PAIRING_TTL_MS = 5 * 60 * 1000
+const INVITE_TTL_MS = 5 * 60 * 1000
+const MAX_ACTIVE_INVITES = 20
+const MAX_INVITE_USES = 10
+const INVITE_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const PASSWORD_RESET_TTL_MS = 10 * 60 * 1000
 const OFFICIAL_BOT_PAIRING_TTL_MS = 5 * 60 * 1000
 const OFFICIAL_IDENTITY_REQUEST_TTL_MS = 2 * 60 * 60 * 1000
@@ -39,7 +43,24 @@ function qqOf(value) {
     return value
 }
 const deviceOf = value => typeof value === 'string' ? value.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80) : ''
+const inviteNoteOf = value => typeof value === 'string' ? value.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 40) : ''
 const validToken = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value)
+function generateInviteCode() {
+    const bytes = randomBytes(12)
+    let raw = ''
+    for (let i = 0; i < 12; i++) raw += INVITE_CODE_ALPHABET[bytes[i] & 31]
+    return `AN0-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`
+}
+export function normalizeInviteCode(value) {
+    if (typeof value !== 'string') return ''
+    const cleaned = value.trim().toUpperCase().replace(/[\s-]+/g, '')
+    let body = ''
+    if (cleaned.length === 15 && cleaned.startsWith('AN0')) body = cleaned.slice(3)
+    else if (cleaned.length === 12) body = cleaned
+    else return ''
+    if (!/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{12}$/.test(body)) return ''
+    return `AN0-${body.slice(0, 4)}-${body.slice(4, 8)}-${body.slice(8, 12)}`
+}
 const publicAccount = row => row ? { id: row.account_id, username: row.username, qqUserId: row.qq_user_id || '' } : null
 
 export const MOBILE_ACCOUNT_DB_FILE = path.join(process.cwd(), 'plugins', 'AI-Plugin', 'data', 'mobile_client_db', 'account.db')
@@ -128,6 +149,32 @@ export class MobileAccountStore extends EventEmitter {
                 ON qq_official_identity_requests(bot_id, qq_user_id);
             CREATE INDEX IF NOT EXISTS idx_qq_official_requests_expiry
                 ON qq_official_identity_requests(expires_at, created_at);
+            CREATE TABLE IF NOT EXISTS mobile_registration_invites (
+                invite_id TEXT PRIMARY KEY,
+                invite_code_hash TEXT NOT NULL UNIQUE,
+                invite_code_hint TEXT NOT NULL,
+                access_token_hash TEXT NOT NULL UNIQUE,
+                access_token_hint TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                max_uses INTEGER NOT NULL DEFAULT 1,
+                used_count INTEGER NOT NULL DEFAULT 0,
+                created_by TEXT NOT NULL REFERENCES mobile_accounts(account_id) ON DELETE CASCADE,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                revoked_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_mobile_reg_invites_active
+                ON mobile_registration_invites(revoked_at, expires_at);
+            CREATE TABLE IF NOT EXISTS mobile_client_access_keys (
+                key_id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL REFERENCES mobile_accounts(account_id) ON DELETE CASCADE,
+                token_hash TEXT NOT NULL UNIQUE,
+                server_access_version INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                revoked_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_mobile_client_access_keys_account
+                ON mobile_client_access_keys(account_id, revoked_at, server_access_version);
         `)
         const columns = await this._all('PRAGMA table_info(mobile_account_sessions)')
         if (!columns.some(row => row.name === 'token_version')) {
@@ -279,6 +326,8 @@ export class MobileAccountStore extends EventEmitter {
             await this._run(`INSERT INTO mobile_server_access (id, token_hash, version, updated_at) VALUES (1, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET token_hash = excluded.token_hash, version = excluded.version, updated_at = excluded.updated_at`,
             [tokenHash, version, updatedAt])
+            await this._run('UPDATE mobile_client_access_keys SET revoked_at = ? WHERE revoked_at IS NULL', [updatedAt])
+            await this._run('UPDATE mobile_registration_invites SET revoked_at = ? WHERE revoked_at IS NULL', [updatedAt])
             return { tokenHash, version, updatedAt }
         })
         // Publish only after commit; never include the plaintext in an event.
@@ -381,7 +430,7 @@ export class MobileAccountStore extends EventEmitter {
             return { token, username: account.username, expiresAt }
         }))
     }
-    resetPassword(username, token, newPassword) {
+    resetPassword(username, token, newPassword, { requiredAccountId = null } = {}) {
         return this._op(() => this._transaction(async () => {
             const normalizedUsername = usernameOf(username)
             passwordOf(newPassword)
@@ -392,6 +441,7 @@ export class MobileAccountStore extends EventEmitter {
                 WHERE a.username = ? AND t.token_hash = ? AND t.used_at IS NULL AND t.expires_at > ?`,
             [normalizedUsername, hashToken(token), now])
             if (!account || account.disabled_at !== null) fail('invalid_recovery_code', '恢复码无效、已过期或已使用')
+            if (requiredAccountId && account.account_id !== requiredAccountId) fail('invalid_recovery_code', '恢复码无效、已过期或已使用')
             const salt = randomBytes(16), digest = await this._digest(newPassword, salt)
             await this._run(`UPDATE mobile_accounts SET password_salt = ?, password_hash = ?, password_kdf = 'scrypt-v2'
                 WHERE account_id = ?`, [salt.toString('hex'), digest.toString('hex'), account.account_id])
@@ -624,6 +674,185 @@ export class MobileAccountStore extends EventEmitter {
             const result = await this._run('DELETE FROM qq_official_identity_links WHERE qq_user_id = ?', [qq])
             return result.changes > 0
         }))
+    }
+    createRegistrationInvite({ createdBy, note = '', maxUses = 1, ttlMs = INVITE_TTL_MS } = {}) {
+        return this._op(() => this._transaction(async () => {
+            if (typeof createdBy !== 'string' || !createdBy.trim()) fail('forbidden', '缺少管理员账户信息')
+            const normalizedMaxUses = Number(maxUses)
+            if (!Number.isInteger(normalizedMaxUses) || normalizedMaxUses < 1 || normalizedMaxUses > MAX_INVITE_USES) {
+                fail('invalid_field_value', `可用次数须为 1-${MAX_INVITE_USES} 之间的整数`)
+            }
+            const normalizedTtlMs = Number(ttlMs)
+            if (!Number.isFinite(normalizedTtlMs) || normalizedTtlMs < 60_000 || normalizedTtlMs > INVITE_TTL_MS) {
+                fail('invalid_field_value', '邀请码与临时接入码窗口期最多为 5 分钟')
+            }
+            const now = this.clock()
+            await this._run('DELETE FROM mobile_registration_invites WHERE (expires_at <= ? OR revoked_at IS NOT NULL) AND created_at <= ?',
+                [now, now - 7 * 86400000])
+            const activeRow = await this._get(`SELECT COUNT(*) AS count FROM mobile_registration_invites
+                WHERE revoked_at IS NULL AND expires_at > ? AND used_count < max_uses`, [now])
+            if ((activeRow?.count || 0) >= MAX_ACTIVE_INVITES) {
+                fail('invite_limit_reached', `当前有效邀请码数量已达上限（${MAX_ACTIVE_INVITES}），请先撤销旧邀请码`)
+            }
+            const inviteId = randomUUID()
+            const inviteCode = generateInviteCode()
+            const accessToken = randomBytes(32).toString('base64url')
+            const inviteCodeHint = `${inviteCode.slice(0, 8)}-****-****`
+            const accessTokenHint = `${accessToken.slice(0, 6)}…${accessToken.slice(-4)}`
+            const cleanNote = inviteNoteOf(note)
+            const expiresAt = now + Math.trunc(normalizedTtlMs)
+            await this._run(`INSERT INTO mobile_registration_invites
+                (invite_id, invite_code_hash, invite_code_hint, access_token_hash, access_token_hint, note, max_uses, used_count, created_by, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+            [inviteId, digestMobileSecret(inviteCode), inviteCodeHint, digestMobileSecret(accessToken), accessTokenHint, cleanNote, normalizedMaxUses, createdBy, now, expiresAt])
+            return {
+                inviteId,
+                inviteCode,
+                inviteCodeHint,
+                accessToken,
+                accessTokenHint,
+                note: cleanNote,
+                maxUses: normalizedMaxUses,
+                usedCount: 0,
+                createdBy,
+                createdAt: now,
+                expiresAt
+            }
+        }))
+    }
+    listRegistrationInvites(limit = 20) {
+        return this._op(async () => {
+            const now = this.clock()
+            const safeLimit = Math.max(1, Math.min(Number(limit) || 20, 50))
+            const rows = await this._all(`SELECT i.invite_id, i.invite_code_hint, i.access_token_hint, i.note,
+                    i.max_uses, i.used_count, i.created_by, a.username AS created_by_username,
+                    i.created_at, i.expires_at, i.revoked_at
+                FROM mobile_registration_invites i
+                LEFT JOIN mobile_accounts a ON a.account_id = i.created_by
+                ORDER BY CASE WHEN i.revoked_at IS NULL AND i.expires_at > ? AND i.used_count < i.max_uses THEN 0 ELSE 1 END,
+                         i.created_at DESC
+                LIMIT ?`, [now, safeLimit])
+            return rows.map(row => {
+                let status = 'active'
+                if (row.revoked_at !== null) status = 'revoked'
+                else if (row.used_count >= row.max_uses) status = 'used'
+                else if (row.expires_at <= now) status = 'expired'
+                return {
+                    inviteId: row.invite_id,
+                    inviteCodeHint: row.invite_code_hint,
+                    accessTokenHint: row.access_token_hint,
+                    note: row.note || '',
+                    maxUses: row.max_uses,
+                    usedCount: row.used_count,
+                    createdBy: row.created_by,
+                    createdByUsername: row.created_by_username || '',
+                    createdAt: row.created_at,
+                    expiresAt: row.expires_at,
+                    revokedAt: row.revoked_at,
+                    status
+                }
+            })
+        })
+    }
+    revokeRegistrationInvite(inviteId) {
+        return this._op(() => this._transaction(async () => {
+            if (typeof inviteId !== 'string' || !/^[0-9a-f-]{36}$/i.test(inviteId.trim())) {
+                fail('invite_not_found', '邀请码记录不存在')
+            }
+            const id = inviteId.trim().toLowerCase()
+            const row = await this._get('SELECT invite_id, revoked_at FROM mobile_registration_invites WHERE invite_id = ?', [id])
+            if (!row) fail('invite_not_found', '邀请码记录不存在')
+            const revokedAt = row.revoked_at ?? this.clock()
+            if (row.revoked_at === null) {
+                await this._run('UPDATE mobile_registration_invites SET revoked_at = ? WHERE invite_id = ?', [revokedAt, id])
+            }
+            return { inviteId: id, revokedAt }
+        }))
+    }
+    verifyHandshakeCredential(authHeader, serverAccessKey) {
+        if (matchesMobileAccessKey(authHeader, serverAccessKey)) {
+            return Promise.resolve({ scope: 'global', accessVersion: serverAccessKey.version })
+        }
+        if (typeof authHeader !== 'string' || !/^Bearer [A-Za-z0-9_-]{43}$/.test(authHeader)) {
+            return Promise.resolve(null)
+        }
+        const tokenHash = digestMobileSecret(authHeader.slice(7))
+        return this._op(async () => {
+            const now = this.clock()
+            const clientKey = await this._get(`SELECT k.key_id, k.account_id, k.server_access_version, a.disabled_at
+                FROM mobile_client_access_keys k
+                JOIN mobile_accounts a ON a.account_id = k.account_id
+                WHERE k.token_hash = ? AND k.revoked_at IS NULL AND k.server_access_version = ?`,
+            [tokenHash, serverAccessKey?.version || 0])
+            if (clientKey && clientKey.disabled_at === null) {
+                return {
+                    scope: 'client_key',
+                    keyId: clientKey.key_id,
+                    accountId: clientKey.account_id,
+                    accessVersion: clientKey.server_access_version
+                }
+            }
+            const invite = await this._get(`SELECT invite_id, expires_at
+                FROM mobile_registration_invites
+                WHERE access_token_hash = ? AND revoked_at IS NULL AND expires_at > ? AND used_count < max_uses`,
+            [tokenHash, now])
+            if (invite) {
+                return {
+                    scope: 'invite_onboarding',
+                    inviteId: invite.invite_id,
+                    expiresAt: invite.expires_at,
+                    accessVersion: serverAccessKey?.version || 0
+                }
+            }
+            return null
+        })
+    }
+    registerWithInvite(username, password, deviceName = '', { inviteCode, requiredInviteId = null, issueClientAccessKey = false, serverAccessVersion = 1 } = {}) {
+        return this._op(async () => {
+            username = usernameOf(username); password = passwordOf(password)
+            const normalizedCode = normalizeInviteCode(inviteCode)
+            if (!normalizedCode) fail('invalid_invite_code', '邀请码无效、已过期或已用完')
+            const codeHash = digestMobileSecret(normalizedCode)
+            const salt = randomBytes(16), digest = await this._digest(password, salt), accountId = randomUUID()
+            try {
+                return await this._transaction(async () => {
+                    const now = this.clock()
+                    const invite = await this._get(`SELECT invite_id, max_uses, used_count, expires_at, revoked_at
+                        FROM mobile_registration_invites
+                        WHERE invite_code_hash = ?`, [codeHash])
+                    if (!invite || invite.revoked_at !== null || invite.expires_at <= now || invite.used_count >= invite.max_uses) {
+                        fail('invalid_invite_code', '邀请码无效、已过期或已用完')
+                    }
+                    if (requiredInviteId && invite.invite_id !== requiredInviteId) {
+                        fail('invalid_invite_code', '邀请码与当前临时接入码不匹配')
+                    }
+                    const updated = await this._run(`UPDATE mobile_registration_invites
+                        SET used_count = used_count + 1
+                        WHERE invite_id = ? AND revoked_at IS NULL AND expires_at > ? AND used_count < max_uses`,
+                    [invite.invite_id, now])
+                    if (updated.changes !== 1) fail('invalid_invite_code', '邀请码无效、已过期或已用完')
+                    await this._run(`INSERT INTO mobile_accounts (account_id, username, password_salt, password_hash, created_at, password_kdf)
+                        VALUES (?, ?, ?, ?, ?, 'scrypt-v2')`, [accountId, username, salt.toString('hex'), digest.toString('hex'), now])
+                    const session = await this._issueSession(accountId, deviceName)
+                    let clientAccessCode = null
+                    if (issueClientAccessKey) {
+                        clientAccessCode = randomBytes(32).toString('base64url')
+                        await this._run(`INSERT INTO mobile_client_access_keys (key_id, account_id, token_hash, server_access_version, created_at)
+                            VALUES (?, ?, ?, ?, ?)`,
+                        [randomUUID(), accountId, digestMobileSecret(clientAccessCode), serverAccessVersion, now])
+                    }
+                    return {
+                        account: { id: accountId, username, qqUserId: '' },
+                        ...session,
+                        inviteId: invite.invite_id,
+                        clientAccessCode
+                    }
+                })
+            } catch (error) {
+                if (error.code === 'SQLITE_CONSTRAINT') fail('username_taken', '用户名已被使用')
+                throw error
+            }
+        })
     }
     close() {
         if (this.closePromise) return this.closePromise

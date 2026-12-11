@@ -2318,7 +2318,144 @@ try {
         assert.match(negDone.text, /纯文字聊聊/)
     } finally { await uaFixture.cleanup() }
 
-    console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
+    // 8L. 5-minute invite code + 5-minute temporary onboarding access code + persistent per-account client access key
+    const inviteFixture = await fixture({ registration_enabled: true })
+    try {
+        let nowMs = Date.now()
+        inviteFixture.store.clock = () => nowMs
+
+        const adminWire = await inviteFixture.connect()
+        const adminHello = await adminWire.wait('server.hello')
+        assert.equal(adminHello.features.invite_codes, true)
+        assert.equal(adminHello.registration_mode, 'open')
+        assert.equal(adminHello.invite_required, false)
+        const adminAuth = await register(adminWire, 'inv_admin', 'inv-admin-reg')
+
+        const userWire = await inviteFixture.connect()
+        await userWire.wait('server.hello')
+        await register(userWire, 'inv_user', 'inv-user-reg')
+
+        // Non-admin cannot access any admin.invite.* command
+        const denyList = await userWire.request({ type: 'admin.invite.list', request_id: 'u-inv-list' }, 'error')
+        assert.equal(denyList.code, 'forbidden')
+        const denyCreate = await userWire.request({ type: 'admin.invite.create', request_id: 'u-inv-create', note: 'hack' }, 'error')
+        assert.equal(denyCreate.code, 'forbidden')
+        const denyMode = await userWire.request({ type: 'admin.invite.set_mode', request_id: 'u-inv-mode', registration_mode: 'open' }, 'error')
+        assert.equal(denyMode.code, 'forbidden')
+
+        // Enroll inv_admin as admin
+        await inviteFixture.server._writeAdminAccountIds([adminAuth.account.id])
+
+        // Admin switches registration_mode to invite_only (persists to YAML)
+        const modeRes = await adminWire.request({ type: 'admin.invite.set_mode', request_id: 'a-inv-mode', registration_mode: 'invite_only' }, 'admin.invite.mode_updated')
+        assert.equal(modeRes.registration_mode, 'invite_only')
+        const savedYaml = yaml.parse(await fs.readFile(inviteFixture.configFile, 'utf8'))
+        assert.equal(savedYaml.registration_mode, 'invite_only')
+
+        // Direct registration without invite code is now rejected
+        const blockedRegWire = await inviteFixture.connect()
+        const blockedHello = await blockedRegWire.wait('server.hello')
+        assert.equal(blockedHello.registration_mode, 'invite_only')
+        assert.equal(blockedHello.invite_required, true)
+        assert.equal(blockedHello.onboarding_only, false)
+        const missingInviteErr = await blockedRegWire.request({ type: 'account.register', username: 'no_inv_user', password, device_name: 'Android', request_id: 'reg-no-inv' }, 'error')
+        assert.equal(missingInviteErr.code, 'invalid_invite_code')
+
+        // Admin creates a 5-minute invite (returns both 5-min invite_code and 5-min temporary onboarding access_code)
+        const createdRes = await adminWire.request({ type: 'admin.invite.create', request_id: 'a-inv-create-1', note: '给小伙伴', max_uses: 1 }, 'admin.invite.created')
+        const inv = createdRes.invite
+        assert.match(inv.invite_code, /^AN0-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/)
+        assert.match(inv.access_code, /^[A-Za-z0-9_-]{43}$/)
+        assert.equal(inv.ttl_seconds, 300)
+        assert.equal(inv.expires_at - inv.created_at, 5 * 60 * 1000)
+        assert.equal(inv.note, '给小伙伴')
+        assert.equal(inv.max_uses, 1)
+
+        // List never exposes plaintext codes
+        const listRes = await adminWire.request({ type: 'admin.invite.list', request_id: 'a-inv-list-1' }, 'admin.invite.list')
+        assert.equal(listRes.registration_mode, 'invite_only')
+        assert.equal(listRes.invite_ttl_seconds, 300)
+        assert.equal(listRes.invites.length, 1)
+        assert.equal(JSON.stringify(listRes).includes(inv.invite_code), false)
+        assert.equal(JSON.stringify(listRes).includes(inv.access_code), false)
+
+        // Friend connects using ONLY the 5-minute temporary access_code (never knows global access code!)
+        const friendWire = await inviteFixture.connect({ headers: { Authorization: `Bearer ${inv.access_code}` } })
+        const friendHello = await friendWire.wait('server.hello')
+        assert.equal(friendHello.onboarding_only, true)
+        assert.equal(friendHello.invite_required, true)
+        assert.deepEqual(friendHello.authentication, ['account.register'])
+        assert.equal(friendHello.features.password_reset, false)
+
+        // Temporary onboarding access code cannot be used for login or password reset
+        const loginBlocked = await friendWire.request({ type: 'account.login', username: 'inv_admin', password, device_name: 'Android', request_id: 'f-login-deny' }, 'error')
+        assert.equal(loginBlocked.code, 'onboarding_register_only')
+
+        // Invalid password must NOT consume the 1-use invite code
+        const badPwdErr = await friendWire.request({ type: 'account.register', username: 'friend_a', password: 'short', invite_code: inv.invite_code, device_name: 'Android', request_id: 'f-reg-badpwd' }, 'error')
+        assert.equal(badPwdErr.code, 'invalid_password')
+
+        // Valid registration with matching invite_code succeeds and issues persistent per-account client_access_code
+        const friendAuth = await friendWire.request({
+            type: 'account.register',
+            username: 'friend_a',
+            password,
+            invite_code: inv.invite_code.toLowerCase(),
+            device_name: 'FriendPhone',
+            request_id: 'f-reg-ok'
+        }, 'account.authenticated')
+        assert.equal(friendAuth.account.username, 'friend_a')
+        assert.equal(friendAuth.account.role, 'user')
+        assert.match(friendAuth.client_access_code, /^[A-Za-z0-9_-]{43}$/)
+        assert.notEqual(friendAuth.client_access_code, inv.access_code)
+        assert.notEqual(friendAuth.client_access_code, inviteFixture.accessToken)
+
+        // After 1 use, temporary onboarding access_code is immediately dead (HTTP 401)
+        await assert.rejects(() => inviteFixture.connect({ headers: { Authorization: `Bearer ${inv.access_code}` } }), /401/)
+        // Invite code itself cannot be reused even with global access code
+        inviteFixture.server.rateLimits.clear()
+        const reuseErr = await blockedRegWire.request({ type: 'account.register', username: 'friend_reuse', password, invite_code: inv.invite_code, device_name: 'Android', request_id: 'reg-reuse' }, 'error')
+        assert.equal(reuseErr.code, 'invalid_invite_code')
+
+        // Friend reconnects later using their issued persistent client_access_code
+        const friendReconnect = await inviteFixture.connect({ headers: { Authorization: `Bearer ${friendAuth.client_access_code}` } })
+        const reconnectHello = await friendReconnect.wait('server.hello')
+        assert.equal(reconnectHello.registration_enabled, false)
+        assert.equal(reconnectHello.onboarding_only, false)
+        // Personal client_access_code cannot register new accounts
+        const clientKeyRegErr = await friendReconnect.request({ type: 'account.register', username: 'sneaky_user', password, device_name: 'Android', request_id: 'ck-reg-deny' }, 'error')
+        assert.equal(clientKeyRegErr.code, 'client_key_cannot_register')
+        // Personal client_access_code cannot log into admin's account!
+        const crossLoginErr = await friendReconnect.request({ type: 'account.login', username: 'inv_admin', password, device_name: 'Android', request_id: 'ck-cross-deny' }, 'error')
+        assert.equal(crossLoginErr.code, 'authentication_failed')
+        // Personal client_access_code CAN log into friend_a's own account!
+        const ownLogin = await friendReconnect.request({ type: 'account.login', username: 'friend_a', password, device_name: 'FriendPhone2', request_id: 'ck-own-ok' }, 'account.authenticated')
+        assert.equal(ownLogin.account.username, 'friend_a')
+
+        // 5-minute expiry check: create invite #2, advance clock by 5 min + 1s -> both access_code & invite_code fail
+        const created2 = (await adminWire.request({ type: 'admin.invite.create', request_id: 'a-inv-create-2', note: '过期测试', max_uses: 2 }, 'admin.invite.created')).invite
+        nowMs += 5 * 60 * 1000 + 1000
+        await assert.rejects(() => inviteFixture.connect({ headers: { Authorization: `Bearer ${created2.access_code}` } }), /401/)
+        inviteFixture.server.rateLimits.clear()
+        const expErr = await blockedRegWire.request({ type: 'account.register', username: 'friend_exp', password, invite_code: created2.invite_code, device_name: 'Android', request_id: 'reg-exp' }, 'error')
+        assert.equal(expErr.code, 'invalid_invite_code')
+
+        // Revoke check: create invite #3, open unauthenticated onboarding wire, admin revokes -> live socket invalidated & 401 on reconnect
+        const created3 = (await adminWire.request({ type: 'admin.invite.create', request_id: 'a-inv-create-3', note: '撤销测试', max_uses: 1 }, 'admin.invite.created')).invite
+        const liveOnboard = await inviteFixture.connect({ headers: { Authorization: `Bearer ${created3.access_code}` } })
+        await liveOnboard.wait('server.hello')
+        const revRes = await adminWire.request({ type: 'admin.invite.revoke', request_id: 'a-inv-rev-3', invite_id: created3.id }, 'admin.invite.revoked')
+        assert.equal(revRes.invite_id, created3.id)
+        const kicked = await liveOnboard.wait('account.invalidated')
+        assert.equal(kicked.code, 'invite_revoked')
+        await assert.rejects(() => inviteFixture.connect({ headers: { Authorization: `Bearer ${created3.access_code}` } }), /401/)
+
+        // Global server access key rotation invalidates per-account client_access_code too
+        await inviteFixture.store.rotateServerAccessKey()
+        await assert.rejects(() => inviteFixture.connect({ headers: { Authorization: `Bearer ${friendAuth.client_access_code}` } }), /401/)
+    } finally { await inviteFixture.cleanup() }
+
+    console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, 5m invite/onboarding access codes, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {
     process.chdir(cwd)
     await fs.rm(dir, { recursive: true, force: true })
