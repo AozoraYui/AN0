@@ -1387,6 +1387,10 @@ export function filterToolCallsByIntent(toolCalls = [], text = '', options = {})
             block(call, 'intent_not_authorized')
             continue
         }
+        if (call.name === 'draw_image' && options.explicitDrawAuthorized === true) {
+            filtered.push(call)
+            continue
+        }
         const semanticallyAuthorized = semanticAuthorization
             && semanticTools.has(call.name)
             && isSemanticValidationTool(call.name)

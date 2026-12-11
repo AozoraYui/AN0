@@ -338,6 +338,19 @@ check('compileToolPlan 直通路径跳过二次编译并返回 blockedTools 数�
     && directCompileRes.tools[0]?.name === 'system_info'
     && Array.isArray(directCompileRes.blockedTools))
 
+// Mobile explicitDrawAuthorized (allow_draw toggle)
+{
+    const drawCall = [{ name: 'draw_image', args: { prompt: 'orange cat sleeping on sunny windowsill' } }]
+    const withoutFlag = filterToolCallsByIntent(drawCall, '把刚才说的那个场景表现出来', { authorizedToolNames: ['draw_image'], enforceToolScope: true })
+    check('无显式绘图关键词且未开启移动端绘图开关时仍拦截 draw_image', withoutFlag.tools.length === 0 && withoutFlag.blocked.length === 1)
+
+    const withFlag = filterToolCallsByIntent(drawCall, '把刚才说的那个场景表现出来', { authorizedToolNames: ['draw_image'], enforceToolScope: true, explicitDrawAuthorized: true })
+    check('移动端显式开启绘图开关时无关键词也放行主模型规划的 draw_image', withFlag.tools.length === 1 && withFlag.blocked.length === 0)
+
+    const withNegation = filterToolCallsByIntent(drawCall, '先别画图，就文字聊聊这个设定', { authorizedToolNames: ['draw_image'], enforceToolScope: true, explicitDrawAuthorized: true })
+    check('即便开启移动端绘图开关，明确否定词仍拦截 draw_image', withNegation.tools.length === 0 && withNegation.blocked.length === 1)
+}
+
 if (failures.length > 0) {
     console.error(`Tool permission eval: ${passed} passed, ${failures.length} failed`)
     process.exitCode = 1

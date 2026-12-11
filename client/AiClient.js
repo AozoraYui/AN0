@@ -1836,7 +1836,7 @@ export class AiClient {
             const multimodalPool = modelPool.filter(item => item.modelConfig?.multimodal !== false)
             if (multimodalPool.length > 0) {
                 modelPool = multimodalPool
-                logger.info(`[AI-Plugin] 检测到图片输入，仅使用 ${multimodalPool.length} 个多模态对话模型`)
+                logger.info(`[AI-Plugin] 检测到图片输入，将使用 ${multimodalPool.length} 个多模态对话模型`)
             } else {
                 lastError = `模型组 [${modelGroupKey}] 当前筛选范围内没有可用的多模态对话模型，无法直接处理图片。请启用 Vision Relay 或选择多模态供应商。`
                 logger.error(`[AI-Plugin] ${lastError}`)

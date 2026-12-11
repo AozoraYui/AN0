@@ -1239,6 +1239,7 @@ ${instruction}
                 semanticConfidence,
                 botId: options.botId,
                 allowAutonomousProfileSync,
+                explicitDrawAuthorized: options.explicitDrawAuthorized === true,
                 enforceToolScope: options.enforceToolScope === true,
                 authorizedToolNames: normalizeAuthorizedToolNames(options.authorizedToolNames)
             })
@@ -1379,6 +1380,7 @@ ${JSON.stringify(mainPlan, null, 2)}
                 semanticConfidence,
                 botId: options.botId,
                 allowAutonomousProfileSync,
+                explicitDrawAuthorized: options.explicitDrawAuthorized === true,
                 enforceToolScope: options.enforceToolScope === true,
                 authorizedToolNames: normalizeAuthorizedToolNames(options.authorizedToolNames)
             })
@@ -1635,6 +1637,7 @@ ${toolDescriptionText}
                 semanticConfidence,
                 botId: options.botId,
                 allowAutonomousProfileSync,
+                explicitDrawAuthorized: options.explicitDrawAuthorized === true,
                 enforceToolScope: options.enforceToolScope === true,
                 authorizedToolNames: normalizeAuthorizedToolNames(options.authorizedToolNames)
             })
