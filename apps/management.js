@@ -75,7 +75,7 @@ export class ManagementHandler extends plugin {
                 { reg: /^#?ai(开启|关闭)内容审核$/i, fnc: 'switchContentSafety', permission: 'master' },
                 { reg: /^#?ai(开启|关闭)管理员审核豁免$/i, fnc: 'switchContentSafetyAdminBypass', permission: 'master' },
                 { reg: /^#ai审核状态$/i, fnc: 'showContentSafetyStatus', permission: 'master' },
-                { reg: /^#ai向量(?:库)?(状态|迁移|重建|重建索引)$/i, fnc: 'handleVectorMemoryIndex', permission: 'master' },
+                { reg: /^#ai向量(?:库)?(状态|迁移|继续|续传|恢复|暂停|停止|重建|重建索引|强制重建|强制重建索引)$/i, fnc: 'handleVectorMemoryIndex', permission: 'master' },
                 { reg: /^#ai状态$/i, fnc: 'showStatus', permission: 'master' },
             ]
         })
@@ -253,8 +253,19 @@ export class ManagementHandler extends plugin {
             .join(' / ')
     }
 
+    _formatVectorProgressBreakdown(progress) {
+        if (!progress?.sources) return ''
+        return Object.values(progress.sources)
+            .filter(item => item.totalRows > 0 || item.indexedRows > 0)
+            .map(item => `${item.label}: ${item.effectiveRows}/${item.totalRows} (${item.percent}%)`)
+            .join(' / ')
+    }
+
     _formatVectorMigrationResult(result) {
-        if (!result?.ok) return `❌ 向量索引处理失败: ${result?.error || '未知错误'}`
+        if (!result?.ok) {
+            if (result?.blockedByCheckpoint) return `⚠️ ${result.error}`
+            return `❌ 向量索引处理失败: ${result?.error || '未知错误'}`
+        }
         const elapsed = (Number(result.elapsedMs || 0) / 1000).toFixed(2)
         const sourceLines = Object.entries(result.sources || {}).map(([key, item]) => {
             const labelMap = {
@@ -266,8 +277,22 @@ export class ManagementHandler extends plugin {
             }
             return `${labelMap[key] || key}: ${item.rows || 0} 行 / ${item.docs || 0} 片`
         })
+        if (result.paused) {
+            const progressText = result.progress?.totalRows > 0
+                ? `${result.progress.indexedRows}/${result.progress.totalRows} 行 (${result.progress.percent}%)`
+                : `${result.progress?.rawIndexedRows || 0} 行`
+            return [
+                '⏸️ 向量索引任务已优雅暂停并保存断点',
+                `本轮耗时: ${elapsed}s，处理 ${result.rows || 0} 行 / ${result.docs || 0} 个向量片段`,
+                `累计断点进度: ${progressText}`,
+                '之后发送 #ai向量继续 即可从断点续传（若需清空重来可发 #ai向量强制重建）。'
+            ].filter(Boolean).join('\n')
+        }
+        const title = result.rebuild
+            ? '✅ 向量索引重建完成'
+            : (result.resumedFromCheckpoint ? '✅ 向量索引断点续传完成' : '✅ 向量索引迁移完成')
         return [
-            result.rebuild ? '✅ 向量索引重建完成' : '✅ 向量索引迁移完成',
+            title,
             `耗时: ${elapsed}s`,
             `本轮处理: ${result.rows || 0} 行 / ${result.docs || 0} 个向量片段`,
             `当前向量库文档数: ${result.vectorStats?.count ?? '未知'}${result.vectorStats?.cached ? '（缓存）' : ''}`,
@@ -276,7 +301,7 @@ export class ManagementHandler extends plugin {
     }
 
     async handleVectorMemoryIndex(e) {
-        const match = e.msg.match(/^#ai向量(?:库)?(状态|迁移|重建|重建索引)$/i)
+        const match = e.msg.match(/^#ai向量(?:库)?(状态|迁移|继续|续传|恢复|暂停|停止|重建|重建索引|强制重建|强制重建索引)$/i)
         const action = match?.[1]
         if (!action) return true
 
@@ -285,6 +310,19 @@ export class ManagementHandler extends plugin {
             const serviceText = status.vectorStats?.ready
                 ? (status.vectorStats?.busy ? '已就绪（忙碌中）' : '已就绪')
                 : '未就绪'
+            const progressBreakdown = (status.running || status.resumable)
+                ? this._formatVectorProgressBreakdown(status.progress)
+                : ''
+            const checkpointLine = status.running
+                ? `当前任务: 正在运行（累计 ${status.progress?.indexedRows || 0}/${status.progress?.totalRows || 0} 行，${status.progress?.percent ?? 0}%；可发 #ai向量暂停 优雅暂停）`
+                : status.autoResumeScheduled
+                    ? '当前任务: 已排期后台自动断点续传，即将开始（可发 #ai向量暂停 取消）'
+                    : status.resumable
+                        ? `断点状态: ${status.pausedByUser ? '已手动暂停' : '未完成（支持断点续传）'}，已保存 ${status.progress?.indexedRows || 0}/${status.progress?.totalRows || 0} 行 (${status.progress?.percent ?? 0}%)`
+                        : ''
+            const hintLine = (!status.running && status.resumable)
+                ? '续传提示: 发送 #ai向量继续 从断点续传，或 #ai向量强制重建 清空重来。'
+                : ''
             const lines = [
                 '本地向量记忆状态',
                 `开关: ${status.enabled ? '已开启' : '已关闭'}`,
@@ -305,29 +343,69 @@ export class ManagementHandler extends plugin {
                 `SQLite 数据: ${this._formatVectorCounts(status.sqliteCounts)}`,
                 `索引版本: ${status.schemaVersion}`,
                 `状态文件: ${status.stateFile}`,
-                status.running ? '当前有迁移任务正在运行。' : '',
+                checkpointLine,
+                progressBreakdown ? `进度明细: ${progressBreakdown}` : '',
+                hintLine,
                 status.state?.completedAt ? `上次完成: ${status.state.completedAt}` : '尚未完成过完整迁移/重建。'
             ].filter(Boolean)
             await e.reply(lines.join('\n'))
             return true
         }
 
+        if (action === '暂停' || action === '停止') {
+            const pauseRes = vectorMemory.pauseMigration({ reason: 'manual_pause', byUser: true })
+            await e.reply(pauseRes.ok ? `⏸️ ${pauseRes.message}` : pauseRes.error, true)
+            return true
+        }
+
+        const forceRebuild = action.includes('强制重建')
         const rebuild = action.includes('重建')
-        await e.reply(rebuild
-            ? '开始重建向量索引：会清空本地向量 collection，然后从 SQLite 全量生成。SQLite 原始数据不会被修改。'
-            : '开始迁移向量索引：会从 SQLite 增量补齐缺失的向量片段。', true)
+        const preStatus = await vectorMemory.getStatus(this.conversationManager.db)
+        if (preStatus.running) {
+            await e.reply('已有向量迁移/重建任务正在运行，可发 #ai向量状态 查看进度，或发 #ai向量暂停 优雅暂停。', true)
+            return true
+        }
+        if (rebuild && !forceRebuild && preStatus.protectedCheckpoint) {
+            const p = preStatus.progress
+            const breakdown = this._formatVectorProgressBreakdown(p)
+            await e.reply([
+                `⚠️ 检测到未完成的向量索引断点（累计 ${p?.indexedRows || 0}/${p?.totalRows || 0} 行，${p?.percent ?? 0}%），为防止误清空进度已拦截 #ai向量重建。`,
+                breakdown ? `进度明细: ${breakdown}` : '',
+                '发送 #ai向量继续 可直接从断点续传；若确定要清空向量库从头重建，请发送 #ai向量强制重建。'
+            ].filter(Boolean).join('\n'), true)
+            return true
+        }
+
+        if (rebuild) {
+            await e.reply(forceRebuild
+                ? '开始强制重建向量索引：会清空本地向量 collection 与旧断点，然后从 SQLite 全量生成（可随时发 #ai向量暂停 优雅暂停）。SQLite 原始数据不会被修改。'
+                : '开始重建向量索引：会清空本地向量 collection，然后从 SQLite 全量生成（支持断点续传，可随时发 #ai向量暂停）。SQLite 原始数据不会被修改。', true)
+        } else if (preStatus.resumable) {
+            const p = preStatus.progress
+            await e.reply(`检测到未完成断点（已处理 ${p?.indexedRows || 0}/${p?.totalRows || 0} 行，${p?.percent ?? 0}%），开始从断点继续补齐向量索引…（可发 #ai向量暂停 优雅暂停）`, true)
+        } else {
+            await e.reply('开始迁移向量索引：会从 SQLite 增量补齐缺失的向量片段（支持断点续传）。', true)
+        }
 
         let lastProgressAt = 0
         const result = await vectorMemory.migrateFromSQLite(this.conversationManager.db, {
             rebuild,
+            forceRebuild,
+            protectCheckpoint: rebuild && !forceRebuild,
             onProgress: async (progress) => {
                 const now = Date.now()
+                if (progress.phase === 'source_done' && !progress.processedRows) return
                 if (progress.phase === 'reset' || progress.phase === 'source_done' || now - lastProgressAt > 20000) {
                     lastProgressAt = now
                     if (progress.phase === 'reset') {
                         await e.reply(progress.label ? `${progress.label}...` : '正在清空向量索引...', true)
                     } else {
-                        await e.reply(`${progress.label}: 已处理 ${progress.processedRows || 0}/${progress.totalCount ?? '?'} 行，生成 ${progress.processedDocs || 0} 个向量片段`, true)
+                        const shownRows = progress.cumulativeRows ?? progress.processedRows ?? 0
+                        const shownDocs = progress.cumulativeDocs ?? progress.processedDocs ?? 0
+                        const pct = progress.totalCount > 0
+                            ? ` (${Math.min(100, Math.round((shownRows / progress.totalCount) * 1000) / 10)}%)`
+                            : ''
+                        await e.reply(`${progress.label}: 累计已处理 ${shownRows}/${progress.totalCount ?? '?'} 行${pct}，生成 ${shownDocs} 个向量片段`, true)
                     }
                 }
             }

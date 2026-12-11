@@ -20,9 +20,19 @@ const VECTOR_MIGRATION_BATCH_SIZE = 96
 const VECTOR_TEXT_CHUNK_CHARS = 1600
 const VECTOR_TEXT_CHUNK_OVERLAP = 180
 const VECTOR_STATE_SOURCES = ['user_histories', 'group_message_logs', 'memory_checkpoints', 'summary_cache', 'user_profiles']
+const VECTOR_SOURCE_LABELS = {
+    user_histories: '普通对话',
+    group_message_logs: '畅聊群流水',
+    memory_checkpoints: '全量/锚点总结',
+    summary_cache: '增量总结',
+    user_profiles: '个人档案'
+}
 let activeMigration = null
+let activeMigrationControl = null
 let managedDb = null
 let pendingCorruptionRebuild = false
+let pendingResumeTimer = null
+let stateWriteSeq = 0
 
 function stripLoneSurrogates(value) {
     const text = String(value ?? '')
@@ -139,6 +149,93 @@ function readVectorState() {
     }
 }
 
+function sumVectorStateMap(map = {}) {
+    if (!map || typeof map !== 'object') return 0
+    return VECTOR_STATE_SOURCES.reduce((sum, key) => sum + Math.max(0, Number(map[key]) || 0), 0)
+}
+
+export function isVectorStateCompatible(state) {
+    if (!state || typeof state !== 'object') return false
+    if (state.schemaVersion !== VECTOR_INDEX_SCHEMA_VERSION) return false
+    if (state.modelName !== vectorDB.modelName) return false
+    if (state.dataDir && path.resolve(state.dataDir) !== path.resolve(vectorDB.dataDir)) return false
+    return true
+}
+
+export function getVectorStateProgressSummary(state) {
+    const indexedRows = sumVectorStateMap(state?.indexedRows)
+    const indexedDocs = sumVectorStateMap(state?.indexedDocs)
+    const hasLastId = VECTOR_STATE_SOURCES.some(key => (Number(state?.lastIds?.[key]) || 0) > 0)
+    return {
+        indexedRows,
+        indexedDocs,
+        hasLastId,
+        hasProgress: indexedRows > 0 || indexedDocs > 0 || hasLastId
+    }
+}
+
+export function isIncompleteVectorState(state) {
+    return Boolean(state && !state.completedAt && isVectorStateCompatible(state))
+}
+
+export function hasProtectedResumableCheckpoint(state) {
+    return isIncompleteVectorState(state) && getVectorStateProgressSummary(state).hasProgress
+}
+
+export function isAutoResumableVectorState(state) {
+    return isIncompleteVectorState(state) && state.pausedByUser !== true
+}
+
+export function summarizeVectorProgress(state, sqliteCounts = null) {
+    const countsObj = sqliteCounts && !sqliteCounts.error ? sqliteCounts : null
+    const sources = {}
+    let totalRows = 0
+    let doneRows = 0
+    let totalDocs = 0
+
+    for (const key of VECTOR_STATE_SOURCES) {
+        const rawIndexedRows = Math.max(0, Number(state?.indexedRows?.[key]) || 0)
+        const indexedDocs = Math.max(0, Number(state?.indexedDocs?.[key]) || 0)
+        const lastId = Math.max(0, Number(state?.lastIds?.[key]) || 0)
+        const total = Math.max(0, Number(countsObj?.[key]?.count) || 0)
+        const maxId = Math.max(0, Number(countsObj?.[key]?.maxId) || 0)
+        const completedByCursor = total > 0 && maxId > 0 && lastId >= maxId && key !== 'user_profiles'
+        const effectiveRows = total > 0
+            ? (completedByCursor ? total : Math.min(rawIndexedRows, total))
+            : rawIndexedRows
+        const percent = total > 0
+            ? Math.min(100, Math.round((effectiveRows / total) * 1000) / 10)
+            : (state?.completedAt ? 100 : 0)
+
+        sources[key] = {
+            label: VECTOR_SOURCE_LABELS[key] || key,
+            indexedRows: rawIndexedRows,
+            effectiveRows,
+            indexedDocs,
+            totalRows: total,
+            lastId,
+            maxId,
+            percent
+        }
+        totalRows += total
+        doneRows += effectiveRows
+        totalDocs += indexedDocs
+    }
+
+    const overallPercent = totalRows > 0
+        ? Math.min(100, Math.round((doneRows / totalRows) * 1000) / 10)
+        : (state?.completedAt ? 100 : 0)
+
+    return {
+        indexedRows: doneRows,
+        rawIndexedRows: sumVectorStateMap(state?.indexedRows),
+        indexedDocs: totalDocs,
+        totalRows,
+        percent: overallPercent,
+        sources
+    }
+}
+
 function createVectorState(extra = {}) {
     const now = getDBTimestamp()
     return {
@@ -148,6 +245,10 @@ function createVectorState(extra = {}) {
         startedAt: now,
         updatedAt: now,
         completedAt: '',
+        paused: false,
+        pausedByUser: false,
+        pausedReason: '',
+        pausedAt: '',
         lastIds: Object.fromEntries(VECTOR_STATE_SOURCES.map(key => [key, 0])),
         indexedRows: Object.fromEntries(VECTOR_STATE_SOURCES.map(key => [key, 0])),
         indexedDocs: Object.fromEntries(VECTOR_STATE_SOURCES.map(key => [key, 0])),
@@ -162,7 +263,17 @@ function writeVectorState(state) {
         ...state,
         updatedAt: getDBTimestamp()
     }
-    fs.writeFileSync(VECTOR_STATE_FILE, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
+    const payload = `${JSON.stringify(next, null, 2)}\n`
+    const tmpFile = `${VECTOR_STATE_FILE}.${process.pid}.${Date.now()}.${++stateWriteSeq}.tmp`
+    try {
+        fs.writeFileSync(tmpFile, payload, 'utf8')
+        fs.renameSync(tmpFile, VECTOR_STATE_FILE)
+    } catch (err) {
+        try {
+            if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile)
+        } catch {}
+        throw err
+    }
     return next
 }
 
@@ -176,8 +287,18 @@ function clearVectorStateFile() {
     }
 }
 
+function cancelPendingAutoResume() {
+    if (pendingResumeTimer) {
+        clearTimeout(pendingResumeTimer)
+        pendingResumeTimer = null
+        return true
+    }
+    return false
+}
+
 function scheduleCorruptionAutoRebuild(info = {}) {
     runWithPluginLogContext(null, () => {
+        cancelPendingAutoResume()
         clearVectorStateFile()
         const backupNote = info?.backupPath ? `，旧索引已隔离至 ${info.backupPath}` : ''
         logger.warn(`[AI-Plugin] 向量库已从损坏自动重建空索引${backupNote}，旧索引进度已重置`)
@@ -194,7 +315,9 @@ function scheduleCorruptionAutoRebuild(info = {}) {
                 logger.info('[AI-Plugin] 开始后台自动从 SQLite 重建向量索引（损坏自愈）')
                 migrateVectorMemoryFromSQLite(managedDb, { rebuild: false })
                     .then(res => {
-                        if (res?.ok) {
+                        if (res?.paused) {
+                            logger.info(`[AI-Plugin] 向量库损坏自愈重建已暂停并保存断点: rows=${res.rows || 0}, docs=${res.docs || 0}`)
+                        } else if (res?.ok) {
                             logger.info(`[AI-Plugin] 向量库损坏自愈自动重建完成: rows=${res.rows || 0}, docs=${res.docs || 0}`)
                         } else if (!res?.running) {
                             logger.warn(`[AI-Plugin] 向量库损坏自愈自动重建未完成: ${res?.error || '未知原因'}`)
@@ -628,12 +751,17 @@ async function ensureVectorReadyForMigration(options = {}) {
     return { ok: true }
 }
 
-async function migrateIdSource({ db, state, sourceKey, label, totalCount, fetchRows, buildDocs, batchSize, onProgress }) {
+async function migrateIdSource({ db, state, sourceKey, label, totalCount, fetchRows, buildDocs, batchSize, onProgress, control }) {
     let lastId = Math.max(0, Number(state.lastIds?.[sourceKey]) || 0)
     let rowCount = 0
     let docCount = 0
+    let paused = false
 
     while (true) {
+        if (control?.stopRequested) {
+            paused = true
+            break
+        }
         const rows = await fetchRows(lastId, batchSize)
         if (!Array.isArray(rows) || rows.length === 0) break
 
@@ -670,62 +798,136 @@ async function migrateIdSource({ db, state, sourceKey, label, totalCount, fetchR
             label,
             processedRows: rowCount,
             processedDocs: docCount,
+            cumulativeRows: state.indexedRows[sourceKey],
+            cumulativeDocs: state.indexedDocs[sourceKey],
+            lastId,
+            totalCount
+        })
+
+        if (control?.stopRequested) {
+            paused = true
+            break
+        }
+    }
+
+    if (!paused) {
+        await notifyProgress(onProgress, {
+            phase: 'source_done',
+            source: sourceKey,
+            label,
+            processedRows: rowCount,
+            processedDocs: docCount,
+            cumulativeRows: state.indexedRows[sourceKey] || 0,
+            cumulativeDocs: state.indexedDocs[sourceKey] || 0,
             lastId,
             totalCount
         })
     }
 
-    await notifyProgress(onProgress, {
-        phase: 'source_done',
-        source: sourceKey,
-        label,
-        processedRows: rowCount,
-        processedDocs: docCount,
-        lastId,
-        totalCount
-    })
-
-    return { state, rowCount, docCount, lastId }
+    return { state, rowCount, docCount, lastId, paused }
 }
 
-async function migrateProfiles({ db, state, onProgress }) {
+async function migrateProfiles({ db, state, onProgress, control }) {
+    if (control?.stopRequested) {
+        return { state, rowCount: 0, docCount: 0, paused: true }
+    }
     const rows = await db.getVectorProfileRows()
+    let rowCount = 0
     let docCount = 0
+    let paused = false
     for (let i = 0; i < rows.length; i += VECTOR_MIGRATION_BATCH_SIZE) {
+        if (control?.stopRequested) {
+            paused = true
+            break
+        }
         const batch = rows.slice(i, i + VECTOR_MIGRATION_BATCH_SIZE)
         const docs = batch.flatMap(row => buildProfileRowVectorDocs(row))
         if (docs.length > 0) {
             const ok = await vectorDB.addDocuments(docs)
             if (!ok) throw new Error(vectorDB.lastError || '个人档案写入向量库失败')
         }
+        rowCount = i + batch.length
         docCount += docs.length
-        state.indexedRows.user_profiles = i + batch.length
+        state.indexedRows.user_profiles = rowCount
         state.indexedDocs.user_profiles = docCount
         state = writeVectorState(state)
         await notifyProgress(onProgress, {
             phase: 'batch',
             source: 'user_profiles',
             label: '个人档案',
-            processedRows: i + batch.length,
+            processedRows: rowCount,
             processedDocs: docCount,
+            cumulativeRows: rowCount,
+            cumulativeDocs: docCount,
+            totalCount: rows.length
+        })
+        if (control?.stopRequested) {
+            paused = true
+            break
+        }
+    }
+    if (!paused) {
+        await notifyProgress(onProgress, {
+            phase: 'source_done',
+            source: 'user_profiles',
+            label: '个人档案',
+            processedRows: rows.length,
+            processedDocs: docCount,
+            cumulativeRows: rows.length,
+            cumulativeDocs: docCount,
             totalCount: rows.length
         })
     }
-    await notifyProgress(onProgress, {
-        phase: 'source_done',
-        source: 'user_profiles',
-        label: '个人档案',
-        processedRows: rows.length,
-        processedDocs: docCount,
-        totalCount: rows.length
-    })
-    return { state, rowCount: rows.length, docCount }
+    return { state, rowCount: paused ? rowCount : rows.length, docCount, paused }
 }
 
-async function runVectorMigration(db, options = {}) {
+function attachMigrationShutdownSignals(control, getMigrationPromise) {
+    const handlers = new Map()
+    let handlingSignal = false
+
+    const detach = () => {
+        for (const [sig, handler] of handlers.entries()) {
+            process.removeListener(sig, handler)
+        }
+        handlers.clear()
+    }
+
+    for (const sig of ['SIGTERM', 'SIGINT']) {
+        const handler = () => {
+            control.stopRequested = true
+            control.reason = sig
+            control.byUser = false
+            const soleListener = process.listenerCount(sig) <= 1
+            if (!soleListener || handlingSignal) return
+            handlingSignal = true
+            logger.info(`[AI-Plugin] 收到 ${sig}，正在等待当前向量索引批次落盘保存断点后退出...`)
+            const waitPromise = Promise.race([
+                Promise.resolve(getMigrationPromise?.()).catch(() => null),
+                new Promise(resolve => setTimeout(resolve, 3500))
+            ])
+            waitPromise.finally(() => {
+                detach()
+                vectorDB.shutdown()
+                try {
+                    process.kill(process.pid, sig)
+                } catch {
+                    process.exit(0)
+                }
+            })
+        }
+        handlers.set(sig, handler)
+        process.prependListener(sig, handler)
+    }
+
+    return detach
+}
+
+async function runVectorMigration(db, options = {}, control = { stopRequested: false, reason: '', byUser: false }) {
     if (!db) return { ok: false, error: '数据库未就绪。' }
     managedDb = db
     const rebuild = options.rebuild === true
+    const forceRebuild = options.forceRebuild === true
+    const protectCheckpoint = options.protectCheckpoint === true
     const onProgress = options.onProgress
     let ready = await ensureVectorReadyForMigration({ force: true })
     let quarantinedCorruptIndex = false
@@ -748,15 +950,30 @@ async function runVectorMigration(db, options = {}) {
     const batchSize = Math.max(10, Math.min(Number(options.batchSize) || VECTOR_MIGRATION_BATCH_SIZE, 500))
     const startedAt = Date.now()
     const sqliteCounts = await db.getVectorSourceCounts()
+    const existingState = readVectorState()
 
-    let state = rebuild ? null : readVectorState()
-    if (state && (state.schemaVersion !== VECTOR_INDEX_SCHEMA_VERSION || state.modelName !== vectorDB.modelName)) {
+    if (rebuild && protectCheckpoint && !forceRebuild && !quarantinedCorruptIndex && hasProtectedResumableCheckpoint(existingState)) {
+        const progress = summarizeVectorProgress(existingState, sqliteCounts)
+        return {
+            ok: false,
+            blockedByCheckpoint: true,
+            state: existingState,
+            progress,
+            error: `检测到未完成的向量索引断点（累计 ${progress.indexedRows}/${progress.totalRows} 行，${progress.percent}%），为防止误清空进度已拦截重建。请发 #ai向量继续 从断点续传，或发 #ai向量强制重建 清空重来。`
+        }
+    }
+
+    let state = rebuild ? null : existingState
+    if (state && !isVectorStateCompatible(state)) {
         return {
             ok: false,
             needRebuild: true,
-            error: '向量索引版本或 embedding 模型已变化，请使用 #ai向量重建 重新生成索引。'
+            error: '向量索引版本、目录或 embedding 模型已变化，请使用 #ai向量重建 重新生成索引。'
         }
     }
+
+    let resumedFromCheckpoint = false
+    let resetFromEmptyCollection = false
 
     if (rebuild) {
         if (!quarantinedCorruptIndex) {
@@ -774,16 +991,37 @@ async function runVectorMigration(db, options = {}) {
     } else if (!state) {
         state = createVectorState({ mode: 'migrate' })
     } else {
+        resumedFromCheckpoint = !state.completedAt && getVectorStateProgressSummary(state).hasProgress
+        const baseState = createVectorState({ mode: state.mode || 'migrate' })
         state = {
-            ...createVectorState({ mode: state.mode || 'migrate' }),
+            ...baseState,
             ...state,
+            lastIds: { ...baseState.lastIds, ...(state.lastIds && typeof state.lastIds === 'object' ? state.lastIds : {}) },
+            indexedRows: { ...baseState.indexedRows, ...(state.indexedRows && typeof state.indexedRows === 'object' ? state.indexedRows : {}) },
+            indexedDocs: { ...baseState.indexedDocs, ...(state.indexedDocs && typeof state.indexedDocs === 'object' ? state.indexedDocs : {}) },
+            failures: Array.isArray(state.failures) ? state.failures : [],
             schemaVersion: VECTOR_INDEX_SCHEMA_VERSION,
             modelName: vectorDB.modelName,
             dataDir: vectorDB.dataDir
         }
+        const expectedDocs = sumVectorStateMap(state.indexedDocs)
+        if (expectedDocs > 0) {
+            const preStats = await vectorDB.stats().catch(() => null)
+            if (preStats?.ready === true && preStats?.cached !== true && preStats?.busy !== true && Number(preStats?.count) === 0) {
+                logger.warn(`[AI-Plugin] 检测到断点状态记录已写入 ${expectedDocs} 个向量片段，但当前向量库为空，自动重置断点游标从头补建`)
+                state = createVectorState({ mode: state.mode || 'migrate' })
+                resumedFromCheckpoint = false
+                resetFromEmptyCollection = true
+            }
+        }
     }
 
     state.startedAt = state.startedAt || getDBTimestamp()
+    state.completedAt = ''
+    state.paused = false
+    state.pausedByUser = false
+    state.pausedReason = ''
+    state.pausedAt = ''
     state = writeVectorState(state)
 
     const totals = { rows: 0, docs: 0 }
@@ -798,65 +1036,100 @@ async function runVectorMigration(db, options = {}) {
         totals.docs += result.docCount || 0
     }
 
-    addResult('user_histories', await migrateIdSource({
-        db,
-        state,
-        sourceKey: 'user_histories',
-        label: '普通对话',
-        totalCount: sqliteCounts.user_histories?.count || 0,
-        fetchRows: (lastId, limit) => db.getVectorHistoryRowsAfter(lastId, limit),
-        buildDocs: buildHistoryRowVectorDocs,
-        batchSize,
-        onProgress
-    }))
-    state = readVectorState() || state
+    const finalizePaused = async () => {
+        state = readVectorState() || state
+        state.completedAt = ''
+        state.paused = true
+        state.pausedByUser = Boolean(control.byUser)
+        state.pausedReason = control.reason || 'paused'
+        state.pausedAt = getDBTimestamp()
+        state.lastCounts = sqliteCounts
+        state = writeVectorState(state)
+        const progress = summarizeVectorProgress(state, sqliteCounts)
+        logger.info(`[AI-Plugin] 向量索引任务已优雅暂停并保存断点: reason=${state.pausedReason}, byUser=${state.pausedByUser}, this_run_rows=${totals.rows}, cumulative=${progress.indexedRows}/${progress.totalRows} (${progress.percent}%)`)
+        const isSignalPause = control.reason === 'SIGTERM' || control.reason === 'SIGINT'
+        const stats = isSignalPause ? null : await vectorDB.stats().catch(() => null)
+        return {
+            ok: true,
+            paused: true,
+            pausedByUser: state.pausedByUser,
+            pauseReason: state.pausedReason,
+            resumedFromCheckpoint,
+            resetFromEmptyCollection,
+            rebuild,
+            elapsedMs: Date.now() - startedAt,
+            rows: totals.rows,
+            docs: totals.docs,
+            sources: sourceResults,
+            sqliteCounts,
+            vectorStats: stats,
+            progress,
+            state
+        }
+    }
 
-    addResult('group_message_logs', await migrateIdSource({
-        db,
-        state,
-        sourceKey: 'group_message_logs',
-        label: '畅聊群流水',
-        totalCount: sqliteCounts.group_message_logs?.count || 0,
-        fetchRows: (lastId, limit) => db.getVectorGroupMessageRowsAfter(lastId, limit),
-        buildDocs: buildGroupMessageVectorDocs,
-        batchSize,
-        onProgress
-    }))
-    state = readVectorState() || state
+    const idSources = [
+        {
+            sourceKey: 'user_histories',
+            label: '普通对话',
+            totalCount: sqliteCounts.user_histories?.count || 0,
+            fetchRows: (lastId, limit) => db.getVectorHistoryRowsAfter(lastId, limit),
+            buildDocs: buildHistoryRowVectorDocs,
+            batchSize
+        },
+        {
+            sourceKey: 'group_message_logs',
+            label: '畅聊群流水',
+            totalCount: sqliteCounts.group_message_logs?.count || 0,
+            fetchRows: (lastId, limit) => db.getVectorGroupMessageRowsAfter(lastId, limit),
+            buildDocs: buildGroupMessageVectorDocs,
+            batchSize
+        },
+        {
+            sourceKey: 'memory_checkpoints',
+            label: '全量/锚点总结',
+            totalCount: sqliteCounts.memory_checkpoints?.count || 0,
+            fetchRows: (lastId, limit) => db.getVectorCheckpointRowsAfter(lastId, Math.max(20, Math.floor(limit / 2))),
+            buildDocs: buildCheckpointRowVectorDocs,
+            batchSize
+        },
+        {
+            sourceKey: 'summary_cache',
+            label: '增量总结',
+            totalCount: sqliteCounts.summary_cache?.count || 0,
+            fetchRows: (lastId, limit) => db.getVectorSummaryRowsAfter(lastId, Math.max(20, Math.floor(limit / 2))),
+            buildDocs: buildSummaryRowVectorDocs,
+            batchSize
+        }
+    ]
 
-    addResult('memory_checkpoints', await migrateIdSource({
-        db,
-        state,
-        sourceKey: 'memory_checkpoints',
-        label: '全量/锚点总结',
-        totalCount: sqliteCounts.memory_checkpoints?.count || 0,
-        fetchRows: (lastId, limit) => db.getVectorCheckpointRowsAfter(lastId, Math.max(20, Math.floor(limit / 2))),
-        buildDocs: buildCheckpointRowVectorDocs,
-        batchSize,
-        onProgress
-    }))
-    state = readVectorState() || state
+    for (const sourceCfg of idSources) {
+        const res = await migrateIdSource({
+            db,
+            state,
+            ...sourceCfg,
+            onProgress,
+            control
+        })
+        addResult(sourceCfg.sourceKey, res)
+        state = readVectorState() || state
+        if (res.paused || control.stopRequested) return await finalizePaused()
+    }
 
-    addResult('summary_cache', await migrateIdSource({
-        db,
-        state,
-        sourceKey: 'summary_cache',
-        label: '增量总结',
-        totalCount: sqliteCounts.summary_cache?.count || 0,
-        fetchRows: (lastId, limit) => db.getVectorSummaryRowsAfter(lastId, Math.max(20, Math.floor(limit / 2))),
-        buildDocs: buildSummaryRowVectorDocs,
-        batchSize,
-        onProgress
-    }))
+    const profileRes = await migrateProfiles({ db, state, onProgress, control })
+    addResult('user_profiles', profileRes)
     state = readVectorState() || state
-
-    addResult('user_profiles', await migrateProfiles({ db, state, onProgress }))
-    state = readVectorState() || state
+    if (profileRes.paused || control.stopRequested) return await finalizePaused()
 
     state.completedAt = getDBTimestamp()
+    state.paused = false
+    state.pausedByUser = false
+    state.pausedReason = ''
+    state.pausedAt = ''
     state.lastCounts = sqliteCounts
     state.lastRun = {
         rebuild,
+        resumedFromCheckpoint,
         rows: totals.rows,
         docs: totals.docs,
         elapsedMs: Date.now() - startedAt
@@ -866,6 +1139,9 @@ async function runVectorMigration(db, options = {}) {
     const stats = await vectorDB.stats()
     return {
         ok: true,
+        paused: false,
+        resumedFromCheckpoint,
+        resetFromEmptyCollection,
         rebuild,
         elapsedMs: Date.now() - startedAt,
         rows: totals.rows,
@@ -873,19 +1149,63 @@ async function runVectorMigration(db, options = {}) {
         sources: sourceResults,
         sqliteCounts,
         vectorStats: stats,
+        progress: summarizeVectorProgress(state, sqliteCounts),
         state
     }
 }
 
+export function pauseVectorMemoryMigration(options = {}) {
+    const reason = String(options.reason || 'manual_pause')
+    const byUser = options.byUser !== false
+    if (activeMigration && activeMigrationControl) {
+        activeMigrationControl.stopRequested = true
+        activeMigrationControl.reason = reason
+        activeMigrationControl.byUser = byUser
+        return {
+            ok: true,
+            running: true,
+            message: '已发送暂停请求，将在当前批次写完并保存断点后优雅停止；之后发送 #ai向量继续 即可从断点续传。'
+        }
+    }
+    const cancelledPending = cancelPendingAutoResume()
+    if (cancelledPending) {
+        const existing = readVectorState()
+        if (isIncompleteVectorState(existing)) {
+            writeVectorState({
+                ...existing,
+                paused: true,
+                pausedByUser: byUser,
+                pausedReason: reason,
+                pausedAt: getDBTimestamp()
+            })
+        }
+        return {
+            ok: true,
+            running: false,
+            cancelledPending: true,
+            message: '已取消待启动的自动断点续传，并保留当前断点；之后发送 #ai向量继续 即可恢复。'
+        }
+    }
+    return { ok: false, running: false, error: '当前没有正在运行的向量迁移/重建任务。' }
+}
+
 export async function migrateVectorMemoryFromSQLite(db, options = {}) {
     if (activeMigration) {
-        return { ok: false, running: true, error: '已有向量迁移任务正在运行。' }
+        return { ok: false, running: true, error: '已有向量迁移/重建任务正在运行，可发 #ai向量状态 查看进度或 #ai向量暂停 优雅暂停。' }
     }
-    activeMigration = runVectorMigration(db, options)
+    cancelPendingAutoResume()
+    const control = { stopRequested: false, reason: '', byUser: false }
+    activeMigrationControl = control
+    const detachSignals = options.attachShutdownSignals === false
+        ? () => {}
+        : attachMigrationShutdownSignals(control, () => activeMigration)
+    activeMigration = runVectorMigration(db, options, control)
     try {
         return await activeMigration
     } finally {
+        detachSignals()
         activeMigration = null
+        activeMigrationControl = null
     }
 }
 
@@ -893,14 +1213,24 @@ export async function getVectorMemoryStatus(db) {
     if (db && !managedDb) managedDb = db
     const sqliteCounts = db?.getVectorSourceCounts ? await db.getVectorSourceCounts().catch(err => ({ error: err.message })) : null
     const stats = await vectorDB.stats()
+    const state = readVectorState()
+    const resumable = isIncompleteVectorState(state)
+    const protectedCheckpoint = hasProtectedResumableCheckpoint(state)
+    const progress = summarizeVectorProgress(state, sqliteCounts)
     return {
         enabled: Config.enable_vector_memory === true,
         running: Boolean(activeMigration),
+        autoResumeScheduled: Boolean(pendingResumeTimer),
         schemaVersion: VECTOR_INDEX_SCHEMA_VERSION,
         modelName: vectorDB.modelName,
         dataDir: vectorDB.dataDir,
         stateFile: VECTOR_STATE_FILE,
-        state: readVectorState(),
+        state,
+        resumable,
+        protectedCheckpoint,
+        pausedByUser: Boolean(state?.pausedByUser),
+        pausedReason: state?.pausedReason || '',
+        progress,
         sqliteCounts,
         vectorStats: stats,
         recovered: stats?.recovered === true || vectorDB.recoveredFromCorruption === true,
@@ -911,18 +1241,49 @@ export async function getVectorMemoryStatus(db) {
 }
 
 export const vectorMemory = {
-    async init({ db } = {}) {
+    async init({ db, autoResumeDelayMs = 2000, backfillDelayMs = 5000 } = {}) {
         if (db) managedDb = db
         if (Config.enable_vector_memory === false) return false
         const ok = await vectorDB.init()
         if (!ok) return false
         if (db && !activeMigration && !pendingCorruptionRebuild) {
+            const existingState = readVectorState()
+            if (isAutoResumableVectorState(existingState)) {
+                cancelPendingAutoResume()
+                const delay = Math.max(0, Number(autoResumeDelayMs) || 0)
+                logger.info(`[AI-Plugin] 检测到未完成的向量索引断点（mode=${existingState.mode || 'migrate'}, updatedAt=${existingState.updatedAt || '未知'}），将在后台自动断点续传`)
+                pendingResumeTimer = setTimeout(() => {
+                    pendingResumeTimer = null
+                    runWithPluginLogContext(null, () => {
+                        if (!managedDb || Config.enable_vector_memory === false || activeMigration || pendingCorruptionRebuild) return
+                        logger.info('[AI-Plugin] 开始后台自动断点续传向量索引')
+                        migrateVectorMemoryFromSQLite(managedDb, { rebuild: false, autoResume: true })
+                            .then(res => {
+                                if (res?.paused) {
+                                    logger.info(`[AI-Plugin] 向量索引自动断点续传已优雅暂停: rows=${res.rows || 0}, docs=${res.docs || 0}`)
+                                } else if (res?.ok) {
+                                    logger.info(`[AI-Plugin] 向量索引自动断点续传完成: rows=${res.rows || 0}, docs=${res.docs || 0}`)
+                                } else if (!res?.running) {
+                                    logger.warn(`[AI-Plugin] 向量索引自动断点续传未完成: ${res?.error || '未知原因'}`)
+                                }
+                            })
+                            .catch(err => {
+                                logger.warn(`[AI-Plugin] 向量索引自动断点续传异常: ${err?.message || err}`)
+                            })
+                    })
+                }, delay)
+                pendingResumeTimer.unref?.()
+                return true
+            }
+            if (isIncompleteVectorState(existingState) && existingState.pausedByUser === true) {
+                logger.info('[AI-Plugin] 检测到已手动暂停的向量索引断点，启动时不自动续跑；需要恢复请发送 #ai向量继续')
+            }
             const timer = setTimeout(() => {
-                if (activeMigration || pendingCorruptionRebuild) return
+                if (activeMigration || pendingCorruptionRebuild || pendingResumeTimer) return
                 this.backfillRecent(db).catch(err => {
                     logger.warn(`[AI-Plugin] 向量记忆后台回填失败: ${err.message}`)
                 })
-            }, 5000)
+            }, Math.max(0, Number(backfillDelayMs) || 0))
             timer.unref?.()
         }
         return true
@@ -963,6 +1324,7 @@ export const vectorMemory = {
     buildContext: buildSemanticMemoryContext,
     getStatus: getVectorMemoryStatus,
     migrateFromSQLite: migrateVectorMemoryFromSQLite,
+    pauseMigration: pauseVectorMemoryMigration,
     queueDocument: queueVectorDocument,
     queueDocuments: queueVectorDocuments,
     replaceDocuments: queueReplaceVectorDocuments,

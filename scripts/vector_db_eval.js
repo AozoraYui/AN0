@@ -17,7 +17,7 @@ globalThis.logger = {
 const { Config } = await import('../utils/config.js')
 const { runWithPluginLogContext } = await import('../utils/plugin_logger.js')
 const { VectorDBClient, isChromaCorruptionText, vectorDB } = await import('../utils/vector_db.js')
-const { migrateVectorMemoryFromSQLite, getVectorMemoryStatus } = await import('../utils/vector_memory.js')
+const { migrateVectorMemoryFromSQLite, pauseVectorMemoryMigration, getVectorMemoryStatus, summarizeVectorProgress, vectorMemory } = await import('../utils/vector_memory.js')
 const { isSensitiveWorkspacePath, WORKSPACE_SENSITIVE_RG_EXCLUDES } = await import('../utils/file_access.js')
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -703,7 +703,185 @@ class PersistentClient:
         if (pyPipe.exitCode === null) pyPipe.kill('SIGKILL')
     }
 
-    console.log('vector_db_eval: passed (transient retry, backoff, ALS log isolation, quarantine & retention, rebuild deadlock fix, sensitive path guard, python HNSW auto-recovery, graceful SIGTERM flush, closed-pipe safety & exclusive storage lock)')
+    // 10. Resumable checkpointing: pause/resume, rebuild protection guard, empty-collection guard & startup auto-resume
+    {
+        const origInit2 = vectorDB.init.bind(vectorDB)
+        const origWait2 = vectorDB.waitForReady.bind(vectorDB)
+        const origAdd2 = vectorDB.addDocuments.bind(vectorDB)
+        const origStats2 = vectorDB.stats.bind(vectorDB)
+        const origReset2 = vectorDB.reset.bind(vectorDB)
+        const origBackfill2 = vectorMemory.backfillRecent.bind(vectorMemory)
+
+        // Build 30 group log rows (3 batches of 10) + 2 history rows with large ID gap
+        const historyRows = [
+            { id: 500001, user_id: 'u1', role: 'user', parts: [{ text: '历史对话一' }], created_at: '2026-12-11 01:00:00', meta: {} },
+            { id: 1006938, user_id: 'u1', role: 'assistant', parts: [{ text: '历史对话二' }], created_at: '2026-12-11 01:01:00', meta: {} }
+        ]
+        const groupRows = Array.from({ length: 30 }, (_, idx) => ({
+            id: idx + 1,
+            group_id: 'g1',
+            user_id: 'u1',
+            nickname: 'yui',
+            normalizedText: `群聊测试消息内容记录 ${idx + 1}`,
+            created_at: '2026-12-11 02:00:00'
+        }))
+        const fetchedGroupLastIds = []
+        const writtenDocIds = new Set()
+        let resetCalls = 0
+        let backfillCalls = 0
+        let pauseOnGroupBatch = 0
+        let groupBatchCounter = 0
+
+        const resumeDb = {
+            async getVectorSourceCounts() {
+                return {
+                    user_histories: { count: historyRows.length, maxId: 1006938 },
+                    group_message_logs: { count: groupRows.length, maxId: groupRows.length },
+                    memory_checkpoints: { count: 0, maxId: 0 },
+                    summary_cache: { count: 0, maxId: 0 },
+                    user_profiles: { count: 0, maxId: 0 }
+                }
+            },
+            async getVectorHistoryRowsAfter(lastId, limit) {
+                return historyRows.filter(r => r.id > lastId).slice(0, limit)
+            },
+            async getVectorGroupMessageRowsAfter(lastId, limit) {
+                fetchedGroupLastIds.push(lastId)
+                return groupRows.filter(r => r.id > lastId).slice(0, limit)
+            },
+            async getVectorCheckpointRowsAfter() { return [] },
+            async getVectorSummaryRowsAfter() { return [] },
+            async getVectorProfileRows() { return [] }
+        }
+
+        try {
+            if (fs.existsSync(VECTOR_STATE_FILE)) await fsp.unlink(VECTOR_STATE_FILE)
+            vectorDB.init = async () => { vectorDB.isReady = true; return true }
+            vectorDB.waitForReady = async () => true
+            vectorDB.reset = async () => { resetCalls++; writtenDocIds.clear(); return true }
+            vectorDB.stats = async () => ({ enabled: true, ready: true, cached: false, busy: false, count: writtenDocIds.size })
+            vectorDB.addDocuments = async (docs) => {
+                for (const d of docs) writtenDocIds.add(d.id)
+                if (docs.some(d => d.metadata?.source === 'group_message')) {
+                    groupBatchCounter++
+                    if (pauseOnGroupBatch > 0 && groupBatchCounter === pauseOnGroupBatch) {
+                        const pauseRes = pauseVectorMemoryMigration({ reason: 'manual_pause', byUser: true })
+                        assert.equal(pauseRes.ok, true)
+                    }
+                }
+                return true
+            }
+            vectorMemory.backfillRecent = async () => { backfillCalls++ }
+
+            // 10A. Pause after batch 1 of group_message_logs (rows 1..10)
+            pauseOnGroupBatch = 1
+            const pausedRes = await migrateVectorMemoryFromSQLite(resumeDb, { rebuild: false, batchSize: 10, attachShutdownSignals: false })
+            assert.equal(pausedRes.ok, true)
+            assert.equal(pausedRes.paused, true)
+            assert.equal(pausedRes.pausedByUser, true)
+            assert.equal(pausedRes.state.completedAt, '')
+            assert.equal(pausedRes.state.lastIds.user_histories, 1006938)
+            assert.equal(pausedRes.state.lastIds.group_message_logs, 10)
+            // Ensure no leftover .tmp files from atomic write
+            const leftoverTmp = (await fsp.readdir(path.dirname(VECTOR_STATE_FILE))).filter(f => f.startsWith('vector_index_state.json.') && f.endsWith('.tmp'))
+            assert.deepEqual(leftoverTmp, [], 'atomic write must not leave stray .tmp files')
+
+            // 10B. Status & progress summary (handles large ID gap accurately)
+            const statusPaused = await getVectorMemoryStatus(resumeDb)
+            assert.equal(statusPaused.resumable, true)
+            assert.equal(statusPaused.protectedCheckpoint, true)
+            assert.equal(statusPaused.pausedByUser, true)
+            assert.equal(statusPaused.progress.sources.user_histories.percent, 100)
+            assert.equal(statusPaused.progress.sources.group_message_logs.effectiveRows, 10)
+            assert.equal(statusPaused.progress.indexedRows, 12)
+            assert.equal(statusPaused.progress.totalRows, 32)
+            assert.equal(summarizeVectorProgress(statusPaused.state, await resumeDb.getVectorSourceCounts()).percent, 37.5)
+
+            // 10C. #ai向量重建 protection guard blocks accidental reset, while forceRebuild clears & rebuilds
+            const guardedRebuild = await migrateVectorMemoryFromSQLite(resumeDb, { rebuild: true, protectCheckpoint: true, batchSize: 10, attachShutdownSignals: false })
+            assert.equal(guardedRebuild.ok, false)
+            assert.equal(guardedRebuild.blockedByCheckpoint, true)
+            assert.equal(resetCalls, 0, 'protected rebuild must not clear Chroma collection')
+
+            // 10D. Manually paused checkpoint must NOT auto-resume on init()
+            await vectorMemory.init({ db: resumeDb, autoResumeDelayMs: 15, backfillDelayMs: 15 })
+            await new Promise(r => setTimeout(r, 60))
+            assert.equal(JSON.parse(await fsp.readFile(VECTOR_STATE_FILE, 'utf8')).lastIds.group_message_logs, 10, 'manually paused checkpoint must stay paused across init()')
+
+            // 10E. Resume from checkpoint only fetches remaining batches (lastId=10, 20, 30) and finishes
+            pauseOnGroupBatch = 0
+            fetchedGroupLastIds.length = 0
+            const resumedRes = await migrateVectorMemoryFromSQLite(resumeDb, { rebuild: false, batchSize: 10, attachShutdownSignals: false })
+            assert.equal(resumedRes.ok, true)
+            assert.equal(resumedRes.paused, false)
+            assert.equal(resumedRes.resumedFromCheckpoint, true)
+            assert.deepEqual(fetchedGroupLastIds, [10, 20, 30], `resume must start strictly after lastId=10, got ${JSON.stringify(fetchedGroupLastIds)}`)
+            assert.ok(resumedRes.state.completedAt, 'completedAt must be set once resumed migration finishes')
+            assert.equal(writtenDocIds.size, 32)
+
+            // 10F. Empty-collection consistency guard: if state claims docs exist but Chroma reports count=0, reset cursor to 0
+            const staleState = {
+                ...resumedRes.state,
+                completedAt: '',
+                paused: false,
+                pausedByUser: false,
+                lastIds: { ...resumedRes.state.lastIds, user_histories: 1006938, group_message_logs: 20 },
+                indexedRows: { ...resumedRes.state.indexedRows, user_histories: 2, group_message_logs: 20 },
+                indexedDocs: { ...resumedRes.state.indexedDocs, user_histories: 2, group_message_logs: 20 }
+            }
+            await fsp.writeFile(VECTOR_STATE_FILE, JSON.stringify(staleState, null, 2), 'utf8')
+            writtenDocIds.clear() // Chroma is now empty!
+            fetchedGroupLastIds.length = 0
+            const repairedRes = await migrateVectorMemoryFromSQLite(resumeDb, { rebuild: false, batchSize: 10, attachShutdownSignals: false })
+            assert.equal(repairedRes.ok, true)
+            assert.equal(repairedRes.resetFromEmptyCollection, true)
+            assert.deepEqual(fetchedGroupLastIds, [0, 10, 20, 30], 'empty collection guard must rewind cursor to 0')
+            assert.equal(writtenDocIds.size, 32)
+
+            // 10G. Startup auto-resume when interrupted without pausedByUser (and skips backfillRecent)
+            const interruptedState = {
+                ...repairedRes.state,
+                completedAt: '',
+                paused: true,
+                pausedByUser: false,
+                pausedReason: 'SIGTERM',
+                lastIds: { ...repairedRes.state.lastIds, user_histories: 1006938, group_message_logs: 20 },
+                indexedRows: { ...repairedRes.state.indexedRows, user_histories: 2, group_message_logs: 20 },
+                indexedDocs: { ...repairedRes.state.indexedDocs, user_histories: 2, group_message_logs: 20 }
+            }
+            await fsp.writeFile(VECTOR_STATE_FILE, JSON.stringify(interruptedState, null, 2), 'utf8')
+            backfillCalls = 0
+            fetchedGroupLastIds.length = 0
+            await vectorMemory.init({ db: resumeDb, autoResumeDelayMs: 20, backfillDelayMs: 20 })
+            const deadline = Date.now() + 3000
+            while (Date.now() < deadline) {
+                const st = JSON.parse(await fsp.readFile(VECTOR_STATE_FILE, 'utf8'))
+                if (st.completedAt) break
+                await new Promise(r => setTimeout(r, 25))
+            }
+            const autoDoneState = JSON.parse(await fsp.readFile(VECTOR_STATE_FILE, 'utf8'))
+            assert.ok(autoDoneState.completedAt, 'init() must auto-resume non-user-paused incomplete checkpoint')
+            assert.deepEqual(fetchedGroupLastIds, [20, 30], `auto-resume must continue from lastId=20, got ${JSON.stringify(fetchedGroupLastIds)}`)
+            assert.equal(backfillCalls, 0, 'auto-resume must skip competing backfillRecent')
+
+            // 10H. Force rebuild bypasses checkpoint guard and resets collection
+            await fsp.writeFile(VECTOR_STATE_FILE, JSON.stringify(interruptedState, null, 2), 'utf8')
+            const forcedRes = await migrateVectorMemoryFromSQLite(resumeDb, { rebuild: true, protectCheckpoint: true, forceRebuild: true, batchSize: 10, attachShutdownSignals: false })
+            assert.equal(forcedRes.ok, true)
+            assert.equal(resetCalls, 1)
+            assert.ok(forcedRes.state.completedAt)
+        } finally {
+            vectorDB.init = origInit2
+            vectorDB.waitForReady = origWait2
+            vectorDB.addDocuments = origAdd2
+            vectorDB.stats = origStats2
+            vectorDB.reset = origReset2
+            vectorDB.isReady = false
+            vectorMemory.backfillRecent = origBackfill2
+        }
+    }
+
+    console.log('vector_db_eval: passed (transient retry, backoff, ALS log isolation, quarantine & retention, rebuild deadlock fix, sensitive path guard, python HNSW auto-recovery, graceful SIGTERM flush, closed-pipe safety, exclusive storage lock & resumable checkpoints)')
 } finally {
     globalThis.fetch = originalFetch
     Config.enable_vector_memory = originalEnabled
