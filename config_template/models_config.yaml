@@ -284,7 +284,7 @@ web_fetch_allowed_private_origins: []
 #   VECTOR_SERVER_PORT: 本地向量服务端口，默认 9901
 #   VECTOR_AUTO_CONTEXT_MAX_CHARS: 每轮自动注入的语义相关记忆字符上限，默认 6000
 #   开启后会索引普通对话历史、全量/增量总结、个人档案和畅聊群流水，并提供 memory_search 工具。
-#   SQLite 是原始记忆库；可用 #ai向量迁移 增量补齐索引，或 #ai向量重建 清空本地 collection 后全量重建。
+#   SQLite 是原始记忆库；支持断点续传（#ai向量继续 / #ai向量暂停 / 重启自动续传）与损坏自愈，必要时可用 #ai向量重建 或 #ai向量强制重建 全量重建。
 #
 # show_thinking: 已弃用并忽略；模型内部推理不会发送给用户
 # show_thinking_notice: 是否在普通对话请求模型前发送“xx思考中”占位提示（默认 false）

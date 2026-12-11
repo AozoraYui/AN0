@@ -1,6 +1,7 @@
 # 移动客户端账户/WebSocket 服务。默认关闭；修改后重启云崽。
 # AI 回复保留 Markdown 源文本，由移动端渲染；QQ 渠道继续使用纯文本。
-# 仅监听 127.0.0.1，Android 远程访问请通过同机 HTTPS/WSS 反向代理。
+# 仅监听 127.0.0.1，Android 远程访问请通过同机 HTTPS/WSS 反向代理（Nginx location 须与 path 一致）。
+# AN0 客户端不会隐式拼接默认路径，客户端需填写完整 wss:// 地址（含 path）。
 enabled: false
 port: 8700
 path: /ai-plugin/mobile
@@ -31,8 +32,10 @@ model_group: flash
 # 客户端可选的对话模型组；仅实际存在可用 chat 模型的组会下发给客户端。
 # model_group 必须包含在此列表中。未配置时兼容地允许 flash/pro/ultra。
 allowed_model_groups: [flash, pro, ultra]
-# 允许移动端在单轮请求中选择“允许绘图”和绘图模型组。绘图组来自 allowed_model_groups
-# 中实际配置了 draw_models 的组；客户端勾选后仍要求本轮消息明确提出绘图。
+# 允许移动端使用三态绘图模式（关闭绘图 / 对话绘图 / 仅绘图）与绘图模型组切换。
+# 绘图组来自 allowed_model_groups 中实际配置了 draw_models 的组：
+# - 对话绘图（allow_draw: true）：本轮显式授权 draw_image，结合聊天上下文与附图按需生图（否定句除外）；
+# - 仅绘图（draw_only: true）：零上下文直通绘图模型，不读写聊天记忆与向量索引。
 # 默认关闭，避免升级服务端后意外开放图片生成额度。
 draw_image_enabled: false
 max_connections: 8

@@ -18,8 +18,14 @@
 
 ### QQ 官方机器人
 - 可与 TRSS-Yunzai 的 `qq-official-bot-plugin` 配合使用；文本对话、上游已转换的图片消息段和回复发送可沿用现有流程；OpenID 记忆与权限 ID 均按字符串处理
-- 支持 OpenID 白名单/黑名单、信任群配置与可用的群消息发送、禁言/踢人接口；可通过普通 QQ 私聊与官方机器人私聊的一次性绑定码，将本人官方机器人身份映射到 QQ 记忆；不支持的 OneBot 专属 API 会安全降级
+- 支持 OpenID 白名单/黑名单、信任群配置与可用的群消息发送、禁言/踢人接口；可通过普通 QQ 私聊与官方机器人私聊的一次性绑定码，或提交绑定申请经主人审批，将本人官方机器人身份映射到 QQ 记忆；不支持的 OneBot 专属 API 会安全降级
 - 官方适配器缓存的群/成员信息不一定完整，插件不会将其伪装成全量名单；详细范围见 [QQ 官方机器人适配说明](docs/qq-official-bot.md)
+
+### AN0 移动客户端（WebSocket 协议 v3）
+- 配套独立原生 Android 客户端 [AN0-APP](http://192.168.2.194:3001/AozoraYui/AN0-APP)（包名 `an0.assistant.a01`），由插件内置的本地回环 WebSocket v3 服务提供接入（外网通过同机 Nginx HTTPS/WSS 反代）
+- 支持 Markdown 原生渲染、原图无损分块上传与历史原图独立存储、双向游标历史分页与服务端全文搜索/上下文跳转、三态绘图模式（关闭绘图 / 对话绘图主动授权 / 零上下文仅绘图）、对话与绘图模型组独立切换
+- 支持绑定 QQ 与普通 QQ / 官方机器人多端共享个人记忆与档案（详见 [跨渠道身份映射](docs/identity-roster.md)）
+- 支持管理员 5 分钟注册邀请码与配套 5 分钟临时接入码签发（受邀好友注册后自动换发账号专属接入凭据，无需暴露全局接入码）、管理员三档分级访问权限（`自动` / `询问` / `完全权限`）与高风险操作原生弹窗二次确认、以及 `.an0bak` 独立迁移会话加密配置备份；完整协议见 [移动客户端 WebSocket / 账户协议 v3](docs/mobile-websocket.md)
 
 ### 畅聊模式
 - 可选开启群聊捕获，保存文本化内容、图片元信息和按需生成的图片语义摘要，不保存图片本体/base64；合并/嵌套合并消息会文本化展开，过长会分段入库
@@ -70,7 +76,7 @@
 
 ### 其他管理功能
 - 白名单/黑名单权限控制
-- 思考过程显示开关
+- 普通对话“AI思考中…”占位提示开关与内容安全审核运行时开关
 - 自定义对话/绘图指令关键词（chat/draw 可配置为 c/d 等）
 - 插件一键更新（git pull / 强制更新）
 
@@ -358,8 +364,12 @@ AI 在 `#chat` 对话中会自动识别意图并调用以下工具，**无需单
 | AI 画图 | `enable_ai_draw: true` 后，对话中按意图调用 | 在对话中用自然语言让 AI 画图（等同 `#draw`）；支持参考图（带图/引用图/@成员头像）与预设风格名；生成图直接发送到会话 |
 | 群管理 | `enable_group_admin: true` 后，群聊中主人或群管理员按意图调用 | OneBot 支持禁言/解禁、全员禁言、踢人、名片/头衔、精华、入群申请和成员列表；QQ 官方机器人当前支持适配器提供的禁言/踢人接口及入群申请记录，未实现的全员禁言、成员全量列表、名片/头衔、精华和聊天内审批会安全降级；最近入群只依据真实时间/事件；高风险操作执行前需明确确认 |
 | 本地语义记忆检索 | `enable_vector_memory: true` 后，用户询问“历史里找一下/以前有没有说过/相关记忆”时调用 | 从本地 ChromaDB 召回普通对话、全量/增量总结、个人档案和畅聊群流水；普通用户只能查自己的记忆、当前群流水和自己跨群发言，主人可明确要求跨群/指定群/指定用户 |
-| 联网搜索 | 使用 `#cn` 临时启用，AI 自动判断是否需要搜索 | 注入搜索结果辅助回答，自动抓取首条结果网页全文 |
-| 网页抓取 | 使用 `#cw` 临时启用，自动提取消息中的 URL 并抓取网页内容 | 提取网页可读文本，支持 HTML/JSON，最大 8000 字符；GitHub 链接自动改走 API，B站短链自动还原；失败时会按 HTTP、浏览器渲染、公开网页 Reader 文本化顺序降级 |
+| 个人档案更新 | 用户明确要求“记到我的个人档案/从对话提炼档案”，或本人明确提供高置信度长期信息时调用 | 将稳定的称呼、长期偏好、背景信息合并写入触发者本人长期画像（禁止跨用户修改他人档案） |
+| 群聊前情与深度总结 | 畅聊开启后，询问“刚才聊了啥”“我不在时/最近几天群里聊了什么”或跨群本人发言时调用 | 短前情走 `group_chat_context` 快速读取，长时段走 `group_chat_digest` 分页分段摘要，问外号/称呼走 `group_member_aliases` |
+| QQ 用户共同群与交互反查 | 主人明确提供 QQ 号并询问“这个人哪来的/在哪些群/有哪些交互记录”时调用 | 实时查询机器人与目标 QQ 的共同群，并汇总本地已采集群聊、私聊与对话历史来源（仅主人可用） |
+| 天气查询 | 配置 `weather_api_key`（及可选 `openweathermap_api_key`）后询问天气/气温/降雨时调用 | 优先通过高德查询国内城市实时与预报天气，未命中时自动降级 OpenWeatherMap 查询国际城市 |
+| 联网搜索 | 使用 `#cn` 临时启用（或 `enable_web_search: true` 全局开启），AI 按需自动搜索 | 支持多目标批量查询与 Tavily/Exa/Firecrawl API 或多引擎 HTML 搜索，注入结果辅助回答 |
+| 网页抓取 | 使用 `#cw` 临时启用（或 `enable_web_fetch: true` 全局开启），提取 URL 抓取正文 | 提取可读文本，支持 HTML/JSON；GitHub 链接自动改走 API，B站短链自动还原；失败按 HTTP → 浏览器渲染 → 公开 Reader 顺序降级 |
 
 > 不再使用独立的静态路径白名单配置；文件收发和本地图片输入仅限主人，并保留真实路径、文件类型、大小和适配器可见性校验。
 > Shell 执行默认关闭，独立开关 `enable_shell_exec: true`，并且仅主人可用。开启后 AI 可执行完整服务器命令，请谨慎使用。
@@ -402,17 +412,28 @@ AI 在 `#chat` 对话中会自动识别意图并调用以下工具，**无需单
 | `#ai信任群添加 [群号]` | 添加信任群 |
 | `#ai信任群删除 [群号]` | 删除信任群 |
 | `#ai信任群列表` | 查看信任群列表 |
-| `#ai开启代发` | 开启代发群消息工具 |
-| `#ai关闭代发` | 关闭代发群消息工具 |
-| `#ai开启畅聊` | 开启畅聊模式 |
-| `#ai关闭畅聊` | 关闭畅聊模式 |
+| `#ai开启群管理` / `#ai关闭群管理` | 开启/关闭群管理工具 |
+| `#ai开启代发` / `#ai关闭代发` | 开启/关闭代发群消息工具 |
+| `#ai开启退群` / `#ai关闭退群` | 开启/关闭遥控退群工具 |
+| `#ai开启畅聊` / `#ai关闭畅聊` | 开启/关闭畅聊模式 |
+| `#ai开启内容审核` / `#ai关闭内容审核` | 开启/关闭输入文本与图片内容安全审核 |
+| `#ai开启管理员审核豁免` / `#ai关闭管理员审核豁免` | 开启/关闭插件管理员的内容审核豁免 |
+| `#ai审核状态` | 查看当前内容安全审核开关状态 |
+| `#ai开启思考提示` / `#ai关闭思考提示` | 开启/关闭普通对话“AI思考中…”占位提示 |
+| `#ai开启画图审图` / `#ai关闭画图审图` | 开启/关闭画图成功后多模态看图短评 |
+| `#ai移动端状态` | 查看移动端 WebSocket 服务、注册模式、连接数与安全计数 |
+| `#ai移动端重置接入码` | 在服务器控制台轮换全局接入码（旧连接与个人接入凭据立即失效） |
+| `#ai移动端找回码 [用户名]` | 在控制台生成 10 分钟一次性密码恢复码 |
+| `#ai移动端绑定码 / 绑定状态 / 解绑 [QQ号]` | 管理移动端账号与 QQ 记忆共享绑定 |
+| `#ai移动端管理员列表` / `#ai移动端管理员移除 [账户ID]` | 查看或撤销移动端管理员权限 |
+| `#ai官方绑定码 / 绑定 / 申请绑定 / 解绑` | 用户自助绑定或解绑 QQ 官方机器人身份 |
+| `#ai官方绑定申请列表 / 批准绑定 / 拒绝绑定 / 解绑QQ` | 主人审批或管理 QQ 官方机器人身份绑定 |
 | `#ai向量状态` | 查看本地向量记忆与断点续传进度 |
 | `#ai向量迁移` / `#ai向量继续` | 增量补齐或从断点续传向量索引 |
 | `#ai向量暂停` | 优雅暂停当前向量任务并保留断点 |
 | `#ai向量重建` / `#ai向量强制重建` | 全量重建向量索引（有断点时默认拦截防误清） |
-| `#ai思考开启/关闭` | 开启/关闭思考过程显示 |
 | `#ai插件更新` | 检查并更新插件（git pull） |
-| `#ai插件强制更新` | 强制更新插件（git reset + pull） |
+| `#ai插件强制更新` | 强制更新插件（git reset + pull，需二次确认） |
 | `#ai帮助` | 显示帮助信息 |
 
 ## 目录结构
@@ -421,52 +442,67 @@ AI 在 `#chat` 对话中会自动识别意图并调用以下工具，**无需单
 AI-Plugin/
 ├── apps/                    # 功能模块
 │   ├── chat.js             # 对话功能
-│   ├── fast_chat.js         # 畅聊模式（群消息捕获、自然触发回复）
+│   ├── fast_chat.js        # 畅聊模式（群消息捕获、自然触发回复）
 │   ├── image.js            # 作图功能
 │   ├── memory.js           # 记忆管理
 │   ├── group_request.js    # 加群申请记录与审核辅助
-│   ├── management.js       # 管理功能
+│   ├── outbound_message_capture.js # 机器人出站消息捕获
+│   ├── management.js       # 管理指令（模型、权限、移动端、官方绑定、向量索引等）
 │   ├── update.js           # 插件更新
 │   └── help.js             # 帮助信息
 ├── client/                  # API 客户端
-│   └── AiClient.js         # AI API 客户端
+│   └── AiClient.js         # 多供应商容灾 AI API 客户端
+├── config_template/         # 默认配置模板（首次启动按需复制到 config/）
+├── docs/                    # 协议与架构说明（移动端 WebSocket v3、官方机器人、跨渠道身份映射）
 ├── model/                   # 数据模型
-│   └── conversation.js     # 对话历史管理
+│   └── conversation.js     # 对话历史管理与旧数据迁移
+├── skills/                  # 内置领域 Skill 规范（工作区、运维、群管、检索、绘图等）
 ├── tools/                   # 工具系统
 │   ├── index.js            # 工具注册入口
-│   ├── registry.js         # 工具注册表（注册、意图检测等）
-│   ├── file_send.js        # 文件上传（服务器文件/文件夹发送到会话，主人专用）
-│   ├── file_download.js    # 文件下载（消息媒体保存到服务器目录，主人专用）
-│   ├── group_file.js       # 群文件浏览/下载（群文件区列表与下载到服务器目录，主人专用）
-│   ├── group_admin.js      # 群管理、成员列表与最近入群查询（主人或群管理员，可选开启）
-│   ├── group_chat_context.js # 畅聊群上下文查询工具
-│   ├── group_member_aliases.js # 群成员称呼/外号查询工具
-│   ├── image_gen.js        # AI 对话画图（按意图联动插件画图能力，可选开启）
-│   ├── memory_search.js    # 本地语义记忆检索
+│   ├── registry.js         # 工具注册表（候选发现、意图校验、结构化规划编译）
 │   ├── config_manage.js    # YAML/JSON 结构化配置管理（备份、原子写入、写后验证）
-│   ├── workspace.js        # 结构化工作区列表/搜索/读取/精确补丁/静态校验（主人专用，真实路径校验）
-│   ├── shell_exec.js       # Shell 命令执行工具（主人专用，可选开启）
-│   ├── system_info.js      # 系统信息查询
-│   ├── search.js           # 联网搜索
-│   ├── web_fetch.js        # 网页抓取
+│   ├── workspace.js        # 结构化工作区列表/概览/搜索/读取/精确补丁/静态校验（主人专用）
+│   ├── shell_exec.js       # 受限/分级风险 Shell 命令执行（主人专用，可选开启）
+│   ├── shell_session.js    # 持久 tmux Shell 会话工具（主人专用，可选开启）
+│   ├── system_info.js      # 系统状态与硬件信息查询
+│   ├── file_send.js        # 服务器文件/目录发送到会话（主人专用）
+│   ├── file_download.js    # 会话媒体下载到服务器（主人专用）
+│   ├── group_file.js       # 群文件区浏览与下载（主人专用）
+│   ├── group_admin.js      # 群管理、成员列表与入群申请处理（主人或群管理员，可选开启）
+│   ├── group_send.js       # 代发群消息（主人专用，可选开启）
+│   ├── group_leave.js      # 遥控退群（主人专用，可选开启，强制二次确认）
+│   ├── group_chat_context.js # 畅聊群短前情与跨群记录查询
+│   ├── group_chat_digest.js  # 长时间群聊流水分页分段总结
+│   ├── group_member_aliases.js # 群成员称呼/外号查询
+│   ├── qq_user_lookup.js   # QQ 号共同群与历史交互反查（主人专用）
+│   ├── image_gen.js        # AI 对话画图（按意图或移动端对话绘图开关调用）
+│   ├── memory_search.js    # 本地 ChromaDB 语义记忆检索
+│   ├── user_profile_update.js # 个人长期档案更新
+│   ├── search.js           # 联网搜索（支持批量多查询与 API/HTML 多源降级）
+│   ├── weather.js          # 天气查询（高德 + OpenWeatherMap 降级）
+│   ├── web_fetch.js        # 网页抓取（HTTP / 浏览器渲染 / Reader / GitHub API）
 │   └── vision_relay.js     # 图文转述
-├── utils/                   # 工具函数
-│   ├── config.js           # 配置管理
-│   ├── agent_runtime.js    # 普通对话/畅聊共享的 Agent 工具执行内核
-│   ├── agent_verifier.js   # 独立成功标准验证器（证据、未满足条件、冲突）
-│   ├── tool_result.js      # 标准工具结果协议与确定性完成判断
-│   ├── scheduler.js        # 定时任务（全量/增量总结）
-│   ├── session.js          # 会话管理
-│   ├── access.js           # 权限控制
-│   ├── group_alias.js      # 群成员称呼/外号记忆
-│   ├── database.js         # SQLite 数据库操作
-│   ├── vector_db.js        # 本地 ChromaDB 向量服务客户端
-│   ├── vector_memory.js    # 向量记忆索引、召回和格式化
-│   ├── common.js           # 通用工具
-│   ├── image.js            # 图片处理
-│   └── summarizer.js       # 摘要生成
-├── scripts/                 # 辅助脚本
-│   ├── vector_server.py    # 本地向量服务（sentence-transformers + ChromaDB）
+├── utils/                   # 核心运行时与工具函数
+│   ├── config.js           # 配置加载与校验
+│   ├── agent_runtime.js    # 多渠道共享的 Agent 工具执行内核
+│   ├── agent_task_runtime.js # Agent 任务状态与步骤持久化
+│   ├── agent_verifier.js   # 独立成功标准验证器
+│   ├── tool_intent.js      # 意图识别、风险门禁与权限范围过滤
+│   ├── tool_result.js      # 标准工具结果协议
+│   ├── content_safety.js   # 文本与多模态内容安全审核
+│   ├── mobile_ws.js        # AN0 移动客户端 WebSocket v3 服务
+│   ├── mobile_account_store.js # 移动端账户、会话、5 分钟邀请码与绑定存储
+│   ├── identity_roster.js  # 已验证跨渠道身份映射
+│   ├── qq_official_identity.js # QQ 官方机器人身份绑定与审批
+│   ├── database.js         # SQLite 记忆数据库（WAL + 原子事务）
+│   ├── vector_db.js        # 本地向量服务客户端（损坏隔离自愈 + 退避恢复）
+│   ├── vector_memory.js    # 向量记忆索引、断点续传、召回和格式化
+│   ├── scheduler.js        # 定时总结与维护任务
+│   ├── access.js           # 白名单/黑名单权限控制
+│   ├── image.js            # 图片与多帧 GIF 处理
+│   └── summarizer.js       # 分块/增量摘要与个人档案提炼
+├── scripts/                 # 本地向量服务与 35 套自动化回归评测脚本（npm test）
+│   ├── vector_server.py    # 本地向量 HTTP 服务（独占文件锁 + SIGTERM 优雅落盘 + HNSW 自愈）
 │   └── requirements.txt    # 向量记忆 Python 依赖
 ├── index.js                 # 入口文件
 └── package.json             # 依赖配置
@@ -485,10 +521,15 @@ AI-Plugin/
 | `models_config.yaml` | 模型供应商配置（含 Vision Relay、指令关键词、联网搜索、网页抓取等） |
 | `model_status.json` | 模型与供应商运行统计（成功率/延迟等，由插件自动维护） |
 | `disabled_models.json` | 禁用的模型列表 |
+| `mobile_ws.yaml` | AN0 移动客户端 WebSocket v3 服务、注册策略（`registration_mode`）与管理员账户配置 |
 | `draw_presets.yaml` | 作图预设配置 |
 | `access_control.yaml` | 权限控制配置 |
-| `ai_plugin.db` | SQLite 数据库（对话历史、记忆锚点、摘要缓存） |
-| `data/chroma_db/` | 本地向量库目录（启用 `enable_vector_memory` 后创建） |
+| `data/database/ai_plugin.db` | SQLite 主记忆数据库（对话历史、记忆锚点、摘要缓存、个人档案、Agent 任务） |
+| `data/mobile_client_db/account.db` | 移动端独立账户数据库（账户、会话、5 分钟邀请码、个人接入凭据、QQ/官方绑定） |
+| `data/mobile_client/pictures/` | 移动端用户发送原图持久化目录 |
+| `data/mobile_client/ai_pictures/` | 移动端 AI 生成/回复原图独立持久化目录 |
+| `data/chroma_db/` | 本地 ChromaDB 向量库目录（启用 `enable_vector_memory` 后创建，支持损坏自动隔离自愈） |
+| `data/vector_index_state.json` | 向量索引迁移/重建的原子断点续传状态文件 |
 
 ### 数据存储
 - **SQLite 数据库**：主要存储引擎，也是记忆原始数据源，存储对话历史、记忆锚点、摘要缓存
@@ -544,7 +585,7 @@ models:
 16. **Shell 执行风险**：Shell 工具默认关闭，需 `enable_shell_exec: true` 开启且仅主人可用；开启后具备完整服务器命令权限
 17. **持久 Shell 会话风险**：tmux 会话工具默认关闭，需 `enable_shell_session: true` 开启且仅主人可用；会话状态会保留，适合长任务，但也意味着命令可能持续运行
 18. **指令自定义**：可在 `models_config.yaml` 中修改 `chat_command`/`draw_command` 缩短指令
-19. **本地向量记忆**：默认关闭；开启前需安装 Python 依赖。首次启动会下载/加载本地 embedding 模型，可能占用额外内存与磁盘空间；普通用户检索范围受权限过滤限制。向量库只是索引，必要时可用 `#ai向量重建` 从 SQLite 全量重建
+19. **本地向量记忆**：默认关闭；开启前需安装 Python 依赖。首次启动会下载/加载本地 embedding 模型，可能占用额外内存与磁盘空间；普通用户检索范围受权限过滤限制。向量服务具备目录独占锁、`SIGTERM` 优雅落盘、HNSW 索引损坏自动隔离自愈以及原子断点续传能力（重启自动续跑，亦可用 `#ai向量暂停` / `#ai向量继续` / `#ai向量强制重建` 管理）
 
 ## 贡献
 
