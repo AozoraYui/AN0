@@ -529,7 +529,7 @@ curl -i --resolve an0.example.com:8700:203.0.113.10 \
   ```bash
   tail -n 5 /var/log/nginx/an0_access.log
   ```
-  Nginx 日志第一列应当显示你当前测试机器的**真实公网 IP**（而非 `127.0.0.1`）；同时云崽控制台与 `plugins/AI-Plugin/logs/ai-plugin.YYYY-MM-DD.log` 中的安全事件、登录/注册成功及每条移动端消息日志（`[source=mobile_client ip=<真实IP> request=...]`）也会同步显示该真实来源 IP。
+  Nginx 日志第一列应当显示你当前测试机器的**真实公网 IP**（而非 `127.0.0.1`）；同时云崽控制台与 `plugins/AI-Plugin/logs/an0.YYYY-MM-DD.log` 中的安全事件、登录/注册成功及每条移动端消息日志（`[mobile <真实IP> #<追踪短码>]`）也会同步显示该真实来源 IP（可在插件目录执行 `npm run log -- --mobile -f` 实时着色查看）。
 
 ---
 

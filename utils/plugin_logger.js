@@ -8,10 +8,26 @@ import { format } from 'node:util'
 
 const PLUGIN_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const DEFAULT_LOG_DIR = path.join(PLUGIN_DIR, 'logs')
-const LOG_FILE_PREFIX = 'ai-plugin.'
+export const LOG_FILE_PREFIX = 'an0.'
+export const LEGACY_LOG_FILE_PREFIX = 'ai-plugin.'
 const LOG_RETENTION_DAYS = 180
 const MAX_LOG_ENTRY_CHARS = 24000
 const LEVEL_NAMES = new Set(['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'mark'])
+const LEVEL_PRIORITY = {
+    trace: 10,
+    debug: 20,
+    info: 30,
+    mark: 35,
+    warn: 40,
+    error: 50,
+    fatal: 60
+}
+const SOURCE_LABELS = {
+    mobile_client: 'mobile',
+    qq_official_bot: 'qq-bot',
+    qq: 'qq'
+}
+const UUID_PREFIX_PATTERN = /^([0-9a-f]{8})-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const logContextStorage = new AsyncLocalStorage()
 const SECRET_KEY_PATTERN = /^(?:api[ _-]?key|key|access[ _-]?token|refresh[ _-]?token|id[ _-]?token|token|authorization|auth|bearer|password|passwd|client[_-]?secret|secret|cookie|set-cookie|rkey|signature|sig)$/i
 const SECRET_ASSIGNMENT_PATTERN = /(["']?(?:api[ _-]?key|key|access[ _-]?token|refresh[ _-]?token|id[ _-]?token|token|authorization|auth|bearer|password|passwd|client[_-]?secret|secret|cookie|set-cookie|rkey|signature|sig)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+[^\s,;&}]+|[^"'\s,;&}\]]+)/gi
@@ -21,6 +37,8 @@ const ANSI_PATTERN = /\u001B\[[0-?]*[ -/]*[@-~]/g
 const DATA_BASE64_PATTERN = /data:([a-z0-9.+-]+\/[a-z0-9.+-]+)?;base64,([a-z0-9+/=_-]+)/gi
 const BASE64_URI_PATTERN = /base64:\/\/([a-z0-9+/_=-]+)/gi
 const RAW_BASE64_PATTERN = /(?<![a-z0-9+/_=-])[a-z0-9+/_-]{512,}={0,2}(?![a-z0-9+/_=-])/gi
+const BRAND_PREFIX_PATTERN = /^\s*\[(?:AI-Plugin|AN0)\]\s*/i
+const TREE_CONTINUATION_PATTERN = /^\s*(?:└─|├─|│\s)/
 const DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Shanghai',
     year: 'numeric',
@@ -35,6 +53,29 @@ const TIME_FORMATTER = new Intl.DateTimeFormat('en-GB', {
     hourCycle: 'h23'
 })
 
+function escapeRegExp(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+export function formatShortId(value, maxLen = 8) {
+    const raw = String(value ?? '').trim()
+    if (!raw) return 'unknown'
+    if (/^\d{5,12}$/.test(raw)) return raw
+    const uuidMatch = raw.match(UUID_PREFIX_PATTERN)
+    if (uuidMatch) return uuidMatch[1].toLowerCase()
+    const limit = Math.max(4, Math.floor(Number(maxLen) || 8))
+    return raw.length > Math.max(12, limit) ? raw.slice(0, limit) : raw
+}
+
+export function formatShortRequestId(requestId) {
+    const raw = String(requestId ?? '').trim()
+    if (!raw) return ''
+    const body = raw.startsWith('mobile-') && raw.length > 7 ? raw.slice(7) : raw
+    const uuidMatch = body.match(UUID_PREFIX_PATTERN)
+    if (uuidMatch) return `#${uuidMatch[1].toLowerCase()}`
+    return `#${body.length > 24 ? body.slice(0, 24) : body}`
+}
+
 function normalizeLogContext(context) {
     if (!context || typeof context !== 'object') return null
     const source = String(context.source || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32)
@@ -47,10 +88,27 @@ function normalizeLogContext(context) {
 function formatLogContext(context) {
     if (!context) return ''
     const fields = []
-    if (context.source) fields.push(`source=${context.source}`)
-    if (context.ip) fields.push(`ip=${context.ip}`)
-    if (context.requestId) fields.push(`request=${context.requestId}`)
+    if (context.source) fields.push(SOURCE_LABELS[context.source] || context.source)
+    if (context.ip) fields.push(context.ip)
+    if (context.requestId) fields.push(formatShortRequestId(context.requestId))
     return fields.length ? `[${fields.join(' ')}] ` : ''
+}
+
+function stripPluginBrandPrefix(text) {
+    return String(text ?? '').replace(BRAND_PREFIX_PATTERN, '')
+}
+
+function deduplicateContextTrace(text, context) {
+    const raw = String(text ?? '')
+    if (!context?.requestId) return raw
+    const escaped = escapeRegExp(context.requestId)
+    return raw
+        .replace(new RegExp(`\\[request=${escaped}\\/([a-zA-Z0-9_.:-]+)\\]`, 'g'), '[$1]')
+        .replace(new RegExp(`\\s*\\[request=${escaped}\\]`, 'g'), '')
+        .replace(new RegExp(`\\brequest=${escaped}\\/([a-zA-Z0-9_.:-]+)`, 'g'), 'stage=$1')
+        .replace(new RegExp(`,\\s*request=${escaped}(?=,|\\s|$)`, 'g'), '')
+        .replace(new RegExp(`\\brequest=${escaped},\\s*`, 'g'), '')
+        .replace(new RegExp(`\\s+request=${escaped}(?=\\s|$)`, 'g'), '')
 }
 
 export function runWithPluginLogContext(context, callback) {
@@ -58,7 +116,7 @@ export function runWithPluginLogContext(context, callback) {
     return logContextStorage.run(normalizeLogContext(context), callback)
 }
 
-function getBeijingDate(date) {
+export function getBeijingDate(date = new Date()) {
     return DATE_FORMATTER.format(date)
 }
 
@@ -164,13 +222,22 @@ function formatLogArguments(args) {
 
 function createTimestampedRecord(level, args, date) {
     const message = formatLogArguments(args)
-    const prefix = `[${getBeijingTime(date)}][${level.toUpperCase().padStart(4)}] `
-    return `${message.split('\n').map((line, index) => index === 0 ? `${prefix}${line}` : `  ${line}`).join('\n')}\n`
+    const levelTag = level.toUpperCase().padEnd(5).slice(0, 5)
+    const prefix = `[${getBeijingTime(date)}][${levelTag}] `
+    const baseIndent = ' '.repeat(prefix.length)
+    const treeIndent = `${baseIndent}  `
+    const lines = message.split('\n')
+    const formatted = lines.map((line, index) => {
+        if (index === 0) return `${prefix}${line}`
+        if (TREE_CONTINUATION_PATTERN.test(line)) return `${treeIndent}${line.trimStart()}`
+        return `${baseIndent}${line}`
+    })
+    return `${formatted.join('\n')}\n`
 }
 
 function warnConsoleOnce(getConsoleLogger, message) {
     try {
-        getConsoleLogger()?.warn?.(`[AI-Plugin] ${message}`)
+        getConsoleLogger()?.warn?.(`[AN0] ${message}`)
     } catch {
         // Logging failures must never interrupt plugin work.
     }
@@ -209,9 +276,14 @@ function compressLogFile(filePath, onFailure) {
     })
 }
 
-function parseLogDate(filename) {
-    const match = filename.match(/^ai-plugin\.(\d{4}-\d{2}-\d{2})\.log(?:\.zst)?$/)
+export function parseLogDate(filename) {
+    const match = String(filename || '').match(/^(?:an0|ai-plugin)(?:\.debug)?\.(\d{4}-\d{2}-\d{2})\.log(?:\.zst)?$/)
     return match?.[1] || ''
+}
+
+function resolveMinLevelPriority(levelName) {
+    const normalized = String(levelName || '').trim().toLowerCase()
+    return LEVEL_PRIORITY[normalized] ?? LEVEL_PRIORITY.info
 }
 
 export function createPluginLogger({
@@ -219,13 +291,15 @@ export function createPluginLogger({
     getConsoleLogger = () => globalThis.logger,
     clock = () => new Date(),
     compressor = compressLogFile,
-    retentionDays = LOG_RETENTION_DAYS
+    retentionDays = LOG_RETENTION_DAYS,
+    fileMinLevel = process.env.AN0_LOG_LEVEL || 'info'
 } = {}) {
     let stream = null
     let streamDate = ''
     let writeFailureReported = false
     let compressionFailureReported = false
     let maintenanceStarted = false
+    const minFilePriority = resolveMinLevelPriority(fileMinLevel)
     const pendingWrites = new Set()
 
     const onCompressionFailure = error => {
@@ -302,6 +376,8 @@ export function createPluginLogger({
 
     const writeFileRecord = (level, args) => {
         if (writeFailureReported) return
+        const priority = LEVEL_PRIORITY[level] ?? LEVEL_PRIORITY.info
+        if (priority < minFilePriority) return
         const now = clock()
         const date = getBeijingDate(now)
         const activeStream = openStream(date)
@@ -322,24 +398,36 @@ export function createPluginLogger({
     }
 
     const emit = (level, args) => {
-        const safeArgs = args.map(value => {
+        const sanitizedArgs = args.map(value => {
             if (typeof value === 'string') return sanitizeLogText(value)
             if (value instanceof Error || (value && typeof value === 'object')) return sanitizeStructuredValue(value)
             return value
         })
-        const contextPrefix = formatLogContext(logContextStorage.getStore())
-        if (contextPrefix) {
-            if (typeof safeArgs[0] === 'string') safeArgs[0] = `${contextPrefix}${safeArgs[0]}`
-            else safeArgs.unshift(contextPrefix)
+        const context = logContextStorage.getStore()
+        const contextPrefix = formatLogContext(context)
+        const consoleArgs = [...sanitizedArgs]
+        const fileArgs = [...sanitizedArgs]
+
+        if (typeof sanitizedArgs[0] === 'string') {
+            const rawFirst = sanitizedArgs[0]
+            const hadBrand = BRAND_PREFIX_PATTERN.test(rawFirst)
+            const cleanedFirst = deduplicateContextTrace(stripPluginBrandPrefix(rawFirst), context)
+            fileArgs[0] = `${contextPrefix}${cleanedFirst}`
+            consoleArgs[0] = `${hadBrand ? '[AN0] ' : ''}${contextPrefix}${cleanedFirst}`
+        } else if (contextPrefix) {
+            const tag = contextPrefix.trimEnd()
+            fileArgs.unshift(tag)
+            consoleArgs.unshift(tag)
         }
+
         try {
             const consoleLogger = getConsoleLogger()
             const method = consoleLogger?.[level]
-            if (typeof method === 'function') method.apply(consoleLogger, safeArgs)
+            if (typeof method === 'function') method.apply(consoleLogger, consoleArgs)
         } catch {
             // The console logger is an optional adapter and must not interrupt plugin work.
         }
-        writeFileRecord(level, safeArgs)
+        writeFileRecord(level, fileArgs)
     }
 
     const facade = new Proxy({}, {

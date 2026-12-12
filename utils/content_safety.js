@@ -216,15 +216,15 @@ export async function reviewContentForSubmission({ client, text = '', imageParts
     if (!contentText && images.length === 0) return unavailableResult('empty_or_missing_input')
     throwIfContentSafetyCancelled(signal)
     if (Config.enable_content_safety === false) {
-        logger.info(`[AI-Plugin] 内容审核已关闭，跳过审核模型: request=${requestId || 'unknown'}, stage=${stage}, images=${images.length}`)
+        logger.debug(`[AN0] • 内容审核 | 已关闭 [request=${requestId || 'unknown'}/${stage}]${images.length ? ` (图=${images.length})` : ''}`)
         return { allowed: true, decision: 'allow', status: 'disabled', confidence: 1, categories: [], reasonCode: 'content_safety_disabled' }
     }
     if (Config.content_safety_admin_bypass === true && isAdmin === true) {
-        logger.info(`[AI-Plugin] 管理员审核豁免生效，跳过审核模型: request=${requestId || 'unknown'}, stage=${stage}, images=${images.length}`)
+        logger.debug(`[AN0] • 内容审核 | 管理员豁免 [request=${requestId || 'unknown'}/${stage}]${images.length ? ` (图=${images.length})` : ''}`)
         return { allowed: true, decision: 'allow', status: 'bypassed', confidence: 1, categories: [], reasonCode: 'admin_safety_bypass' }
     }
     if (images.length === 0 && isDeterministicallyBenignText(contentText, aiName)) {
-        logger.info(`[AI-Plugin] 内容审核本地放行明确的无害社交文本: request=${requestId || 'unknown'}, stage=${stage}`)
+        logger.debug(`[AN0] • 内容审核 | 本地快速放行 [request=${requestId || 'unknown'}/${stage}]`)
         return deterministicAllow('deterministic_benign_social')
     }
     if (!client) return unavailableResult('review_client_missing')
@@ -242,12 +242,13 @@ export async function reviewContentForSubmission({ client, text = '', imageParts
         ]
     }
 
+    const reviewStartedAt = Date.now()
     try {
         let result
         const configuredIntentModels = Array.isArray(client.webSearchIntentModels) ? client.webSearchIntentModels : []
         if (configuredIntentModels.length > 0) {
             if (images.length > 0 && !configuredIntentModels.some(model => model?.multimodal !== false)) {
-                logger.warn(`[AI-Plugin] 内容审核无法完成：意图模型没有多模态审核能力 request=${requestId || 'unknown'} stage=${stage}`)
+                logger.warn(`[AN0] ⚠ 内容审核 | 无法完成：意图模型缺少多模态能力 [request=${requestId || 'unknown'}/${stage}]`)
                 return unavailableResult('multimodal_reviewer_unavailable')
             }
             result = await client.quickIntentRequest(payload, {
@@ -282,7 +283,7 @@ export async function reviewContentForSubmission({ client, text = '', imageParts
         }
 
         if (!result?.success || !result.data) {
-            logger.warn(`[AI-Plugin] 内容审核无法完成：审核模型无有效响应 request=${requestId || 'unknown'} stage=${stage}`)
+            logger.warn(`[AN0] ⚠ 内容审核 | 无法完成：审核模型无有效响应 [request=${requestId || 'unknown'}/${stage}]`)
             return unavailableResult('review_model_unavailable')
         }
 
@@ -298,7 +299,7 @@ export async function reviewContentForSubmission({ client, text = '', imageParts
             || confidence < 0
             || confidence > 1
             || !Array.isArray(parsed?.categories)) {
-            logger.warn(`[AI-Plugin] 内容审核无法完成：审核结果格式无效 request=${requestId || 'unknown'} stage=${stage}`)
+            logger.warn(`[AN0] ⚠ 内容审核 | 无法完成：审核结果格式无效 [request=${requestId || 'unknown'}/${stage}]`)
             return unavailableResult('invalid_review_response')
         }
 
@@ -310,7 +311,12 @@ export async function reviewContentForSubmission({ client, text = '', imageParts
             && categories.length === 0
         const status = allowed ? 'allowed' : decision === 'block' ? 'blocked' : 'uncertain'
         const effectiveDecision = allowed || decision === 'block' ? decision : 'review'
-        logger.info(`[AI-Plugin] 内容审核${status === 'allowed' ? '通过' : status === 'blocked' ? '拦截' : '未能确认'}: request=${requestId || 'unknown'}, stage=${stage}, decision=${effectiveDecision}, confidence=${confidence.toFixed(2)}, categories=${categories.join(',') || 'none'}`)
+        const elapsedSec = ((Date.now() - reviewStartedAt) / 1000).toFixed(2)
+        if (status === 'allowed') {
+            logger.info(`[AN0] • 内容审核 | 通过 [request=${requestId || 'unknown'}/${stage}] (${effectiveDecision} ${confidence.toFixed(2)} · ${elapsedSec}s)`)
+        } else {
+            logger.warn(`[AN0] ✖ 内容审核 | ${status === 'blocked' ? '拦截' : '未能确认'} [request=${requestId || 'unknown'}/${stage}] (decision=${effectiveDecision} · confidence=${confidence.toFixed(2)} · categories=${categories.join(',') || 'none'} · ${elapsedSec}s)`)
+        }
         return {
             allowed,
             decision: effectiveDecision,
@@ -321,7 +327,7 @@ export async function reviewContentForSubmission({ client, text = '', imageParts
         }
     } catch (error) {
         if (signal?.aborted || error?.name === 'AbortError' || error?.code === 'AGENT_CANCELLED') throw error
-        logger.warn(`[AI-Plugin] 内容审核无法完成：审核调用失败 request=${requestId || 'unknown'} stage=${stage}${suppressErrorDetails ? '，错误详情已隐藏' : `, error=${String(error?.message || error).slice(0, 240)}`}`)
+        logger.warn(`[AN0] ⚠ 内容审核 | 审核调用失败 [request=${requestId || 'unknown'}/${stage}]${suppressErrorDetails ? ' · 错误详情已隐藏' : ` · error=${String(error?.message || error).slice(0, 240)}`}`)
         return unavailableResult('review_request_failed')
     }
 }

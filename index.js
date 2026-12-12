@@ -20,7 +20,7 @@ logger.info(`
 // 加载内置工具
 import './tools/index.js'
 
-logger.info('AI-Plugin加载中')
+logger.info('[AN0] • 系统启动 | AN0 加载中...')
 
 if (!global.segment) {
     try {
@@ -99,8 +99,7 @@ for (let i in files) {
 
 void startMobileWsServer(global.AIPluginClient)
 
-logger.info('AI-Plugin加载成功')
-logger.info(`当前版本${Config.version}`)
+logger.info(`[AN0] ✔ 系统就绪 | AN0 加载成功 · 版本 ${Config.version}`)
 logger.info('**************************************')
 
 export { apps }

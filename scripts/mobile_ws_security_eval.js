@@ -278,10 +278,9 @@ try {
         await authenticate(realIpPhone, 'proxy_alice')
         await chat(realIpPhone, 'proxy-ip-chat')
         const proxyLogs = logs.slice(proxyStart).join('\n')
-        assert.match(proxyLogs, /移动端账号注册成功: 用户=proxy_alice\([^)]+\), ip=203\.0\.113\.8/)
-        assert.match(proxyLogs, /\[source=mobile_client ip=203\.0\.113\.8 request=mobile-proxy-ip-chat\]/)
-        assert.match(proxyLogs, /收到移动端消息: [^\n]*ip=203\.0\.113\.8/)
-        assert.match(proxyLogs, /对话回复已发送: [^\n]*ip=203\.0\.113\.8/)
+        assert.match(proxyLogs, /• 账号注册 \| proxy_alice\([0-9a-f]{8}\) · ip=203\.0\.113\.8/)
+        assert.match(proxyLogs, /\[mobile 203\.0\.113\.8 #proxy-ip-chat\] ▶ 收到消息/)
+        assert.match(proxyLogs, /\[mobile 203\.0\.113\.8 #proxy-ip-chat\] ✔ 回复完成/)
     } finally { await proxy.cleanup() }
 
     const attempts = await fixture()

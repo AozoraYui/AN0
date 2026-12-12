@@ -700,7 +700,7 @@ export async function buildSemanticMemoryContext(db, query, options = {}) {
     })
     if (hits.length === 0) return ''
     const requestId = String(options.requestId || '').replace(/[^\w:-]/g, '').slice(0, 100)
-    logger.info(`[AI-Plugin] 向量记忆自动检索命中 ${hits.length} 条${requestId ? ` request=${requestId}` : ''}`)
+    logger.debug(`[AN0] • 向量检索 | 命中 ${hits.length} 条${requestId ? ` [request=${requestId}]` : ''}`)
     return formatSemanticMemoryContext(hits, {
         maxChars: options.maxChars || Config.VECTOR_AUTO_CONTEXT_MAX_CHARS || AUTO_CONTEXT_MAX_CHARS
     })

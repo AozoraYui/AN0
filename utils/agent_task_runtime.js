@@ -71,7 +71,7 @@ export async function createOrResumeAgentTask(db, options = {}) {
                 currentStepId: options.currentStepId || '',
                 sceneId: options.sceneId || ''
             })
-            if (task?.taskId) logger?.info?.(`${prefix}已创建: ${task.taskId}, risk=${task.riskLevel}`)
+            if (task?.taskId) logger?.debug?.(`${prefix}已创建: ${task.taskId}, risk=${task.riskLevel}`)
             return task || null
         } catch (err) {
             logger?.warn?.(`${prefix}创建失败: ${err.message}`)
@@ -80,7 +80,7 @@ export async function createOrResumeAgentTask(db, options = {}) {
     }
 
     if (isTerminalAgentStatus(currentTask.status) && !isTerminalAgentStatus(options.status)) {
-        logger?.info?.(`${prefix}不续接已结束任务: ${currentTask.taskId}, status=${currentTask.status}`)
+        logger?.debug?.(`${prefix}不续接已结束任务: ${currentTask.taskId}, status=${currentTask.status}`)
         return currentTask
     }
 

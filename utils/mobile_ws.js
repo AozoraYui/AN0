@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import yaml from 'yaml'
 import { Config, MOBILE_WS_CONFIG_FILE, MOBILE_WS_TEMPLATE_FILE } from './config.js'
-import { formatLogPreview, pluginLogger as logger, runWithPluginLogContext } from './plugin_logger.js'
+import { formatLogPreview, formatShortId, pluginLogger as logger, runWithPluginLogContext } from './plugin_logger.js'
 import { DEFAULT_INVITE_TTL_MS, MIN_INVITE_TTL_MS, MAX_INVITE_TTL_MS, getMobileAccountStore, mobileMemoryUserId, MobileAccountError } from './mobile_account_store.js'
 import { loadUserMemoryContext, compactConversationHistory, buildAutoSemanticMemoryContext } from './memory_context.js'
 import { buildSpeakerMeta, getTurnText, stripLeadingHistorySourceMarker, toModelHistoryTurn } from './speaker_context.js'
@@ -786,7 +786,7 @@ function mobileErrorDiagnostic(error) {
     return `type=${type}${status ? `, http_status=${status}` : ''}${code ? `, error_code=${code}` : ''}`
 }
 function logMobileStage(traceId, stage, startedAt, details = '') {
-    logger.info(`[AI-Plugin] 移动端阶段完成: request=${traceId}/${stage}, elapsed=${Date.now() - startedAt}ms${details ? `, ${details}` : ''}`)
+    logger.debug(`[AN0] • 阶段耗时 [request=${traceId}/${stage}] | ${Date.now() - startedAt}ms${details ? ` · ${details}` : ''}`)
 }
 function abortable(promise, signal) {
     return new Promise((resolve, reject) => {
@@ -1029,15 +1029,15 @@ export class MobileWsServer {
         this.heartbeatTimer = setInterval(() => { void this._heartbeat() }, 30000)
         this.heartbeatTimer.unref?.()
         this.httpServer.unref?.()
-        logger.info(`[AI-Plugin] 移动端账户服务已启动: ws://${this.host}:${this.httpServer.address().port}${this.config.path}（仅本机监听，协议 v${MOBILE_WS_PROTOCOL}，握手需接入码）`)
+        logger.info(`[AN0] • 移动端服务 | 已启动 ws://${this.host}:${this.httpServer.address().port}${this.config.path}（仅本机监听 · 协议 v${MOBILE_WS_PROTOCOL}）`)
         return true
     }
     _audit(event, peer = '') {
         this.securityCounters[event] = (this.securityCounters[event] || 0) + 1
         if (Date.now() - (this.securityLogTimes.get(event) || 0) < 60000) return
         this.securityLogTimes.set(event, Date.now())
-        const ipInfo = typeof peer === 'string' && isIP(peer) ? `，ip=${peer}` : ''
-        logger.warn(`[AI-Plugin] 移动端安全事件 ${event}，累计 ${this.securityCounters[event]}${ipInfo}`)
+        const ipInfo = typeof peer === 'string' && isIP(peer) ? ` · ip=${peer}` : ''
+        logger.warn(`[AN0] ⚠ 安全事件 | ${event} · 累计=${this.securityCounters[event]}${ipInfo}`)
     }
     _rejectUpgrade(socket, status, code, peer = '') {
         this._audit(code, peer)
@@ -1429,7 +1429,7 @@ export class MobileWsServer {
                         state.handshake = { scope: 'client_key', accountId: result.account.id, accessVersion: this.accessKey.version }
                     }
                     if (message.type === 'account.register' || message.type === 'account.login') {
-                        logger.info(`[AI-Plugin] 移动端账号${message.type === 'account.register' ? '注册' : '登录'}成功: 用户=${result.account.username}(${result.account.id}), ip=${state.peer || 'unknown'}, client=${state.clientInfo?.label || 'unknown'}`)
+                        logger.info(`[AN0] • 账号${message.type === 'account.register' ? '注册' : '登录'} | ${result.account.username}(${formatShortId(result.account.id)}) · ip=${state.peer || 'unknown'} · ${state.clientInfo?.label || 'unknown'}`)
                     }
                     this._authReply(socket, message, result)
                 }
@@ -1923,7 +1923,7 @@ export class MobileWsServer {
             const remainingMs = Math.max(1000, timeoutSeconds * 1000 - elapsedMs)
             timer = setTimeout(() => {
                 if (task.phase !== 'generating') return
-                logger.warn(`[AI-Plugin] 移动端${drawOnly ? '仅绘图' : '对话'}超时: request=${traceId}, timeout=${timeoutSeconds}s`)
+                logger.warn(`[AN0] ✖ 请求超时 | ${drawOnly ? '仅绘图' : '对话'}超过 ${timeoutSeconds}s`)
                 controller.abort(); send(socket, { type: 'chat.error', code: 'request_timeout', request_id: requestId })
             }, remainingMs)
             timer.unref?.()
@@ -1958,7 +1958,7 @@ export class MobileWsServer {
                 if (nextSeconds > currentTimeoutSeconds) {
                     currentTimeoutSeconds = nextSeconds
                     armRequestTimer(currentTimeoutSeconds)
-                    logger.info(`[AI-Plugin] 移动端追问回载历史图片，延长本轮超时至 ${currentTimeoutSeconds}s: request=${traceId}`)
+                    logger.debug(`[AN0] • 超时延长 | 追问回载历史图片，本轮超时延长至 ${currentTimeoutSeconds}s`)
                 }
             }
         }
@@ -1979,7 +1979,12 @@ export class MobileWsServer {
         timeoutStartedAt = Date.now()
         armRequestTimer(currentTimeoutSeconds)
         const imageBytes = images.reduce((total, image) => total + image.buffer.length, 0)
-        logger.info(`[AI-Plugin] 收到移动端消息: 平台=移动客户端, request=${traceId}, message_id=${requestId}, 用户=${session.account.username}(${session.account.id}), ip=${state.peer || 'unknown'}, role=${isAdmin ? 'admin' : 'user'}, client=${state.clientInfo?.label || 'unknown'}, approval_mode=${isAdmin ? approvalMode : 'user'}, qq_bound=${Boolean(session.account.qqUserId)}, mode=${drawOnly ? 'draw_only' : 'chat'}, model_group=${drawOnly ? 'none' : modelGroup}, allow_draw=${allowDraw}, draw_model_group=${(allowDraw || drawOnly) ? drawModelGroup : 'none'}, timeout=${currentTimeoutSeconds}s, 图片=${images.length}, 图片大小=${imageBytes}bytes, 引用=false, 输入=${formatLogPreview(text.trim() || (images.length ? '[纯图片消息]' : ''))}`)
+        const userLabel = `${session.account.username}(${formatShortId(session.account.id)})${isAdmin ? `[admin/${approvalMode}]` : ''}`
+        const clientLabel = state.clientInfo?.label ? ` · ${state.clientInfo.label}` : ''
+        const modeLabel = drawOnly ? `仅绘图/${drawModelGroup}` : (allowDraw ? `chat/${modelGroup}+draw(${drawModelGroup})` : `chat/${modelGroup}`)
+        const mediaLabel = images.length > 0 ? ` · 图=${images.length}(${imageBytes >= 1024 ? `${Math.round(imageBytes / 1024)}KB` : `${imageBytes}B`})` : ''
+        const inputPreview = formatLogPreview(text.trim() || (images.length ? '[纯图片消息]' : ''))
+        logger.info(`[AN0] ▶ 收到消息 | ${userLabel}${clientLabel} · ${modeLabel}${mediaLabel}\n└─ 输入: ${inputPreview}`)
         send(socket, { type: 'chat.started', request_id: requestId })
         const pending = this._runChat(socket, state, requestId, text, images, session, task).finally(() => {
             if (timer) clearTimeout(timer); state.activeRequests.delete(requestId); this.activeOwners.delete(owner); this.inFlight.delete(pending); releaseUpload()
@@ -2429,7 +2434,7 @@ export class MobileWsServer {
                 entry.cancel('cancelled')
             }
         }
-        logger.info(`[AI-Plugin] 移动端对话已取消: request=${task.traceId || mobileTraceId(message.request_id)}, phase=${task.phase}`)
+        logger.info(`[AN0] • 请求取消 | request=${task.traceId || mobileTraceId(message.request_id)} · 阶段=${task.phase}`)
         task.controller.abort(); send(socket, { type: 'chat.cancelled', request_id: message.request_id })
     }
     _handleApprovalDecision(socket, state, session, message) {
@@ -2465,7 +2470,7 @@ export class MobileWsServer {
         const approvalId = randomUUID()
         const expiresAt = Date.now() + MOBILE_APPROVAL_TIMEOUT_MS
         const { title, preview, cwd } = buildMobileApprovalPreview(call.name, call.args || {}, userMessage)
-        logger.info(`[AI-Plugin] 移动端交互审批挂起: request=${traceId}, approval_id=${approvalId}, tool=${call.name}, risk=${evalResult.risk}, mode=${task?.approvalMode || 'auto'}`)
+        logger.info(`[AN0] ⚠ 审批挂起 | ${call.name} (risk=${evalResult.risk} · mode=${task?.approvalMode || 'auto'} · id=${formatShortId(approvalId)})`)
         task?.pauseTimeoutForApproval?.()
         try {
             const outcome = await new Promise(resolve => {
@@ -2516,7 +2521,7 @@ export class MobileWsServer {
                 logger.warn(`[AI-Plugin] 移动端交互审批完成时管理员权限已撤销，拒绝执行: request=${traceId}, approval_id=${approvalId}`)
                 return { approved: false, decision: 'reject', error: '管理员权限已撤销，已阻止操作执行' }
             }
-            logger.info(`[AI-Plugin] 移动端交互审批结果: request=${traceId}, approval_id=${approvalId}, tool=${call.name}, decision=${outcome.decision}`)
+            logger.info(`[AN0] • 审批结果 | ${call.name} → ${outcome.decision} (id=${formatShortId(approvalId)})`)
             if (outcome.decision === 'approve') {
                 return { approved: true, decision: 'approve', contextPatch: { confirmedPendingAction: true } }
             }
@@ -2604,7 +2609,7 @@ export class MobileWsServer {
                 }
             })
             if (delivered) {
-                logger.info(`[AI-Plugin] 对话回复已发送: request=${traceId}, scene=移动端待确认操作, 用户=${current.account.username}(${current.account.id}), ip=${this.connectionStates.get(socket)?.peer || 'unknown'}, model=${platform || 'pending_action'}, elapsed=${(elapsedMs / 1000).toFixed(2)}s, saved=true, 输出=${formatLogPreview(boundedOutput)}`)
+                logger.info(`[AN0] ✔ 待确认完成 | ${(elapsedMs / 1000).toFixed(2)}s · ${platform || 'pending_action'} · ${current.account.username}(${formatShortId(current.account.id)})\n└─ 输出: ${formatLogPreview(boundedOutput)}`)
             } else {
                 logger.warn(`[AI-Plugin] 移动端待确认回复发送失败: request=${traceId}, output_chars=${boundedOutput.length}`)
             }
@@ -2991,7 +2996,7 @@ ${observationText}
             await abortable(clearPendingAction(pendingUserId, pending.id), signal)
             if (signal.aborted || socket.readyState !== 1) return true
             await this._finalizeMobilePendingShellAgentTask(session.account, pending, 'cancel')
-            logger.info(`[AI-Plugin] 移动端已取消待确认高风险 Shell 操作: request=${traceId}, type=${pending.type}, pending_id=${pending.id}`)
+            logger.info(`[AN0] • 待确认取消 | ${pending.type} (id=${formatShortId(pending.id)})`)
             await this._commitAndSendMobileTextReply(
                 socket, session, signal, requestId, traceId, requestStartedAt, owner, trimmedText,
                 '已取消待确认操作：高风险 Shell 命令。', task, usageTracker
@@ -3136,7 +3141,7 @@ ${observationText}
             if (recentAgentTask?.taskId) {
                 recentAgentTaskPlanningContext = buildMobileRecentAgentTaskContext(recentAgentTask)
                 recentAgentTaskToolCandidates = getMobileRecentTaskToolCandidates(recentAgentTask, roleTools)
-                logger.info(`[AI-Plugin] 移动端已注入近期 Agent 任务语境: request=${traceId}, task=${recentAgentTask.taskId}, candidates=${recentAgentTaskToolCandidates.join(',') || 'none'}`)
+                logger.debug(`[AN0] • 任务语境 | task=${recentAgentTask.taskId} · candidates=${recentAgentTaskToolCandidates.join(',') || 'none'}`)
             }
         }
 
@@ -3173,7 +3178,7 @@ ${observationText}
             : candidateToolNames
         const semanticCandidateCheck = shouldSemanticallyValidateToolCandidates(semanticValidationInput, { hasImages })
         const shouldDiscoverOtherTools = !candidateToolNames.length || semanticCandidateCheck
-        logger.info(`[AI-Plugin] 移动端工具候选筛选: request=${traceId}, role=${isAdmin ? 'admin' : 'user'}, enabled=${roleTools.join(',') || 'none'}, keyword_candidates=${candidateToolNames.join(',') || 'none'}, explicit_draw=${explicitDrawAuthorized}, semantic_check=${semanticCandidateCheck}, urls=${urls.length}, images=${hasImages}`)
+        logger.debug(`[AN0] ⚙ 候选筛选 | role=${isAdmin ? 'admin' : 'user'} · enabled=${roleTools.length} · candidates=${candidateToolNames.join(',') || 'none'}`)
         if (roleTools.length && text.trim().length >= 4
             && typeof this.toolRegistry.discoverToolCandidates === 'function'
             && shouldDiscoverOtherTools) {
@@ -3259,7 +3264,7 @@ ${observationText}
             candidateToolNames.push('draw_image')
         }
         if (!candidateToolNames.length) {
-            logger.info(`[AI-Plugin] 移动端工具路由结束: request=${traceId}, decision=no_tools, reason=${roleTools.length ? 'no_candidate_or_low_confidence' : 'no_tools_enabled'}`)
+            logger.debug(`[AN0] ⚙ 工具规划 | 无需工具 (${roleTools.length ? 'no_candidate_or_low_confidence' : 'no_tools_enabled'})`)
             return emptyResult()
         }
         const requestToolScope = new Set(candidateToolNames.filter(name => roleTools.includes(name)))
@@ -3426,7 +3431,13 @@ ${observationText}
         if (guarded.blocked.length) {
             logger.warn(`[AI-Plugin] 移动端工具安全过滤: request=${traceId}, blocked=${guarded.blocked.map(call => call.name).join(',') || 'unknown'}`)
         }
-        logger.info(`[AI-Plugin] 移动端工具路由决定: request=${traceId}, planned=${plannedCalls.map(call => call?.name).filter(Boolean).join(',') || 'none'}, authorized=${toolCalls.map(call => call.name).join(',') || 'none'}, count=${toolCalls.length}`)
+        if (toolCalls.length > 0) {
+            const plannedList = plannedCalls.map(call => call?.name).filter(Boolean).join(', ')
+            const authorizedList = toolCalls.map(call => call.name).join(', ')
+            logger.info(`[AN0] ⚙ 工具规划 | ${authorizedList}${plannedList && plannedList !== authorizedList ? ` (原计划=${plannedList})` : ''}`)
+        } else {
+            logger.debug(`[AN0] ⚙ 工具规划 | 无已授权工具可执行`)
+        }
         if (!toolCalls.length) return emptyResult()
 
         const generatedImages = []
@@ -3538,7 +3549,7 @@ ${observationText}
             }
             const roundToolCalls = prepared.tools.slice(0, MAX_MOBILE_TOOL_CALLS)
             if (!roundToolCalls.length) {
-                logger.info(`[AI-Plugin] 移动端 Agent 第 ${agentRound} 轮无可执行的非重复工具，停止循环: request=${traceId}`)
+                logger.debug(`[AN0] ⚙ Agent循环 | 第 ${agentRound} 轮无新可执行工具，停止`)
                 break
             }
             for (const call of roundToolCalls) {
@@ -3561,7 +3572,7 @@ ${observationText}
                     }
                     : undefined,
                 onExecution: execution => {
-                    logger.info(`[AI-Plugin] 移动端工具执行: request=${traceId}, round=${agentRound}, tool=${execution.call.name}, status=${execution.status}, elapsed=${execution.metrics?.elapsedMs ?? 'n/a'}ms, result_chars=${String(execution.formattedResult || '').length}`)
+                    logger.debug(`[AN0] ⚙ 工具结果 | r${agentRound} ${execution.call.name} → ${execution.status} (${execution.metrics?.elapsedMs ?? 'n/a'}ms · ${String(execution.formattedResult || '').length}字)`)
                     if (execution.pending || execution.budgetExhausted || execution.protocol?.facts?.userRejected === true) return { stop: true }
                 }
             }))
@@ -3715,7 +3726,7 @@ ${observationText}
 
             if (roundCompletionStatus === 'waiting' || roundCompletionStatus === 'blocked') {
                 if (roundCompletionStatus === 'waiting') stoppedByPendingConfirmation = true
-                logger.info(`[AI-Plugin] 移动端 Agent 第 ${agentRound} 轮进入 ${roundCompletionStatus} 状态，停止继续规划: request=${traceId}`)
+                logger.debug(`[AN0] ⚙ Agent循环 | 第 ${agentRound} 轮状态=${roundCompletionStatus}，结束循环`)
                 break
             }
 
@@ -3737,7 +3748,7 @@ ${observationText}
                     && agentRound < maxAgentRounds && !agentBudget.exhausted) {
                     toolCalls = [pendingVerification.call]
                     nextRoundIsAutoVerification = true
-                    logger.info(`[AI-Plugin] 移动端 Agent 自动触发静态校验: request=${traceId}, round=${agentRound + 1}, reason=${pendingVerification.reason}`)
+                    logger.info(`[AN0] ⚙ 自动校验 | 第 ${agentRound + 1} 轮触发静态校验 (${pendingVerification.reason})`)
                     continue
                 }
                 pendingMandatoryVerification = true
@@ -3752,19 +3763,19 @@ ${observationText}
                 && roundCompletionStatus === 'ready'
                 && pendingDeferred.size === 0
                 && !/(?:测试|单测|test|pytest|vitest|jest|gradle|build|构建|编译|运行|重启)/i.test(text)) {
-                logger.info(`[AI-Plugin] 移动端 Agent 确定性校验已通过且无额外构建/测试要求，结束循环: request=${traceId}`)
+                logger.debug(`[AN0] ⚙ Agent循环 | 确定性校验通过，结束循环`)
                 break
             }
             if (agentRound >= maxAgentRounds || agentBudget.exhausted) {
-                logger.info(`[AI-Plugin] 移动端 Agent 达到轮次或预算上限，停止循环: request=${traceId}, round=${agentRound}, budget=${agentBudget.toolCalls}/${agentBudget.maxToolCalls}`)
+                logger.debug(`[AN0] ⚙ Agent循环 | 达到上限 (r${agentRound} · budget=${agentBudget.toolCalls}/${agentBudget.maxToolCalls})`)
                 break
             }
             if (roundToolCalls.some(call => MOBILE_AGENT_STOP_TOOLS.includes(call.name))) {
-                logger.info(`[AI-Plugin] 移动端 Agent 遇到终止型工具，停止继续规划: request=${traceId}, tools=${roundToolCalls.map(call => call.name).join(',')}`)
+                logger.debug(`[AN0] ⚙ Agent循环 | 终止型工具已完成 (${roundToolCalls.map(call => call.name).join(',')})`)
                 break
             }
             if (roundExecuted === 0 && roundCompletionStatus !== 'continue') {
-                logger.info(`[AI-Plugin] 移动端 Agent 第 ${agentRound} 轮没有成功工具结果且不可自动恢复，停止循环: request=${traceId}`)
+                logger.debug(`[AN0] ⚙ Agent循环 | 第 ${agentRound} 轮无成功结果，结束循环`)
                 break
             }
 
@@ -3785,10 +3796,10 @@ ${observationText}
                 observationCount: roundObservations.length
             })
             if (!continuationDecision.shouldContinue) {
-                logger.info(`[AI-Plugin] 移动端 Agent 第 ${agentRound} 轮停止后续规划: request=${traceId}, reason=${continuationDecision.reason}`)
+                logger.debug(`[AN0] ⚙ Agent循环 | 第 ${agentRound} 轮停止续跑 (${continuationDecision.reason})`)
                 break
             }
-            logger.info(`[AI-Plugin] 移动端 Agent 第 ${agentRound} 轮继续规划: request=${traceId}, reason=${continuationDecision.reason}`)
+            logger.info(`[AN0] ↻ Agent续跑 | 进入第 ${agentRound + 1} 轮规划 (${continuationDecision.reason})`)
 
             const nextCandidateUrls = extractUrlsFromText(`${text}\n\n${accumulatedObservationText}`, 10)
             const nextRouted = selectToolCandidates(authorizedToolNames, text, {
@@ -3811,7 +3822,7 @@ ${observationText}
                 authorizedToolNames
             )
             if (!nextEnabledTools.length) {
-                logger.info(`[AI-Plugin] 移动端 Agent 后续规划无可用已授权工具，停止循环: request=${traceId}`)
+                logger.debug(`[AN0] ⚙ Agent循环 | 后续规划无已授权工具，停止`)
                 break
             }
 
@@ -3991,7 +4002,7 @@ ${observationText}
             logMobileStage(traceId, 'mobile_draw_only_input_safety', stageStartedAt, `status=${review?.status || 'unknown'}, decision=${review?.decision || 'unknown'}, confidence=${Number(review?.confidence || 0).toFixed(2)}, categories=${review?.categories?.join(',') || 'none'}`)
             if (signal.aborted || socket.readyState !== 1) return
             if (!review?.allowed) {
-                logger.warn(`[AI-Plugin] 移动端仅绘图未通过内容审核: request=${traceId}, status=${review?.status || 'unknown'}, reason=${review?.reasonCode || 'unknown'}, elapsed=${Date.now() - requestStartedAt}ms`)
+                logger.debug(`[AN0] ✖ 仅绘图拦截 | 内容审核未通过 (status=${review?.status || 'unknown'} · reason=${review?.reasonCode || 'unknown'})`)
                 send(socket, { type: 'chat.blocked', request_id: requestId, message: getContentSafetyBlockMessage(review) })
                 return
             }
@@ -4011,7 +4022,7 @@ ${observationText}
                 ? 'gif'
                 : undefined
             stageStartedAt = Date.now()
-            logger.info(`[AI-Plugin] 移动端仅绘图开始（无上下文）: request=${traceId}, draw_model_group=${task.drawModelGroup}, images=${images.length}, input_chars=${trimmedUserText.length}`)
+            logger.debug(`[AN0] • 仅绘图开始 | group=${task.drawModelGroup} · 图=${images.length} · 字数=${trimmedUserText.length}`)
             const drawRequest = await this._submit(session, socket, signal, () => this.client.makeRequest(
                 'image',
                 { contents: [{ parts }] },
@@ -4174,7 +4185,9 @@ ${imageHistorySuffix}` : trimmedUserText)
                 })
                 const modelInfo = result.platform || safeModelId || 'unknown'
                 if (delivered) {
-                    logger.info(`[AI-Plugin] 仅绘图结果已发送: request=${traceId}, scene=移动端仅绘图, 用户=${current.account.username}(${current.account.id}), ip=${state.peer || 'unknown'}, model=${modelInfo}, elapsed=${(elapsedMs / 1000).toFixed(2)}s, usage_input=${inputTokens ?? 'n/a'}, usage_output=${outputTokens ?? 'n/a'}, usage_incomplete=${usageIncomplete}, 输入图片=${images.length}, 输出图片=${savedAssistantImages.length}, saved=true`)
+                    const drawTokens = (inputTokens !== null || outputTokens !== null) ? ` · tokens=${inputTokens ?? '?'}→${outputTokens ?? '?'}${usageIncomplete ? '(部分)' : ''}` : ''
+                    const drawPreview = finalText ? `\n└─ 输出: ${formatLogPreview(finalText)}` : ''
+                    logger.info(`[AN0] ✔ 绘图完成 | ${(elapsedMs / 1000).toFixed(2)}s · ${modelInfo} · 图=${images.length}→${savedAssistantImages.length}${drawTokens}${drawPreview}`)
                 } else {
                     logger.warn(`[AI-Plugin] 移动端仅绘图结果发送失败: request=${traceId}`)
                 }
@@ -4182,7 +4195,7 @@ ${imageHistorySuffix}` : trimmedUserText)
         } catch (error) {
             if (!signal.aborted) {
                 const code = error instanceof MobileAccountError ? error.code : task.phase === 'committing' ? 'memory_save_failed' : 'request_failed'
-                logger.error(`[AI-Plugin] 移动端仅绘图请求失败: request=${traceId}, phase=${task.phase}, code=${code}, elapsed=${Date.now() - requestStartedAt}ms, ${mobileErrorDiagnostic(error)}`)
+                logger.error(`[AN0] ✖ 绘图失败 | phase=${task.phase} · code=${code} · ${((Date.now() - requestStartedAt) / 1000).toFixed(2)}s · ${mobileErrorDiagnostic(error)}`)
                 send(socket, {
                     type: 'chat.error',
                     request_id: requestId,
@@ -4231,7 +4244,7 @@ ${imageHistorySuffix}` : trimmedUserText)
             const effectiveImages = images.length > 0 ? images : reloadedHistoryImages
             const imageParts = effectiveImages.map(image => ({ inline_data: { mime_type: image.mimeType, data: image.buffer.toString('base64') } }))
             stageStartedAt = Date.now()
-            logger.info(`[AI-Plugin] 移动端内容审核开始: request=${traceId}, text_chars=${promptText.length}, images=${imageParts.length}, context_turns=${history.length}`)
+            logger.debug(`[AN0] • 审核开始 | 字数=${promptText.length} · 图=${imageParts.length} · 历史=${history.length}`)
             const reviewRequest = await this._submit(session, socket, signal, () => reviewContentForSubmission({
                 client: this.client, text: promptText, imageParts, contextMessages: history.map(turn => ({ speaker: turn.role === 'model' ? '机器人此前' : '当前用户此前', text: getTurnText(turn) })),
                 requestId: traceId, stage: 'mobile_chat_input_safety', signal, suppressErrorDetails: true,
@@ -4241,13 +4254,13 @@ ${imageHistorySuffix}` : trimmedUserText)
             logMobileStage(traceId, 'mobile_chat_input_safety', stageStartedAt, `status=${review?.status || 'unknown'}, decision=${review?.decision || 'unknown'}, confidence=${Number(review?.confidence || 0).toFixed(2)}, categories=${review?.categories?.join(',') || 'none'}`)
             if (signal.aborted || socket.readyState !== 1) return
             if (!review?.allowed) {
-                logger.warn(`[AI-Plugin] 移动端对话未通过内容审核: request=${traceId}, status=${review?.status || 'unknown'}, reason=${review?.reasonCode || 'unknown'}, elapsed=${Date.now() - requestStartedAt}ms`)
+                logger.debug(`[AN0] ✖ 对话拦截 | 内容审核未通过 (status=${review?.status || 'unknown'} · reason=${review?.reasonCode || 'unknown'})`)
                 send(socket, { type: 'chat.blocked', request_id: requestId, message: getContentSafetyBlockMessage(review) }); return
             }
             let semanticMemory = ''
             if (this.client.enableVectorMemory && Config.enable_vector_memory !== false) {
                 stageStartedAt = Date.now()
-                logger.info(`[AI-Plugin] 移动端向量记忆检索开始: request=${traceId}, query_chars=${promptText.length}`)
+                logger.debug(`[AN0] • 向量检索 | 开始 (字数=${promptText.length})`)
                 const retrieval = await this._submit(session, socket, signal, () => buildAutoSemanticMemoryContext(this.conversationManager.db, promptText, {
                     actorUserId: owner, userId: owner, isMaster: false, allowCrossGroup: false,
                     maxChars: Math.min(Number(Config.VECTOR_AUTO_CONTEXT_MAX_CHARS) || 6000, 6000),
@@ -4256,7 +4269,7 @@ ${imageHistorySuffix}` : trimmedUserText)
                 semanticMemory = await abortable(retrieval.pending, signal)
                 logMobileStage(traceId, 'mobile_memory_vector', stageStartedAt, `context_chars=${semanticMemory.length}, hit=${semanticMemory ? 'yes' : 'no'}`)
             } else {
-                logger.info(`[AI-Plugin] 移动端向量记忆检索跳过: request=${traceId}, reason=disabled`)
+                logger.debug(`[AN0] • 向量检索 | 已关闭`)
             }
             const reference = { checkpoint: memory.incrementalCheckpoint, profile: memory.userProfileText, semantic: semanticMemory }
             const authorizedToolNames = mobileToolNames(
@@ -4280,7 +4293,7 @@ ${imageHistorySuffix}` : trimmedUserText)
                 && this.client._checkModelGroupNeedsVisionRelay(task.modelGroup)
             if (needsVisionRelay) {
                 stageStartedAt = Date.now()
-                logger.info(`[AI-Plugin] 移动端 Vision Relay 开始: request=${traceId}, model_group=${task.modelGroup}, images=${imageParts.length}`)
+                logger.info(`[AN0] • 视觉转译 | 开始处理 ${imageParts.length} 张图片 (group=${task.modelGroup})`)
                 const relaySubmission = await this._submit(session, socket, signal, () => relayImagesToVisionInBatches(
                     imageParts, promptText, this.client, {
                         signal,
@@ -4339,7 +4352,7 @@ ${imageHistorySuffix}` : trimmedUserText)
                 { role: 'user', parts: userParts }
             ]
             const toolResultChars = toolResult.observations.reduce((total, item) => total + item.length, 0)
-            logger.info(`[AI-Plugin] 移动端最终回复生成开始: request=${traceId}, model_group=${task.modelGroup}, max_tokens=${this.config.maxTokens}, history_turns=${history.length}, semantic_memory_chars=${semanticMemory.length}, tool_results=${toolResult.observations.length}, tool_outcomes=${toolResult.outcomes.length}, tool_result_chars=${toolResultChars}, images=${images.length}, reloaded_history_images=${reloadedHistoryImages.length}, model_images=${modelImageParts.length}, vision_relay=${needsVisionRelay}, input_chars=${promptText.length}`)
+            logger.debug(`[AN0] • 回复生成开始 | group=${task.modelGroup} · 历史=${history.length} · 工具结果=${toolResult.observations.length} · 图=${modelImageParts.length}`)
             const modelRequest = await this._submit(session, socket, signal, () => this.client.makeRequest('chat', { contents }, task.modelGroup, this.config.maxTokens,
                     { signal, requestId: traceId, stage: 'mobile_chat', suppressErrorDetails: true }))
             let result = await abortable(modelRequest.pending, signal)
@@ -4399,7 +4412,7 @@ ${imageHistorySuffix}` : trimmedUserText)
                     responseAudit.unsupportedToolClaim && 'unsupported_tool_claim',
                     responseAudit.unsupportedProfileClaim && 'unsupported_profile_claim'
                 ].filter(Boolean)
-                logger.warn(`[AI-Plugin] 移动端最终回复未通过状态校验，触发一次纠正重试: request=${traceId}, categories=${categories.join(',')}, output_chars=${responseAudit.rawText.length}`)
+                logger.warn(`[AN0] ↻ 回复校验 | 未通过 (categories=${categories.join(',')}) → 触发纠正重试`)
                 const retryContents = [
                     ...contents,
                     {
@@ -4427,7 +4440,7 @@ ${imageHistorySuffix}` : trimmedUserText)
                     result = retryResult
                     contents = retryContents
                     responseAudit = inspectFinalResponse(result)
-                    logger.info(`[AI-Plugin] 移动端最终回复纠正重试完成: request=${traceId}, output_chars=${responseAudit.rawText.length}, safe=${!responseAudit.emptyResponse && !responseAudit.planOnlyResponse && !responseAudit.leakedToolCallProtocol && !responseAudit.leakedInternalAnalysis && !responseAudit.unsupportedToolClaim && !responseAudit.unsupportedProfileClaim}`)
+                    logger.info(`[AN0] • 纠正完成 | safe=${!responseAudit.emptyResponse && !responseAudit.planOnlyResponse && !responseAudit.leakedToolCallProtocol && !responseAudit.leakedInternalAnalysis && !responseAudit.unsupportedToolClaim && !responseAudit.unsupportedProfileClaim} · 字数=${responseAudit.rawText.length}`)
                 } else {
                     logger.warn(`[AI-Plugin] 移动端最终回复纠正重试失败: request=${traceId}, error=${formatLogPreview(retryResult?.error || '模型无返回', 240)}`)
                 }
@@ -4438,14 +4451,14 @@ ${imageHistorySuffix}` : trimmedUserText)
                 || responseAudit.leakedInternalAnalysis
                 || responseAudit.unsupportedToolClaim
                 || responseAudit.unsupportedProfileClaim) {
-                logger.warn(`[AI-Plugin] 移动端最终回复校验失败，拒绝发送无依据答复: request=${traceId}, categories=${[
+                logger.warn(`[AN0] ✖ 回复拦截 | 校验未通过，拒绝发送 (categories=${[
                     responseAudit.emptyResponse && 'empty',
                     responseAudit.planOnlyResponse && 'plan_only',
                     responseAudit.leakedToolCallProtocol && 'tool_protocol',
                     responseAudit.leakedInternalAnalysis && 'internal_analysis',
                     responseAudit.unsupportedToolClaim && 'unsupported_tool_claim',
                     responseAudit.unsupportedProfileClaim && 'unsupported_profile_claim'
-                ].filter(Boolean).join(',')}`)
+                ].filter(Boolean).join(',')})`)
                 send(socket, { type: 'chat.error', code: 'unsafe_model_output', request_id: requestId })
                 return
             }
@@ -4454,7 +4467,7 @@ ${imageHistorySuffix}` : trimmedUserText)
             const hitCharLimit = output.length > this.config.maxOutputChars
             const outputTruncated = hitTokenLimit || hitCharLimit
             if (hitTokenLimit) {
-                logger.warn(`[AI-Plugin] 移动端回复触及模型输出上限被截断: request=${traceId}, finish_reason=${result.finishReason}, max_tokens=${this.config.maxTokens}, output_chars=${output.length}`)
+                logger.warn(`[AN0] ⚠ 回复截断 | finish_reason=${result.finishReason} · max_tokens=${this.config.maxTokens} · 字数=${output.length}`)
             }
             const boundedOutput = hitCharLimit
                 ? `${output.slice(0, this.config.maxOutputChars)}\n\n（回复过长，已截断）`
@@ -4551,7 +4564,9 @@ ${imageHistorySuffix}` : trimmedUserText)
                 })
                 const modelInfo = result.platform || 'unknown'
                 if (delivered) {
-                    logger.info(`[AI-Plugin] 对话回复已发送: request=${traceId}, scene=移动端私聊, 用户=${current.account.username}(${current.account.id}), ip=${state.peer || 'unknown'}, model=${modelInfo}, elapsed=${(elapsedMs / 1000).toFixed(2)}s, usage_input=${inputTokens ?? 'n/a'}, usage_output=${outputTokens ?? 'n/a'}, usage_incomplete=${usageIncomplete}, 图片=${images.length}, saved=true, 输出=${formatLogPreview(boundedOutput)}`)
+                    const chatTokens = (inputTokens !== null || outputTokens !== null) ? ` · tokens=${inputTokens ?? '?'}→${outputTokens ?? '?'}${usageIncomplete ? '(部分)' : ''}` : ''
+                    const chatImages = (images.length > 0 || savedAssistantImages.length > 0) ? ` · 图=${images.length}→${savedAssistantImages.length}` : ''
+                    logger.info(`[AN0] ✔ 回复完成 | ${(elapsedMs / 1000).toFixed(2)}s · ${modelInfo}${chatTokens}${chatImages}\n└─ 输出: ${formatLogPreview(boundedOutput)}`)
                 } else {
                     logger.warn(`[AI-Plugin] 移动端回复发送失败: request=${traceId}, output_chars=${boundedOutput.length}`)
                 }
@@ -4560,7 +4575,7 @@ ${imageHistorySuffix}` : trimmedUserText)
         } catch (error) {
             if (!signal.aborted) {
                 const code = error instanceof MobileAccountError ? error.code : task.phase === 'committing' ? 'memory_save_failed' : 'request_failed'
-                logger.error(`[AI-Plugin] 移动端对话请求失败: request=${traceId}, phase=${task.phase}, code=${code}, elapsed=${Date.now() - requestStartedAt}ms, ${mobileErrorDiagnostic(error)}`)
+                logger.error(`[AN0] ✖ 请求失败 | phase=${task.phase} · code=${code} · ${((Date.now() - requestStartedAt) / 1000).toFixed(2)}s · ${mobileErrorDiagnostic(error)}`)
             }
             if (!signal.aborted) send(socket, { type: 'chat.error', request_id: requestId,
                 code: error instanceof MobileAccountError ? error.code : task.phase === 'committing' ? 'memory_save_failed' : 'request_failed',

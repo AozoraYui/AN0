@@ -80,6 +80,22 @@ export function formatTokenUsageInfo(totalUsage, finalUsage) {
     return ` | ${label}输入Tokens: ${promptInfo} | ${label}输出Tokens: ${completionInfo}${finalTotalNote}${missingNote}`
 }
 
+function isAuxiliaryModelStage(stage = '') {
+    const s = String(stage || '').toLowerCase()
+    if (!s) return false
+    return /(?:safety|tool_plan|tool_discovery|tool_compile|tool_intent|agent_observer|agent_continuation|summary|profile)/.test(s)
+}
+
+function formatCompactUsage(usage) {
+    if (!usage || typeof usage !== 'object') return ''
+    const prompt = readUsageCount(usage.prompt_tokens ?? usage.input_tokens)
+    const completion = readUsageCount(usage.completion_tokens ?? usage.output_tokens)
+    const reasoning = readUsageCount(usage.completion_tokens_details?.reasoning_tokens ?? usage.reasoning_tokens)
+    if (prompt === null && completion === null) return ''
+    const thinkNote = reasoning !== null && reasoning > 0 ? `(思考${reasoning})` : ''
+    return ` · tokens=${prompt ?? '?'}→${completion ?? '?'}${thinkNote}`
+}
+
 function getRequestTraceSuffix(requestOptions = {}) {
     const requestId = String(requestOptions.requestId || '').replace(/[^\w:-]/g, '').slice(0, 100)
     if (!requestId) return ''
@@ -286,7 +302,7 @@ export class AiClient {
                             : content)
                         : payload.contents
                 }
-                logger.warn(`[AI-Plugin] 意图分析返回空消息，使用同一模型进行一次格式重试${traceSuffix}: ${provider.name}/${modelConfig.model_id}`)
+                logger.warn(`[AN0] ↻ 意图重试${traceSuffix} | ${provider.name}/${modelConfig.model_id} 返回空消息，重试一次`)
                 result = await this.attemptRequest('chat', retryPayload, provider, modelConfig.model_id, Number(requestOptions.maxTokens) || 1024, 30000, modelConfig, requestOptions)
             }
             const elapsedMs = Date.now() - startTime
@@ -296,14 +312,14 @@ export class AiClient {
                 this._recordModelSuccess(statusKey, elapsedMs)
                 this._recordProviderSuccess(provider.id)
                 this.scheduleModelStatusSave()
-                logger.info(`[AI-Plugin] 意图分析成功${traceSuffix}: ${provider.name}/${modelConfig.model_id}, 耗时 ${elapsed}s`)
+                logger.debug(`[AN0] • 意图模型${traceSuffix} | ${provider.name}/${modelConfig.model_id} (${elapsed}s)`)
                 return result
             }
             const failure = this._classifyRequestError(result.internalError || result.error)
             this._recordModelFail(statusKey, failure)
             this._recordProviderFail(provider.id, failure)
             this.scheduleModelStatusSave()
-            logger.warn(`[AI-Plugin] 意图分析失败${traceSuffix}: ${provider.name}/${modelConfig.model_id}, 耗时 ${elapsed}s${requestOptions.suppressErrorDetails ? `，错误详情已隐藏，${formatSafeFailureDiagnostic(failure)}` : `, 错误: ${result.error}`}`)
+            logger.warn(`[AN0] ⚠ 意图失败${traceSuffix} | ${provider.name}/${modelConfig.model_id} (${elapsed}s)${requestOptions.suppressErrorDetails ? ` · 错误详情已隐藏 (${formatSafeFailureDiagnostic(failure)})` : ` · ${result.error}`}`)
         }
         return null
     }
@@ -1334,12 +1350,12 @@ export class AiClient {
                 contentType: img.mimeType
             }))
             const { headers, body } = this._buildMultipartForm(fields, files)
-            logger.info(`[AI-Plugin] 模型 [${providerConfig.name} - ${modelId}] 直接使用 /images/edits（${images.length} 张参考图）`)
+            logger.debug(`[AN0] • 绘图接口 | ${providerConfig.name}/${modelId} 使用 /images/edits（${images.length} 张参考图）`)
             return { url, options: { method: 'POST', headers: { ...headers, ...commonHeaders }, body } }
         }
 
         const url = `${providerConfig.base_url}/images/generations`
-        logger.info(`[AI-Plugin] 模型 [${providerConfig.name} - ${modelId}] 直接使用 /images/generations`)
+        logger.debug(`[AN0] • 绘图接口 | ${providerConfig.name}/${modelId} 使用 /images/generations`)
         return {
             url,
             options: {
@@ -1569,7 +1585,7 @@ export class AiClient {
                 if (requestOptions.signal?.aborted) {
                     return { success: false, cancelled: true, error: '请求已取消', code: 'AGENT_CANCELLED' }
                 }
-                logger.info(`[AI-Plugin] 模型${traceSuffix} [${provider.name} - ${modelId}] 传输失败，重试当前请求一次`)
+                logger.warn(`[AN0] ↻ 传输重试${traceSuffix} | ${provider.name}/${modelId} 网络传输失败，重试一次`)
                 res = await fetchWithProxy(url, { ...options, signal: requestOptions.signal, autoDetectProxy: true, family: 4 })
             }
 
@@ -1608,7 +1624,7 @@ export class AiClient {
             if (result.success) {
                 this._recordTrackedUsage(result.usage ?? data.usage)
                 if (result.finishReason === 'length' || result.finishReason === 'max_tokens') {
-                    logger.warn(`[AI-Plugin] 模型${traceSuffix} [${provider.name} - ${modelId}] 响应达到输出上限被截断 (finish_reason=${result.finishReason}, max_tokens=${maxTokens})`)
+                    logger.warn(`[AN0] ⚠ 输出截断${traceSuffix} | ${provider.name}/${modelId} 触及上限 (finish_reason=${result.finishReason}, max_tokens=${maxTokens})`)
                 }
                 return {
                     success: true,
@@ -1641,7 +1657,7 @@ export class AiClient {
         } catch (err) {
             const errorText = this._formatRequestError(err)
             const failure = this._classifyRequestError(errorText)
-            logger.error(`[AI-Plugin] 模型${traceSuffix} [${provider.name} - ${modelId}] 请求失败: ${requestOptions.suppressErrorDetails ? `上游错误详情已隐藏，${formatSafeFailureDiagnostic(failure)}` : errorText}`)
+            logger.warn(`[AN0] ⚠ 候选失败${traceSuffix} | ${provider.name}/${modelId} · ${requestOptions.suppressErrorDetails ? `上游错误详情已隐藏 (${formatSafeFailureDiagnostic(failure)})` : errorText}`)
             return {
                 success: false,
                 error: requestOptions.suppressErrorDetails ? '模型请求失败' : errorText,
@@ -1760,7 +1776,7 @@ export class AiClient {
             if (timeout > 0) options.timeout = timeout
             options.allowPrivateNetwork = true
 
-            logger.info(`[AI-Plugin] 模型 [${provider.name} - ${modelId}] 使用 /images/edits（${images.length} 张参考图）`)
+            logger.debug(`[AN0] • 绘图接口 | ${provider.name}/${modelId} 使用 /images/edits（${images.length} 张参考图）`)
             const res = await fetchWithProxy(url, { ...options, signal, autoDetectProxy: true, family: 4 })
             if (!res.ok) throw new Error(`HTTP状态码: ${res.status}`)
 
@@ -1836,7 +1852,7 @@ export class AiClient {
             const multimodalPool = modelPool.filter(item => item.modelConfig?.multimodal !== false)
             if (multimodalPool.length > 0) {
                 modelPool = multimodalPool
-                logger.info(`[AI-Plugin] 检测到图片输入，将使用 ${multimodalPool.length} 个多模态对话模型`)
+                logger.info(`[AN0] • 多模态路由 | 检测到图片输入，将使用 ${multimodalPool.length} 个多模态对话模型`)
             } else {
                 lastError = `模型组 [${modelGroupKey}] 当前筛选范围内没有可用的多模态对话模型，无法直接处理图片。请启用 Vision Relay 或选择多模态供应商。`
                 logger.error(`[AI-Plugin] ${lastError}`)
@@ -1878,11 +1894,13 @@ export class AiClient {
                     this._recordModelSuccess(statusKey, elapsedMs)
                     this._recordProviderSuccess(provider.id)
                     this.scheduleModelStatusSave()
-                    if (traceSuffix) {
-                        const usageDiagnostic = formatUsageDiagnostic(result.usage)
-                        logger.info(`[AI-Plugin] 模型阶段请求成功${traceSuffix}: ${provider.name}/${modelId}, elapsed=${elapsedMs}ms, attempt=${attempt}${usageDiagnostic ? `, ${usageDiagnostic}` : ''}`)
+                    const compactUsage = formatCompactUsage(result.usage)
+                    const retryNote = attempt > 1 ? ` · 重试#${attempt}` : ''
+                    if (isAuxiliaryModelStage(requestOptions.stage)) {
+                        logger.debug(`[AN0] • 子阶段模型${traceSuffix} | ${provider.name}/${modelId} (${elapsed}s${retryNote}${compactUsage})`)
+                    } else {
+                        logger.info(`[AN0] • 模型生成${traceSuffix} | ${provider.name}/${modelId} (${elapsed}s${retryNote}${compactUsage})`)
                     }
-                    logger.debug(`[AI-Plugin] 请求成功: ${provider.name} (${modelId})，耗时 ${elapsed}s, 得分:${score?.toFixed(2)}`)
                     return { ...result, modelId }
                 }
 
@@ -1890,7 +1908,7 @@ export class AiClient {
 
                 const failure = this._classifyRequestError(result.internalError || result.error)
                 if (failure.scope === 'provider' && this._prioritizeProviderFallback(poolToTry, provider.id)) {
-                    logger.info(`[AI-Plugin] ${provider.name}(${modelId}) ${failure.reason || '供应商级失败'}，优先尝试其他供应商候选`)
+                    logger.warn(`[AN0] ↻ 模型切换${traceSuffix} | ${provider.name}/${modelId} (${failure.reason || '供应商级失败'}) → 优先切换其他供应商`)
                 }
                 this._recordModelFail(statusKey)
                 this._recordProviderFail(provider.id, failure)
@@ -1908,7 +1926,7 @@ export class AiClient {
             const errorMessage = requestOptions.suppressErrorDetails
                 ? `模型组 [${modelGroupKey}] 容灾失败：${attemptSummary}；上游错误详情已隐藏。`
                 : `模型组 [${modelGroupKey}] 容灾失败：${attemptSummary}\n具体错误:\n${lastError.trim() || '没有可用的健康供应商，已避免继续重试。'}`
-            logger.error(`[AI-Plugin] 模型组容灾失败${traceSuffix}: ${errorMessage}`)
+            logger.error(`[AN0] ✖ 模型失败${traceSuffix} | ${errorMessage}`)
             return { success: false, error: errorMessage }
         } else {
             if (modelGroupKey !== 'flash') {

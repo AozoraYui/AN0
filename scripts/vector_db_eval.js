@@ -175,7 +175,7 @@ try {
     const alsLogs = capturedLogs.slice(alsLogStart).join('\n')
     assert.match(alsLogs, /als isolation probe line/)
     assert.equal(alsLogs.includes('mobile-als-leak-test-42'), false, 'vector init logs must not inherit mobile request ALS context')
-    assert.equal(alsLogs.includes('source=mobile_client'), false, 'vector init logs must not inherit mobile source ALS context')
+    assert.equal(alsLogs.includes('source=mobile_client') || alsLogs.includes('[mobile '), false, 'vector init logs must not inherit mobile source ALS context')
     alsClient.shutdown()
 
     // 4. Corruption text detection & quarantineAndResetStorage safety + backup retention
@@ -492,7 +492,7 @@ class PersistentClient:
         const e2eLogs = capturedLogs.slice(e2eLogStart).join('\n')
         assert.match(e2eLogs, /Vector database ready/)
         assert.equal(e2eLogs.includes('mobile-e2e-als-777'), false, 'real child stdout/exit logs must not carry mobile requestId')
-        assert.equal(e2eLogs.includes('source=mobile_client'), false, 'real child stdout/exit logs must not carry mobile source')
+        assert.equal(e2eLogs.includes('source=mobile_client') || e2eLogs.includes('[mobile '), false, 'real child stdout/exit logs must not carry mobile source')
     } finally {
         e2eClient.shutdown()
         Config.VECTOR_SERVER_PORT = origPort

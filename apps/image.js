@@ -1,4 +1,4 @@
-import { formatLogPreview, pluginLogger as logger, runWithPluginLogContext } from '../utils/plugin_logger.js'
+import { formatLogPreview, formatShortId, pluginLogger as logger, runWithPluginLogContext } from '../utils/plugin_logger.js'
 import { getEventPlatformName, getEventPlatformSource } from '../utils/platform_compat.js'
 import plugin from '../../../lib/plugins/plugin.js'
 import { Config } from '../utils/config.js'
@@ -118,7 +118,7 @@ export class ImageHandler extends plugin {
 
         const directImageCount = (e.message || []).filter(segment => segment?.type === 'image').length
         const startTime = Date.now()
-        logger.info(`[AI-Plugin] 收到作图消息: 平台=${getEventPlatformName(e)}, request=${requestTraceId}, message_id=${e.message_id || e.seq || 'unknown'}, scene=${e.group_id ? `群 ${e.group_id}` : '私聊'}, 用户=${e.user_id || 'unknown'}, model_group=${modelGroupKey}, 图片=${directImageCount}, 引用=${(e.message || []).some(segment => segment?.type === 'reply')}, 输入=${formatLogPreview(e.msg)}`)
+        logger.info(`[AN0] ▶ 收到作图 | ${getEventPlatformName(e)} · ${e.group_id ? `群 ${e.group_id}` : '私聊'} · 用户=${formatShortId(e.user_id || 'unknown')} · group=${modelGroupKey}${directImageCount ? ` · 图=${directImageCount}` : ''}${(e.message || []).some(segment => segment?.type === 'reply') ? ' · 引用' : ''}\n└─ 输入: ${formatLogPreview(e.msg)}`)
 
         const cancellationHandle = registerAgentExecution({
             messageId: e.message_id || e.seq || '',
@@ -132,7 +132,7 @@ export class ImageHandler extends plugin {
             let allImages = []
             const replyImages = await takeSourceMsg(e, { img: true })
             throwIfCancelled()
-            logger.info(`[AI-Plugin] takeSourceMsg: replyImages=${Array.isArray(replyImages) ? replyImages.length : 0}, e.source=${!!e.source}, e.source?.seq=${e.source?.seq}, hasReplySeg=${!!e.message?.find(m => m.type === 'reply')}, replySegId=${e.message?.find(m => m.type === 'reply')?.id}, hasGetReply=${typeof e.getReply === 'function'}`)
+            logger.debug(`[AN0] • 引用检查 | replyImages=${Array.isArray(replyImages) ? replyImages.length : 0} · hasReplySeg=${!!e.message?.find(m => m.type === 'reply')}`)
             if (replyImages) allImages = allImages.concat(replyImages)
             const currentImages = (e.message || []).filter(m => m.type === "image").map(m => m.data?.url || m.url).filter(Boolean)
             if (currentImages.length > 0) allImages = allImages.concat(currentImages)
@@ -169,7 +169,7 @@ export class ImageHandler extends plugin {
 
             const processedImages = await processImagesInBatches(imagesToProcess, { signal, preserveAnimation: true })
             throwIfCancelled()
-            logger.info(`[AI-Plugin] 作图输入图片已处理: request=${requestTraceId}, 引用图=${Array.isArray(replyImages) ? replyImages.length : 0}, 当前消息图=${currentImages.length}, 待处理=${imagesToProcess.length}, 可用=${processedImages.length}`)
+            logger.debug(`[AN0] • 图片预处理 | 引用=${Array.isArray(replyImages) ? replyImages.length : 0} · 当前=${currentImages.length} · 可用=${processedImages.length}/${imagesToProcess.length}`)
 
             // 检查：有图片URL但全部处理失败，说明下载/转换出了问题
             if (imagesToProcess.length > 0 && processedImages.length === 0) {
@@ -277,7 +277,7 @@ export class ImageHandler extends plugin {
                     if (sendError) {
                         logger.error(`[AI-Plugin] 作图结果发送失败: request=${requestTraceId}, error=${formatLogPreview(sendError, 500)}`)
                     } else {
-                        logger.info(`[AI-Plugin] 作图结果已发送: request=${requestTraceId}, scene=${e.group_id ? `群 ${e.group_id}` : '私聊'}, 用户=${e.user_id || 'unknown'}, model=${result.platform || 'unknown'}, elapsed=${elapsed}s, output=image, preset=${isCustomCommand ? 'custom' : formatLogPreview(presetName, 80)}`)
+                        logger.info(`[AN0] ✔ 作图完成 | ${elapsed}s · ${result.platform || 'unknown'} · ${e.group_id ? `群 ${e.group_id}` : '私聊'} · preset=${isCustomCommand ? 'custom' : formatLogPreview(presetName, 80)}`)
                     }
                     await setMsgEmojiLike(e, sendError ? 10 : 144)
                 } else {
@@ -288,7 +288,7 @@ export class ImageHandler extends plugin {
                     if (sendError) {
                         logger.error(`[AI-Plugin] 作图文本结果发送失败: request=${requestTraceId}, error=${formatLogPreview(sendError, 500)}, 输出=${formatLogPreview(cleanResponseText)}`)
                     } else {
-                        logger.info(`[AI-Plugin] 作图请求返回文本并已发送: request=${requestTraceId}, scene=${e.group_id ? `群 ${e.group_id}` : '私聊'}, 用户=${e.user_id || 'unknown'}, model=${result.platform || 'unknown'}, elapsed=${elapsed}s, 输出=${formatLogPreview(cleanResponseText)}`)
+                        logger.info(`[AN0] ✔ 作图回复 | ${elapsed}s · ${result.platform || 'unknown'} · ${e.group_id ? `群 ${e.group_id}` : '私聊'}\n└─ 输出: ${formatLogPreview(cleanResponseText)}`)
                     }
                     throwIfCancelled()
                     await setMsgEmojiLike(e, sendError ? 10 : 144)
@@ -297,7 +297,7 @@ export class ImageHandler extends plugin {
                 await setMsgEmojiLike(e, 10)
                 throwIfCancelled()
                 const elapsed = ((Date.now() - startTime) / 1000).toFixed(2)
-                logger.error(`[AI-Plugin] 作图模型请求失败: request=${requestTraceId}, scene=${e.group_id ? `群 ${e.group_id}` : '私聊'}, 用户=${e.user_id || 'unknown'}, elapsed=${elapsed}s, error=${formatLogPreview(result.error || '未知错误', 500)}`)
+                logger.error(`[AN0] ✖ 作图失败 | ${elapsed}s · ${e.group_id ? `群 ${e.group_id}` : '私聊'} · ${formatLogPreview(result.error || '未知错误', 500)}`)
                 await e.reply(`❌ 请求失败 (${elapsed}s)\n错误: ${result.error || '未知错误'}`, true)
             }
         } catch (err) {

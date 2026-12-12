@@ -1,4 +1,4 @@
-import { formatLogPreview, formatLogValueSummary, pluginLogger as logger, runWithPluginLogContext } from '../utils/plugin_logger.js'
+import { formatLogPreview, formatLogValueSummary, formatShortId, pluginLogger as logger, runWithPluginLogContext } from '../utils/plugin_logger.js'
 import plugin from '../../../lib/plugins/plugin.js'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -788,7 +788,7 @@ async function summarizeAgentRound(client, modelGroupKey, task, round, observati
     const deterministic = summarizeDeterministicAgentRound(observations, plan)
     if (deterministic) {
         const traceLabel = requestOptions.traceId ? `, request=${requestOptions.traceId}` : ''
-        logger.info(`[AI-Plugin] Agent观察器使用确定性结果${traceLabel}: round=${round}, status=${deterministic.completionStatus}`)
+        logger.debug(`[AN0] • Agent观察${traceLabel} | r${round} 确定性结果=${deterministic.completionStatus}`)
         return deterministic
     }
     if (!client?.makeRequest || observations.length === 0) return null
@@ -835,7 +835,7 @@ ${observationText}
     const observerStartedAt = Date.now()
     const result = await client.makeRequest('chat', payload, modelGroupKey, 1024, requestOptions)
     const traceLabel = requestOptions.traceId ? `, request=${requestOptions.traceId}` : ''
-    logger.info(`[AI-Plugin] Agent观察器模型请求完成${traceLabel}: round=${round}, elapsed=${Date.now() - observerStartedAt}ms, success=${result?.success === true}`)
+    logger.debug(`[AN0] • Agent观察${traceLabel} | r${round} ${Date.now() - observerStartedAt}ms · success=${result?.success === true}`)
     if (!result.success || !result.data) {
         logger.warn(`[AI-Plugin] Agent观察摘要失败: ${result.error || '无返回'}`)
         return null
@@ -1542,7 +1542,7 @@ async function buildAutoFastChatContextBlock(client, db, e, triggerText = '', op
 
     const hasDirectImages = options.hasDirectImages === true
     if (hasDirectImages) {
-        logger.info('[AI-Plugin] 当前消息/引用消息已有直接图片输入，跳过畅聊自动上下文历史图片预读')
+        logger.debug('[AN0] • 上下文读图 | 已有直接图片输入，跳过历史图片预读')
     } else {
         const recentForwardImageFollowup = options.onlyRecentForward === true
             && shouldReadRecentForwardImagesForFollowup(triggerText, logs, options.actorUserId || e.user_id)
@@ -1571,7 +1571,7 @@ async function buildAutoFastChatContextBlock(client, db, e, triggerText = '', op
 
 
     block = truncateAutoFastChatContextBlock(block)
-    logger.info(`[AI-Plugin] 已注入畅聊自动上下文: ${title}, 条数=${logs.length}, 字符数=${block.length}`)
+    logger.debug(`[AN0] • 自动上下文 | ${title} · 条数=${logs.length} · ${block.length}字`)
     return block
 }
 
@@ -1667,7 +1667,7 @@ async function askMainModelForToolPlan(client, modelGroupKey, options = {}) {
 
     const planningStartedAt = Date.now()
     const traceLabel = traceId ? `, request=${traceId}` : ''
-    logger.info(`[AI-Plugin] 主模型工具规划开始${traceLabel}: 可用工具=${enabledTools.join(', ')}, 详细说明=${toolSummary.length}字, 历史条数=${history.length}, 有记忆=${Boolean(incrementalCheckpoint)}, 有图片=${hasImages}, 有近期图片=${hasRecentImages}, @成员=${mentions.join(', ') || '无'}`)
+    logger.debug(`[AN0] ⚙ 主模型规划开始${traceLabel} | 可用=${enabledTools.length} · 历史=${history.length} · 图=${hasImages}`)
 
     const prompt = `你现在处于工具规划阶段。你是主模型本人，需要基于完整上下文判断本轮是否需要调用工具；这不是最终回复。
 
@@ -1788,7 +1788,11 @@ ${agentRoundBlock}
     parsed.requires_followup_check = planMetadata.requiresFollowupCheck
     parsed.success_criteria = planMetadata.successCriteria
     const modelInfo = result.platform ? `, 模型=${result.platform}` : ''
-    logger.info(`[AI-Plugin] 主模型工具规划完成${traceLabel}${modelInfo}: elapsed=${planningElapsedMs}ms, need_tools=${parsed.need_tools}, tools=${parsed.tool_plan.map(t => t.tool).join(', ') || '无'}, reason=${String(parsed.reason || '').slice(0, 160)}`)
+    if (parsed.need_tools) {
+        logger.info(`[AN0] ⚙ 工具规划 | ${parsed.tool_plan.map(t => t.tool).join(', ') || '无'} (${(planningElapsedMs / 1000).toFixed(2)}s${result.platform ? ` · ${result.platform}` : ''})`)
+    } else {
+        logger.debug(`[AN0] ⚙ 工具规划 | 无需工具 (${(planningElapsedMs / 1000).toFixed(2)}s)`)
+    }
     return parsed
 }
 
@@ -1961,7 +1965,7 @@ export class ChatHandler extends plugin {
         const traceMessageId = String(e.message_id || e.seq || startTime).replace(/[^\w:-]/g, '').slice(0, 100)
         const requestTraceId = requestId || `${traceGroupId}:${traceMessageId}`
         const inputImageCount = (e.message || []).filter(segment => segment?.type === 'image').length
-        logger.info(`[AI-Plugin] 收到对话消息: 平台=${getEventPlatformName(e)}, request=${requestTraceId}, message_id=${e.message_id || e.seq || 'unknown'}, scene=${e.group_id ? `群 ${e.group_id}` : '私聊'}, 用户=${e.user_id || 'unknown'}, mode=${e._singleMode ? 'single' : 'chat'}, model_group=${modelGroupKey}, 图片=${inputImageCount}, 引用=${(e.message || []).some(segment => segment?.type === 'reply')}, 输入=${formatLogPreview(userMessage)}`)
+        logger.info(`[AN0] ▶ 收到消息 | ${getEventPlatformName(e)} · ${e.group_id ? `群 ${e.group_id}` : '私聊'} · 用户=${formatShortId(e.user_id || 'unknown')} · ${e._singleMode ? 'single' : 'chat'}/${modelGroupKey}${inputImageCount ? ` · 图=${inputImageCount}` : ''}${(e.message || []).some(segment => segment?.type === 'reply') ? ' · 引用' : ''}\n└─ 输入: ${formatLogPreview(userMessage)}`)
         let allImages = []
 
         try {
@@ -2847,7 +2851,7 @@ ${visualDescription}`
                             })
                             if (agentTask?.taskId) {
                                 cancellationHandle?.bindTask(agentTask.taskId)
-                                logger.info(`[AI-Plugin] Agent 创建任务: ${agentTask.taskId}, risk=${agentTask.riskLevel}, objective=${agentTask.objective.slice(0, 120)}`)
+                                logger.debug(`[AN0] ⚙ Agent任务 | 已创建 ${agentTask.taskId} (risk=${agentTask.riskLevel})`)
                             }
                         } catch (err) {
                             logger.warn(`[AI-Plugin] Agent任务创建失败: ${err.message}`)
@@ -4374,7 +4378,7 @@ ${visualDescription}`
                     }
                 }
 
-                logger.info(`[AI-Plugin] 对话回复已发送: request=${requestTraceId}, scene=${e.group_id ? `群 ${e.group_id}` : '私聊'}, 用户=${e.user_id || 'unknown'}, model=${result.platform || 'unknown'}, elapsed=${elapsed}s, tokens=${tokenInfo.replace(/^\s*\|\s*/, '') || 'n/a'}, 输出=${formatLogPreview(finalResponseText)}`)
+                logger.info(`[AN0] ✔ 回复完成 | ${elapsed}s · ${result.platform || 'unknown'} · ${e.group_id ? `群 ${e.group_id}` : '私聊'}${tokenInfo ? ` · ${tokenInfo.replace(/^\s*\|\s*/, '')}` : ''}\n└─ 输出: ${formatLogPreview(finalResponseText)}`)
 
                 if (webResearchUsed
                     && hasInsufficientWebEvidenceForRequirements(webEvidenceState, webResearchRequirements)

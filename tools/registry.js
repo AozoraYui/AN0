@@ -712,7 +712,7 @@ class ToolRegistry {
             throw new Error('Tool must have name and execute method')
         }
         this.tools.set(tool.name, tool)
-        logger.info(`[AI-Plugin] 工具已注册: ${tool.name}`)
+        logger.debug(`[AN0] • 工具注册 | ${tool.name}`)
     }
 
     /** 获取工具 */
@@ -773,7 +773,7 @@ class ToolRegistry {
         if (!instruction || available.length === 0 || !client) {
             return { mode: 'chat', tools: [], confidence: 0, reason: '没有可分析的当前指令或可用工具' }
         }
-        logger.info(`[AI-Plugin] 语义工具发现开始${traceSuffix}: 可用工具=${available.join(',')}, 输入字符数=${String(instruction).length}, 有图片=${options.hasImages === true}`)
+        logger.debug(`[AN0] ⚙ 工具发现开始${traceSuffix} | 可用=${available.length} · 字数=${String(instruction).length} · 图=${options.hasImages === true}`)
 
         const maxTools = Math.max(1, Math.min(10, Number(options.maxTools) || 8))
         const catalog = this.getToolSummaryLines(available).join('\n')
@@ -839,7 +839,7 @@ ${instruction}
                 ? rawMode
                 : (tools.length > 0 ? 'task' : 'ambiguous')
             const confidence = Math.max(0, Math.min(1, Number(parsed.confidence) || 0))
-            logger.info(`[AI-Plugin] 语义工具发现完成${traceSuffix}: model=${result.platform || 'unknown'}, mode=${mode}, confidence=${confidence.toFixed(2)}, tools=${tools.join(',') || 'none'}, reason=${formatLogPreview(parsed.reason || '', 120)}`)
+            logger.debug(`[AN0] ⚙ 工具发现${traceSuffix} | mode=${mode}(${confidence.toFixed(2)}) · tools=${tools.join(',') || 'none'} · model=${result.platform || 'unknown'}`)
             return {
                 mode,
                 tools,
@@ -1036,8 +1036,8 @@ ${instruction}
             }
         }
 
-        const argsSummary = isMobile ? `参数字段=${Object.keys(args).join(',') || 'none'}` : `参数: ${JSON.stringify(args)}`
-        logger.info(`[AI-Plugin] 调用工具: ${name}${traceSuffix}, ${argsSummary}`)
+        const argsSummary = isMobile ? `参数字段=${Object.keys(args).join(',') || 'none'}` : `参数=${formatLogPreview(JSON.stringify(args), 240)}`
+        logger.info(`[AN0] ⚙ 工具调用${traceSuffix} | ${name} · ${argsSummary}`)
         const startedAt = Date.now()
         try {
             const result = await tool.execute(args, { ...executionContext, isMaster, delegatedMobileAdmin: delegatedMobileAdminTool })
@@ -1052,15 +1052,15 @@ ${instruction}
                 const failureSummary = isMobile
                     ? safeToolResultSummary(result)
                     : (typeof result === 'string' ? result : JSON.stringify(result).slice(0, 300))
-                logger.warn(`[AI-Plugin] 工具 ${name} 业务失败${traceSuffix}: ${failureSummary}, elapsed=${Date.now() - startedAt}ms`)
+                logger.warn(`[AN0] ✖ 工具失败${traceSuffix} | ${name} (${((Date.now() - startedAt) / 1000).toFixed(2)}s) · ${failureSummary}`)
             } else {
-                logger.info(`[AI-Plugin] 工具 ${name} 执行成功${traceSuffix}, elapsed=${Date.now() - startedAt}ms`)
+                logger.info(`[AN0] ⚙ 工具完成${traceSuffix} | ${name} (${((Date.now() - startedAt) / 1000).toFixed(2)}s)`)
             }
             return { success: true, data: result, protocol }
         } catch (err) {
             if (isAgentCancellationError(err, executionContext.signal)) throw err
-            if (isMobile) logger.error(`[AI-Plugin] 工具 ${name} 执行失败${traceSuffix}: error_type=${safeErrorType(err)}, elapsed=${Date.now() - startedAt}ms`)
-            else logger.error(`[AI-Plugin] 工具 ${name} 执行失败:`, err)
+            if (isMobile) logger.error(`[AN0] ✖ 工具异常${traceSuffix} | ${name} (${((Date.now() - startedAt) / 1000).toFixed(2)}s) · error_type=${safeErrorType(err)}`)
+            else logger.error(`[AN0] ✖ 工具异常 | ${name}:`, err)
             return {
                 success: false,
                 error: err.message,
@@ -1248,7 +1248,7 @@ ${instruction}
                 validCalls = validCalls.filter(call => call.name !== 'web_search')
             }
             if (validCalls.length === directCalls.length) {
-                logger.info(`[AI-Plugin] 主模型计划参数已通过 Schema 与意图校验，跳过二次工具编译${traceSuffix}: ${validCalls.map(call => call.name).join(', ')}`)
+                logger.debug(`[AN0] ⚙ 工具直编${traceSuffix} | ${validCalls.map(call => call.name).join(', ')}`)
                 return {
                     intent: mainPlan.resolved_request || mainPlan.reason || '',
                     tools: validCalls,
@@ -1260,7 +1260,7 @@ ${instruction}
             logger.warn(`[AI-Plugin] 主模型直接参数被安全过滤，转入工具编译器复核${traceSuffix}: ${guarded.blocked.map(call => call.name).join(', ')}`)
         }
 
-        logger.info(`[AI-Plugin] 工具计划编译开始${traceSuffix}: 主模型计划=${plannedToolNames.join(', ') || '无'}, 可用工具=${enabledTools.join(', ')}, 详细说明=${toolDescriptionText.length}字, 有图片=${hasImages}, 有近期图片=${hasRecentImages}, @成员=${mentionedUserIds.join(', ') || '无'}`)
+        logger.debug(`[AN0] ⚙ 工具编译开始${traceSuffix} | 主计划=${plannedToolNames.join(', ') || '无'} · 可用=${enabledTools.length}`)
 
         const compilePrompt = `当前时间：${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日。
 你是工具调用编译器，相当于主模型的协处理器。主模型已经读取完整上下文并决定了是否需要工具；你不要重新判断用户真实意图，只把主模型的工具计划编译成可执行 JSON。
@@ -1355,9 +1355,9 @@ ${JSON.stringify(mainPlan, null, 2)}
 
             const analysisText = String(result.data || '').trim()
             const modelInfo = result.platform ? ` [${result.platform}]` : ''
-            logger.info(suppressDetails
-                ? `[AI-Plugin] 工具计划编译${modelInfo}${traceSuffix} 收到模型响应: 字符数=${analysisText.length}`
-                : `[AI-Plugin] 工具计划编译${modelInfo}${traceSuffix} 返回: "${analysisText.slice(0, 300)}"`)
+            logger.debug(suppressDetails
+                ? `[AN0] ⚙ 工具编译响应${modelInfo}${traceSuffix} | 字符数=${analysisText.length}`
+                : `[AN0] ⚙ 工具编译响应${modelInfo}${traceSuffix} | "${analysisText.slice(0, 300)}"`)
 
             const parsed = this._parseJsonFromText(analysisText)
             if (!parsed) {
@@ -1398,7 +1398,11 @@ ${JSON.stringify(mainPlan, null, 2)}
             }
 
             const intent = parsed.intent || mainPlan.resolved_request || mainPlan.reason || ''
-            logger.info(`[AI-Plugin] 工具计划编译决定调用 ${validCalls.length} 个工具${traceSuffix}: ${validCalls.map(t => t.name).join(', ')}`)
+            if (validCalls.length > 0) {
+                logger.info(`[AN0] ⚙ 工具编译${traceSuffix} | ${validCalls.map(t => t.name).join(', ')}`)
+            } else {
+                logger.debug(`[AN0] ⚙ 工具编译${traceSuffix} | 无授权可执行工具`)
+            }
             return { intent, tools: validCalls, blockedTools: guarded.blockedDetails, routedBy: 'main_model_plan', routeStatus: 'completed' }
         } catch (err) {
             if (options.signal?.aborted || isAgentCancellationError(err)) throw err
@@ -1434,11 +1438,11 @@ ${JSON.stringify(mainPlan, null, 2)}
         const fullMessage = String(userMessage || '').trim()
         const traceSuffix = getToolTraceSuffix(options, 'tool_intent')
 
-        logger.info(`[AI-Plugin] 工具路由开始${traceSuffix}: 候选工具=${enabledTools.join(',')}, 输入字符数=${fullMessage.length}, 历史轮数=${recentHistory.length}, 记忆摘要字符数=${String(memorySummary || '').length}, 链接数=${Array.isArray(candidateUrls) ? candidateUrls.length : 0}, 有图片=${hasImages}`)
+        logger.debug(`[AN0] ⚙ 工具路由开始${traceSuffix} | 候选=${enabledTools.join(',')} · 字数=${fullMessage.length} · 图=${hasImages}`)
 
         const toolDescriptions = this.getToolDetailedLines(enabledTools)
         const toolDescriptionText = toolDescriptions.join('\n\n')
-        logger.info(`[AI-Plugin] 工具路由使用详细工具说明${traceSuffix}: 工具数=${enabledTools.length}, 详细说明=${toolDescriptionText.length}字`)
+        logger.debug(`[AN0] ⚙ 工具路由说明${traceSuffix} | 工具数=${enabledTools.length} · ${toolDescriptionText.length}字`)
 
         // 构建最近对话上下文（只提取文本，忽略图片）
         let contextBlock = ''
@@ -1560,7 +1564,7 @@ ${toolDescriptionText}
 
             const analysisText = result.data.trim()
             const modelInfo = result.platform ? ` [${result.platform}]` : ''
-            logger.info(`[AI-Plugin] 工具路由${modelInfo}${traceSuffix} 收到模型响应: 字符数=${analysisText.length}`)
+            logger.debug(`[AN0] ⚙ 工具路由响应${modelInfo}${traceSuffix} | 字符数=${analysisText.length}`)
 
             // 兼容对象 {intent, tools: [...]} 与数组 [{...}]，优先按外层起始定界符解析避免截断 intent
             const parsed = this._parseJsonFromText(analysisText)
@@ -1584,7 +1588,7 @@ ${toolDescriptionText}
 
             // 提取意图分析
             let intent = parsed.intent || ''
-            logger.info(`[AI-Plugin] 工具路由解析完成${traceSuffix}: intent=${formatLogPreview(intent, 160)}, 模型候选=${tools.map(tool => tool?.name || 'unknown').join(',') || 'none'}`)
+            logger.debug(`[AN0] ⚙ 工具路由解析${traceSuffix} | 候选=${tools.map(tool => tool?.name || 'unknown').join(',') || 'none'} · intent=${formatLogPreview(intent, 120)}`)
 
             // 过滤非法工具调用
             let validCalls = tools.filter(t => {
@@ -1646,7 +1650,11 @@ ${toolDescriptionText}
             }
             validCalls = guarded.tools
 
-            logger.info(`[AI-Plugin] 工具路由决定${traceSuffix}: requested=${tools.length}, authorized=${validCalls.length}, tools=${validCalls.map(t => t.name).join(', ') || 'none'}`)
+            if (validCalls.length > 0) {
+                logger.info(`[AN0] ⚙ 工具规划${traceSuffix} | ${validCalls.map(t => t.name).join(', ')}`)
+            } else {
+                logger.debug(`[AN0] ⚙ 工具规划${traceSuffix} | 无需工具 (候选=${tools.length})`)
+            }
             return { intent, tools: validCalls, blockedTools: guarded.blockedDetails, routedBy: 'intent_model', routeStatus: 'completed' }
         } catch (err) {
             logger.warn(`[AI-Plugin] 工具路由失败${traceSuffix}: error_type=${safeErrorType(err)}`)

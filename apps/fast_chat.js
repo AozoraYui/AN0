@@ -1,4 +1,4 @@
-import { formatLogPreview, formatLogValueSummary, pluginLogger as logger, runWithPluginLogContext } from '../utils/plugin_logger.js'
+import { formatLogPreview, formatLogValueSummary, formatShortId, pluginLogger as logger, runWithPluginLogContext } from '../utils/plugin_logger.js'
 import crypto from 'node:crypto'
 import plugin from '../../../lib/plugins/plugin.js'
 import { Config } from '../utils/config.js'
@@ -1294,7 +1294,7 @@ export class FastChatHandler extends plugin {
         if (!trigger.triggered) {
             if (trigger.forceReadCurrentImages && normalized.currentImageCount > 0) {
                 const messageKind = (normalized.instructionText || '').trim() ? '图文混合' : '纯图片'
-                logger.info(`[AI-Plugin] [畅聊] ${messageKind}消息未触发回复，开始静默读图入库: 图片=${normalized.currentImageCount}`)
+                logger.debug(`[AN0] • 静默读图 | 群 ${normalized.groupId} ${messageKind}消息入库 (图=${normalized.currentImageCount})`)
                 void persistCurrentMessageImageMemory(this.client, this.conversationManager.db, normalized, {
                     reason: '静默读图', isAdmin: e.isMaster === true
                 })
@@ -1305,11 +1305,11 @@ export class FastChatHandler extends plugin {
             return false
         }
         if (trigger.forceReadCurrentImages && normalized.currentImageCount > 0) {
-            logger.info(`[AI-Plugin] [畅聊] 图片消息同时命中回复触发条件: reason=${trigger.reason}, 图片=${normalized.currentImageCount}`)
+            logger.debug(`[AN0] • 畅聊读图 | 同时命中回复触发 (reason=${trigger.reason} · 图=${normalized.currentImageCount})`)
         }
 
         const replyRequestId = requestId
-        logger.info(`[AI-Plugin] [畅聊] 收到触发消息: 平台=${getEventPlatformName(e)}, request=${replyRequestId}, reason=${trigger.reason}, 群=${normalized.groupId}, 用户=${normalized.userId}, message_id=${normalized.messageId}, 图片=${normalized.currentImageCount}, 输入=${formatLogPreview(normalized.currentText || normalized.instructionText)}`)
+        logger.info(`[AN0] ▶ 收到畅聊 | ${getEventPlatformName(e)} · 群 ${normalized.groupId} · 用户=${formatShortId(normalized.userId)} · 触发=${trigger.reason}${normalized.currentImageCount ? ` · 图=${normalized.currentImageCount}` : ''}\n└─ 输入: ${formatLogPreview(normalized.currentText || normalized.instructionText)}`)
 
         const cooldownMs = Math.max(0, Number(Config.FAST_CHAT_REPLY_COOLDOWN_MS) || 0)
         const cooldownKey = String(e.group_id)
@@ -2351,9 +2351,9 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
                 return
             }
         }
-        logger.info(`[AI-Plugin] [畅聊] 回复已发送: request=${replyRequestId}, 群=${normalized.groupId}, 用户=${normalized.userId}, model=${result.platform || 'unknown'}, elapsed=${((Date.now() - replyStartedAt) / 1000).toFixed(2)}s, 输出=${formatLogPreview(replyText)}`)
+        logger.info(`[AN0] ✔ 畅聊完成 | ${((Date.now() - replyStartedAt) / 1000).toFixed(2)}s · ${result.platform || 'unknown'} · 群 ${normalized.groupId}\n└─ 输出: ${formatLogPreview(replyText)}`)
         if (shouldCaptureCurrentImageMemory && !imageMemorySummary && imageParts.length > 0) {
-            logger.info('[AI-Plugin] [畅聊] 前台回复已发送，启动独立后台视觉摘要')
+            logger.debug('[AN0] • 后台读图 | 前台回复已发送，启动独立后台视觉摘要')
             try {
                 imageMemorySummary = await buildDirectImageMemoryFallback(this.client, imageParts, normalized)
             } catch (err) {
@@ -2387,7 +2387,7 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
                 logger,
                 logPrefix: '[AI-Plugin] [畅聊] Agent任务'
             })
-            logger.info(`[AI-Plugin] [畅聊] Agent任务已收尾: ${fastAgentTask.taskId}, status=${fastAgentTask.status}`)
+            logger.debug(`[AN0] ⚙ 畅聊Agent | 已收尾 ${fastAgentTask.taskId} (status=${fastAgentTask.status})`)
         }
         await this.saveFastChatToPersonalHistory(e, { ...normalized, memoryUserId }, replyText, {
             startedAt: replyStartedAt,
@@ -2452,13 +2452,13 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
                 }
             ]
             await this.conversationManager.appendUserHistory(userId, compactConversationHistory(updatedHistory))
-            logger.info(`[AI-Plugin] [畅聊] 已同步畅聊记录到用户 ${userId} 的普通对话记忆`)
+            logger.debug(`[AN0] • 记忆同步 | 已同步畅聊记录至用户 ${formatShortId(userId)}`)
 
             const summaryCounter = await this.conversationManager.advanceAutoSummaryCounter(userId)
             if (summaryCounter.disabled) {
                 logger.debug(`[AI-Plugin] [畅聊] 自动增量总结已关闭: AUTO_SUMMARY_THRESHOLD=${Config.AUTO_SUMMARY_THRESHOLD}`)
             } else if (!summaryCounter.error) {
-                logger.info(`[AI-Plugin] [畅聊] 用户 ${userId} 自动增量总结计数: ${summaryCounter.count}/${summaryCounter.threshold} 轮`)
+                logger.debug(`[AN0] • 总结计数 | 用户 ${formatShortId(userId)} ${summaryCounter.count}/${summaryCounter.threshold} 轮`)
             }
 
             if (summaryCounter.shouldTrigger) {
