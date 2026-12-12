@@ -2663,6 +2663,29 @@ try {
         assert.equal(bobUnpushed.memory.shared_with_qq, false)
     } finally { await adminBindFixture.cleanup() }
 
+    // Heartbeat background-freeze tolerance: authenticated client survives transient missed pongs, unauthenticated does not
+    const hbFixture = await fixture({ registration_mode: 'open' })
+    try {
+        const authWire = await hbFixture.connect({ autoPong: false })
+        await authWire.wait('server.hello')
+        await register(authWire, 'hb_user')
+        const unauthWire = await hbFixture.connect({ autoPong: false })
+        await unauthWire.wait('server.hello')
+
+        // Tick 1: sets alive=false and sends ping to both
+        await hbFixture.server._heartbeat()
+        // Tick 2 & 3 (60s without pong): unauthenticated socket is terminated, authenticated socket stays open!
+        await hbFixture.server._heartbeat()
+        await hbFixture.server._heartbeat()
+        await new Promise(r => setTimeout(r, 40))
+        assert.notEqual(unauthWire.socket.readyState, WebSocket.OPEN)
+        assert.equal(authWire.socket.readyState, WebSocket.OPEN)
+
+        // When client wakes from background and sends a JSON ping, missedPings resets cleanly
+        const pong = await authWire.request({ type: 'ping', id: 'wake-1' }, 'pong')
+        assert.equal(pong.id, 'wake-1')
+    } finally { await hbFixture.cleanup() }
+
         console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, 5m invite/onboarding access codes, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {
     process.chdir(cwd)

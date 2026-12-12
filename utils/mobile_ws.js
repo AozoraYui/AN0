@@ -1140,7 +1140,7 @@ export class MobileWsServer {
     _acceptConnection(socket, peer, clientInfo = null, handshake = null) {
         if (this.stopping || this.connections.size >= this.config.maxConnections) { close(socket, 1013, 'server busy'); return }
         const effectiveHandshake = handshake || { scope: 'global', accessVersion: this.accessKey.version }
-        const state = { session: null, queue: Promise.resolve(), queuedFrames: 0, activeRequests: new Map(), pendingApprovals: new Map(), activeMediaTransfers: new Map(), imageUploads: new Map(), alive: true, lastActivity: Date.now(), peer, clientInfo, handshake: effectiveHandshake,
+        const state = { session: null, queue: Promise.resolve(), queuedFrames: 0, activeRequests: new Map(), pendingApprovals: new Map(), activeMediaTransfers: new Map(), imageUploads: new Map(), alive: true, missedPings: 0, lastActivity: Date.now(), peer, clientInfo, handshake: effectiveHandshake,
             accessVersion: this.accessKey.version, failedAuth: 0, rateId: randomUUID() }
         this.connections.add(socket); this.connectionStates.set(socket, state)
         const baseAuthMs = this.config.authTimeoutSeconds * 1000
@@ -1165,7 +1165,7 @@ export class MobileWsServer {
                 .finally(() => { state.queuedFrames-- })
         })
         socket.on('ping', data => { if (frameAllowed()) socket.pong(data) })
-        socket.on('pong', () => { if (frameAllowed()) state.alive = true })
+        socket.on('pong', () => { if (frameAllowed()) { state.alive = true; state.missedPings = 0; state.lastActivity = Date.now() } })
         socket.on('close', () => {
             clearTimeout(state.authTimer)
             for (const pending of state.pendingApprovals.values()) pending.cancel('disconnected')
@@ -1357,7 +1357,7 @@ export class MobileWsServer {
     }
     async _handleFrame(socket, state, data, binary) {
         if (this.stopping || socket.readyState !== 1) return
-        state.alive = true; state.lastActivity = Date.now()
+        state.alive = true; state.missedPings = 0; state.lastActivity = Date.now()
         if (binary) { close(socket, 1003, 'text frames only'); return }
         let message
         try { message = JSON.parse(data.toString('utf8')) }
@@ -1458,7 +1458,7 @@ export class MobileWsServer {
                         this._error(socket, message, 'onboarding_register_only', '临时接入码仅可用于注册新账号'); return
                     }
                     if (message.type === 'account.login') result = await this._authOperation(() => this.accountStore.login(message.username, message.password, message.device_name))
-                    else result = await this.accountStore.resumeSession(message.token, message.device_name)
+                    else { if (socket.readyState !== 1) return; result = await this.accountStore.resumeSession(message.token, message.device_name) }
                     if (result && state.handshake?.scope === 'client_key' && result.account.id !== state.handshake.accountId) {
                         if (message.type === 'account.login') {
                             await this.accountStore.logout(result.sessionId, result.tokenVersion).catch(() => {})
@@ -4760,16 +4760,30 @@ ${imageHistorySuffix}` : trimmedUserText)
         } catch (error) { logger.warn(`[AI-Plugin] 移动端自动记忆总结未完成，将在后续对话重试${traceId ? `: request=${traceId}` : ''}, ${mobileErrorDiagnostic(error)}`) }
     }
     async _heartbeat() {
+        const now = Date.now()
         for (const [socket, state] of this.connectionStates) {
-            if (!state.alive || (!state.activeRequests.size && Date.now() - state.lastActivity > 15 * 60 * 1000)) { socket.terminate(); continue }
+            const isAuth = Boolean(state.session)
+            const maxMissedPings = isAuth ? 20 : 2
+            const maxIdleMs = isAuth ? 30 * 60 * 1000 : 5 * 60 * 1000
+            if (!state.alive) {
+                state.missedPings = (state.missedPings || 0) + 1
+            } else {
+                state.missedPings = 0
+            }
+            if (state.missedPings >= maxMissedPings || (!state.activeRequests.size && now - state.lastActivity > maxIdleMs)) {
+                socket.terminate()
+                continue
+            }
             state.alive = false
-            try { socket.ping() } catch { socket.terminate() }
+            if (state.missedPings === 0 || !isAuth || state.missedPings % 3 === 0) {
+                try { socket.ping() } catch { socket.terminate(); continue }
+            }
             if (state.session) {
                 try { await this._authorized(socket, state) } catch { this._invalidateSocket(socket, 'session_expired') }
             }
         }
-        for (const [key, bucket] of this.rateLimits) if (bucket.until <= Date.now()) this.rateLimits.delete(key)
-        for (const [key, expiry] of this.recentRequests) if (expiry <= Date.now()) this.recentRequests.delete(key)
+        for (const [key, bucket] of this.rateLimits) if (bucket.until <= now) this.rateLimits.delete(key)
+        for (const [key, expiry] of this.recentRequests) if (expiry <= now) this.recentRequests.delete(key)
     }
     close() {
         if (this.closePromise) return this.closePromise
