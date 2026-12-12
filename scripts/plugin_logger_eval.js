@@ -81,6 +81,12 @@ await Promise.all([
         logger.info('官方 Bot 请求开始')
         await new Promise(resolve => setTimeout(resolve, 1))
         logger.info('官方 Bot 请求继续')
+    }),
+    runWithPluginLogContext({ source: 'mobile_client', ip: '203.0.113.42', requestId: 'mobile-req-1' }, async () => {
+        logger.info('移动端带真实 IP 请求')
+    }),
+    runWithPluginLogContext({ source: 'mobile_client', ip: 'not-an-ip\nspoof', requestId: 'mobile-req-2' }, async () => {
+        logger.info('移动端非法 IP 过滤')
     })
 ])
 logger.info('上下文外日志')
@@ -100,6 +106,9 @@ assert.match(content, /\[source=qq request=group:100:10\] QQ 请求开始/)
 assert.match(content, /\[source=qq request=group:100:10\] QQ 请求继续/)
 assert.match(content, /\[source=qq_official_bot request=group:200:20\] 官方 Bot 请求开始/)
 assert.match(content, /\[source=qq_official_bot request=group:200:20\] 官方 Bot 请求继续/)
+assert.match(content, /\[source=mobile_client ip=203\.0\.113\.42 request=mobile-req-1\] 移动端带真实 IP 请求/)
+assert.match(content, /\[source=mobile_client request=mobile-req-2\] 移动端非法 IP 过滤/)
+assert.doesNotMatch(content, /not-an-ip/)
 assert.doesNotMatch(content, /\[source=qq request=group:100:10\] 官方 Bot/)
 assert.match(content, /\[INFO\] 上下文外日志/)
 assert.equal(fs.statSync(logDir).mode & 0o777, 0o700)

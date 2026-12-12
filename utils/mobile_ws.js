@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { isIP } from 'node:net'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -974,11 +975,12 @@ export class MobileWsServer {
         this.wsServer = new WebSocketServer({ noServer: true, maxPayload: MAX_MOBILE_WS_FRAME_BYTES, perMessageDeflate: false, clientTracking: false, autoPong: false })
         this.httpServer.on('upgrade', async (request, socket, head) => {
             const origin = request.headers.origin, peer = mobilePeer(request, this.config.trustProxy)
-            if (this.stopping) { this._rejectUpgrade(socket, 503, 'server_busy'); return }
-            if (request.url !== this.config.path || (origin && !this.config.allowedOrigins.includes(origin))) { this._rejectUpgrade(socket, 403, 'invalid_endpoint'); return }
-            if (!peer) { this._rejectUpgrade(socket, 403, 'invalid_proxy'); return }
+            const auditPeer = peer || mobilePeer(request, false) || ''
+            if (this.stopping) { this._rejectUpgrade(socket, 503, 'server_busy', auditPeer); return }
+            if (request.url !== this.config.path || (origin && !this.config.allowedOrigins.includes(origin))) { this._rejectUpgrade(socket, 403, 'invalid_endpoint', auditPeer); return }
+            if (!peer) { this._rejectUpgrade(socket, 403, 'invalid_proxy', auditPeer); return }
             if (!this._limit('handshake-ip', peer, this.config.maxHandshakesPerMinute) || !this._limit('handshake-global', 'all', 240)) {
-                this._rejectUpgrade(socket, 429, 'handshake_rate_limited'); return
+                this._rejectUpgrade(socket, 429, 'handshake_rate_limited', peer); return
             }
             let handshake = null
             if (matchesMobileAccessKey(request.headers.authorization, this.accessKey)) {
@@ -987,21 +989,21 @@ export class MobileWsServer {
                 try {
                     handshake = await this.accountStore.verifyHandshakeCredential(request.headers.authorization, this.accessKey)
                 } catch {
-                    if (!socket.destroyed) this._rejectUpgrade(socket, 503, 'server_busy')
+                    if (!socket.destroyed) this._rejectUpgrade(socket, 503, 'server_busy', peer)
                     return
                 }
             }
             if (this.stopping || socket.destroyed) return
             if (!handshake || handshake.accessVersion !== this.accessKey.version) {
-                this._rejectUpgrade(socket, 401, 'server_access_denied'); return
+                this._rejectUpgrade(socket, 401, 'server_access_denied', peer); return
             }
             if (handshake.scope === 'invite_onboarding' && this.config.registrationMode === 'closed') {
-                this._rejectUpgrade(socket, 401, 'server_access_denied'); return
+                this._rejectUpgrade(socket, 401, 'server_access_denied', peer); return
             }
             const peers = [...this.connectionStates.values()].filter(state => state.peer === peer).length
             const unauthenticated = [...this.connectionStates.values()].filter(state => !state.session).length
             if (this.connections.size >= this.config.maxConnections || unauthenticated >= this.config.maxUnauthenticated || peers >= this.config.maxConnectionsPerIp) {
-                this._rejectUpgrade(socket, 503, 'connection_limit'); return
+                this._rejectUpgrade(socket, 503, 'connection_limit', peer); return
             }
             const clientInfo = parseMobileClientAgent(request.headers['user-agent'])
             try { this.wsServer.handleUpgrade(request, socket, head, ws => this._acceptConnection(ws, peer, clientInfo, handshake)) }
@@ -1030,14 +1032,15 @@ export class MobileWsServer {
         logger.info(`[AI-Plugin] 移动端账户服务已启动: ws://${this.host}:${this.httpServer.address().port}${this.config.path}（仅本机监听，协议 v${MOBILE_WS_PROTOCOL}，握手需接入码）`)
         return true
     }
-    _audit(event) {
+    _audit(event, peer = '') {
         this.securityCounters[event] = (this.securityCounters[event] || 0) + 1
         if (Date.now() - (this.securityLogTimes.get(event) || 0) < 60000) return
         this.securityLogTimes.set(event, Date.now())
-        logger.warn(`[AI-Plugin] 移动端安全事件 ${event}，累计 ${this.securityCounters[event]}`)
+        const ipInfo = typeof peer === 'string' && isIP(peer) ? `，ip=${peer}` : ''
+        logger.warn(`[AI-Plugin] 移动端安全事件 ${event}，累计 ${this.securityCounters[event]}${ipInfo}`)
     }
-    _rejectUpgrade(socket, status, code) {
-        this._audit(code)
+    _rejectUpgrade(socket, status, code, peer = '') {
+        this._audit(code, peer)
         const text = { 401: 'Unauthorized', 403: 'Forbidden', 429: 'Too Many Requests', 503: 'Service Unavailable' }[status]
         const headers = `${status === 401 ? 'WWW-Authenticate: Bearer realm="AN0 Mobile"\r\n' : ''}${status === 429 ? 'Retry-After: 60\r\n' : ''}X-AN0-Reject-Reason: ${code}\r\n`
         socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\nCache-Control: no-store\r\n${headers}\r\n`, () => socket.destroy())
@@ -1117,13 +1120,13 @@ export class MobileWsServer {
             ? Math.max(5000, Math.min(Math.max(baseAuthMs, 15 * 60_000), effectiveHandshake.expiresAt - Date.now()))
             : baseAuthMs
         state.authTimer = setTimeout(() => {
-            this._audit('authentication_timeout')
+            this._audit('authentication_timeout', state.peer)
             send(socket, { type: 'error', code: 'authentication_timeout' }); close(socket, 1008, 'authentication timeout')
         }, authMs)
         state.authTimer.unref?.()
         const frameAllowed = () => {
             if (socket.readyState !== 1) return false
-            if (!this._limit('frames', state.rateId, 180)) { this._audit('frame_rate_limited'); socket.terminate(); return false }
+            if (!this._limit('frames', state.rateId, 180)) { this._audit('frame_rate_limited', state.peer); socket.terminate(); return false }
             return true
         }
         socket.on('message', (data, binary) => {
@@ -1356,7 +1359,7 @@ export class MobileWsServer {
                     { requiredAccountId: state.handshake?.scope === 'client_key' ? state.handshake.accountId : null }
                 ))
                 this.invalidateSessions({ accountId: account.id })
-                this._audit('password_reset_completed')
+                this._audit('password_reset_completed', state.peer)
                 send(socket, { type: 'account.password_reset.completed', request_id: message.request_id })
                 close(socket, 1000, 'password reset completed')
                 return
@@ -1393,7 +1396,7 @@ export class MobileWsServer {
                                 serverAccessVersion: this.accessKey.version
                             }
                         ))
-                        this._audit('invite_redeemed')
+                        this._audit('invite_redeemed', state.peer)
                     } else {
                         // Open registration without an invite: only consume the hourly per-IP account creation
                         // budget when basic username/password format passes so form typos don't lock out users.
@@ -1424,6 +1427,9 @@ export class MobileWsServer {
                 if (await this._setAuthenticated(socket, state, result, message)) {
                     if (state.handshake?.scope === 'invite_onboarding') {
                         state.handshake = { scope: 'client_key', accountId: result.account.id, accessVersion: this.accessKey.version }
+                    }
+                    if (message.type === 'account.register' || message.type === 'account.login') {
+                        logger.info(`[AI-Plugin] 移动端账号${message.type === 'account.register' ? '注册' : '登录'}成功: 用户=${result.account.username}(${result.account.id}), ip=${state.peer || 'unknown'}, client=${state.clientInfo?.label || 'unknown'}`)
                     }
                     this._authReply(socket, message, result)
                 }
@@ -1469,7 +1475,7 @@ export class MobileWsServer {
                         session.tokenVersion,
                         message.device_name || 'ANO 配置备份'
                     )
-                    this._audit('backup_session_issued')
+                    this._audit('backup_session_issued', state.peer)
                     reply({
                         type: 'account.backup_session',
                         account: this._accountPayload(issued.account),
@@ -1511,11 +1517,11 @@ export class MobileWsServer {
             if (error instanceof MobileAccountError) {
                 this._error(socket, message, error.code, error.message)
                 if (error.code === 'authentication_failed') {
-                    this._audit('authentication_failed')
+                    this._audit('authentication_failed', state.peer)
                     if (++state.failedAuth >= 3) close(socket, 1008, 'authentication failed')
                 }
                 if (error.code === 'invalid_invite_code') {
-                    this._audit('invalid_invite_code')
+                    this._audit('invalid_invite_code', state.peer)
                     if (++state.failedAuth >= 5) close(socket, 1008, 'invalid invite code')
                 }
                 if (error.code === 'session_expired') this._invalidateSocket(socket, error.code)
@@ -1526,7 +1532,7 @@ export class MobileWsServer {
     _requireAdminMessage(socket, session, message) {
         if (!message.request_id) { this._error(socket, message, 'request_id_required'); return false }
         if (!this.isAdminAccount(session.account.id)) {
-            this._audit('admin_forbidden')
+            this._audit('admin_forbidden', this.connectionStates.get(socket)?.peer)
             this._error(socket, message, 'forbidden', '仅管理员可执行此操作')
             return false
         }
@@ -1598,7 +1604,7 @@ export class MobileWsServer {
             maxUses,
             ttlMs
         })
-        this._audit('invite_created')
+        this._audit('invite_created', state.peer)
         send(socket, {
             type: 'admin.invite.created',
             request_id: message.request_id,
@@ -1625,7 +1631,7 @@ export class MobileWsServer {
         }
         const revoked = await this.accountStore.revokeRegistrationInvite(message.invite_id)
         this._closeOnboardingSockets(revoked.inviteId)
-        this._audit('invite_revoked')
+        this._audit('invite_revoked', state.peer)
         send(socket, {
             type: 'admin.invite.revoked',
             request_id: message.request_id,
@@ -1641,7 +1647,7 @@ export class MobileWsServer {
         }
         this._writeRegistrationMode(mode)
         if (mode === 'closed') this._closeOnboardingSockets()
-        this._audit('registration_mode_changed')
+        this._audit('registration_mode_changed', state.peer)
         send(socket, {
             type: 'admin.invite.mode_updated',
             request_id: message.request_id,
@@ -1668,7 +1674,7 @@ export class MobileWsServer {
             this.adminChallenges.delete(accountId)
             this._error(socket, message, 'admin_enrollment_unavailable'); return
         }
-        this._audit('admin_enrollment_requested')
+        this._audit('admin_enrollment_requested', state.peer)
         reply({ type: 'admin.enrollment.pending', expires_at: expiresAt })
     }
     _confirmAdminEnrollment(socket, state, session, message) {
@@ -1682,7 +1688,7 @@ export class MobileWsServer {
         const supplied = adminCodeDigest(message.code || '')
         if (!/^[A-Za-z0-9_-]{12}$/.test(message.code || '') || !timingSafeEqual(supplied, challenge.digest)) {
             challenge.attempts++
-            this._audit('admin_enrollment_invalid_code')
+            this._audit('admin_enrollment_invalid_code', state.peer)
             if (challenge.attempts >= 5) this.adminChallenges.delete(accountId)
             this._error(socket, message, challenge.attempts >= 5 ? 'admin_challenge_locked' : 'invalid_admin_code')
             return
@@ -1693,7 +1699,7 @@ export class MobileWsServer {
             this._error(socket, message, 'admin_config_write_failed', '管理员身份未保存，请检查移动端配置文件权限和 YAML 格式')
             return
         }
-        this._audit('admin_enrollment_granted')
+        this._audit('admin_enrollment_granted', state.peer)
         const account = this._accountPayload(session.account)
         for (const [other, current] of this.connectionStates) {
             if (current.session?.account.id === accountId) send(other, { type: 'account.role_changed', account })
@@ -1841,7 +1847,7 @@ export class MobileWsServer {
     }
     async _startChat(socket, state, message, session) {
         const traceId = mobileTraceId(message.request_id)
-        return runWithPluginLogContext({ source: 'mobile_client', requestId: traceId }, () => this._startChatWithLogContext(socket, state, message, session, traceId))
+        return runWithPluginLogContext({ source: 'mobile_client', ip: state.peer, requestId: traceId }, () => this._startChatWithLogContext(socket, state, message, session, traceId))
     }
 
     async _startChatWithLogContext(socket, state, message, session, traceId) {
@@ -1876,7 +1882,7 @@ export class MobileWsServer {
                 this._error(socket, message, 'invalid_chat_options'); return
             }
             if (!isAdmin) {
-                this._audit('non_admin_approval_mode_rejected')
+                this._audit('non_admin_approval_mode_rejected', state.peer)
                 this._error(socket, message, 'admin_required', '权限模式仅限管理员账号使用'); return
             }
         }
@@ -1973,7 +1979,7 @@ export class MobileWsServer {
         timeoutStartedAt = Date.now()
         armRequestTimer(currentTimeoutSeconds)
         const imageBytes = images.reduce((total, image) => total + image.buffer.length, 0)
-        logger.info(`[AI-Plugin] 收到移动端消息: 平台=移动客户端, request=${traceId}, message_id=${requestId}, 用户=${session.account.username}(${session.account.id}), role=${isAdmin ? 'admin' : 'user'}, client=${state.clientInfo?.label || 'unknown'}, approval_mode=${isAdmin ? approvalMode : 'user'}, qq_bound=${Boolean(session.account.qqUserId)}, mode=${drawOnly ? 'draw_only' : 'chat'}, model_group=${drawOnly ? 'none' : modelGroup}, allow_draw=${allowDraw}, draw_model_group=${(allowDraw || drawOnly) ? drawModelGroup : 'none'}, timeout=${currentTimeoutSeconds}s, 图片=${images.length}, 图片大小=${imageBytes}bytes, 引用=false, 输入=${formatLogPreview(text.trim() || (images.length ? '[纯图片消息]' : ''))}`)
+        logger.info(`[AI-Plugin] 收到移动端消息: 平台=移动客户端, request=${traceId}, message_id=${requestId}, 用户=${session.account.username}(${session.account.id}), ip=${state.peer || 'unknown'}, role=${isAdmin ? 'admin' : 'user'}, client=${state.clientInfo?.label || 'unknown'}, approval_mode=${isAdmin ? approvalMode : 'user'}, qq_bound=${Boolean(session.account.qqUserId)}, mode=${drawOnly ? 'draw_only' : 'chat'}, model_group=${drawOnly ? 'none' : modelGroup}, allow_draw=${allowDraw}, draw_model_group=${(allowDraw || drawOnly) ? drawModelGroup : 'none'}, timeout=${currentTimeoutSeconds}s, 图片=${images.length}, 图片大小=${imageBytes}bytes, 引用=false, 输入=${formatLogPreview(text.trim() || (images.length ? '[纯图片消息]' : ''))}`)
         send(socket, { type: 'chat.started', request_id: requestId })
         const pending = this._runChat(socket, state, requestId, text, images, session, task).finally(() => {
             if (timer) clearTimeout(timer); state.activeRequests.delete(requestId); this.activeOwners.delete(owner); this.inFlight.delete(pending); releaseUpload()
@@ -2598,7 +2604,7 @@ export class MobileWsServer {
                 }
             })
             if (delivered) {
-                logger.info(`[AI-Plugin] 对话回复已发送: request=${traceId}, scene=移动端待确认操作, 用户=${current.account.username}(${current.account.id}), model=${platform || 'pending_action'}, elapsed=${(elapsedMs / 1000).toFixed(2)}s, saved=true, 输出=${formatLogPreview(boundedOutput)}`)
+                logger.info(`[AI-Plugin] 对话回复已发送: request=${traceId}, scene=移动端待确认操作, 用户=${current.account.username}(${current.account.id}), ip=${this.connectionStates.get(socket)?.peer || 'unknown'}, model=${platform || 'pending_action'}, elapsed=${(elapsedMs / 1000).toFixed(2)}s, saved=true, 输出=${formatLogPreview(boundedOutput)}`)
             } else {
                 logger.warn(`[AI-Plugin] 移动端待确认回复发送失败: request=${traceId}, output_chars=${boundedOutput.length}`)
             }
@@ -4168,7 +4174,7 @@ ${imageHistorySuffix}` : trimmedUserText)
                 })
                 const modelInfo = result.platform || safeModelId || 'unknown'
                 if (delivered) {
-                    logger.info(`[AI-Plugin] 仅绘图结果已发送: request=${traceId}, scene=移动端仅绘图, 用户=${current.account.username}(${current.account.id}), model=${modelInfo}, elapsed=${(elapsedMs / 1000).toFixed(2)}s, usage_input=${inputTokens ?? 'n/a'}, usage_output=${outputTokens ?? 'n/a'}, usage_incomplete=${usageIncomplete}, 输入图片=${images.length}, 输出图片=${savedAssistantImages.length}, saved=true`)
+                    logger.info(`[AI-Plugin] 仅绘图结果已发送: request=${traceId}, scene=移动端仅绘图, 用户=${current.account.username}(${current.account.id}), ip=${state.peer || 'unknown'}, model=${modelInfo}, elapsed=${(elapsedMs / 1000).toFixed(2)}s, usage_input=${inputTokens ?? 'n/a'}, usage_output=${outputTokens ?? 'n/a'}, usage_incomplete=${usageIncomplete}, 输入图片=${images.length}, 输出图片=${savedAssistantImages.length}, saved=true`)
                 } else {
                     logger.warn(`[AI-Plugin] 移动端仅绘图结果发送失败: request=${traceId}`)
                 }
@@ -4545,7 +4551,7 @@ ${imageHistorySuffix}` : trimmedUserText)
                 })
                 const modelInfo = result.platform || 'unknown'
                 if (delivered) {
-                    logger.info(`[AI-Plugin] 对话回复已发送: request=${traceId}, scene=移动端私聊, 用户=${current.account.username}(${current.account.id}), model=${modelInfo}, elapsed=${(elapsedMs / 1000).toFixed(2)}s, usage_input=${inputTokens ?? 'n/a'}, usage_output=${outputTokens ?? 'n/a'}, usage_incomplete=${usageIncomplete}, 图片=${images.length}, saved=true, 输出=${formatLogPreview(boundedOutput)}`)
+                    logger.info(`[AI-Plugin] 对话回复已发送: request=${traceId}, scene=移动端私聊, 用户=${current.account.username}(${current.account.id}), ip=${state.peer || 'unknown'}, model=${modelInfo}, elapsed=${(elapsedMs / 1000).toFixed(2)}s, usage_input=${inputTokens ?? 'n/a'}, usage_output=${outputTokens ?? 'n/a'}, usage_incomplete=${usageIncomplete}, 图片=${images.length}, saved=true, 输出=${formatLogPreview(boundedOutput)}`)
                 } else {
                     logger.warn(`[AI-Plugin] 移动端回复发送失败: request=${traceId}, output_chars=${boundedOutput.length}`)
                 }

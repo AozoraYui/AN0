@@ -241,10 +241,10 @@ try {
         const requestCalls = f.ai.calls.filter(call => ['mobile_chat_input_safety', 'mobile_chat'].includes(call.options.stage))
         assert.deepEqual(requestCalls.map(call => call.options.requestId), ['mobile-unbound', 'mobile-unbound'])
         const requestLogs = logEntries.slice(logStart).join('\n')
-        assert.match(requestLogs, /收到移动端消息: 平台=移动客户端, request=mobile-unbound/)
-        assert.match(requestLogs, /\[source=mobile_client request=mobile-unbound\]/)
+        assert.match(requestLogs, /收到移动端消息: 平台=移动客户端, request=mobile-unbound, [^\n]*ip=127\.0\.0\.1/)
+        assert.match(requestLogs, /\[source=mobile_client ip=127\.0\.0\.1 request=mobile-unbound\]/)
         assert.match(requestLogs, /mobile-unbound\/mobile_chat_input_safety/)
-        assert.match(requestLogs, /对话回复已发送: request=mobile-unbound/)
+        assert.match(requestLogs, /对话回复已发送: request=mobile-unbound, [^\n]*ip=127\.0\.0\.1/)
         assert.match(requestLogs, /输入=我在未绑定时喜欢乌龙茶/)
         assert.doesNotMatch(requestLogs, new RegExp(password))
 

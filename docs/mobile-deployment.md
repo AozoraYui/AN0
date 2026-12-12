@@ -525,11 +525,11 @@ curl -i --resolve an0.example.com:8700:203.0.113.10 \
   X-AN0-Reject-Reason: server_access_denied
   ```
   看到来自 `AN0 Mobile` 的 `401` 和 `X-AN0-Reject-Reason: server_access_denied`，说明 TLS 证书合法、路径完全匹配、Upgrade 头与 `trust_proxy` 真实 IP 全部校验通过！（返回 401 仅仅因为这条测试命令没有携带 Bearer 接入码）。
-- 此时再看一眼 Nginx 访问日志：
+- 此时再看一眼 Nginx 访问日志与 AN0 插件日志：
   ```bash
   tail -n 5 /var/log/nginx/an0_access.log
   ```
-  第一列应当显示你当前测试机器的**真实公网 IP**（而非 `127.0.0.1`）。
+  Nginx 日志第一列应当显示你当前测试机器的**真实公网 IP**（而非 `127.0.0.1`）；同时云崽控制台与 `plugins/AI-Plugin/logs/ai-plugin.YYYY-MM-DD.log` 中的安全事件、登录/注册成功及每条移动端消息日志（`[source=mobile_client ip=<真实IP> request=...]`）也会同步显示该真实来源 IP。
 
 ---
 

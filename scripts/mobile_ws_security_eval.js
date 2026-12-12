@@ -272,8 +272,16 @@ try {
         assert.equal((await rejectUpgrade(proxy.url, { headers })).status, 403)
         assert.equal((await rejectUpgrade(proxy.url, { headers: { ...headers, 'X-Forwarded-For': '203.0.113.8', 'X-Forwarded-Proto': 'http' } })).status, 403)
         assert.equal((await rejectUpgrade(proxy.url, { headers: { ...headers, 'X-Forwarded-For': '203.0.113.8, 127.0.0.1', 'X-Forwarded-Proto': 'https' } })).status, 403)
-        await proxy.connect({ 'X-Forwarded-For': '203.0.113.8', 'X-Forwarded-Proto': 'https' })
+        const proxyStart = logs.length
+        const realIpPhone = await proxy.connect({ 'X-Forwarded-For': '203.0.113.8', 'X-Forwarded-Proto': 'https' })
         await proxy.connect({ 'X-Forwarded-For': '203.0.113.9', 'X-Forwarded-Proto': 'https' })
+        await authenticate(realIpPhone, 'proxy_alice')
+        await chat(realIpPhone, 'proxy-ip-chat')
+        const proxyLogs = logs.slice(proxyStart).join('\n')
+        assert.match(proxyLogs, /移动端账号注册成功: 用户=proxy_alice\([^)]+\), ip=203\.0\.113\.8/)
+        assert.match(proxyLogs, /\[source=mobile_client ip=203\.0\.113\.8 request=mobile-proxy-ip-chat\]/)
+        assert.match(proxyLogs, /收到移动端消息: [^\n]*ip=203\.0\.113\.8/)
+        assert.match(proxyLogs, /对话回复已发送: [^\n]*ip=203\.0\.113\.8/)
     } finally { await proxy.cleanup() }
 
     const attempts = await fixture()

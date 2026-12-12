@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import fs from 'node:fs'
+import { isIP } from 'node:net'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -37,14 +38,17 @@ const TIME_FORMATTER = new Intl.DateTimeFormat('en-GB', {
 function normalizeLogContext(context) {
     if (!context || typeof context !== 'object') return null
     const source = String(context.source || '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 32)
+    const rawIp = String(context.ip || '').trim()
+    const ip = rawIp && isIP(rawIp) ? rawIp : ''
     const requestId = String(context.requestId || '').replace(/[^a-zA-Z0-9_.:-]/g, '').slice(0, 120)
-    return source || requestId ? { source, requestId } : null
+    return source || ip || requestId ? { source, ip, requestId } : null
 }
 
 function formatLogContext(context) {
     if (!context) return ''
     const fields = []
     if (context.source) fields.push(`source=${context.source}`)
+    if (context.ip) fields.push(`ip=${context.ip}`)
     if (context.requestId) fields.push(`request=${context.requestId}`)
     return fields.length ? `[${fields.join(' ')}] ` : ''
 }
