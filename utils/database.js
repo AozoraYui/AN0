@@ -497,7 +497,7 @@ export class AIDatabase {
     getConversationHistory(userId) {
         return new Promise((resolve, reject) => {
             const userIdStr = String(userId)
-            this.db.all('SELECT role, parts, meta, date_str FROM user_histories WHERE user_id = ? ORDER BY id ASC', [userIdStr], (err, rows) => {
+            this.db.all('SELECT role, parts, meta, date_str, created_at FROM user_histories WHERE user_id = ? ORDER BY id ASC', [userIdStr], (err, rows) => {
                 if (err) {
                     reject(err)
                     return
@@ -506,7 +506,8 @@ export class AIDatabase {
                     role: row.role,
                     parts: JSON.parse(row.parts),
                     meta: parseJsonObject(row.meta),
-                    date_str: row.date_str
+                    date_str: row.date_str,
+                    ...(row.created_at ? { created_at: row.created_at } : {})
                 })).filter(row => !isContextExcludedTurn(row.meta)))
             })
         })

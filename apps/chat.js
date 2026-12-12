@@ -1725,7 +1725,7 @@ ${researchRequirementsBlock}
 - 入群审核的申请人还不是群成员；用户明确说“通过/同意/拒绝申请”时直接计划 group_request_handle，可省略 user_id/target，由工具仅在当前群唯一一条待审申请时处理；多条时工具返回候选且不执行。不要为了补申请人先调用 group_request_list。用户给出昵称、QQ、留言关键词或用户原话时，把它写入 target。
 - 全员禁言、处理入群申请等高影响操作必须从用户原话中明确得到开启/解除、通过/拒绝方向；不明确时不要计划操作工具。
 
-${environmentHint ? `【聊天环境】\n${environmentHint}` : ''}${memoryBlock}${profileBlock}${historyBlock}${planningContextBlock}${urlBlock}${mentionBlock}
+【当前真实服务器时间】\n${getBeijingTimeStr()}\n\n${environmentHint ? `【聊天环境】\n${environmentHint}` : ''}${memoryBlock}${profileBlock}${historyBlock}${planningContextBlock}${urlBlock}${mentionBlock}
 
 【当前用户本条指令】
 ${currentInstruction || userMessage || '（无文字，仅媒体消息）'}
@@ -3953,8 +3953,12 @@ ${visualDescription}`
                 "role": "model",
                 "parts": [{ "text": "好的，我会把历史只作为低优先级背景，并优先处理当前用户指令。" }]
             })
+            const historyModelOptions = {
+                includeTimestamp: true,
+                createdAtOffset: this.conversationManager?.db?.getUserHistoriesCreatedAtOffset?.() || 'Z'
+            }
             const historyStartIndex = contents.length
-            contents.push(...toModelHistory(history))
+            contents.push(...toModelHistory(history, historyModelOptions))
             const historyEndIndex = contents.length
             contents.push({
                 "role": "user",
@@ -4048,12 +4052,12 @@ ${visualDescription}`
                 while (currentSizeMB > Config.REQUEST_SIZE_LIMIT_MB && history.length > Config.MIN_HISTORY_FOR_TRUNCATION) {
                     // 每次裁剪 5 条历史，但保证至少保留 MIN_HISTORY_FOR_TRUNCATION 条
                     history = history.slice(-Math.max(Config.MIN_HISTORY_FOR_TRUNCATION, history.length - 5))
-                    const trimmedContents = [...prefixParts, ...toModelHistory(history), ...suffixParts]
+                    const trimmedContents = [...prefixParts, ...toModelHistory(history, historyModelOptions), ...suffixParts]
                     currentPayload = { "contents": trimmedContents }
                     currentSizeMB = estimatePayloadSizeBytes(trimmedContents) / (1024 * 1024)
                 }
                 // 更新最终的 contents 为裁剪后的结果
-                contents = [...prefixParts, ...toModelHistory(history), ...suffixParts]
+                contents = [...prefixParts, ...toModelHistory(history, historyModelOptions), ...suffixParts]
                 logger.info(`[AI-Plugin] 历史裁剪后请求体 ${currentSizeMB.toFixed(2)}MB / 警告阈值 ${requestWarningMB}MB`)
             }
             const imageBudgetMB = requestWarningMB

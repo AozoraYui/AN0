@@ -578,9 +578,36 @@ export function getBeijingTime() {
     return new Date(beijingStr)
 }
 
-export function getBeijingTimeStr() {
-    const beijingStr = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai' })
-    return beijingStr.replace('T', ' ') + ' (北京时间)'
+const BEIJING_WEEKDAYS = Object.freeze(['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'])
+
+function resolveBeijingTimeOfDayLabel(hour) {
+    if (hour <= 4) return '凌晨'
+    if (hour <= 8) return '早上'
+    if (hour <= 10) return '上午'
+    if (hour <= 12) return '中午'
+    if (hour <= 17) return '下午'
+    if (hour <= 21) return '晚上'
+    return '深夜'
+}
+
+export function getBeijingTimeStr(date = new Date()) {
+    const target = date instanceof Date ? date : new Date(date)
+    const effective = Number.isNaN(target.getTime()) ? new Date() : target
+    const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Shanghai',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23'
+    }).formatToParts(effective)
+    const values = Object.fromEntries(parts.filter(part => part.type !== 'literal').map(part => [part.type, part.value]))
+    const weekdayIdx = new Date(Date.UTC(Number(values.year), Number(values.month) - 1, Number(values.day))).getUTCDay()
+    const weekday = BEIJING_WEEKDAYS[weekdayIdx] || ''
+    const period = resolveBeijingTimeOfDayLabel(Number(values.hour))
+    return `${values.year}-${values.month}-${values.day} ${values.hour}:${values.minute}:${values.second} ${weekday} ${period} (北京时间)`
 }
 
 export function formatDBTimestampToBeijing(value) {

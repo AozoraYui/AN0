@@ -285,6 +285,12 @@ try {
         const request = f.ai.calls.filter(call => call.options.stage === 'mobile_chat').at(-1)
         const contents = JSON.stringify(request.payload.contents)
         assert.match(contents, /当前会话来源：移动客户端/)
+        const serverTimePart = request.payload.contents[0].parts.find(part => part.text?.startsWith('【服务器时间 - 最高优先级】'))?.text
+        assert.ok(serverTimePart, 'mobile_chat system prompt must inject authoritative server time')
+        assert.match(serverTimePart, /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} 星期[日一二三四五六] (?:凌晨|早上|上午|中午|下午|晚上|深夜) \(北京时间\)/)
+        assert.match(contents, /【历史对话背景 - 低优先级】/)
+        assert.match(contents, /【历史对话背景结束】当前真实服务器时间为：/)
+        assert.match(contents, /历史对话来源：QQ 私聊 · 时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2} 星期[日一二三四五六]/)
         const identityPrompt = request.payload.contents[0].parts.find(part => part.text?.startsWith('【服务端身份映射】'))?.text
         assert.ok(identityPrompt)
         const identityMap = JSON.parse(identityPrompt.slice(identityPrompt.indexOf('\n') + 1))
@@ -1821,6 +1827,7 @@ try {
         const rejectPlanCall = rejectCalls.find(c => c.options.stage === 'mobile_tool_plan')
         if (rejectPlanCall) {
             const rejectPlanText = rejectPlanCall.payload.contents[0].parts[0].text
+            assert.match(rejectPlanText, /当前真实服务器时间（最高优先级）：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} 星期[日一二三四五六]/, 'mobile tool planner must receive server time')
             assert.equal(rejectPlanText.includes('- shell_exec（'), false, 'rejected high-impact tool shell_exec must be stripped before planning')
             assert.equal(rejectPlanText.includes('- shell_session（'), false, 'rejected high-impact tool shell_session must be stripped before planning')
         }

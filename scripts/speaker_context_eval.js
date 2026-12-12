@@ -9,9 +9,11 @@ const {
     formatSpeakerAwareHistoryTurn,
     SPEAKER_ATTRIBUTION_RULE,
     stripLegacyGroupContextMemory,
+    formatTurnTimestampForModel,
     stripLeadingHistorySourceMarker,
     toModelHistory
 } = await import('../utils/speaker_context.js')
+const { getBeijingTimeStr } = await import('../utils/common.js')
 const { buildHistoryText } = await import('../utils/summarizer.js')
 const { compactConversationHistory } = await import('../utils/memory_context.js')
 const { buildHistoryRowVectorDocs } = await import('../utils/vector_memory.js')
@@ -50,7 +52,23 @@ const modelHistory = toModelHistory([
     { role: 'user', parts: [{ text: '测试' }], meta: aliceMeta, date_str: '2026-10-20' }
 ])
 assert.deepEqual(modelHistory, [{ role: 'user', parts: [{ text: '【历史对话来源：QQ 群聊】' }, { text: '测试' }] }])
+assert.equal(getBeijingTimeStr(new Date('2026-12-12T15:25:10Z')), '2026-12-12 23:25:10 星期六 深夜 (北京时间)')
+assert.equal(getBeijingTimeStr(new Date('2026-12-12T17:05:00Z')), '2026-12-13 01:05:00 星期日 凌晨 (北京时间)')
+assert.equal(getBeijingTimeStr(new Date('2026-12-11T07:30:00Z')), '2026-12-11 15:30:00 星期五 下午 (北京时间)')
+assert.equal(formatTurnTimestampForModel({ meta: { created_at_ms: Date.parse('2026-12-12T15:25:10Z') } }), '2026-12-12 23:25 星期六')
+assert.equal(formatTurnTimestampForModel({ created_at: '2026-12-11 07:30:00' }, 'Z'), '2026-12-11 15:30 星期五')
+assert.equal(formatTurnTimestampForModel({ created_at: '2026-12-11 15:30:00' }, '+08:00'), '2026-12-11 15:30 星期五')
+assert.equal(formatTurnTimestampForModel({ date_str: '2026-10-20' }), '2026-10-20 星期二')
+assert.deepEqual(toModelHistory([
+    { role: 'user', parts: [{ text: '测试' }], meta: { ...aliceMeta, created_at_ms: Date.parse('2026-12-11T07:30:00Z') }, date_str: '2026-12-11' },
+    { role: 'user', parts: [{ text: '无渠道' }], date_str: '2026-10-20' }
+], { includeTimestamp: true }), [
+    { role: 'user', parts: [{ text: '【历史对话来源：QQ 群聊 · 时间：2026-12-11 15:30 星期五】' }, { text: '测试' }] },
+    { role: 'user', parts: [{ text: '【历史对话时间：2026-10-20 星期二】' }, { text: '无渠道' }] }
+])
 assert.equal(stripLeadingHistorySourceMarker('【历史对话来源：移动客户端】 好的，**收到**。'), '好的，**收到**。')
+assert.equal(stripLeadingHistorySourceMarker('【历史对话来源：移动客户端 · 时间：2026-12-12 23:25 星期六】 晚上好！'), '晚上好！')
+assert.equal(stripLeadingHistorySourceMarker('【历史对话时间：2026-12-12 星期六】 晚上好！'), '晚上好！')
 assert.equal(stripLeadingHistorySourceMarker('\n【历史对话来源：QQ 私聊】\n# 回复\n正文'), '# 回复\n正文')
 assert.equal(stripLeadingHistorySourceMarker('正文提到【历史对话来源：移动客户端】但不在开头'), '正文提到【历史对话来源：移动客户端】但不在开头')
 assert.equal(stripLeadingHistorySourceMarker('普通 Markdown 回复'), '普通 Markdown 回复')

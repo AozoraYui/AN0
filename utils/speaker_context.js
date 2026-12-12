@@ -107,17 +107,80 @@ export function getTurnChannelLabel(turn = {}) {
     return ''
 }
 
-export function toModelHistoryTurn(turn = {}) {
+const HISTORY_WEEKDAYS = Object.freeze(['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'])
+
+function formatEpochMsToBeijingMinute(epochMs) {
+    const date = new Date(epochMs)
+    if (Number.isNaN(date.getTime())) return ''
+    const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Shanghai',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23'
+    }).formatToParts(date)
+    const values = Object.fromEntries(parts.filter(part => part.type !== 'literal').map(part => [part.type, part.value]))
+    const weekday = HISTORY_WEEKDAYS[new Date(Date.UTC(Number(values.year), Number(values.month) - 1, Number(values.day))).getUTCDay()] || ''
+    return `${values.year}-${values.month}-${values.day} ${values.hour}:${values.minute}${weekday ? ` ${weekday}` : ''}`
+}
+
+export function formatTurnTimestampForModel(turn = {}, defaultZone = 'Z') {
+    const rawMetaMs = turn?.meta?.created_at_ms
+    if (rawMetaMs !== null && rawMetaMs !== undefined && rawMetaMs !== '' && typeof rawMetaMs !== 'boolean') {
+        const num = Number(rawMetaMs)
+        if (Number.isFinite(num) && num >= 946684800000 && num <= Number.MAX_SAFE_INTEGER) {
+            const formatted = formatEpochMsToBeijingMinute(Math.trunc(num))
+            if (formatted) return formatted
+        }
+    }
+    if (typeof turn?.created_at === 'string') {
+        const raw = turn.created_at.trim()
+        if (raw) {
+            const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T')
+            const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized)
+            const zone = defaultZone === '+08:00' ? '+08:00' : 'Z'
+            const parsed = Date.parse(hasZone ? normalized : `${normalized}${zone}`)
+            if (Number.isFinite(parsed) && parsed >= 946684800000) {
+                const formatted = formatEpochMsToBeijingMinute(Math.trunc(parsed))
+                if (formatted) return formatted
+            }
+        }
+    }
+    const dateStr = typeof turn?.date_str === 'string' ? turn.date_str.trim() : ''
+    const match = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+    if (match) {
+        const weekday = HISTORY_WEEKDAYS[new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]))).getUTCDay()] || ''
+        return weekday ? `${dateStr} ${weekday}` : dateStr
+    }
+    return ''
+}
+
+export function toModelHistoryTurn(turn = {}, options = {}) {
+    const opts = options && typeof options === 'object' ? options : {}
     const source = getTurnChannelLabel(turn)
     const parts = Array.isArray(turn?.parts) ? turn.parts.map(part => ({ ...part })) : []
-    if (source) parts.unshift({ text: `【历史对话来源：${source}】` })
+    if (opts.includeTimestamp === true) {
+        const timeLabel = formatTurnTimestampForModel(turn, opts.createdAtOffset || 'Z')
+        if (source && timeLabel) {
+            parts.unshift({ text: `【历史对话来源：${source} · 时间：${timeLabel}】` })
+        } else if (source) {
+            parts.unshift({ text: `【历史对话来源：${source}】` })
+        } else if (timeLabel) {
+            parts.unshift({ text: `【历史对话时间：${timeLabel}】` })
+        }
+    } else if (source) {
+        parts.unshift({ text: `【历史对话来源：${source}】` })
+    }
     return { role: turn?.role === 'model' ? 'model' : 'user', parts }
 }
 
 export function stripLeadingHistorySourceMarker(text = '') {
-    return String(text ?? '').replace(/^\s*【历史对话来源：[^\r\n】]+】[ \t]*/u, '').trimStart()
+    return String(text ?? '').replace(/^\s*【历史对话(?:来源|时间)：[^\r\n】]+】[ \t]*/u, '').trimStart()
 }
 
-export function toModelHistory(history = []) {
-    return (Array.isArray(history) ? history : []).map(toModelHistoryTurn)
+export function toModelHistory(history = [], options = {}) {
+    const opts = options && typeof options === 'object' ? options : {}
+    return (Array.isArray(history) ? history : []).map(turn => toModelHistoryTurn(turn, opts))
 }
