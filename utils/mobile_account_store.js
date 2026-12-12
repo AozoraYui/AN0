@@ -576,6 +576,92 @@ export class MobileAccountStore extends EventEmitter {
             return true
         }))
     }
+    listAccountsForAdmin(limit = 200) {
+        const safeLimit = Number.isInteger(limit) ? Math.max(1, Math.min(limit, 500)) : 200
+        return this._op(async () => {
+            const rows = await this._all(`SELECT a.account_id, a.username, a.created_at, l.qq_user_id, l.created_at AS bound_at
+                FROM mobile_accounts a
+                LEFT JOIN mobile_qq_links l ON l.account_id = a.account_id
+                WHERE a.disabled_at IS NULL
+                ORDER BY a.created_at DESC
+                LIMIT ?`, [safeLimit])
+            return rows.map(row => ({
+                id: row.account_id,
+                username: row.username,
+                qqUserId: row.qq_user_id || '',
+                createdAt: row.created_at,
+                boundAt: row.bound_at || null
+            }))
+        })
+    }
+    bindAccountQqByAdmin({ accountId, qqUserId } = {}) {
+        return this._op(() => this._transaction(async () => {
+            const id = String(accountId ?? '').trim().toLowerCase()
+            if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) {
+                fail('invalid_account_id', '目标账号 ID 格式无效')
+            }
+            const qq = qqOf(typeof qqUserId === 'string' ? qqUserId.trim() : qqUserId)
+            const now = this.clock()
+            const account = await this._get(
+                'SELECT account_id, username FROM mobile_accounts WHERE account_id = ? AND disabled_at IS NULL',
+                [id]
+            )
+            if (!account) fail('account_not_found', '目标移动账号不存在或已停用')
+            const occupied = await this._get(`SELECT l.account_id, a.username
+                FROM mobile_qq_links l
+                JOIN mobile_accounts a ON a.account_id = l.account_id
+                WHERE l.qq_user_id = ?`, [qq])
+            if (occupied && occupied.account_id !== id) {
+                fail('qq_already_bound', `该 QQ 号已绑定账号 ${occupied.username}，请先解除原账号绑定`)
+            }
+            const current = await this._get('SELECT qq_user_id FROM mobile_qq_links WHERE account_id = ?', [id])
+            const previousQqUserId = current?.qq_user_id || ''
+            if (previousQqUserId !== qq) {
+                await this._run('DELETE FROM mobile_qq_links WHERE account_id = ?', [id])
+                await this._run('INSERT INTO mobile_qq_links (account_id, qq_user_id, created_at) VALUES (?, ?, ?)', [id, qq, now])
+            }
+            await this._run('DELETE FROM mobile_qq_pairing_tokens WHERE qq_user_id = ?', [qq])
+            if (previousQqUserId && previousQqUserId !== qq) {
+                await this._run('DELETE FROM mobile_qq_pairing_tokens WHERE qq_user_id = ?', [previousQqUserId])
+            }
+            await this._run('DELETE FROM mobile_qq_bind_challenges WHERE account_id = ? OR qq_user_id = ?', [id, qq])
+            return {
+                id: account.account_id,
+                username: account.username,
+                qqUserId: qq,
+                previousQqUserId,
+                changed: previousQqUserId !== qq
+            }
+        }))
+    }
+    unbindAccountQqByAdmin({ accountId } = {}) {
+        return this._op(() => this._transaction(async () => {
+            const id = String(accountId ?? '').trim().toLowerCase()
+            if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) {
+                fail('invalid_account_id', '目标账号 ID 格式无效')
+            }
+            const account = await this._get(
+                'SELECT account_id, username FROM mobile_accounts WHERE account_id = ? AND disabled_at IS NULL',
+                [id]
+            )
+            if (!account) fail('account_not_found', '目标移动账号不存在或已停用')
+            const current = await this._get('SELECT qq_user_id FROM mobile_qq_links WHERE account_id = ?', [id])
+            const previousQqUserId = current?.qq_user_id || ''
+            await this._run('DELETE FROM mobile_qq_links WHERE account_id = ?', [id])
+            await this._run('DELETE FROM mobile_qq_bind_challenges WHERE account_id = ?', [id])
+            if (previousQqUserId) {
+                await this._run('DELETE FROM mobile_qq_pairing_tokens WHERE qq_user_id = ?', [previousQqUserId])
+                await this._run('DELETE FROM mobile_qq_bind_challenges WHERE qq_user_id = ?', [previousQqUserId])
+            }
+            return {
+                id: account.account_id,
+                username: account.username,
+                qqUserId: '',
+                previousQqUserId,
+                changed: Boolean(previousQqUserId)
+            }
+        }))
+    }
     async _getVerifiedIdentityMapForQQ(qqUserId) {
         const qq = qqOf(qqUserId)
         const mobileAccount = await this._get(`SELECT a.account_id FROM mobile_qq_links l

@@ -100,6 +100,7 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
     "qq_binding": true,
     "qq_self_bind": true,
     "invite_prebind_qq": true,
+    "admin_user_qq_binding": true,
     "image_input": true,
     "chunked_image_upload": true,
     "tool_calling": true,
@@ -231,9 +232,29 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
   ```
   `registration_mode` 取值 `invite_only`、`open` 或 `closed`，原子写回 `mobile_ws.yaml` 并返回 `admin.invite.mode_updated`。
 
+### 3. 管理员代管用户 QQ 绑定（`features.admin_user_qq_binding: true`）
+
+当普通 QQ 协议不可用（如仅启用 QQ 官方机器人 OpenID 通道）时，管理员可在客户端「设置 → 连接 → 用户 QQ 绑定管理」直接为已注册用户绑定、更换或解绑 QQ 号（非管理员调用一律返回 `forbidden` 并记录安全审计）：
+
+- **查询已注册移动账号列表**：
+  ```json
+  {"type":"admin.account.list","request_id":"acc-list-1"}
+  ```
+  返回 `admin.account.list`（仅含 `id`、`username`、`qq_user_id`、`is_admin`、`online`、`created_at`、`bound_at`，绝不返回密码哈希或会话凭据）。
+- **为指定账号绑定或更换 QQ 号**：
+  ```json
+  {"type":"admin.account.bind_qq","account_id":"target-account-uuid","qq":"123456789","request_id":"acc-bind-1"}
+  ```
+  返回 `admin.account.qq_bound`，并实时向目标账号所有在线连接推送 `account.changed`（客户端自动开启 QQ 历史同步并重载共享记忆）。若该 QQ 已绑定其他账号，返回 `qq_already_bound`。
+- **解除指定账号的 QQ 绑定**：
+  ```json
+  {"type":"admin.account.unbind_qq","account_id":"target-account-uuid","request_id":"acc-unbind-1"}
+  ```
+  返回 `admin.account.qq_unbound`，实时向目标账号在线连接推送 `account.changed` 切回独立 `mobile_<UUID>` 记忆（保持登录态不断线）。
+
 ## QQ 绑定与共享记忆
 
-未绑定 QQ 时移动账号可独立对话，记忆保存在 `mobile_<account UUID>` 身份下。支持以下三种方式将移动账号与指定 QQ 绑定（一个移动账号最多绑定一个 QQ，一个 QQ 最多绑定一个移动账号）：
+未绑定 QQ 时移动账号可独立对话，记忆保存在 `mobile_<account UUID>` 身份下。支持以下四种方式将移动账号与指定 QQ 绑定（一个移动账号最多绑定一个 QQ，一个 QQ 最多绑定一个移动账号）：
 
 1. **邀请码预绑定 QQ（注册即自动绑定）**：管理员调用 `admin.invite.create` 时传入可选字段 `"bound_qq": "123456789"`（强制 `max_uses = 1`），受邀用户完成 `account.register` 时原子写入 `mobile_qq_links`，首帧 `account.authenticated` 即返回 `qq_user_id: "123456789"` 与 `shared_with_qq: true`。
 2. **QQ 自助挑战码验证（推荐已注册账号使用）**：
@@ -243,7 +264,8 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
      ```
      服务端返回 `{"type":"account.qq_bind_challenge","qq":"123456789","username":"alice","code":"7H3K-9P2M","command":"#an0绑定 alice 7H3K-9P2M","expires_at":...,"ttl_seconds":300}`。
    - 用户使用普通 QQ `123456789` 在机器人私聊或群聊发送 `#an0绑定 alice 7H3K-9P2M`，服务端核验真实发送者 `user_id === 123456789` 且账号名与短码匹配后原子完成绑定，并通过 WebSocket 向该账号在线连接实时推送 `account.changed`。
-3. **服务器控制台一次性绑定码（备用）**：主人在 QQ 发送 `#ai移动端绑定码 123456789`，从服务器控制台复制 43 位绑定码后在客户端提交 `{"type":"account.bind_qq","qq":"123456789","token":"console-pairing-token","request_id":"bind-1"}`，成功返回 `account.bound`。
+3. **管理员在移动端直接代为绑定 / 更换（适用于 QQ 官方机器人 OpenID 场景）**：管理员在客户端调用 `admin.account.bind_qq` 为指定账号绑定或更换数字 QQ 号，目标账号在线时实时收到 `account.changed` 并自动同步 QQ 记忆。
+4. **服务器控制台一次性绑定码（备用）**：主人在 QQ 发送 `#ai移动端绑定码 123456789`，从服务器控制台复制 43 位绑定码后在客户端提交 `{"type":"account.bind_qq","qq":"123456789","token":"console-pairing-token","request_id":"bind-1"}`，成功返回 `account.bound`。
 
 绑定后，移动端与该 QQ（以及绑定到同一 QQ 的官方机器人 OpenID，详见 [跨渠道身份映射](identity-roster.md)）共享个人对话历史、摘要、个人档案与语义记忆检索范围；多端并发写入均以追加方式提交，互不覆盖。绑定前的移动独立记忆保留在原 `mobile_<UUID>` 下，不自动合并；主人执行 `#ai移动端解绑 QQ号` 后会解除绑定并撤销该移动账号所有会话，QQ 记忆原样保留。
 

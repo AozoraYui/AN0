@@ -2574,6 +2574,95 @@ try {
         assert.equal(hello.features.app_update, true)
     } finally { await updateFixture.cleanup() }
 
+    // Admin user QQ binding management (list / bind / rebind / unbind / non-admin forbidden / live push)
+    const adminBindFixture = await fixture({ registration_mode: 'open' })
+    try {
+        const adminWire = await adminBindFixture.connect()
+        const hello = await adminWire.wait('server.hello')
+        assert.equal(hello.features.admin_user_qq_binding, true)
+        const adminAuth = await register(adminWire, 'admin_mgr')
+        const friendWire = await adminBindFixture.connect()
+        await friendWire.wait('server.hello')
+        const friendAuth = await register(friendWire, 'friend_bob')
+        const thirdWire = await adminBindFixture.connect()
+        await thirdWire.wait('server.hello')
+        const thirdAuth = await register(thirdWire, 'friend_carol')
+
+        // Non-admin must be strictly forbidden on all admin.account.* endpoints
+        assert.equal((await friendWire.request({ type: 'admin.account.list', request_id: 'forbid-list' }, 'error')).code, 'forbidden')
+        assert.equal((await friendWire.request({ type: 'admin.account.bind_qq', account_id: friendAuth.account.id, qq: '765432101', request_id: 'forbid-bind' }, 'error')).code, 'forbidden')
+        assert.equal((await friendWire.request({ type: 'admin.account.unbind_qq', account_id: friendAuth.account.id, request_id: 'forbid-unbind' }, 'error')).code, 'forbidden')
+
+        // Elevate admin_mgr
+        await adminWire.request({ type: 'admin.enrollment.request', request_id: 'enr-req-bind' }, 'admin.enrollment.pending')
+        const enrollCode = adminBindFixture.output.join('').match(/管理员授权码（账号 [0-9a-f-]{36}，5 分钟有效，一次性）：\n([A-Za-z0-9_-]{12})\n/)?.[1]
+        assert.ok(enrollCode)
+        await adminWire.request({ type: 'admin.enrollment.confirm', code: enrollCode, request_id: 'enr-ok-bind' }, 'admin.enrollment.completed')
+
+        // List registered users
+        const listed = await adminWire.request({ type: 'admin.account.list', request_id: 'adm-acc-list-1' }, 'admin.account.list')
+        assert.equal(listed.accounts.length, 3)
+        const bobEntry = listed.accounts.find(a => a.id === friendAuth.account.id)
+        assert.ok(bobEntry)
+        assert.equal(bobEntry.username, 'friend_bob')
+        assert.equal(bobEntry.qq_user_id, null)
+        assert.equal(bobEntry.online, true)
+        assert.equal(bobEntry.is_admin, false)
+
+        // Seed existing QQ conversation history before binding
+        await adminBindFixture.manager.appendUserHistory('765432101', [
+            { role: 'user', parts: [{ text: '之前在QQ上聊过我喜欢抹茶拿铁' }], meta: buildSpeakerMeta({ userId: '765432101', nickname: '小王', scope: 'private', source: 'direct_chat' }) },
+            { role: 'model', parts: [{ text: '记住啦，你喜欢抹茶拿铁！' }], meta: buildSpeakerMeta({ isBot: true, scope: 'private', source: 'direct_chat' }) }
+        ])
+
+        // Admin binds friend_bob -> QQ 765432101; friend_bob receives live account.changed push!
+        const boundResp = await adminWire.request({
+            type: 'admin.account.bind_qq',
+            account_id: friendAuth.account.id,
+            qq: '765432101',
+            request_id: 'adm-acc-bind-1'
+        }, 'admin.account.qq_bound')
+        assert.equal(boundResp.account.qq_user_id, '765432101')
+        const bobPushed = await friendWire.wait('account.changed')
+        assert.equal(bobPushed.account.qq_user_id, '765432101')
+        assert.equal(bobPushed.memory.shared_with_qq, true)
+
+        // Friend immediately sees their historical QQ conversation
+        const bobHist = await friendWire.request({ type: 'chat.history', scope: 'all', limit: 10, request_id: 'bob-hist-after-bind' }, 'chat.history')
+        assert.equal(bobHist.items.some(m => m.text.includes('抹茶拿铁')), true)
+
+        // Duplicate QQ on carol must fail with qq_already_bound
+        const dupErr = await adminWire.request({
+            type: 'admin.account.bind_qq',
+            account_id: thirdAuth.account.id,
+            qq: '765432101',
+            request_id: 'adm-acc-bind-dup'
+        }, 'error')
+        assert.equal(dupErr.code, 'qq_already_bound')
+
+        // Admin rebinds friend_bob to another QQ 765432102
+        const reboundResp = await adminWire.request({
+            type: 'admin.account.bind_qq',
+            account_id: friendAuth.account.id,
+            qq: '765432102',
+            request_id: 'adm-acc-rebind-1'
+        }, 'admin.account.qq_bound')
+        assert.equal(reboundResp.account.qq_user_id, '765432102')
+        const bobRepushed = await friendWire.wait('account.changed')
+        assert.equal(bobRepushed.account.qq_user_id, '765432102')
+
+        // Admin unbinds friend_bob without revoking friend_bob's login session
+        const unboundResp = await adminWire.request({
+            type: 'admin.account.unbind_qq',
+            account_id: friendAuth.account.id,
+            request_id: 'adm-acc-unbind-1'
+        }, 'admin.account.qq_unbound')
+        assert.equal(unboundResp.account.qq_user_id, null)
+        const bobUnpushed = await friendWire.wait('account.changed')
+        assert.equal(bobUnpushed.account.qq_user_id, null)
+        assert.equal(bobUnpushed.memory.shared_with_qq, false)
+    } finally { await adminBindFixture.cleanup() }
+
         console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, 5m invite/onboarding access codes, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {
     process.chdir(cwd)

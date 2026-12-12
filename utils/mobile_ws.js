@@ -181,6 +181,9 @@ const FIELDS = {
     'admin.invite.create': ['note', 'max_uses', 'ttl_minutes', 'ttl_seconds', 'bound_qq'],
     'admin.invite.revoke': ['invite_id'],
     'admin.invite.set_mode': ['registration_mode'],
+    'admin.account.list': [],
+    'admin.account.bind_qq': ['account_id', 'qq'],
+    'admin.account.unbind_qq': ['account_id'],
     'chat.image_upload.start': ['images'],
     'chat.image_upload.chunk': ['upload_id', 'image_index', 'offset', 'data'],
     'chat.send': ['text', 'images', 'upload_id', 'model_group', 'allow_draw', 'draw_model_group', 'draw_only', 'approval_mode'],
@@ -1202,7 +1205,7 @@ export class MobileWsServer {
                 draw_available: this.availableDrawModelGroups
             },
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
-            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, request_id_required: true } })
+            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, request_id_required: true } })
     }
     _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
     notifyAccountBound(account, { except = null } = {}) {
@@ -1497,6 +1500,9 @@ export class MobileWsServer {
                 case 'admin.invite.create': await this._handleAdminInviteCreate(socket, state, session, message); return
                 case 'admin.invite.revoke': await this._handleAdminInviteRevoke(socket, state, session, message); return
                 case 'admin.invite.set_mode': await this._handleAdminInviteSetMode(socket, state, session, message); return
+                case 'admin.account.list': await this._handleAdminAccountList(socket, state, session, message); return
+                case 'admin.account.bind_qq': await this._handleAdminAccountBindQq(socket, state, session, message); return
+                case 'admin.account.unbind_qq': await this._handleAdminAccountUnbindQq(socket, state, session, message); return
                 case 'account.info': reply({ type: 'account.info', account: this._accountPayload(session.account), memory: memoryPayload(session.account) }); return
                 case 'account.sessions': {
                     const sessions = await this.accountStore.listSessions(session.sessionId, session.tokenVersion)
@@ -1713,6 +1719,102 @@ export class MobileWsServer {
             type: 'admin.invite.mode_updated',
             request_id: message.request_id,
             registration_mode: mode
+        })
+    }
+    _onlineAccountIds() {
+        const online = new Set()
+        for (const current of this.connectionStates.values()) {
+            const id = current.session?.account?.id
+            if (id) online.add(id)
+        }
+        return online
+    }
+    async _handleAdminAccountList(socket, state, session, message) {
+        if (!this._requireAdminMessage(socket, session, message)) return
+        if (!this._limit('admin-account-list', session.account.id, 30)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+        const accounts = await this.accountStore.listAccountsForAdmin(200)
+        const onlineIds = this._onlineAccountIds()
+        send(socket, {
+            type: 'admin.account.list',
+            request_id: message.request_id,
+            accounts: accounts.map(item => ({
+                id: item.id,
+                username: item.username,
+                qq_user_id: item.qqUserId || null,
+                is_admin: this.isAdminAccount(item.id),
+                online: onlineIds.has(item.id),
+                created_at: item.createdAt,
+                bound_at: item.boundAt
+            }))
+        })
+    }
+    async _handleAdminAccountBindQq(socket, state, session, message) {
+        if (!this._requireAdminMessage(socket, session, message)) return
+        if (typeof message.account_id !== 'string' || typeof message.qq !== 'string') {
+            this._error(socket, message, 'invalid_field_type'); return
+        }
+        if (message.account_id.length > 64 || message.qq.length > 24) {
+            this._error(socket, message, 'invalid_field_length'); return
+        }
+        if (!this._limit('admin-account-bind', session.account.id, 30, 10 * 60000)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+        const updated = await this.accountStore.bindAccountQqByAdmin({
+            accountId: message.account_id,
+            qqUserId: message.qq.trim()
+        })
+        const accountObj = { id: updated.id, username: updated.username, qqUserId: updated.qqUserId }
+        if (updated.changed) {
+            this.notifyAccountBound(accountObj)
+        }
+        this._audit('admin_qq_bound', state.peer)
+        logger.info(`[AN0] • 管理员代绑QQ | ${session.account.username}(${formatShortId(session.account.id)}) 为 ${updated.username}(${formatShortId(updated.id)}) 绑定 QQ ${updated.qqUserId}`)
+        const onlineIds = this._onlineAccountIds()
+        send(socket, {
+            type: 'admin.account.qq_bound',
+            request_id: message.request_id,
+            account: {
+                id: updated.id,
+                username: updated.username,
+                qq_user_id: updated.qqUserId,
+                is_admin: this.isAdminAccount(updated.id),
+                online: onlineIds.has(updated.id)
+            }
+        })
+    }
+    async _handleAdminAccountUnbindQq(socket, state, session, message) {
+        if (!this._requireAdminMessage(socket, session, message)) return
+        if (typeof message.account_id !== 'string') {
+            this._error(socket, message, 'invalid_field_type'); return
+        }
+        if (message.account_id.length > 64) {
+            this._error(socket, message, 'invalid_field_length'); return
+        }
+        if (!this._limit('admin-account-bind', session.account.id, 30, 10 * 60000)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+        const updated = await this.accountStore.unbindAccountQqByAdmin({
+            accountId: message.account_id
+        })
+        const accountObj = { id: updated.id, username: updated.username, qqUserId: '' }
+        if (updated.changed) {
+            this.notifyAccountBound(accountObj)
+        }
+        this._audit('admin_qq_unbound', state.peer)
+        logger.info(`[AN0] • 管理员解绑QQ | ${session.account.username}(${formatShortId(session.account.id)}) 解除了 ${updated.username}(${formatShortId(updated.id)}) 的 QQ 绑定${updated.previousQqUserId ? ` (${updated.previousQqUserId})` : ''}`)
+        const onlineIds = this._onlineAccountIds()
+        send(socket, {
+            type: 'admin.account.qq_unbound',
+            request_id: message.request_id,
+            account: {
+                id: updated.id,
+                username: updated.username,
+                qq_user_id: null,
+                is_admin: this.isAdminAccount(updated.id),
+                online: onlineIds.has(updated.id)
+            }
         })
     }
     _requestAdminEnrollment(socket, state, session, message) {
