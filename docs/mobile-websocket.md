@@ -1,5 +1,7 @@
 # 移动客户端 WebSocket / 账户协议 v3
 
+> **部署与网络配置实操指南**：关于域名解析、Cloudflare 小黄云/灰云规则、Let's Encrypt TLS 证书（DNS-01）申请与自动续期、Nginx WSS 反向代理、FRP 内网穿透 + `PROXY Protocol v2` 真实客户端 IP 透传、防火墙/SELinux 放行以及客户端连接排障，请直接阅读 **[AN0 移动客户端与服务端完整对接部署指南](mobile-deployment.md)**。
+
 本服务由 AI-Plugin（AN0 服务端）自身提供，与云崽的其他 WebSocket 服务相互独立。默认关闭，插件仅监听回环地址 `127.0.0.1:8700`，默认路径为 `/ai-plugin/mobile`（可在 `mobile_ws.yaml` 中自定义，例如 `/an0/mobile-client`）。协议 v3 在 HTTP Upgrade 阶段强制校验接入凭据，通过后仍需独立账户和设备会话认证。不读取旧版的 `AI_PLUGIN_MOBILE_WS_TOKEN`，不兼容 v1/v2 客户端。
 
 ## 启用与访问地址
@@ -7,7 +9,7 @@
 1. 编辑云崽下的 `plugins/AI-Plugin/config/mobile_ws.yaml`，设置 `enabled: true`，并按需设置 `path` 与 `registration_mode`（推荐 `invite_only`）。首次加载插件会从 `config_template/mobile_ws.yaml` 复制默认配置。
 2. 确认 `model_group` 对应的对话模型可用，然后重启云崽。首次成功启动时，控制台显示一条 43 位全局服务器接入码，请妥善保存；后续重启不会再次显示明文。遗失或泄露时由机器人主人发送 `#ai移动端重置接入码`，从控制台取得新码。
 3. 同机测试可使用 `ws://127.0.0.1:8700<path>`。Android 远程访问需要同机反向代理提供 WSS；客户端必须填写包含完整路径的 `wss://` 地址（AN0 客户端 `v0.5.7+` 不再隐式追加 `/ai-plugin/mobile` 默认路径）。插件的 `8700` 是回环端口，直接从手机连接明文 `ws://服务器IP:8700` 不会连通。客户端可选配置「直连 IP」绕过 DNS 解析，但仍会严格校验域名对应的 TLS 证书。
-4. Android 服务器设置将接入凭据保存在本机加密存储，在握手中设置 `Authorization: Bearer <接入凭据>`，并在 `User-Agent` 中携带客户端版本（如 `AN0/0.5.7 (Build 40; Android)`）。不要把接入码放入 URL、聊天消息或硬编码进 APK。
+4. Android 服务器设置将接入凭据保存在本机加密存储，在握手中设置 `Authorization: Bearer <接入凭据>`，并在 `User-Agent` 中携带客户端版本（如 `AN0/0.5.8 (Build 41; Android)`）。不要把接入码放入 URL、聊天消息或硬编码进 APK。
 5. 注册策略由 `registration_mode` 控制（向后兼容旧字段 `registration_enabled`）：
    - `invite_only`（推荐）：仅允许持有管理员在移动端签发的限时邀请码（支持 1 分钟–7 天自定义窗口期）注册；
    - `open`：允许已通过全局接入码握手的连接自由注册；
@@ -40,7 +42,7 @@ HTTP 握手示意（客户端的 WebSocket 库生成 Upgrade 所需其他头）�
 ```http
 GET /an0/mobile-client HTTP/1.1
 Authorization: Bearer <43-character-access-credential>
-User-Agent: AN0/0.5.7 (Build 40; Android)
+User-Agent: AN0/0.5.8 (Build 41; Android)
 ```
 
 无接入凭据、格式错误、已过期或版本不匹配时，在分配 WebSocket 和执行密码校验前返回 **401**；路径、Origin 或代理头不合法返回 **403**；握手过频返回 **429**（`Retry-After: 60`）；连接额度满返回 **503**。客户端不要对这些错误无限立即重连。服务端通过严格白名单正则 `parseMobileClientAgent` 提取 `User-Agent` 中的客户端名、版本号与 Build 号，记录到请求日志并以安全文本注入 AI 系统上下文；畸形或可疑 `User-Agent` 会被降级为通用标签 `AN0 移动客户端`，绝不原样拼入 Prompt。

@@ -25,7 +25,7 @@
 - 配套独立原生 Android 客户端 [AN0-APP](http://192.168.2.194:3001/AozoraYui/AN0-APP)（包名 `an0.assistant.a01`），由插件内置的本地回环 WebSocket v3 服务提供接入（外网通过同机 Nginx HTTPS/WSS 反代）
 - 支持 Markdown 原生渲染、原图无损分块上传与历史原图独立存储、双向游标历史分页与服务端全文搜索/上下文跳转、三态绘图模式（关闭绘图 / 对话绘图主动授权 / 零上下文仅绘图）、对话与绘图模型组独立切换
 - 支持绑定 QQ 与普通 QQ / 官方机器人多端共享个人记忆与档案（详见 [跨渠道身份映射](docs/identity-roster.md)）
-- 支持管理员可自定义窗口期（1 分钟–7 天）的注册邀请码与配套临时接入码签发（受邀好友注册后自动换发账号专属接入凭据，无需暴露全局接入码）、管理员三档分级访问权限（`自动` / `询问` / `完全权限`）与高风险操作原生弹窗二次确认、以及 `.an0bak` 独立迁移会话加密配置备份；完整协议见 [移动客户端 WebSocket / 账户协议 v3](docs/mobile-websocket.md)
+- 支持管理员可自定义窗口期（1 分钟–7 天）的注册邀请码与配套临时接入码签发（受邀好友注册后自动换发账号专属接入凭据，无需暴露全局接入码）、管理员三档分级访问权限（`自动` / `询问` / `完全权限`）与高风险操作原生弹窗二次确认、以及 `.an0bak` 独立迁移会话加密配置备份；完整端到端网络与证书配置见 **[AN0 移动客户端与服务端完整对接部署指南](docs/mobile-deployment.md)**，底层帧协议见 [移动客户端 WebSocket / 账户协议 v3](docs/mobile-websocket.md)
 
 ### 畅聊模式
 - 可选开启群聊捕获，保存文本化内容、图片元信息和按需生成的图片语义摘要，不保存图片本体/base64；合并/嵌套合并消息会文本化展开，过长会分段入库
@@ -229,6 +229,17 @@ name: 诺亚
 
 4. **重启 Yunzai-Bot**
 重启后插件会自动加载
+
+### 对接 AN0 移动客户端（可选）
+
+插件内置的移动端服务默认关闭且强制仅监听本机回环 `127.0.0.1`。若需使用 [AN0-APP](http://192.168.2.194:3001/AozoraYui/AN0-APP) 从公网安全连接，中间链路需要准备并配置以下组件：
+
+1. **独立域名与 DNS 解析（如 Cloudflare）**：添加指向公网入口服务器（或 `frps` 服务器）的 `A` / `AAAA` 记录；使用 `8700` 等非 Cloudflare 标准 HTTPS 端口或走 FRP TCP 穿透时，Cloudflare 代理状态须设为 **「仅 DNS（灰色云朵）」**（配合客户端「直连 IP」可绕过运营商 DNS 缓存/污染）。
+2. **受信任的公网 TLS 证书（`fullchain.pem` + `privkey.pem`）**：推荐使用 Certbot + Cloudflare DNS-01 API 自动签发与续期（无需开放 80/443 端口）；Nginx 必须引用包含中间证书链的 `fullchain.pem`，Android 客户端拒绝自签证书或残缺证书链。
+3. **服务端 `config/mobile_ws.yaml`**：设置 `enabled: true`、自定义 `path`（如 `/an0/mobile-client`，末尾不带 `/`）、推荐 `registration_mode: invite_only`，并在配置好同机反代真实 IP 头后开启 `trust_proxy: true`。
+4. **同机 Nginx HTTPS/WSS 反向代理（及可选 FRP `PROXY Protocol v2` 真实 IP 透传）**：终结 TLS、精确匹配 `location = <path>`、透传 `Upgrade` 与 `Authorization` 请求头、以 `$remote_addr` 强制覆盖单值 `X-Forwarded-For` 与 `X-Forwarded-Proto: https`，并将 `proxy_read_timeout` / `proxy_send_timeout` 设为 `660s`。若云崽位于内网通过 FRP 穿透，需成对开启 `frpc` 的 `transport.proxyProtocolVersion = "v2"` 与 Nginx 的 `listen ... ssl proxy_protocol` + `real_ip_header proxy_protocol`，使限流与连接配额按每台手机真实公网 IP 隔离。
+
+完整的逐步操作命令、配置文件模板、`curl` 自检方法与常见报错排障表请查阅：**[AN0 移动客户端与服务端完整对接部署指南](docs/mobile-deployment.md)**。
 
 
 ## 使用指南
@@ -453,7 +464,11 @@ AI-Plugin/
 ├── client/                  # API 客户端
 │   └── AiClient.js         # 多供应商容灾 AI API 客户端
 ├── config_template/         # 默认配置模板（首次启动按需复制到 config/）
-├── docs/                    # 协议与架构说明（移动端 WebSocket v3、官方机器人、跨渠道身份映射）
+├── docs/                    # 部署指南与协议架构说明
+│   ├── mobile-deployment.md # AN0 移动客户端与服务端完整对接部署指南（域名/Cloudflare/证书/Nginx/FRP）
+│   ├── mobile-websocket.md  # 移动客户端 WebSocket / 账户协议 v3 规范
+│   ├── qq-official-bot.md   # QQ 官方机器人适配说明
+│   └── identity-roster.md   # 跨渠道已验证身份映射说明
 ├── model/                   # 数据模型
 │   └── conversation.js     # 对话历史管理与旧数据迁移
 ├── skills/                  # 内置领域 Skill 规范（工作区、运维、群管、检索、绘图等）
