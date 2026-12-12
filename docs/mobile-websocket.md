@@ -2,7 +2,7 @@
 
 > **部署与网络配置实操指南**：关于域名解析、Cloudflare 小黄云/灰云规则、Let's Encrypt TLS 证书（DNS-01）申请与自动续期、Nginx WSS 反向代理、FRP 内网穿透 + `PROXY Protocol v2` 真实客户端 IP 透传、防火墙/SELinux 放行以及客户端连接排障，请直接阅读 **[AN0 移动客户端与服务端完整对接部署指南](mobile-deployment.md)**。
 
-本服务由 AI-Plugin（AN0 服务端）自身提供，与云崽的其他 WebSocket 服务相互独立。默认关闭，插件仅监听回环地址 `127.0.0.1:8700`，默认路径为 `/ai-plugin/mobile`（可在 `mobile_ws.yaml` 中自定义，例如 `/an0/mobile-client`）。协议 v3 在 HTTP Upgrade 阶段强制校验接入凭据，通过后仍需独立账户和设备会话认证。不读取旧版的 `AI_PLUGIN_MOBILE_WS_TOKEN`，不兼容 v1/v2 客户端。
+本服务由 AN0 服务端自身提供，与云崽的其他 WebSocket 服务相互独立。默认关闭，插件仅监听回环地址 `127.0.0.1:8700`，默认路径为 `/ai-plugin/mobile`（可在 `mobile_ws.yaml` 中自定义，例如 `/an0/mobile-client`）。协议 v3 在 HTTP Upgrade 阶段强制校验接入凭据，通过后仍需独立账户和设备会话认证。不读取旧版的 `AI_PLUGIN_MOBILE_WS_TOKEN`，不兼容 v1/v2 客户端。
 
 ## 启用与访问地址
 

@@ -1,6 +1,6 @@
 # AN0 移动客户端与服务端完整对接部署指南
 
-本文档面向从零部署或迁移 **AN0 服务端（AI-Plugin）** 与 **AN0 Android 客户端（`an0.assistant.a01`）** 的管理员，完整覆盖从 **域名与 Cloudflare DNS 配置、Let's Encrypt TLS 证书自动签发与续期、云崽 `mobile_ws.yaml` 服务端配置、Nginx HTTPS/WSS 反向代理、FRP 内网穿透与真实客户端 IP（PROXY Protocol v2）透传，到客户端首次连接、管理员提权与好友邀请分发** 的全部环节。
+本文档面向从零部署或迁移 **AN0 服务端** 与 **AN0 Android 客户端（`an0.assistant.a01`）** 的管理员，完整覆盖从 **域名与 Cloudflare DNS 配置、Let's Encrypt TLS 证书自动签发与续期、云崽 `mobile_ws.yaml` 服务端配置、Nginx HTTPS/WSS 反向代理、FRP 内网穿透与真实客户端 IP（PROXY Protocol v2）透传，到客户端首次连接、管理员提权与好友邀请分发** 的全部环节。
 
 > 如需查阅底层 JSON 帧格式、字段 Schema 与错误码定义，请参阅 [移动客户端 WebSocket / 账户协议 v3](mobile-websocket.md)。
 
@@ -78,7 +78,7 @@ AN0 Android 客户端
 | 3 | **公网可达入口与端口** | 一台具有公网 IP 的服务器（直接跑云崽，或跑 `frps` 穿透回内网主机），并在云厂商安全组与系统防火墙放行选定的 TCP 端口（如 `8700` 或 `8443`）。 | 必需 |
 | 4 | **受信任的 TLS 证书** | 由 Let's Encrypt / ZeroSSL 等公认 CA 签发，需包含**完整证书链 `fullchain.pem`** 与**私钥 `privkey.pem`**（不可使用自签证书或不含中间链的单张 `cert.pem`）。 | 必需 |
 | 5 | **Nginx 反向代理** | 需包含 `--with-http_ssl_module` 模块；若使用 FRP `PROXY Protocol` 或 Cloudflare CDN 还原真实 IP，还需包含 `--with-http_realip_module`（主流发行版官方包默认均已内置）。 | 必需 |
-| 6 | **云崽与 AN0 服务端** | 已安装并正常运行 `AI-Plugin`（AN0），且 `config/models_config.yaml` 中至少已配通一个对话模型组（如 `flash`）。 | 必需 |
+| 6 | **云崽与 AN0 服务端** | 已将 AN0 服务端安装于云崽 `plugins/AI-Plugin` 目录并正常运行，且 `config/models_config.yaml` 中至少已配通一个对话模型组（如 `flash`）。 | 必需 |
 | 7 | **AN0 Android 客户端** | 正式签名的 `AN0` APK（包名 `an0.assistant.a01`，建议 `v0.5.8+`，支持自定义窗口期邀请码与「从剪贴板获取」一键填表）。 | 必需 |
 
 ---
