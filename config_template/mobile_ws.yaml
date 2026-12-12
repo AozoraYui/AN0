@@ -115,3 +115,9 @@ max_tokens: 16384
 # Android 原生客户端不发送 Origin 请求头，保持为空即可；若请求携带了 Origin 则必须精确命中此白名单。
 # 注意：浏览器原生 WebSocket 无法设置 Authorization 头，仅配置 Origin 不足以接入本协议。
 allowed_origins: []
+
+# 移动客户端版本更新检查的仓库 Releases 地址（字符串，默认 "" 关闭更新检测）。
+# 支持填写公网 HTTPS 的 Gitea / Forgejo 或 GitHub 仓库主页或 Releases 页链接，例如：
+#   https://gitea.example.com/owner/AN0-APP/releases
+# 配置后服务端会在 WebSocket server.hello 中下发该地址，供客户端在「设置 → 连接 → 检测更新」中内联展示新版本说明并支持一键下载覆盖安装（无弹窗打扰）；留空则隐藏客户端检测更新入口。
+app_releases_url: ""

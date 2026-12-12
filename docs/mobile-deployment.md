@@ -231,7 +231,7 @@ sudo certbot renew --dry-run
    chmod 600 config/mobile_ws.yaml
    ```
 
-2. 编辑 `plugins/AI-Plugin/config/mobile_ws.yaml`，重点确认以下核心字段（完整 28 个字段的逐项说明可直接查看 `config_template/mobile_ws.yaml` 内的注释）：
+2. 编辑 `plugins/AI-Plugin/config/mobile_ws.yaml`，重点确认以下核心字段（完整 29 个字段的逐项说明可直接查看 `config_template/mobile_ws.yaml` 内的注释）：
 
    ```yaml
    # 启用移动客户端服务
@@ -273,6 +273,10 @@ sudo certbot renew --dry-run
    # 单轮请求超时（600 秒）与最大输出 Token（16384）
    request_timeout_seconds: 600
    max_tokens: 16384
+
+   # 可选：客户端版本更新检查的公网 HTTPS 仓库 Releases 地址（支持 Gitea / Forgejo / GitHub）
+   # 配置后客户端在「设置 → 连接 → 检测更新」原位内联展示新版本并支持一键下载覆盖安装（全程无弹窗）
+   app_releases_url: https://gitea.example.com/owner/AN0-APP/releases
    ```
 
 3. **重启云崽并保存全局服务器接入码**：

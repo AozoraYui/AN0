@@ -42,7 +42,7 @@ HTTP 握手示意（客户端的 WebSocket 库生成 Upgrade 所需其他头）�
 ```http
 GET /an0/mobile-client HTTP/1.1
 Authorization: Bearer <43-character-access-credential>
-User-Agent: AN0/0.5.8 (Build 41; Android)
+User-Agent: AN0/0.6.0 (Build 43; Android)
 ```
 
 无接入凭据、格式错误、已过期或版本不匹配时，在分配 WebSocket 和执行密码校验前返回 **401**；路径、Origin 或代理头不合法返回 **403**；握手过频返回 **429**（`Retry-After: 60`）；连接额度满返回 **503**。客户端不要对这些错误无限立即重连。服务端通过严格白名单正则 `parseMobileClientAgent` 提取 `User-Agent` 中的客户端名、版本号与 Build 号，记录到请求日志并以安全文本注入 AI 系统上下文；畸形或可疑 `User-Agent` 会被降级为通用标签 `AN0 移动客户端`，绝不原样拼入 Prompt。
@@ -76,6 +76,7 @@ User-Agent: AN0/0.5.8 (Build 41; Android)
   "registration_mode": "invite_only",
   "invite_required": true,
   "onboarding_only": false,
+  "app_releases_url": "https://gitea.example.com/owner/AN0-APP/releases",
   "model_groups": {
     "default": "flash",
     "available": ["flash", "pro"],
@@ -95,7 +96,10 @@ User-Agent: AN0/0.5.8 (Build 41; Android)
   "features": {
     "text_chat": true,
     "markdown": true,
+    "app_update": true,
     "qq_binding": true,
+    "qq_self_bind": true,
+    "invite_prebind_qq": true,
     "image_input": true,
     "chunked_image_upload": true,
     "tool_calling": true,

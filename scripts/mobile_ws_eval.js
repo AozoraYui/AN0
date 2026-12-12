@@ -18,7 +18,7 @@ globalThis.redis = { async get(key) { return cache.get(key) }, async set(key, va
 const { Config } = await import('../utils/config.js')
 Config.enable_vector_memory = false
 Config.AUTO_SUMMARY_THRESHOLD = 0
-const { MobileWsServer, parseMobileClientAgent, selectRecentMobileHistoryImagesToReload } = await import('../utils/mobile_ws.js')
+const { MobileWsServer, normalizeAppReleasesUrl, parseMobileClientAgent, selectRecentMobileHistoryImagesToReload } = await import('../utils/mobile_ws.js')
 const { MobileAccountStore, mobileMemoryUserId } = await import('../utils/mobile_account_store.js')
 const { ConversationManager } = await import('../model/conversation.js')
 const { AIDatabase } = await import('../utils/database.js')
@@ -2556,7 +2556,25 @@ try {
         await assert.rejects(() => inviteFixture.connect({ headers: { Authorization: `Bearer ${friendAuth.client_access_code}` } }), /401/)
     } finally { await inviteFixture.cleanup() }
 
-    console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, 5m invite/onboarding access codes, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
+    // app_releases_url normalization & server.hello delivery
+    assert.equal(normalizeAppReleasesUrl(''), '')
+    assert.equal(normalizeAppReleasesUrl(undefined), '')
+    assert.equal(normalizeAppReleasesUrl('https://gitea.uninstall.run/AozoraYui/AN0-APP'), 'https://gitea.uninstall.run/AozoraYui/AN0-APP/releases')
+    assert.equal(normalizeAppReleasesUrl('https://gitea.uninstall.run/AozoraYui/AN0-APP/releases/'), 'https://gitea.uninstall.run/AozoraYui/AN0-APP/releases')
+    assert.equal(normalizeAppReleasesUrl('http://127.0.0.1:3001/AozoraYui/AN0-APP/releases'), 'http://127.0.0.1:3001/AozoraYui/AN0-APP/releases')
+    assert.throws(() => normalizeAppReleasesUrl('http://gitea.uninstall.run/AozoraYui/AN0-APP/releases'), /https:/)
+    assert.throws(() => normalizeAppReleasesUrl('https://user:pass@gitea.uninstall.run/AozoraYui/AN0-APP'), /认证凭据/)
+    assert.throws(() => normalizeAppReleasesUrl('https://gitea.uninstall.run/only-one-segment'), /路径须为/)
+
+    const updateFixture = await fixture({ app_releases_url: 'https://gitea.uninstall.run/AozoraYui/AN0-APP' })
+    try {
+        const w = await updateFixture.connect()
+        const hello = await w.wait('server.hello')
+        assert.equal(hello.app_releases_url, 'https://gitea.uninstall.run/AozoraYui/AN0-APP/releases')
+        assert.equal(hello.features.app_update, true)
+    } finally { await updateFixture.cleanup() }
+
+        console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, 5m invite/onboarding access codes, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {
     process.chdir(cwd)
     await fs.rm(dir, { recursive: true, force: true })
