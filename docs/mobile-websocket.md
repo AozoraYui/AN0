@@ -9,7 +9,7 @@
 3. 同机测试可使用 `ws://127.0.0.1:8700<path>`。Android 远程访问需要同机反向代理提供 WSS；客户端必须填写包含完整路径的 `wss://` 地址（AN0 客户端 `v0.5.7+` 不再隐式追加 `/ai-plugin/mobile` 默认路径）。插件的 `8700` 是回环端口，直接从手机连接明文 `ws://服务器IP:8700` 不会连通。客户端可选配置「直连 IP」绕过 DNS 解析，但仍会严格校验域名对应的 TLS 证书。
 4. Android 服务器设置将接入凭据保存在本机加密存储，在握手中设置 `Authorization: Bearer <接入凭据>`，并在 `User-Agent` 中携带客户端版本（如 `AN0/0.5.7 (Build 40; Android)`）。不要把接入码放入 URL、聊天消息或硬编码进 APK。
 5. 注册策略由 `registration_mode` 控制（向后兼容旧字段 `registration_enabled`）：
-   - `invite_only`（推荐）：仅允许持有管理员在移动端签发的 5 分钟邀请码注册；
+   - `invite_only`（推荐）：仅允许持有管理员在移动端签发的限时邀请码（支持 1 分钟–7 天自定义窗口期）注册；
    - `open`：允许已通过全局接入码握手的连接自由注册；
    - `closed`：完全关闭新账号注册，不影响已有账号登录。
    移动端管理员也可在客户端「设置 → 连接 → 邀请码管理」中实时切换该策略并持久化回 `mobile_ws.yaml`，无需重启云崽。
@@ -54,8 +54,8 @@ User-Agent: AN0/0.5.7 (Build 40; Android)
 | 凭据 | 用途与权限边界 | 来源、有效期与失效规则 |
 | --- | --- | --- |
 | 全局服务器接入码 | 允许建立完整权限的 WebSocket 握手（可登录、续期、重置密码，以及在开放/邀请模式下注册） | 首次启动自动生成或主人发 `#ai移动端重置接入码` 轮换；不代替账号登录 |
-| 5 分钟临时接入码 | 仅允许受邀新用户在窗口期内握手并执行 `account.register`（禁止登录已有账号或重置密码） | 管理员在客户端签发邀请码时配套生成；**5 分钟有效**，用满次数、管理员撤销或切为 `closed` 时立即 401 |
-| 5 分钟注册邀请码 | 证明有权在 `invite_only` 或临时接入连接上创建普通用户账号 | 格式 `AN0-XXXX-XXXX-XXXX`，**5 分钟有效**、可设 1–10 次；用户名冲突或密码不合规等失败不会扣减次数 |
+| 限时临时接入码 | 仅允许受邀新用户在窗口期内握手并执行 `account.register`（禁止登录已有账号或重置密码） | 管理员在客户端签发邀请码时配套生成；**默认 5 分钟、支持 1 分钟–7 天自定义窗口期**，用满次数、管理员撤销或切为 `closed` 时立即 401 |
+| 限时注册邀请码 | 证明有权在 `invite_only` 或临时接入连接上创建普通用户账号 | 格式 `AN0-XXXX-XXXX-XXXX`，**与临时接入码同步窗口期（1 分钟–7 天）**、可设 1–10 次；用户名冲突或密码不合规等失败不会扣减次数 |
 | 账号专属接入凭据 (`client_access_code`) | 受邀注册成功后自动签发并替换客户端本地临时接入码；**仅允许该账号自身登录、续期与找回密码**，禁止注册新账号或登录其他账号 | 注册成功时单次返回客户端加密保存；随全局服务器接入码轮换或账号停用同步作废 |
 | 账号设备会话 token | 认证某个账号、某台设备的登录态；每次 `account.session` 续期自动轮换 | 登录/注册/续期返回，30 天有效，每账号最多 10 个活跃会话；另支持通过 `account.backup_session` 签发 7 天有效的独立备份迁移会话 |
 | QQ 一次性绑定码 / 密码恢复码 | 分别用于绑定指定 QQ 共享记忆、或在忘记密码时重置登录密码 | 均由主人在 QQ 发送管理指令生成并仅在服务器控制台输出；绑定码 5 分钟有效，恢复码 10 分钟有效，均限用一次 |
@@ -83,7 +83,7 @@ User-Agent: AN0/0.5.7 (Build 40; Android)
   "authentication": ["account.login", "account.session", "account.password_reset", "account.register"],
   "limits": {
     "max_text_chars": 12000,
-    "auth_timeout_seconds": 30,
+    "auth_timeout_seconds": 180,
     "request_timeout_seconds": 600,
     "max_message_bytes": 104857600,
     "max_frame_bytes": 8388608,
@@ -119,7 +119,7 @@ User-Agent: AN0/0.5.7 (Build 40; Android)
 }
 ```
 
-当客户端使用 **5 分钟临时接入码** 握手时，`server.hello` 中 `onboarding_only: true`、`invite_required: true`、`authentication: ["account.register"]`，并额外携带 `onboarding_expires_at`（毫秒时间戳），连接未认证超时也会对齐到该邀请剩余有效期（5 秒–5 分钟）；其他普通连接默认须在 30 秒内完成认证，心跳不会延长此期限。同一连接连续 3 次密码错误或 5 次无效邀请码错误会关闭连接。
+当客户端使用 **临时接入码** 握手时，`server.hello` 中 `onboarding_only: true`、`invite_required: true`、`authentication: ["account.register"]`，并额外携带 `onboarding_expires_at`（毫秒时间戳）与 `onboarding_ttl_seconds`（窗口期总秒数），单次连接未认证等待时长对齐到邀请剩余有效期（单连接最长保活 15 分钟，超时前或重连均可继续注册）；其他普通连接默认须在 180 秒内完成认证，心跳不会延长此期限。同一连接连续 3 次密码错误或 5 次无效邀请码错误会关闭连接。
 
 注册后自动登录（当 `invite_required: true` 或 `onboarding_only: true` 时必须携带 `invite_code`）：
 
@@ -142,7 +142,7 @@ User-Agent: AN0/0.5.7 (Build 40; Android)
 
 用户名为 3–32 位 ASCII 字母、数字或 `._-`，不区分大小写。密码为 10–128 个 Unicode 字符、最多 512 个 UTF-8 字节；设备名最多保留 80 个字符。
 
-注册、登录、会话续期和修改密码成功均返回 `account.authenticated`（若本次通过 5 分钟临时接入码注册成功，还会额外返回一次性的 `client_access_code`，客户端应立即用它覆盖本地保存的临时接入码）：
+注册、登录、会话续期和修改密码成功均返回 `account.authenticated`（若本次通过临时接入码注册成功，还会额外返回一次性的 `client_access_code`，客户端应立即用它覆盖本地保存的临时接入码）：
 
 ```json
 {
@@ -200,7 +200,7 @@ User-Agent: AN0/0.5.7 (Build 40; Android)
 
 成功后服务端将账户 UUID 原子写入 `config/mobile_ws.yaml` 的 `admin_account_ids`，返回 `admin.enrollment.completed`，并向该账户其他在线连接推送 `account.role_changed`。主人可在 QQ 发送 `#ai移动端管理员列表` 查看、发送 `#ai移动端管理员移除 账户UUID` 撤销管理员权限并强制下线其现有会话。
 
-### 2. 管理员 5 分钟邀请码管理（`features.invite_codes: true`）
+### 2. 管理员邀请码管理（`features.invite_codes: true`）
 
 以下接口**仅限管理员账号**调用（非管理员返回 `error` / `forbidden`）：
 
@@ -208,12 +208,12 @@ User-Agent: AN0/0.5.7 (Build 40; Android)
   ```json
   {"type":"admin.invite.list","request_id":"inv-list-1"}
   ```
-  返回 `admin.invite.list`，包含 `registration_mode`、`invite_ttl_seconds: 300` 及最近记录 `invites`（仅含脱敏提示 `invite_code_hint` / `access_code_hint`、备注 `note`、`used_count` / `max_uses`、`expires_at`、`status: "active" | "used" | "expired" | "revoked"`，绝不回传明文）。
-- **签发 5 分钟邀请码与配套 5 分钟临时接入码**：
+  返回 `admin.invite.list`，包含 `registration_mode`、默认 `invite_ttl_seconds: 300`、可选范围 `min_invite_ttl_seconds: 60` / `max_invite_ttl_seconds: 604800` 及最近记录 `invites`（仅含脱敏提示 `invite_code_hint` / `access_code_hint`、备注 `note`、`used_count` / `max_uses`、`expires_at`、`ttl_seconds`、`status: "active" | "used" | "expired" | "revoked"`，绝不回传明文）。
+- **签发限时邀请码与配套临时接入码（支持自定义生效窗口期）**：
   ```json
-  {"type":"admin.invite.create","note":"给小伙伴","max_uses":1,"request_id":"inv-create-1"}
+  {"type":"admin.invite.create","note":"给小伙伴","max_uses":1,"ttl_minutes":30,"request_id":"inv-create-1"}
   ```
-  `max_uses` 支持 `1–10`（默认 `1`），`note` 可选（最多 40 字），同时有效邀请码上限为 20 个。返回 `admin.invite.created`，其中 `invite` 对象单次携带明文 `invite_code`（`AN0-XXXX-XXXX-XXXX`）与 43 位临时 `access_code`（有效期固定 300 秒）。
+  `max_uses` 支持 `1–10`（默认 `1`），`ttl_minutes` 可选支持 `1–10080`（即 1 分钟–7 天，也可传 `ttl_seconds: 60..604800`，未传时默认 5 分钟 / 300 秒），`note` 可选（最多 40 字），同时有效邀请码上限为 20 个。返回 `admin.invite.created`，其中 `invite` 对象单次携带明文 `invite_code`（`AN0-XXXX-XXXX-XXXX`）、43 位临时 `access_code` 与实际生效的 `ttl_seconds`。
 - **随时撤销邀请码**：
   ```json
   {"type":"admin.invite.revoke","invite_id":"invite-uuid","request_id":"inv-revoke-1"}
@@ -338,14 +338,14 @@ User-Agent: AN0/0.5.7 (Build 40; Android)
 
 | 项目 | 默认值与行为 |
 | --- | --- |
-| 连接 | 总连接 8、未认证 2、每 IP 4、每账号 3 |
+| 连接 | 总连接 24、未认证 8、每 IP 12、每账号 3（握手超限时 HTTP 503 携带 `X-AN0-Reject-Reason: connection_limit`） |
 | HTTP 握手 | 每 IP 每分钟 30 次、全服务每分钟 240 次；错误接入码也计次 |
-| 账号认证 / 重置 | 认证每 IP 每分钟 20 次、每用户名 10 次、全局 120 次；密码重置每 IP 10 分钟 6 次 |
-| 注册 / 邀请签发 | 注册额外限每 IP 每小时 5 次；管理员签发邀请限每 10 分钟 10 次、同时最多 20 个有效邀请码 |
+| 账号认证 / 重置 | 认证每 IP 每分钟 20 次、每用户名 10 次、全局 120 次（并发哈希计算自动排队，最多 2 并发 + 8 等待（2.5 秒排队上限））；密码重置每 IP 10 分钟 6 次 |
+| 注册 / 邀请签发 | 开放无邀请码注册限每 IP 每小时 10 次（仅在基本格式校验通过后计次）；持邀请码注册受邀请码次数上限保护并限每 IP 10 分钟 30 次；管理员签发邀请限每 10 分钟 20 次、同时最多 20 个有效邀请码 |
 | 备份迁移会话 | 每账号每 10 分钟最多签发 5 次、每 IP 10 次；有效期 7 天 |
 | 聊天与每日额度 | 每账号每分钟 20 次；每记忆身份同时 1 个请求；默认每账号每日 200 次、全服务每日 2000 次（UTC 自然日持久化） |
 | 帧、图片与输出 | 单帧上限 8 MiB；图片分块每块 4 MiB，单轮总预算默认 100 MiB；`max_tokens` 默认 16384（128–32768），`max_output_chars` 默认 32000 |
-| 超时 | 普通未认证 30 秒（临时接入码对齐剩余窗口期）、对话与绘图默认 600 秒、交互审批 180 秒、空闲 15 分钟断开 |
+| 超时 | 普通未认证 180 秒（临时接入码对齐剩余窗口期，单连接最长 15 分钟）、对话与绘图默认 600 秒、交互审批 180 秒、空闲 15 分钟断开 |
 
 常见错误码：
 
@@ -355,8 +355,8 @@ User-Agent: AN0/0.5.7 (Build 40; Android)
 | `authentication_failed` | 用户名/密码/token 无效，或个人接入凭据尝试登录了其他账号 |
 | `session_expired`、`session_revoked` | 当前会话失效或被撤销，清除本地会话 token 重新登录 |
 | `registration_disabled` | 当前服务器处于 `closed` 关闭注册状态 |
-| `invalid_invite_code` | 5 分钟邀请码无效、已过期、已用完或与当前临时接入码不匹配 |
-| `onboarding_register_only` | 5 分钟临时接入码连接仅允许 `account.register`，禁止登录或重置密码 |
+| `invalid_invite_code` | 邀请码无效、已过期、已用完或与当前临时接入码不匹配 |
+| `onboarding_register_only` | 临时接入码连接仅允许 `account.register`，禁止登录或重置密码 |
 | `client_key_cannot_register` | 个人专属接入凭据连接禁止注册新账号 |
 | `invite_revoked` | 临时接入码已被管理员撤销或关闭注册，连接失效返回服务器设置页 |
 | `invite_not_found`、`invite_limit_reached` | 邀请码记录不存在，或当前有效邀请码已达 20 个上限 |

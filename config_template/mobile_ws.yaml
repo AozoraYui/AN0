@@ -13,7 +13,7 @@ path: /ai-plugin/mobile
 # 通过握手后仍需独立账号注册/登录或会话 token 认证。
 # 账户库：plugins/AI-Plugin/data/mobile_client_db/account.db，与记忆库独立。
 # 注册模式：
-# - invite_only：仅允许持有管理员在移动端签发的 5 分钟邀请码（及配套 5 分钟临时接入码）注册
+# - invite_only：仅允许持有管理员在移动端签发的限时邀请码（及配套同窗口期临时接入码，支持 1 分钟–7 天自定义窗口期）注册
 # - open：允许已通过全局接入码握手的客户端自由注册
 # - closed：关闭新账号注册（现有账号仍可登录）
 # 未配置 registration_mode 时向后兼容旧字段 registration_enabled。
@@ -38,9 +38,9 @@ allowed_model_groups: [flash, pro, ultra]
 # - 仅绘图（draw_only: true）：零上下文直通绘图模型，不读写聊天记忆与向量索引。
 # 默认关闭，避免升级服务端后意外开放图片生成额度。
 draw_image_enabled: false
-max_connections: 8
-max_unauthenticated_connections: 2
-max_connections_per_ip: 4
+max_connections: 24
+max_unauthenticated_connections: 8
+max_connections_per_ip: 12
 max_connections_per_account: 3
 max_handshakes_per_minute: 30
 # 单轮图片原始字节总预算（32 KiB–1 GiB）；不设置单图/图片数量限制。
@@ -56,7 +56,7 @@ max_auth_per_minute: 20
 # 一次对话可能调用审核、语义检索及生成模型，次数并非 token/费用的精确上限。
 max_requests_per_day: 200
 max_server_requests_per_day: 2000
-auth_timeout_seconds: 30
+auth_timeout_seconds: 180
 # 单轮整请求超时上限（5–600 秒）；绘图、仅绘图与 ultra 组运行时自动保底至少 600 秒。
 request_timeout_seconds: 600
 # 单轮对话回复最大输出 tokens（128–32768），默认 16384 以兼顾思考模型与长回复。

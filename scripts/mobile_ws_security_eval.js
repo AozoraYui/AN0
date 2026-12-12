@@ -292,19 +292,31 @@ try {
         assert.equal(calls, 10, 'Whitespace and case must share the same brute-force bucket')
     } finally { await attempts.cleanup() }
 
-    const concurrent = await fixture()
+    const concurrent = await fixture({ max_auth_queue: 1 })
     const authGate = gate()
     try {
-        let entered = 0
+        let entered = 0, active = 0, maxActive = 0
         const original = concurrent.store.login.bind(concurrent.store)
-        concurrent.store.login = async (...args) => { entered++; await authGate.promise; return original(...args) }
-        const a = await concurrent.connect(), b = await concurrent.connect(), c = await concurrent.connect()
+        concurrent.store.login = async (...args) => {
+            entered++; active++; maxActive = Math.max(maxActive, active)
+            try { await authGate.promise; return await original(...args) }
+            finally { active-- }
+        }
+        const a = await concurrent.connect(), b = await concurrent.connect(), c = await concurrent.connect(), d = await concurrent.connect()
         a.send({ type: 'account.login', username: 'a-user', password })
         b.send({ type: 'account.login', username: 'b-user', password })
         await until(() => entered === 2)
-        assert.equal((await c.request({ type: 'account.login', username: 'c-user', password }, 'error')).code, 'server_busy')
+        // c queues smoothly (max_auth_queue = 1) without violating concurrency <= 2
+        c.send({ type: 'account.login', username: 'c-user', password })
+        await until(() => concurrent.server.authWaiters.length === 1)
         assert.equal(entered, 2)
-        authGate.release(); await a.wait('error'); await b.wait('error')
+        // d exceeds max_auth_queue and is immediately rejected with server_busy
+        assert.equal((await d.request({ type: 'account.login', username: 'd-user', password }, 'error')).code, 'server_busy')
+        assert.equal(entered, 2)
+        authGate.release()
+        await a.wait('error'); await b.wait('error'); await c.wait('error')
+        assert.equal(maxActive, 2)
+        assert.equal(entered, 3)
     } finally { authGate.release(); await concurrent.cleanup() }
 
     const flood = await fixture()

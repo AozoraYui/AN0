@@ -2450,6 +2450,42 @@ try {
         assert.equal(kicked.code, 'invite_revoked')
         await assert.rejects(() => inviteFixture.connect({ headers: { Authorization: `Bearer ${created3.access_code}` } }), /401/)
 
+        // Custom TTL window check (e.g. 60 minutes) + out-of-range rejection + NAT/FRP >5 invite registrations from same IP
+        const badTtlErr = await adminWire.request({ type: 'admin.invite.create', request_id: 'a-inv-bad-ttl', note: '超长', max_uses: 1, ttl_minutes: 20000 }, 'error')
+        assert.equal(badTtlErr.code, 'invalid_field_value')
+
+        const created60m = (await adminWire.request({ type: 'admin.invite.create', request_id: 'a-inv-60m', note: '1小时窗口', max_uses: 8, ttl_minutes: 60 }, 'admin.invite.created')).invite
+        assert.equal(created60m.ttl_seconds, 3600)
+        assert.equal(created60m.expires_at - created60m.created_at, 60 * 60 * 1000)
+
+        // Advance 30 minutes: 60m invite must still be valid (unlike 5m default)
+        nowMs += 30 * 60 * 1000
+        // Register 6 accounts from the SAME peer IP (simulating FRP/NAT) + concurrent auth operations (>2 parallel scrypt)
+        const parallelFriends = await Promise.all(Array.from({ length: 6 }, async (_, idx) => {
+            const w = await inviteFixture.connect({ headers: { Authorization: `Bearer ${created60m.access_code}` } })
+            const h = await w.wait('server.hello')
+            assert.equal(h.onboarding_only, true)
+            assert.equal(h.onboarding_ttl_seconds, 3600)
+            return w
+        }))
+        const parallelResults = await Promise.all(parallelFriends.map((w, idx) =>
+            w.request({
+                type: 'account.register',
+                username: `nat_friend_${idx + 1}`,
+                password,
+                invite_code: created60m.invite_code,
+                device_name: `Phone-${idx + 1}`,
+                request_id: `nat-reg-${idx + 1}`
+            }, 'account.authenticated')
+        ))
+        assert.equal(parallelResults.length, 6)
+        assert.equal(new Set(parallelResults.map(r => r.client_access_code)).size, 6)
+
+        const listAfter60m = await adminWire.request({ type: 'admin.invite.list', request_id: 'a-inv-list-60m' }, 'admin.invite.list')
+        const listed60m = listAfter60m.invites.find(item => item.id === created60m.id)
+        assert.equal(listed60m.ttl_seconds, 3600)
+        assert.equal(listed60m.used_count, 6)
+
         // Global server access key rotation invalidates per-account client_access_code too
         await inviteFixture.store.rotateServerAccessKey()
         await assert.rejects(() => inviteFixture.connect({ headers: { Authorization: `Bearer ${friendAuth.client_access_code}` } }), /401/)

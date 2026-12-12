@@ -25,7 +25,7 @@
 - 配套独立原生 Android 客户端 [AN0-APP](http://192.168.2.194:3001/AozoraYui/AN0-APP)（包名 `an0.assistant.a01`），由插件内置的本地回环 WebSocket v3 服务提供接入（外网通过同机 Nginx HTTPS/WSS 反代）
 - 支持 Markdown 原生渲染、原图无损分块上传与历史原图独立存储、双向游标历史分页与服务端全文搜索/上下文跳转、三态绘图模式（关闭绘图 / 对话绘图主动授权 / 零上下文仅绘图）、对话与绘图模型组独立切换
 - 支持绑定 QQ 与普通 QQ / 官方机器人多端共享个人记忆与档案（详见 [跨渠道身份映射](docs/identity-roster.md)）
-- 支持管理员 5 分钟注册邀请码与配套 5 分钟临时接入码签发（受邀好友注册后自动换发账号专属接入凭据，无需暴露全局接入码）、管理员三档分级访问权限（`自动` / `询问` / `完全权限`）与高风险操作原生弹窗二次确认、以及 `.an0bak` 独立迁移会话加密配置备份；完整协议见 [移动客户端 WebSocket / 账户协议 v3](docs/mobile-websocket.md)
+- 支持管理员可自定义窗口期（1 分钟–7 天）的注册邀请码与配套临时接入码签发（受邀好友注册后自动换发账号专属接入凭据，无需暴露全局接入码）、管理员三档分级访问权限（`自动` / `询问` / `完全权限`）与高风险操作原生弹窗二次确认、以及 `.an0bak` 独立迁移会话加密配置备份；完整协议见 [移动客户端 WebSocket / 账户协议 v3](docs/mobile-websocket.md)
 
 ### 畅聊模式
 - 可选开启群聊捕获，保存文本化内容、图片元信息和按需生成的图片语义摘要，不保存图片本体/base64；合并/嵌套合并消息会文本化展开，过长会分段入库
@@ -491,7 +491,7 @@ AI-Plugin/
 │   ├── tool_result.js      # 标准工具结果协议
 │   ├── content_safety.js   # 文本与多模态内容安全审核
 │   ├── mobile_ws.js        # AN0 移动客户端 WebSocket v3 服务
-│   ├── mobile_account_store.js # 移动端账户、会话、5 分钟邀请码与绑定存储
+│   ├── mobile_account_store.js # 移动端账户、会话、限时邀请码与绑定存储
 │   ├── identity_roster.js  # 已验证跨渠道身份映射
 │   ├── qq_official_identity.js # QQ 官方机器人身份绑定与审批
 │   ├── database.js         # SQLite 记忆数据库（WAL + 原子事务）
@@ -525,7 +525,7 @@ AI-Plugin/
 | `draw_presets.yaml` | 作图预设配置 |
 | `access_control.yaml` | 权限控制配置 |
 | `data/database/ai_plugin.db` | SQLite 主记忆数据库（对话历史、记忆锚点、摘要缓存、个人档案、Agent 任务） |
-| `data/mobile_client_db/account.db` | 移动端独立账户数据库（账户、会话、5 分钟邀请码、个人接入凭据、QQ/官方绑定） |
+| `data/mobile_client_db/account.db` | 移动端独立账户数据库（账户、会话、限时邀请码、个人接入凭据、QQ/官方绑定） |
 | `data/mobile_client/pictures/` | 移动端用户发送原图持久化目录 |
 | `data/mobile_client/ai_pictures/` | 移动端 AI 生成/回复原图独立持久化目录 |
 | `data/chroma_db/` | 本地 ChromaDB 向量库目录（启用 `enable_vector_memory` 后创建，支持损坏自动隔离自愈） |

@@ -11,7 +11,9 @@ const scrypt = promisify(scryptCallback)
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const BACKUP_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const PAIRING_TTL_MS = 5 * 60 * 1000
-const INVITE_TTL_MS = 5 * 60 * 1000
+export const DEFAULT_INVITE_TTL_MS = 5 * 60 * 1000
+export const MIN_INVITE_TTL_MS = 60 * 1000
+export const MAX_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_ACTIVE_INVITES = 20
 const MAX_INVITE_USES = 10
 const INVITE_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -675,7 +677,7 @@ export class MobileAccountStore extends EventEmitter {
             return result.changes > 0
         }))
     }
-    createRegistrationInvite({ createdBy, note = '', maxUses = 1, ttlMs = INVITE_TTL_MS } = {}) {
+    createRegistrationInvite({ createdBy, note = '', maxUses = 1, ttlMs = DEFAULT_INVITE_TTL_MS } = {}) {
         return this._op(() => this._transaction(async () => {
             if (typeof createdBy !== 'string' || !createdBy.trim()) fail('forbidden', '缺少管理员账户信息')
             const normalizedMaxUses = Number(maxUses)
@@ -683,12 +685,13 @@ export class MobileAccountStore extends EventEmitter {
                 fail('invalid_field_value', `可用次数须为 1-${MAX_INVITE_USES} 之间的整数`)
             }
             const normalizedTtlMs = Number(ttlMs)
-            if (!Number.isFinite(normalizedTtlMs) || normalizedTtlMs < 60_000 || normalizedTtlMs > INVITE_TTL_MS) {
-                fail('invalid_field_value', '邀请码与临时接入码窗口期最多为 5 分钟')
+            if (!Number.isFinite(normalizedTtlMs) || normalizedTtlMs < MIN_INVITE_TTL_MS || normalizedTtlMs > MAX_INVITE_TTL_MS) {
+                fail('invalid_field_value', '邀请码与临时接入码窗口期须在 1 分钟至 7 天之间')
             }
             const now = this.clock()
-            await this._run('DELETE FROM mobile_registration_invites WHERE (expires_at <= ? OR revoked_at IS NOT NULL) AND created_at <= ?',
-                [now, now - 7 * 86400000])
+            const retentionCutoff = now - 7 * 86400000
+            await this._run('DELETE FROM mobile_registration_invites WHERE (expires_at <= ? OR (revoked_at IS NOT NULL AND revoked_at <= ?))',
+                [retentionCutoff, retentionCutoff])
             const activeRow = await this._get(`SELECT COUNT(*) AS count FROM mobile_registration_invites
                 WHERE revoked_at IS NULL AND expires_at > ? AND used_count < max_uses`, [now])
             if ((activeRow?.count || 0) >= MAX_ACTIVE_INVITES) {
@@ -716,7 +719,8 @@ export class MobileAccountStore extends EventEmitter {
                 usedCount: 0,
                 createdBy,
                 createdAt: now,
-                expiresAt
+                expiresAt,
+                ttlSeconds: Math.max(60, Math.round((expiresAt - now) / 1000))
             }
         }))
     }
@@ -748,6 +752,7 @@ export class MobileAccountStore extends EventEmitter {
                     createdByUsername: row.created_by_username || '',
                     createdAt: row.created_at,
                     expiresAt: row.expires_at,
+                    ttlSeconds: Math.max(60, Math.round((row.expires_at - row.created_at) / 1000)),
                     revokedAt: row.revoked_at,
                     status
                 }
@@ -792,7 +797,7 @@ export class MobileAccountStore extends EventEmitter {
                     accessVersion: clientKey.server_access_version
                 }
             }
-            const invite = await this._get(`SELECT invite_id, expires_at
+            const invite = await this._get(`SELECT invite_id, created_at, expires_at
                 FROM mobile_registration_invites
                 WHERE access_token_hash = ? AND revoked_at IS NULL AND expires_at > ? AND used_count < max_uses`,
             [tokenHash, now])
@@ -801,6 +806,7 @@ export class MobileAccountStore extends EventEmitter {
                     scope: 'invite_onboarding',
                     inviteId: invite.invite_id,
                     expiresAt: invite.expires_at,
+                    ttlSeconds: Math.max(60, Math.round((invite.expires_at - invite.created_at) / 1000)),
                     accessVersion: serverAccessKey?.version || 0
                 }
             }

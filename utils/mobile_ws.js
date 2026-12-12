@@ -5,7 +5,7 @@ import path from 'node:path'
 import yaml from 'yaml'
 import { Config, MOBILE_WS_CONFIG_FILE, MOBILE_WS_TEMPLATE_FILE } from './config.js'
 import { formatLogPreview, pluginLogger as logger, runWithPluginLogContext } from './plugin_logger.js'
-import { getMobileAccountStore, mobileMemoryUserId, MobileAccountError } from './mobile_account_store.js'
+import { DEFAULT_INVITE_TTL_MS, MIN_INVITE_TTL_MS, MAX_INVITE_TTL_MS, getMobileAccountStore, mobileMemoryUserId, MobileAccountError } from './mobile_account_store.js'
 import { loadUserMemoryContext, compactConversationHistory, buildAutoSemanticMemoryContext } from './memory_context.js'
 import { buildSpeakerMeta, getTurnText, stripLeadingHistorySourceMarker, toModelHistoryTurn } from './speaker_context.js'
 import { getTodayDateStr, getImageMimeType, urlToBuffer } from './common.js'
@@ -176,7 +176,7 @@ const FIELDS = {
     'admin.enrollment.request': [],
     'admin.enrollment.confirm': ['code'],
     'admin.invite.list': [],
-    'admin.invite.create': ['note', 'max_uses'],
+    'admin.invite.create': ['note', 'max_uses', 'ttl_minutes', 'ttl_seconds'],
     'admin.invite.revoke': ['invite_id'],
     'admin.invite.set_mode': ['registration_mode'],
     'chat.image_upload.start': ['images'],
@@ -239,9 +239,9 @@ function normalizeConfig(raw = {}) {
             return { registrationMode: enabled ? 'open' : 'closed', registrationEnabled: enabled }
         })(),
         trustProxy: (raw.trust_proxy ?? raw.trustProxy) === true,
-        maxConnections: integer(raw.max_connections ?? raw.maxConnections, 8, 1, 64),
-        maxUnauthenticated: integer(raw.max_unauthenticated_connections ?? raw.maxUnauthenticated, 2, 1, 8),
-        maxConnectionsPerIp: integer(raw.max_connections_per_ip ?? raw.maxConnectionsPerIp, 4, 1, 64),
+        maxConnections: integer(raw.max_connections ?? raw.maxConnections, 24, 1, 128),
+        maxUnauthenticated: integer(raw.max_unauthenticated_connections ?? raw.maxUnauthenticated, 8, 1, 32),
+        maxConnectionsPerIp: integer(raw.max_connections_per_ip ?? raw.maxConnectionsPerIp, 12, 1, 64),
         maxConnectionsPerAccount: integer(raw.max_connections_per_account ?? raw.maxConnectionsPerAccount, 3, 1, 10),
         maxHandshakesPerMinute: integer(raw.max_handshakes_per_minute ?? raw.maxHandshakesPerMinute, 30, 1, 120),
         maxMessageBytes: integer(raw.max_message_bytes ?? raw.maxMessageBytes, DEFAULT_MOBILE_FRAME_LIMIT_BYTES, 32768, MAX_MOBILE_FRAME_LIMIT_BYTES),
@@ -250,9 +250,10 @@ function normalizeConfig(raw = {}) {
         contextMessages: integer(raw.context_messages ?? raw.contextMessages, 12, 0, 40),
         maxRequestsPerMinute: integer(raw.max_requests_per_minute ?? raw.maxRequestsPerMinute, 20, 1, 120),
         maxAuthPerMinute: integer(raw.max_auth_per_minute ?? raw.maxAuthPerMinute, 20, 1, 120),
+        maxAuthQueue: integer(raw.max_auth_queue ?? raw.maxAuthQueue, 8, 0, 32),
         maxRequestsPerDay: integer(raw.max_requests_per_day ?? raw.maxRequestsPerDay, 200, 1, 100000),
         maxServerRequestsPerDay: integer(raw.max_server_requests_per_day ?? raw.maxServerRequestsPerDay, 2000, 1, 1000000),
-        authTimeoutSeconds: integer(raw.auth_timeout_seconds ?? raw.authTimeoutSeconds, 30, 5, 300),
+        authTimeoutSeconds: integer(raw.auth_timeout_seconds ?? raw.authTimeoutSeconds, 180, 5, 600),
         requestTimeoutSeconds: integer(raw.request_timeout_seconds ?? raw.requestTimeoutSeconds, DEFAULT_MOBILE_REQUEST_TIMEOUT_SECONDS, 5, MAX_MOBILE_REQUEST_TIMEOUT_SECONDS),
         maxTokens: integer(raw.max_tokens ?? raw.maxTokens, DEFAULT_MOBILE_MAX_TOKENS, 128, MAX_MOBILE_MAX_TOKENS),
         allowedOrigins: Array.isArray(raw.allowed_origins ?? raw.allowedOrigins)
@@ -896,6 +897,7 @@ export class MobileWsServer {
         this.securityCounters = Object.create(null)
         this.securityLogTimes = new Map()
         this.authOperations = 0
+        this.authWaiters = []
         this.client = client
         this.toolRegistry = toolRegistry
         this.config = normalizeConfig(config)
@@ -1037,7 +1039,7 @@ export class MobileWsServer {
     _rejectUpgrade(socket, status, code) {
         this._audit(code)
         const text = { 401: 'Unauthorized', 403: 'Forbidden', 429: 'Too Many Requests', 503: 'Service Unavailable' }[status]
-        const headers = `${status === 401 ? 'WWW-Authenticate: Bearer realm="AI-Plugin Mobile"\r\n' : ''}${status === 429 ? 'Retry-After: 60\r\n' : ''}`
+        const headers = `${status === 401 ? 'WWW-Authenticate: Bearer realm="AN0 Mobile"\r\n' : ''}${status === 429 ? 'Retry-After: 60\r\n' : ''}X-AN0-Reject-Reason: ${code}\r\n`
         socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\nCache-Control: no-store\r\n${headers}\r\n`, () => socket.destroy())
     }
     getStatus() {
@@ -1049,9 +1051,35 @@ export class MobileWsServer {
             security: { ...this.securityCounters } }
     }
     async _authOperation(callback) {
-        if (this.authOperations >= 2) throw new MobileAccountError('server_busy', '认证服务繁忙，请稍后重试')
+        if (this.stopping) throw new MobileAccountError('server_busy', '认证服务繁忙，请稍后重试')
+        if (this.authOperations >= 2) {
+            const maxQueue = this.config.maxAuthQueue
+            if (maxQueue <= 0 || this.authWaiters.length >= maxQueue) {
+                throw new MobileAccountError('server_busy', '认证服务繁忙，请稍后重试')
+            }
+            await new Promise((resolve, reject) => {
+                const entry = {
+                    resolve: () => { clearTimeout(entry.timer); resolve() },
+                    reject: err => { clearTimeout(entry.timer); reject(err) },
+                    timer: null
+                }
+                entry.timer = setTimeout(() => {
+                    const idx = this.authWaiters.indexOf(entry)
+                    if (idx >= 0) this.authWaiters.splice(idx, 1)
+                    reject(new MobileAccountError('server_busy', '认证服务繁忙，请稍后重试'))
+                }, 2500)
+                entry.timer.unref?.()
+                this.authWaiters.push(entry)
+            })
+            if (this.stopping) throw new MobileAccountError('server_busy', '认证服务繁忙，请稍后重试')
+        }
         this.authOperations++
-        try { return await callback() } finally { this.authOperations-- }
+        try { return await callback() }
+        finally {
+            this.authOperations--
+            const next = this.authWaiters.shift()
+            if (next) next.resolve()
+        }
     }
     _recordRequest(accountId, requestId) {
         const now = Date.now(), key = `${accountId}:${requestId}`
@@ -1086,7 +1114,7 @@ export class MobileWsServer {
         this.connections.add(socket); this.connectionStates.set(socket, state)
         const baseAuthMs = this.config.authTimeoutSeconds * 1000
         const authMs = effectiveHandshake.scope === 'invite_onboarding' && Number.isFinite(effectiveHandshake.expiresAt)
-            ? Math.max(5000, Math.min(300000, effectiveHandshake.expiresAt - Date.now()))
+            ? Math.max(5000, Math.min(Math.max(baseAuthMs, 15 * 60_000), effectiveHandshake.expiresAt - Date.now()))
             : baseAuthMs
         state.authTimer = setTimeout(() => {
             this._audit('authentication_timeout')
@@ -1133,7 +1161,10 @@ export class MobileWsServer {
             registration_mode: this.config.registrationMode,
             invite_required: inviteRequired,
             onboarding_only: onboardingOnly,
-            ...(onboardingOnly && effectiveHandshake.expiresAt ? { onboarding_expires_at: effectiveHandshake.expiresAt } : {}),
+            ...(onboardingOnly && effectiveHandshake.expiresAt ? {
+                onboarding_expires_at: effectiveHandshake.expiresAt,
+                ...(Number.isFinite(effectiveHandshake.ttlSeconds) ? { onboarding_ttl_seconds: effectiveHandshake.ttlSeconds } : {})
+            } : {}),
             authentication: authMethods,
             model_groups: {
                 default: this.config.modelGroup,
@@ -1290,7 +1321,7 @@ export class MobileWsServer {
         const allowed = new Set(['type', 'request_id', ...FIELDS[message.type]])
         if (Object.keys(message).some(key => !allowed.has(key))) { this._error(socket, message, 'unsupported_fields'); return }
         const arrayFields = new Set(['chat.send.images', 'chat.image_upload.start.images'])
-        const numericFields = new Set(['admin.invite.create.max_uses', 'chat.image_upload.chunk.image_index', 'chat.image_upload.chunk.offset', 'chat.history.before_id', 'chat.history.after_id', 'chat.history.limit', 'chat.history.search.before_id', 'chat.history.search.limit', 'chat.history.around.target_id', 'chat.history.around.before', 'chat.history.around.after'])
+        const numericFields = new Set(['admin.invite.create.max_uses', 'admin.invite.create.ttl_minutes', 'admin.invite.create.ttl_seconds', 'chat.image_upload.chunk.image_index', 'chat.image_upload.chunk.offset', 'chat.history.before_id', 'chat.history.after_id', 'chat.history.limit', 'chat.history.search.before_id', 'chat.history.search.limit', 'chat.history.around.target_id', 'chat.history.around.before', 'chat.history.around.after'])
         const booleanFields = new Set(['chat.send.allow_draw', 'chat.send.draw_only'])
         if (FIELDS[message.type].some(key => {
             if (message[key] === undefined) return false
@@ -1343,11 +1374,14 @@ export class MobileWsServer {
                     if (message.invite_code !== undefined && message.invite_code.length > 64) {
                         this._error(socket, message, 'invalid_field_length'); return
                     }
-                    // Account creation has a separate, stricter limit across reconnects.
-                    if (!this._limit('registration', state.peer, 5, 3600000)) { this._error(socket, message, 'rate_limited'); return }
                     const isOnboarding = state.handshake?.scope === 'invite_onboarding'
                     const needsInvite = isOnboarding || this.config.registrationMode === 'invite_only' || Boolean(message.invite_code?.trim())
                     if (needsInvite) {
+                        // Invite-backed registration is already bounded by admin-issued invite max_uses
+                        // and per-socket failedAuth disconnect; only guard against high-rate invite guessing floods.
+                        if (!this._limit('invite-registration', state.peer, 30, 10 * 60_000)) {
+                            this._error(socket, message, 'rate_limited'); return
+                        }
                         result = await this._authOperation(() => this.accountStore.registerWithInvite(
                             message.username,
                             message.password,
@@ -1361,6 +1395,16 @@ export class MobileWsServer {
                         ))
                         this._audit('invite_redeemed')
                     } else {
+                        // Open registration without an invite: only consume the hourly per-IP account creation
+                        // budget when basic username/password format passes so form typos don't lock out users.
+                        const trimmedName = typeof message.username === 'string' ? message.username.trim() : ''
+                        const pwd = typeof message.password === 'string' ? message.password : ''
+                        const pwdLen = Array.from(pwd).length
+                        if (/^[a-z0-9_.-]{3,32}$/i.test(trimmedName) && pwdLen >= 10 && pwdLen <= 128 && Buffer.byteLength(pwd) <= 512) {
+                            if (!this._limit('registration', state.peer, 10, 3600000)) {
+                                this._error(socket, message, 'rate_limited'); return
+                            }
+                        }
                         result = await this._authOperation(() => this.accountStore.register(message.username, message.password, message.device_name))
                     }
                 } else {
@@ -1368,7 +1412,7 @@ export class MobileWsServer {
                         this._error(socket, message, 'onboarding_register_only', '临时接入码仅可用于注册新账号'); return
                     }
                     if (message.type === 'account.login') result = await this._authOperation(() => this.accountStore.login(message.username, message.password, message.device_name))
-                    else result = await this._authOperation(() => this.accountStore.resumeSession(message.token, message.device_name))
+                    else result = await this.accountStore.resumeSession(message.token, message.device_name)
                     if (result && state.handshake?.scope === 'client_key' && result.account.id !== state.handshake.accountId) {
                         if (message.type === 'account.login') {
                             await this.accountStore.logout(result.sessionId, result.tokenVersion).catch(() => {})
@@ -1502,7 +1546,9 @@ export class MobileWsServer {
             type: 'admin.invite.list',
             request_id: message.request_id,
             registration_mode: this.config.registrationMode,
-            invite_ttl_seconds: 300,
+            invite_ttl_seconds: Math.round(DEFAULT_INVITE_TTL_MS / 1000),
+            min_invite_ttl_seconds: Math.round(MIN_INVITE_TTL_MS / 1000),
+            max_invite_ttl_seconds: Math.round(MAX_INVITE_TTL_MS / 1000),
             invites: invites.map(item => ({
                 id: item.inviteId,
                 invite_code_hint: item.inviteCodeHint,
@@ -1513,6 +1559,7 @@ export class MobileWsServer {
                 created_by: item.createdByUsername || item.createdBy,
                 created_at: item.createdAt,
                 expires_at: item.expiresAt,
+                ttl_seconds: item.ttlSeconds,
                 revoked_at: item.revokedAt,
                 status: item.status
             }))
@@ -1530,14 +1577,26 @@ export class MobileWsServer {
         if (!Number.isInteger(maxUses) || maxUses < 1 || maxUses > 10) {
             this._error(socket, message, 'invalid_field_value', '可用次数须为 1-10'); return
         }
-        if (!this._limit('admin-invite-create', session.account.id, 10, 10 * 60000)) {
+        let ttlMs = DEFAULT_INVITE_TTL_MS
+        if (message.ttl_minutes !== undefined) {
+            if (!Number.isInteger(message.ttl_minutes) || message.ttl_minutes < 1 || message.ttl_minutes > Math.round(MAX_INVITE_TTL_MS / 60_000)) {
+                this._error(socket, message, 'invalid_field_value', '生效窗口期须为 1-10080 分钟（1 分钟至 7 天）'); return
+            }
+            ttlMs = message.ttl_minutes * 60_000
+        } else if (message.ttl_seconds !== undefined) {
+            if (!Number.isInteger(message.ttl_seconds) || message.ttl_seconds < Math.round(MIN_INVITE_TTL_MS / 1000) || message.ttl_seconds > Math.round(MAX_INVITE_TTL_MS / 1000)) {
+                this._error(socket, message, 'invalid_field_value', '生效窗口期须在 60-604800 秒之间（1 分钟至 7 天）'); return
+            }
+            ttlMs = message.ttl_seconds * 1000
+        }
+        if (!this._limit('admin-invite-create', session.account.id, 20, 10 * 60000)) {
             this._error(socket, message, 'rate_limited'); return
         }
         const created = await this.accountStore.createRegistrationInvite({
             createdBy: session.account.id,
             note: message.note || '',
             maxUses,
-            ttlMs: 5 * 60 * 1000
+            ttlMs
         })
         this._audit('invite_created')
         send(socket, {
@@ -1555,7 +1614,7 @@ export class MobileWsServer {
                 used_count: created.usedCount,
                 created_at: created.createdAt,
                 expires_at: created.expiresAt,
-                ttl_seconds: 300
+                ttl_seconds: created.ttlSeconds
             }
         })
     }
@@ -4532,6 +4591,9 @@ ${imageHistorySuffix}` : trimmedUserText)
         if (this.closePromise) return this.closePromise
         this.stopping = true
         this.closePromise = (async () => {
+            while (this.authWaiters.length > 0) {
+                this.authWaiters.shift()?.reject(new MobileAccountError('server_busy', '认证服务繁忙，请稍后重试'))
+            }
             const frameQueues = [...this.connectionStates.values()].map(state => state.queue)
             clearInterval(this.heartbeatTimer)
             if (this.onAccessKeyChanged) this.accountStore?.off('server-access-changed', this.onAccessKeyChanged)
