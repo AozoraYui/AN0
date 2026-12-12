@@ -1,3 +1,4 @@
+import { isMobileQqBindControlMessage } from '../utils/mobile_account_admin.js'
 import { formatLogPreview, formatLogValueSummary, formatShortId, pluginLogger as logger, runWithPluginLogContext } from '../utils/plugin_logger.js'
 import crypto from 'node:crypto'
 import plugin from '../../../lib/plugins/plugin.js'
@@ -1239,6 +1240,7 @@ export class FastChatHandler extends plugin {
         const enabled = this.client?.enableFastChat || Config.enable_fast_chat === true
         if (!enabled) return false
         if (!e.group_id || !e.message || !Array.isArray(e.message)) return false
+        if (e._aiPluginSensitiveIdentityMessage === true || isMobileQqBindControlMessage(e.msg)) return false
         if (await isBotMuted(e)) {
             logger.debug(`[AI-Plugin] [畅聊] 机器人在群 ${e.group_id} 当前被禁言，跳过消息处理`)
             return false

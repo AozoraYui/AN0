@@ -1,5 +1,76 @@
 import { getMobileAccountStore, MobileAccountError } from './mobile_account_store.js'
 import { writeMobileConsoleSecret } from './mobile_ws_security.js'
+import { isQQOfficialBot } from './platform_compat.js'
+import { formatShortId, pluginLogger as logger } from './plugin_logger.js'
+
+const MOBILE_SELF_BIND_PREFIX_PATTERN = /^#(?:an0绑定|ai移动端绑定)(?:\s|$)/i
+const MOBILE_SELF_BIND_COMMAND_PATTERN = /^#(?:an0绑定|ai移动端绑定)\s+([a-z0-9_.-]{3,32})\s+([A-Za-z0-9]{4}-?[A-Za-z0-9]{4})\s*$/i
+const SELF_BIND_RATE_WINDOW_MS = 5 * 60 * 1000
+const SELF_BIND_RATE_LIMIT = 5
+const selfBindAttempts = new Map()
+
+function allowSelfBindAttempt(key, now = Date.now()) {
+    if (selfBindAttempts.size > 1024) {
+        for (const [k, record] of selfBindAttempts) {
+            if (record.expiresAt <= now) selfBindAttempts.delete(k)
+        }
+    }
+    const existing = selfBindAttempts.get(key)
+    if (!existing || existing.expiresAt <= now) {
+        selfBindAttempts.set(key, { count: 1, expiresAt: now + SELF_BIND_RATE_WINDOW_MS })
+        return true
+    }
+    if (existing.count >= SELF_BIND_RATE_LIMIT) return false
+    existing.count += 1
+    return true
+}
+
+export function isMobileQqBindControlMessage(value = '') {
+    return MOBILE_SELF_BIND_PREFIX_PATTERN.test(String(value || '').trim())
+}
+
+export async function handleMobileQqSelfBindCommand(event, { store, server, clock = () => Date.now() } = {}) {
+    const raw = String(event?.msg || '').trim()
+    if (!isMobileQqBindControlMessage(raw)) return false
+    event._aiPluginSensitiveIdentityMessage = true
+
+    if (isQQOfficialBot(event)) {
+        await event.reply('请使用普通 QQ（私聊或机器人所在群聊）发送该验证指令；官方机器人通道无法核验真实 QQ 号。')
+        return true
+    }
+
+    const senderQq = String(event?.user_id ?? '').trim()
+    if (!/^\d{5,12}$/.test(senderQq)) {
+        await event.reply('当前渠道未能获取有效数字 QQ 号，请通过普通 QQ 会话发送验证指令。')
+        return true
+    }
+
+    const match = raw.match(MOBILE_SELF_BIND_COMMAND_PATTERN)
+    if (!match) {
+        await event.reply('格式：#an0绑定 <移动端用户名> <验证码>\n请先在 AN0 客户端「设置 → 绑定 QQ 记忆」中填写本人 QQ 号并生成验证指令，再复制发送。')
+        return true
+    }
+
+    if (!allowSelfBindAttempt(senderQq, clock())) {
+        await event.reply('绑定验证尝试过于频繁，请 5 分钟后再试。')
+        return true
+    }
+
+    const [, username, code] = match
+    try {
+        store ||= getMobileAccountStore()
+        server ||= globalThis[Symbol.for('ai-plugin.mobile-ws-server')]
+        const account = await store.confirmQqBindChallenge({ senderQq, username, code })
+        server?.notifyAccountBound?.(account)
+        logger.info(`[AN0] • QQ绑定 | ${account.username}(${formatShortId(account.id)}) ⇄ QQ ${senderQq} (QQ自助验证)`)
+        await event.reply(`✅ 验证通过！已将 QQ ${senderQq} 的个人记忆与 AN0 账号 ${account.username} 绑定同步。`)
+    } catch (error) {
+        await event.reply(error instanceof MobileAccountError
+            ? `❌ ${error.message}`
+            : '❌ 绑定验证处理失败，请稍后重试。')
+    }
+    return true
+}
 
 // Kept separate from Yunzai's plugin class so the authorization/secret boundary is testable.
 export async function handleMobileAccountCommand(event, { store, server, stdout = process.stdout } = {}) {

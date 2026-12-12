@@ -53,6 +53,18 @@ function generateInviteCode() {
     for (let i = 0; i < 12; i++) raw += INVITE_CODE_ALPHABET[bytes[i] & 31]
     return `AN0-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`
 }
+function generateQqBindChallengeCode() {
+    const bytes = randomBytes(8)
+    let raw = ''
+    for (let i = 0; i < 8; i++) raw += INVITE_CODE_ALPHABET[bytes[i] & 31]
+    return `${raw.slice(0, 4)}-${raw.slice(4, 8)}`
+}
+export function normalizeQqBindChallengeCode(value) {
+    if (typeof value !== 'string') return ''
+    const cleaned = value.trim().toUpperCase().replace(/[\s-]+/g, '')
+    if (!/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{8}$/.test(cleaned)) return ''
+    return `${cleaned.slice(0, 4)}-${cleaned.slice(4, 8)}`
+}
 export function normalizeInviteCode(value) {
     if (typeof value !== 'string') return ''
     const cleaned = value.trim().toUpperCase().replace(/[\s-]+/g, '')
@@ -158,6 +170,7 @@ export class MobileAccountStore extends EventEmitter {
                 access_token_hash TEXT NOT NULL UNIQUE,
                 access_token_hint TEXT NOT NULL,
                 note TEXT NOT NULL DEFAULT '',
+                bound_qq_user_id TEXT NOT NULL DEFAULT '',
                 max_uses INTEGER NOT NULL DEFAULT 1,
                 used_count INTEGER NOT NULL DEFAULT 0,
                 created_by TEXT NOT NULL REFERENCES mobile_accounts(account_id) ON DELETE CASCADE,
@@ -177,6 +190,16 @@ export class MobileAccountStore extends EventEmitter {
             );
             CREATE INDEX IF NOT EXISTS idx_mobile_client_access_keys_account
                 ON mobile_client_access_keys(account_id, revoked_at, server_access_version);
+            CREATE TABLE IF NOT EXISTS mobile_qq_bind_challenges (
+                account_id TEXT PRIMARY KEY REFERENCES mobile_accounts(account_id) ON DELETE CASCADE,
+                qq_user_id TEXT NOT NULL,
+                code_hash TEXT NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                used_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_mobile_qq_bind_challenges_expiry
+                ON mobile_qq_bind_challenges(expires_at, used_at);
         `)
         const columns = await this._all('PRAGMA table_info(mobile_account_sessions)')
         if (!columns.some(row => row.name === 'token_version')) {
@@ -185,6 +208,10 @@ export class MobileAccountStore extends EventEmitter {
         const accountColumns = await this._all('PRAGMA table_info(mobile_accounts)')
         if (!accountColumns.some(row => row.name === 'password_kdf')) {
             await this._exec("ALTER TABLE mobile_accounts ADD COLUMN password_kdf TEXT NOT NULL DEFAULT 'scrypt-v1'")
+        }
+        const inviteColumns = await this._all('PRAGMA table_info(mobile_registration_invites)')
+        if (!inviteColumns.some(row => row.name === 'bound_qq_user_id')) {
+            await this._exec("ALTER TABLE mobile_registration_invites ADD COLUMN bound_qq_user_id TEXT NOT NULL DEFAULT ''")
         }
         await this._expireQQOfficialIdentityRequests()
         for (const suffix of ['', '-wal', '-shm']) {
@@ -473,6 +500,7 @@ export class MobileAccountStore extends EventEmitter {
             if (await this._get('SELECT account_id FROM mobile_qq_links WHERE qq_user_id = ?', [pairing.qq_user_id])) fail('qq_already_bound', '该 QQ 已绑定账号')
             await this._run('INSERT INTO mobile_qq_links (account_id, qq_user_id, created_at) VALUES (?, ?, ?)', [session.account.id, pairing.qq_user_id, this.clock()])
             await this._run('UPDATE mobile_qq_pairing_tokens SET used_at = ? WHERE token_hash = ?', [this.clock(), hashToken(token)])
+            await this._run('DELETE FROM mobile_qq_bind_challenges WHERE account_id = ? OR qq_user_id = ?', [session.account.id, pairing.qq_user_id])
             return { ...session.account, qqUserId: pairing.qq_user_id }
         }))
     }
@@ -480,10 +508,68 @@ export class MobileAccountStore extends EventEmitter {
         return this._op(async () => publicAccount(await this._get(`SELECT a.account_id, a.username, l.qq_user_id FROM mobile_qq_links l
             JOIN mobile_accounts a ON a.account_id = l.account_id WHERE l.qq_user_id = ?`, [qqOf(qqUserId)])))
     }
+    createQqBindChallenge(sessionId, qqUserId, tokenVersion) {
+        return this._op(() => this._transaction(async () => {
+            const session = await this._requireSession(sessionId, tokenVersion)
+            if (session.account.qqUserId) fail('already_bound', '当前账号已有 QQ 绑定')
+            const qq = qqOf(qqUserId), now = this.clock()
+            if (await this._get('SELECT account_id FROM mobile_qq_links WHERE qq_user_id = ?', [qq])) {
+                fail('qq_already_bound', '该 QQ 已绑定其他账号，请先解除旧绑定')
+            }
+            await this._run('DELETE FROM mobile_qq_bind_challenges WHERE account_id = ? OR expires_at <= ? OR used_at IS NOT NULL', [session.account.id, now])
+            let code = '', codeHash = ''
+            for (let attempt = 0; attempt < 5; attempt++) {
+                code = generateQqBindChallengeCode()
+                codeHash = digestMobileSecret(code)
+                if (!await this._get('SELECT account_id FROM mobile_qq_bind_challenges WHERE code_hash = ?', [codeHash])) break
+            }
+            const expiresAt = now + PAIRING_TTL_MS
+            await this._run(`INSERT INTO mobile_qq_bind_challenges
+                (account_id, qq_user_id, code_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)`,
+            [session.account.id, qq, codeHash, now, expiresAt])
+            return {
+                accountId: session.account.id,
+                username: session.account.username,
+                qqUserId: qq,
+                code,
+                command: `#an0绑定 ${session.account.username} ${code}`,
+                expiresAt,
+                ttlSeconds: Math.round(PAIRING_TTL_MS / 1000)
+            }
+        }))
+    }
+    confirmQqBindChallenge({ senderQq, username, code } = {}) {
+        return this._op(() => this._transaction(async () => {
+            const qq = qqOf(senderQq)
+            const normalizedUsername = usernameOf(username)
+            const normalizedCode = normalizeQqBindChallengeCode(code)
+            if (!normalizedCode) fail('invalid_bind_challenge', '绑定验证码无效、已过期或已使用')
+            const now = this.clock()
+            const row = await this._get(`SELECT c.account_id, c.qq_user_id, a.username, a.disabled_at
+                FROM mobile_qq_bind_challenges c
+                JOIN mobile_accounts a ON a.account_id = c.account_id
+                WHERE c.code_hash = ? AND c.used_at IS NULL AND c.expires_at > ?`,
+            [digestMobileSecret(normalizedCode), now])
+            if (!row || row.disabled_at !== null || row.qq_user_id !== qq || row.username !== normalizedUsername) {
+                fail('invalid_bind_challenge', '验证未通过：请确认使用申请时填写的本人 QQ 发送最新验证指令（5 分钟内有效）')
+            }
+            if (await this._get('SELECT qq_user_id FROM mobile_qq_links WHERE account_id = ?', [row.account_id])) {
+                fail('already_bound', '该移动账号已绑定其他 QQ')
+            }
+            if (await this._get('SELECT account_id FROM mobile_qq_links WHERE qq_user_id = ?', [qq])) {
+                fail('qq_already_bound', '该 QQ 已绑定其他移动账号')
+            }
+            await this._run('INSERT INTO mobile_qq_links (account_id, qq_user_id, created_at) VALUES (?, ?, ?)', [row.account_id, qq, now])
+            await this._run('DELETE FROM mobile_qq_bind_challenges WHERE account_id = ? OR qq_user_id = ?', [row.account_id, qq])
+            await this._run('DELETE FROM mobile_qq_pairing_tokens WHERE qq_user_id = ?', [qq])
+            return { id: row.account_id, username: row.username, qqUserId: qq }
+        }))
+    }
     unbindQqByAdmin(qqUserId) {
         return this._op(() => this._transaction(async () => {
             const qq = qqOf(qqUserId), row = await this._get('SELECT account_id FROM mobile_qq_links WHERE qq_user_id = ?', [qq])
             await this._run('DELETE FROM mobile_qq_pairing_tokens WHERE qq_user_id = ?', [qq])
+            await this._run('DELETE FROM mobile_qq_bind_challenges WHERE qq_user_id = ?', [qq])
             if (!row) return false
             await this._run('DELETE FROM mobile_qq_links WHERE qq_user_id = ?', [qq])
             await this._run('UPDATE mobile_account_sessions SET revoked_at = ? WHERE account_id = ?', [this.clock(), row.account_id])
@@ -677,16 +763,23 @@ export class MobileAccountStore extends EventEmitter {
             return result.changes > 0
         }))
     }
-    createRegistrationInvite({ createdBy, note = '', maxUses = 1, ttlMs = DEFAULT_INVITE_TTL_MS } = {}) {
+    createRegistrationInvite({ createdBy, note = '', maxUses = 1, ttlMs = DEFAULT_INVITE_TTL_MS, boundQqUserId = '' } = {}) {
         return this._op(() => this._transaction(async () => {
             if (typeof createdBy !== 'string' || !createdBy.trim()) fail('forbidden', '缺少管理员账户信息')
             const normalizedMaxUses = Number(maxUses)
             if (!Number.isInteger(normalizedMaxUses) || normalizedMaxUses < 1 || normalizedMaxUses > MAX_INVITE_USES) {
                 fail('invalid_field_value', `可用次数须为 1-${MAX_INVITE_USES} 之间的整数`)
             }
+            const boundQq = typeof boundQqUserId === 'string' && boundQqUserId.trim() ? qqOf(boundQqUserId.trim()) : ''
+            if (boundQq && normalizedMaxUses !== 1) {
+                fail('invalid_field_value', '预绑定 QQ 的邀请码仅限单次使用（1 次）')
+            }
             const normalizedTtlMs = Number(ttlMs)
             if (!Number.isFinite(normalizedTtlMs) || normalizedTtlMs < MIN_INVITE_TTL_MS || normalizedTtlMs > MAX_INVITE_TTL_MS) {
                 fail('invalid_field_value', '邀请码与临时接入码窗口期须在 1 分钟至 7 天之间')
+            }
+            if (boundQq && await this._get('SELECT account_id FROM mobile_qq_links WHERE qq_user_id = ?', [boundQq])) {
+                fail('qq_already_bound', '该 QQ 已绑定其他移动账号，请先解除旧绑定')
             }
             const now = this.clock()
             const retentionCutoff = now - 7 * 86400000
@@ -705,9 +798,9 @@ export class MobileAccountStore extends EventEmitter {
             const cleanNote = inviteNoteOf(note)
             const expiresAt = now + Math.trunc(normalizedTtlMs)
             await this._run(`INSERT INTO mobile_registration_invites
-                (invite_id, invite_code_hash, invite_code_hint, access_token_hash, access_token_hint, note, max_uses, used_count, created_by, created_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-            [inviteId, digestMobileSecret(inviteCode), inviteCodeHint, digestMobileSecret(accessToken), accessTokenHint, cleanNote, normalizedMaxUses, createdBy, now, expiresAt])
+                (invite_id, invite_code_hash, invite_code_hint, access_token_hash, access_token_hint, note, bound_qq_user_id, max_uses, used_count, created_by, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+            [inviteId, digestMobileSecret(inviteCode), inviteCodeHint, digestMobileSecret(accessToken), accessTokenHint, cleanNote, boundQq, normalizedMaxUses, createdBy, now, expiresAt])
             return {
                 inviteId,
                 inviteCode,
@@ -715,6 +808,7 @@ export class MobileAccountStore extends EventEmitter {
                 accessToken,
                 accessTokenHint,
                 note: cleanNote,
+                boundQqUserId: boundQq,
                 maxUses: normalizedMaxUses,
                 usedCount: 0,
                 createdBy,
@@ -728,7 +822,7 @@ export class MobileAccountStore extends EventEmitter {
         return this._op(async () => {
             const now = this.clock()
             const safeLimit = Math.max(1, Math.min(Number(limit) || 20, 50))
-            const rows = await this._all(`SELECT i.invite_id, i.invite_code_hint, i.access_token_hint, i.note,
+            const rows = await this._all(`SELECT i.invite_id, i.invite_code_hint, i.access_token_hint, i.note, i.bound_qq_user_id,
                     i.max_uses, i.used_count, i.created_by, a.username AS created_by_username,
                     i.created_at, i.expires_at, i.revoked_at
                 FROM mobile_registration_invites i
@@ -746,6 +840,7 @@ export class MobileAccountStore extends EventEmitter {
                     inviteCodeHint: row.invite_code_hint,
                     accessTokenHint: row.access_token_hint,
                     note: row.note || '',
+                    boundQqUserId: row.bound_qq_user_id || '',
                     maxUses: row.max_uses,
                     usedCount: row.used_count,
                     createdBy: row.created_by,
@@ -823,7 +918,7 @@ export class MobileAccountStore extends EventEmitter {
             try {
                 return await this._transaction(async () => {
                     const now = this.clock()
-                    const invite = await this._get(`SELECT invite_id, max_uses, used_count, expires_at, revoked_at
+                    const invite = await this._get(`SELECT invite_id, bound_qq_user_id, max_uses, used_count, expires_at, revoked_at
                         FROM mobile_registration_invites
                         WHERE invite_code_hash = ?`, [codeHash])
                     if (!invite || invite.revoked_at !== null || invite.expires_at <= now || invite.used_count >= invite.max_uses) {
@@ -832,6 +927,10 @@ export class MobileAccountStore extends EventEmitter {
                     if (requiredInviteId && invite.invite_id !== requiredInviteId) {
                         fail('invalid_invite_code', '邀请码与当前临时接入码不匹配')
                     }
+                    const preboundQq = typeof invite.bound_qq_user_id === 'string' ? invite.bound_qq_user_id.trim() : ''
+                    if (preboundQq && await this._get('SELECT account_id FROM mobile_qq_links WHERE qq_user_id = ?', [preboundQq])) {
+                        fail('qq_already_bound', '该邀请码预绑定的 QQ 已绑定其他移动账号')
+                    }
                     const updated = await this._run(`UPDATE mobile_registration_invites
                         SET used_count = used_count + 1
                         WHERE invite_id = ? AND revoked_at IS NULL AND expires_at > ? AND used_count < max_uses`,
@@ -839,6 +938,11 @@ export class MobileAccountStore extends EventEmitter {
                     if (updated.changes !== 1) fail('invalid_invite_code', '邀请码无效、已过期或已用完')
                     await this._run(`INSERT INTO mobile_accounts (account_id, username, password_salt, password_hash, created_at, password_kdf)
                         VALUES (?, ?, ?, ?, ?, 'scrypt-v2')`, [accountId, username, salt.toString('hex'), digest.toString('hex'), now])
+                    if (preboundQq) {
+                        await this._run('INSERT INTO mobile_qq_links (account_id, qq_user_id, created_at) VALUES (?, ?, ?)', [accountId, preboundQq, now])
+                        await this._run('DELETE FROM mobile_qq_pairing_tokens WHERE qq_user_id = ?', [preboundQq])
+                        await this._run('DELETE FROM mobile_qq_bind_challenges WHERE qq_user_id = ?', [preboundQq])
+                    }
                     const session = await this._issueSession(accountId, deviceName)
                     let clientAccessCode = null
                     if (issueClientAccessKey) {
@@ -848,7 +952,7 @@ export class MobileAccountStore extends EventEmitter {
                         [randomUUID(), accountId, digestMobileSecret(clientAccessCode), serverAccessVersion, now])
                     }
                     return {
-                        account: { id: accountId, username, qqUserId: '' },
+                        account: { id: accountId, username, qqUserId: preboundQq },
                         ...session,
                         inviteId: invite.invite_id,
                         clientAccessCode

@@ -3,6 +3,7 @@ import plugin from '../../../lib/plugins/plugin.js'
 import { Config } from '../utils/config.js'
 import { getAccessConfig } from '../utils/access.js'
 import { getDBTimestamp } from '../utils/common.js'
+import { isMobileQqBindControlMessage } from '../utils/mobile_account_admin.js'
 import { isQQOfficialIdentityControlMessage } from '../utils/qq_official_identity.js'
 import { extractMessageIds, normalizeOutboundMessage, rememberOutboundForwardMessage } from '../utils/outbound_message.js'
 
@@ -32,7 +33,7 @@ function replyFailed(response) {
 }
 
 function captureAllowed(e) {
-    if (e?._aiPluginSensitiveIdentityMessage === true || isQQOfficialIdentityControlMessage(e?.msg)) return false
+    if (e?._aiPluginSensitiveIdentityMessage === true || isQQOfficialIdentityControlMessage(e?.msg) || isMobileQqBindControlMessage(e?.msg)) return false
     const accessConfig = getAccessConfig()
     const userId = String(e?.user_id || '')
     const groupId = String(e?.group_id || '')
@@ -198,7 +199,7 @@ export class OutboundMessageCapture extends plugin {
             }
 
             try {
-                if (e._aiPluginSensitiveIdentityMessage !== true && !isQQOfficialIdentityControlMessage(e.msg)) {
+                if (e._aiPluginSensitiveIdentityMessage !== true && !isQQOfficialIdentityControlMessage(e.msg) && !isMobileQqBindControlMessage(e.msg)) {
                     await persistOutboundMessage(e, outgoingMessage, response)
                 }
             } catch (err) {

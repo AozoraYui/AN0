@@ -24,7 +24,7 @@ const { ConversationManager } = await import('../model/conversation.js')
 const { AIDatabase } = await import('../utils/database.js')
 const { vectorDB } = await import('../utils/vector_db.js')
 const { buildSpeakerMeta, toModelHistory } = await import('../utils/speaker_context.js')
-const { handleMobileAccountCommand } = await import('../utils/mobile_account_admin.js')
+const { handleMobileAccountCommand, handleMobileQqSelfBindCommand } = await import('../utils/mobile_account_admin.js')
 const { toolRegistry: realToolRegistry } = await import('../tools/index.js')
 const { savePendingAction, loadPendingAction, clearPendingAction } = await import('../utils/pending_actions.js')
 const password = 'test-password-123456789'
@@ -2485,6 +2485,71 @@ try {
         const listed60m = listAfter60m.invites.find(item => item.id === created60m.id)
         assert.equal(listed60m.ttl_seconds, 3600)
         assert.equal(listed60m.used_count, 6)
+
+        // Pre-bound QQ invite over WebSocket: registers and immediately inherits existing QQ memory
+        await inviteFixture.manager.appendUserHistory('666777888', [
+            { role: 'user', parts: [{ text: '以前在QQ聊过：我最喜欢抹茶千层' }], meta: buildSpeakerMeta({ userId: '666777888', nickname: '小周', scope: 'private', source: 'direct_chat' }) },
+            { role: 'model', parts: [{ text: '记下了你喜欢抹茶千层！' }], meta: buildSpeakerMeta({ isBot: true, scope: 'private', source: 'direct_chat' }) }
+        ])
+        assert.equal((await adminWire.request({
+            type: 'admin.invite.create',
+            bound_qq: '666777888',
+            max_uses: 2,
+            request_id: 'a-inv-prebind-bad-uses'
+        }, 'error')).code, 'invalid_field_value')
+        const preboundCreated = (await adminWire.request({
+            type: 'admin.invite.create',
+            note: '小周专属',
+            bound_qq: '666777888',
+            ttl_minutes: 30,
+            request_id: 'a-inv-prebind-ok'
+        }, 'admin.invite.created')).invite
+        assert.equal(preboundCreated.bound_qq, '666777888')
+        const preboundWire = await inviteFixture.connect({ headers: { Authorization: `Bearer ${preboundCreated.access_code}` } })
+        await preboundWire.wait('server.hello')
+        const preboundAuth = await preboundWire.request({
+            type: 'account.register',
+            username: 'zhou_friend',
+            password,
+            invite_code: preboundCreated.invite_code,
+            request_id: 'zhou-reg'
+        }, 'account.authenticated')
+        assert.equal(preboundAuth.account.qq_user_id, '666777888')
+        assert.equal(preboundAuth.memory.shared_with_qq, true)
+        const preboundHistory = await preboundWire.request({
+            type: 'chat.history',
+            scope: 'all',
+            limit: 10,
+            request_id: 'zhou-hist'
+        }, 'chat.history')
+        assert.ok(preboundHistory.items.some(item => item.text.includes('抹茶千层')))
+        preboundWire.socket.close()
+
+        // Self-service QQ challenge over WebSocket + real-time push when QQ bot receives #an0绑定
+        const selfBindTarget = parallelFriends[0]
+        const selfBindAccount = parallelResults[0].account
+        const challengeResp = await selfBindTarget.request({
+            type: 'account.qq_bind_challenge',
+            qq: '888999111',
+            request_id: 'self-bind-ch-1'
+        }, 'account.qq_bind_challenge')
+        assert.equal(challengeResp.qq, '888999111')
+        assert.equal(challengeResp.username, selfBindAccount.username)
+        assert.match(challengeResp.command, /^#an0绑定 [a-z0-9_.-]+ [A-Z2-9]{4}-[A-Z2-9]{4}$/)
+        // Secret challenge code must NOT appear in server logs
+        assert.equal(logEntries.some(entry => entry.includes(challengeResp.code)), false)
+        const qqReplies = []
+        await handleMobileQqSelfBindCommand({
+            user_id: '888999111',
+            group_id: '1039793252',
+            msg: challengeResp.command,
+            async reply(text) { qqReplies.push(text) }
+        }, { store: inviteFixture.store, server: inviteFixture.server })
+        assert.match(qqReplies[0], /验证通过/)
+        const pushedChange = await selfBindTarget.wait('account.changed')
+        assert.equal(pushedChange.account.id, selfBindAccount.id)
+        assert.equal(pushedChange.account.qq_user_id, '888999111')
+        assert.equal(pushedChange.memory.shared_with_qq, true)
 
         // Global server access key rotation invalidates per-account client_access_code too
         await inviteFixture.store.rotateServerAccessKey()

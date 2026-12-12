@@ -229,13 +229,17 @@ User-Agent: AN0/0.5.8 (Build 41; Android)
 
 ## QQ 绑定与共享记忆
 
-1. 未绑定 QQ 时移动账号可独立对话，记忆保存在 `mobile_<account UUID>` 身份下。
-2. 机器人主人在 QQ 发送 `#ai移动端绑定码 123456789`，5 分钟有效的一次性绑定码仅输出到服务器控制台。
-3. 移动端登录后提交：
-   ```json
-   {"type":"account.bind_qq","qq":"123456789","token":"console-pairing-token","request_id":"bind-1"}
-   ```
-   成功返回 `account.bound`。一个移动账号最多绑定一个 QQ，一个 QQ 最多绑定一个移动账号。
+未绑定 QQ 时移动账号可独立对话，记忆保存在 `mobile_<account UUID>` 身份下。支持以下三种方式将移动账号与指定 QQ 绑定（一个移动账号最多绑定一个 QQ，一个 QQ 最多绑定一个移动账号）：
+
+1. **邀请码预绑定 QQ（注册即自动绑定）**：管理员调用 `admin.invite.create` 时传入可选字段 `"bound_qq": "123456789"`（强制 `max_uses = 1`），受邀用户完成 `account.register` 时原子写入 `mobile_qq_links`，首帧 `account.authenticated` 即返回 `qq_user_id: "123456789"` 与 `shared_with_qq: true`。
+2. **QQ 自助挑战码验证（推荐已注册账号使用）**：
+   - 客户端请求生成 5 分钟有效的一次性挑战指令（数据库仅存 SHA-256 摘要）：
+     ```json
+     {"type":"account.qq_bind_challenge","qq":"123456789","request_id":"ch-1"}
+     ```
+     服务端返回 `{"type":"account.qq_bind_challenge","qq":"123456789","username":"alice","code":"7H3K-9P2M","command":"#an0绑定 alice 7H3K-9P2M","expires_at":...,"ttl_seconds":300}`。
+   - 用户使用普通 QQ `123456789` 在机器人私聊或群聊发送 `#an0绑定 alice 7H3K-9P2M`，服务端核验真实发送者 `user_id === 123456789` 且账号名与短码匹配后原子完成绑定，并通过 WebSocket 向该账号在线连接实时推送 `account.changed`。
+3. **服务器控制台一次性绑定码（备用）**：主人在 QQ 发送 `#ai移动端绑定码 123456789`，从服务器控制台复制 43 位绑定码后在客户端提交 `{"type":"account.bind_qq","qq":"123456789","token":"console-pairing-token","request_id":"bind-1"}`，成功返回 `account.bound`。
 
 绑定后，移动端与该 QQ（以及绑定到同一 QQ 的官方机器人 OpenID，详见 [跨渠道身份映射](identity-roster.md)）共享个人对话历史、摘要、个人档案与语义记忆检索范围；多端并发写入均以追加方式提交，互不覆盖。绑定前的移动独立记忆保留在原 `mobile_<UUID>` 下，不自动合并；主人执行 `#ai移动端解绑 QQ号` 后会解除绑定并撤销该移动账号所有会话，QQ 记忆原样保留。
 

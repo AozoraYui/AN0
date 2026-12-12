@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { MobileAccountStore, mobileMemoryUserId } from '../utils/mobile_account_store.js'
-import { handleMobileAccountCommand } from '../utils/mobile_account_admin.js'
+import { handleMobileAccountCommand, handleMobileQqSelfBindCommand, isMobileQqBindControlMessage } from '../utils/mobile_account_admin.js'
 
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-mobile-account-'))
 let now = Date.now()
@@ -161,6 +161,83 @@ try {
     const expiringBackup = await store.issueBackupSession(bobPrimaryRotated.sessionId, bobPrimaryRotated.tokenVersion, 'Expiring Backup')
     now += 8 * 24 * 60 * 60 * 1000
     assert.equal(await store.resumeSession(expiringBackup.token), null)
+
+    // Self-service QQ bind challenge & invite pre-bound QQ tests
+    assert.equal(isMobileQqBindControlMessage('#an0绑定 alice 7H3K-9P2M'), true)
+    assert.equal(isMobileQqBindControlMessage('#ai移动端绑定 alice 7H3K9P2M'), true)
+    assert.equal(isMobileQqBindControlMessage('#ai移动端绑定码 123456789'), false)
+    assert.equal(isMobileQqBindControlMessage('#ai移动端绑定状态 123456789'), false)
+
+    const aliceReLogin = await store.login('alice', recoveredPassword, 'Alice Phone')
+    assert.equal(aliceReLogin.account.qqUserId, '')
+    // Cannot challenge-bind a QQ already bound to bob (222222222)
+    await assert.rejects(store.createQqBindChallenge(aliceReLogin.sessionId, '222222222', aliceReLogin.tokenVersion), errorCode('qq_already_bound'))
+    const challenge = await store.createQqBindChallenge(aliceReLogin.sessionId, '555666777', aliceReLogin.tokenVersion)
+    assert.match(challenge.code, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/)
+    assert.equal(challenge.command, `#an0绑定 alice ${challenge.code}`)
+    // DB must store only 64-hex SHA-256 hash, never plaintext code
+    const challengeRows = await store._all('SELECT code_hash FROM mobile_qq_bind_challenges')
+    assert.equal(challengeRows.length, 1)
+    assert.equal(challengeRows[0].code_hash.length, 64)
+    assert.notEqual(challengeRows[0].code_hash, challenge.code)
+
+    // Wrong sender QQ, wrong username, and official bot OpenID must be rejected without consuming the challenge
+    const selfBindReplies = []
+    const notifiedAccounts = []
+    const mkQqEvent = (userId, msg, extra = {}) => ({
+        user_id: userId,
+        msg,
+        ...extra,
+        async reply(text) { selfBindReplies.push(text) }
+    })
+    const officialAttempt = mkQqEvent('992E05D7DF37B4EE6B0111C01189F3DD', challenge.command, { bot: { adapter: { id: 'QQBot' }, sdk: {} } })
+    assert.equal(await handleMobileQqSelfBindCommand(officialAttempt, { store, clock: () => now }), true)
+    assert.equal(officialAttempt._aiPluginSensitiveIdentityMessage, true)
+    assert.match(selfBindReplies.at(-1), /官方机器人通道无法核验/)
+
+    const wrongSender = mkQqEvent('999888777', challenge.command)
+    assert.equal(await handleMobileQqSelfBindCommand(wrongSender, { store, clock: () => now }), true)
+    assert.equal(wrongSender._aiPluginSensitiveIdentityMessage, true)
+    assert.match(selfBindReplies.at(-1), /验证未通过/)
+
+    const wrongUser = mkQqEvent('555666777', `#an0绑定 bob ${challenge.code}`)
+    assert.equal(await handleMobileQqSelfBindCommand(wrongUser, { store, clock: () => now }), true)
+    assert.match(selfBindReplies.at(-1), /验证未通过/)
+    assert.equal(await store.getAccountForQq('555666777'), null)
+
+    // Authentic sender QQ confirms without hyphen in group chat -> binds & triggers WS push
+    const compactCode = challenge.code.replace('-', '').toLowerCase()
+    const validGroupBind = mkQqEvent('555666777', `#an0绑定 ALICE ${compactCode}`, { group_id: '1039793252' })
+    assert.equal(await handleMobileQqSelfBindCommand(validGroupBind, {
+        store,
+        server: { notifyAccountBound: acc => notifiedAccounts.push(acc) },
+        clock: () => now
+    }), true)
+    assert.equal(validGroupBind._aiPluginSensitiveIdentityMessage, true)
+    assert.match(selfBindReplies.at(-1), /验证通过/)
+    assert.equal(notifiedAccounts.length, 1)
+    assert.equal(notifiedAccounts[0].qqUserId, '555666777')
+    assert.equal((await store.getAccountForQq('555666777'))?.username, 'alice')
+
+    // Replay of same challenge code fails
+    const replayBind = mkQqEvent('555666777', challenge.command)
+    await handleMobileQqSelfBindCommand(replayBind, { store, clock: () => now })
+    assert.match(selfBindReplies.at(-1), /验证未通过/)
+
+    // Pre-bound QQ in registration invite: rejects maxUses > 1 & already-bound QQ, auto-binds on registration
+    await assert.rejects(store.createRegistrationInvite({ createdBy: alice.account.id, maxUses: 2, boundQqUserId: '777888999' }), errorCode('invalid_field_value'))
+    await assert.rejects(store.createRegistrationInvite({ createdBy: alice.account.id, maxUses: 1, boundQqUserId: '555666777' }), errorCode('qq_already_bound'))
+    const preboundInvite = await store.createRegistrationInvite({ createdBy: alice.account.id, note: '好友小李', maxUses: 1, boundQqUserId: '777888999' })
+    assert.equal(preboundInvite.boundQqUserId, '777888999')
+    const charlie = await store.registerWithInvite('charlie', 'charlie-password-123', 'Charlie Phone', {
+        inviteCode: preboundInvite.inviteCode,
+        requiredInviteId: preboundInvite.inviteId,
+        issueClientAccessKey: true,
+        serverAccessVersion: 1
+    })
+    assert.equal(charlie.account.qqUserId, '777888999')
+    assert.equal(mobileMemoryUserId(charlie.account), '777888999')
+    assert.equal((await store.getAccountForQq('777888999'))?.username, 'charlie')
 
     const expiredSession = await store.login('bob', 'bob-password-123')
     now += 31 * 24 * 60 * 60 * 1000

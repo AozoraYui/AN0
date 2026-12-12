@@ -169,6 +169,7 @@ const FIELDS = {
     'account.password_reset': ['username', 'token', 'new_password'],
     'account.info': [],
     'account.bind_qq': ['qq', 'token'],
+    'account.qq_bind_challenge': ['qq'],
     'account.sessions': [],
     'account.revoke_session': ['session_id'],
     'account.backup_session': ['device_name'],
@@ -177,7 +178,7 @@ const FIELDS = {
     'admin.enrollment.request': [],
     'admin.enrollment.confirm': ['code'],
     'admin.invite.list': [],
-    'admin.invite.create': ['note', 'max_uses', 'ttl_minutes', 'ttl_seconds'],
+    'admin.invite.create': ['note', 'max_uses', 'ttl_minutes', 'ttl_seconds', 'bound_qq'],
     'admin.invite.revoke': ['invite_id'],
     'admin.invite.set_mode': ['registration_mode'],
     'chat.image_upload.start': ['images'],
@@ -1176,9 +1177,23 @@ export class MobileWsServer {
                 draw_available: this.availableDrawModelGroups
             },
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
-            features: { text_chat: true, markdown: true, qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, request_id_required: true } })
+            features: { text_chat: true, markdown: true, qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, request_id_required: true } })
     }
     _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
+    notifyAccountBound(account, { except = null } = {}) {
+        if (!account?.id) return
+        for (const [other, current] of this.connectionStates) {
+            if (current.session?.account.id !== account.id) continue
+            current.session.account = account
+            for (const [requestId, task] of current.activeRequests) {
+                task.controller.abort()
+                send(other, { type: 'chat.error', request_id: requestId, code: 'account_changed' })
+            }
+            if (other !== except) {
+                send(other, { type: 'account.changed', account: this._accountPayload(account), memory: memoryPayload(account) })
+            }
+        }
+    }
     isAdminAccount(accountId) { return this.adminAccountIds.has(String(accountId || '').toLowerCase()) }
     getAdminAccountIds() { return [...this.adminAccountIds].sort() }
     _writeAdminAccountIds(ids) {
@@ -1429,7 +1444,8 @@ export class MobileWsServer {
                         state.handshake = { scope: 'client_key', accountId: result.account.id, accessVersion: this.accessKey.version }
                     }
                     if (message.type === 'account.register' || message.type === 'account.login') {
-                        logger.info(`[AN0] • 账号${message.type === 'account.register' ? '注册' : '登录'} | ${result.account.username}(${formatShortId(result.account.id)}) · ip=${state.peer || 'unknown'} · ${state.clientInfo?.label || 'unknown'}`)
+                        const boundNote = message.type === 'account.register' && result.account.qqUserId ? ` · 预绑QQ=${result.account.qqUserId}` : ''
+                        logger.info(`[AN0] • 账号${message.type === 'account.register' ? '注册' : '登录'} | ${result.account.username}(${formatShortId(result.account.id)}) · ip=${state.peer || 'unknown'} · ${state.clientInfo?.label || 'unknown'}${boundNote}`)
                     }
                     this._authReply(socket, message, result)
                 }
@@ -1496,15 +1512,25 @@ export class MobileWsServer {
                 case 'account.bind_qq': {
                     if (!this._limit('binding-account', session.account.id, 5) || !this._limit('binding-ip', state.peer, 10)) { this._error(socket, message, 'rate_limited'); return }
                     const account = await this.accountStore.bindQq(session.sessionId, message.token, message.qq, session.tokenVersion)
-                    for (const [other, current] of this.connectionStates) {
-                        if (current.session?.account.id !== account.id) continue
-                        current.session.account = account
-                        for (const [requestId, task] of current.activeRequests) {
-                            task.controller.abort(); send(other, { type: 'chat.error', request_id: requestId, code: 'account_changed' })
-                        }
-                        if (other !== socket) send(other, { type: 'account.changed', account: this._accountPayload(account), memory: memoryPayload(account) })
-                    }
+                    this.notifyAccountBound(account, { except: socket })
+                    logger.info(`[AN0] • QQ绑定 | ${account.username}(${formatShortId(account.id)}) ⇄ QQ ${account.qqUserId} (控制台绑定码)`)
                     reply({ type: 'account.bound', account: this._accountPayload(account), memory: memoryPayload(account) }); return
+                }
+                case 'account.qq_bind_challenge': {
+                    if (!message.request_id) { this._error(socket, message, 'request_id_required'); return }
+                    if (typeof message.qq !== 'string') { this._error(socket, message, 'invalid_field_type'); return }
+                    if (!this._limit('binding-account', session.account.id, 5) || !this._limit('binding-ip', state.peer, 10)) { this._error(socket, message, 'rate_limited'); return }
+                    const challenge = await this.accountStore.createQqBindChallenge(session.sessionId, message.qq.trim(), session.tokenVersion)
+                    logger.debug(`[AN0] • QQ绑定挑战 | ${session.account.username}(${formatShortId(session.account.id)}) → QQ ${challenge.qqUserId}`)
+                    reply({
+                        type: 'account.qq_bind_challenge',
+                        qq: challenge.qqUserId,
+                        username: challenge.username,
+                        code: challenge.code,
+                        command: challenge.command,
+                        expires_at: challenge.expiresAt,
+                        ttl_seconds: challenge.ttlSeconds
+                    }); return
                 }
                 case 'account.change_password': {
                     if (!this._limit('password-change', session.account.id, 5)) { this._error(socket, message, 'rate_limited'); return }
@@ -1560,6 +1586,7 @@ export class MobileWsServer {
                 invite_code_hint: item.inviteCodeHint,
                 access_code_hint: item.accessTokenHint,
                 note: item.note,
+                ...(item.boundQqUserId ? { bound_qq: item.boundQqUserId } : {}),
                 max_uses: item.maxUses,
                 used_count: item.usedCount,
                 created_by: item.createdByUsername || item.createdBy,
@@ -1579,9 +1606,16 @@ export class MobileWsServer {
         if (message.note !== undefined && message.note.length > 40) {
             this._error(socket, message, 'invalid_field_length', '备注最多 40 个字符'); return
         }
+        const boundQq = typeof message.bound_qq === 'string' ? message.bound_qq.trim() : ''
+        if (boundQq && !/^\d{5,12}$/.test(boundQq)) {
+            this._error(socket, message, 'invalid_qq', '预绑定 QQ 号须为 5-12 位数字'); return
+        }
         const maxUses = message.max_uses === undefined ? 1 : message.max_uses
         if (!Number.isInteger(maxUses) || maxUses < 1 || maxUses > 10) {
             this._error(socket, message, 'invalid_field_value', '可用次数须为 1-10'); return
+        }
+        if (boundQq && maxUses !== 1) {
+            this._error(socket, message, 'invalid_field_value', '预绑定 QQ 的邀请码仅限单次使用（1 次）'); return
         }
         let ttlMs = DEFAULT_INVITE_TTL_MS
         if (message.ttl_minutes !== undefined) {
@@ -1602,7 +1636,8 @@ export class MobileWsServer {
             createdBy: session.account.id,
             note: message.note || '',
             maxUses,
-            ttlMs
+            ttlMs,
+            boundQqUserId: boundQq
         })
         this._audit('invite_created', state.peer)
         send(socket, {
@@ -1616,6 +1651,7 @@ export class MobileWsServer {
                 access_code: created.accessToken,
                 access_code_hint: created.accessTokenHint,
                 note: created.note,
+                ...(created.boundQqUserId ? { bound_qq: created.boundQqUserId } : {}),
                 max_uses: created.maxUses,
                 used_count: created.usedCount,
                 created_at: created.createdAt,

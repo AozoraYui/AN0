@@ -5,7 +5,7 @@ import yaml from 'yaml'
 import { Config, MODELS_CONFIG_FILE } from '../utils/config.js'
 import { getAccessConfig, saveAccessConfig } from '../utils/access.js'
 import { vectorMemory } from '../utils/vector_memory.js'
-import { handleMobileAccountCommand } from '../utils/mobile_account_admin.js'
+import { handleMobileAccountCommand, handleMobileQqSelfBindCommand } from '../utils/mobile_account_admin.js'
 import { isSupportedPlatformId } from '../utils/platform_compat.js'
 import { handleQQOfficialIdentityCommand } from '../utils/qq_official_identity.js'
 
@@ -54,6 +54,7 @@ export class ManagementHandler extends plugin {
             event: 'message',
             priority: 1140,
             rule: [
+                { reg: /^#(?:an0绑定|ai移动端绑定)(?:\s+.*)?$/i, fnc: 'mobileQqSelfBind', log: false },
                 { reg: /^#ai移动端(?:(绑定码|绑定状态|解绑)\s+\d{5,12}|(管理员移除)\s+[0-9a-f-]{36}|找回码\s+[a-z0-9_.-]{3,32}|管理员列表|重置接入码|状态)$/i, fnc: 'mobileAccountAdmin', permission: 'master' },
                 { reg: /^#ai官方(?:申请绑定\s*\d{5,12}|绑定码|绑定\s+[A-Za-z0-9_-]{32}|解绑)$/i, fnc: 'qqOfficialIdentity' },
                 { reg: /^#ai官方绑定申请列表(?:\s+[1-9]\d{0,2})?$/i, fnc: 'qqOfficialIdentity', permission: 'master' },
@@ -81,6 +82,10 @@ export class ManagementHandler extends plugin {
         })
         this.client = global.AIPluginClient
         this.conversationManager = global.AIPluginConversationManager
+    }
+
+    async mobileQqSelfBind(e) {
+        return handleMobileQqSelfBindCommand(e)
     }
 
     async mobileAccountAdmin(e) {
