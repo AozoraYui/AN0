@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import fs from 'node:fs/promises'
 import os from 'node:os'
@@ -18,7 +18,7 @@ globalThis.redis = { async get(key) { return cache.get(key) }, async set(key, va
 const { Config } = await import('../utils/config.js')
 Config.enable_vector_memory = false
 Config.AUTO_SUMMARY_THRESHOLD = 0
-const { MobileWsServer, normalizeAppReleasesUrl, parseMobileClientAgent, selectRecentMobileHistoryImagesToReload } = await import('../utils/mobile_ws.js')
+const { MobileWsServer, computeMobileHistorySyncCanonical, normalizeAppReleasesUrl, parseMobileClientAgent, selectRecentMobileHistoryImagesToReload } = await import('../utils/mobile_ws.js')
 const { MobileAccountStore, mobileMemoryUserId } = await import('../utils/mobile_account_store.js')
 const { ConversationManager } = await import('../model/conversation.js')
 const { AIDatabase } = await import('../utils/database.js')
@@ -2692,6 +2692,153 @@ try {
         const pong = await authWire.request({ type: 'ping', id: 'wake-1' }, 'pong')
         assert.equal(pong.id, 'wake-1')
     } finally { await hbFixture.cleanup() }
+
+    // Model group status preview (long-press model group inspection with latency, success rate, disabled & provider name)
+    const modelStatusFixture = await fixture({ registration_mode: 'open', draw_image_enabled: true })
+    try {
+        modelStatusFixture.ai.client.modelsConfig = [
+            {
+                id: 'p1',
+                name: '中转A',
+                model_groups: {
+                    flash: { chat_models: ['m1', 'm2'], draw_models: ['d1'] },
+                    pro: { chat_models: ['m3'] }
+                }
+            },
+            {
+                id: 'p2',
+                name: 'DeepSeek Official',
+                model_groups: {
+                    flash: { chat_models: ['m4'] }
+                }
+            }
+        ]
+        const defs = {
+            'p1:m1': { id: 'm1', model_id: 'gemini-3.8-flash-c', alias: 'Gemini Flash', multimodal: true, per_call: false },
+            'p1:m2': { id: 'm2', model_id: 'deepseek-v4.1-flash', multimodal: false, per_call: false },
+            'p1:m3': { id: 'm3', model_id: 'claude-sonnet-4', multimodal: true, per_call: true },
+            'p1:d1': { id: 'd1', model_id: 'imagen-4', alias: 'Imagen 4', multimodal: true, per_call: true },
+            'p2:m4': { id: 'm4', model_id: 'deepseek-v4.1-flash', multimodal: false, per_call: false }
+        }
+        modelStatusFixture.ai.client.resolveModelConfig = (ref, providerId) => defs[`${providerId}:${ref}`] || null
+        modelStatusFixture.ai.client.modelStatus = {
+            'p1-m1': { success_count: 98, fail_count: 2, avg_latency_ms: 2150.4, last_used: 1765590000000 },
+            'p1-m2': { success_count: 3, fail_count: 7, avg_latency_ms: 14200, last_used: 1765580000000 },
+            'p1-d1': { success_count: 10, fail_count: 0, avg_latency_ms: 18600, last_used: 1765570000000 }
+        }
+        modelStatusFixture.ai.client.disabledModels = new Set(['p1-m2'])
+
+        const wire = await modelStatusFixture.connect()
+        const hello = await wire.wait('server.hello')
+        assert.equal(hello.features.model_group_status, true)
+        assert.equal(hello.features.history_sync, true)
+        await register(wire, 'status_viewer')
+
+        const allStatus = await wire.request({ type: 'models.group_status', request_id: 'ms-all' }, 'models.group_status')
+        assert.equal(allStatus.chat_groups.flash.length, 3)
+        assert.equal(allStatus.chat_groups.flash[0].display_name, 'Gemini Flash')
+        assert.equal(allStatus.chat_groups.flash[0].model_id, 'gemini-3.8-flash-c')
+        assert.equal(allStatus.chat_groups.flash[0].provider_name, '中转A')
+        assert.equal(allStatus.chat_groups.flash[0].success_rate, 98)
+        assert.equal(allStatus.chat_groups.flash[0].avg_latency_ms, 2150)
+        assert.equal(allStatus.chat_groups.flash[0].multimodal, true)
+        assert.equal(allStatus.chat_groups.flash[0].disabled, false)
+        assert.equal(allStatus.chat_groups.flash[1].disabled, true)
+        assert.equal(allStatus.chat_groups.flash[1].success_rate, 30)
+        assert.equal(allStatus.chat_groups.flash[2].provider_name, 'DeepSeek Official')
+        assert.equal(allStatus.chat_groups.flash[2].total_count, 0)
+        assert.equal(allStatus.chat_groups.flash[2].success_rate, null)
+        assert.equal(allStatus.draw_groups.flash.length, 1)
+        assert.equal(allStatus.draw_groups.flash[0].per_call, true)
+        assert.equal(allStatus.draw_groups.flash[0].success_rate, 100)
+
+        const singleGroup = await wire.request({ type: 'models.group_status', category: 'chat', group: 'pro', request_id: 'ms-pro' }, 'models.group_status')
+        assert.deepEqual(Object.keys(singleGroup.chat_groups), ['pro'])
+        assert.deepEqual(Object.keys(singleGroup.draw_groups), [])
+        assert.equal(singleGroup.chat_groups.pro[0].per_call, true)
+
+        assert.equal((await wire.request({ type: 'models.group_status', category: 'bad', request_id: 'ms-bad1' }, 'error')).code, 'invalid_chat_options')
+        assert.equal((await wire.request({ type: 'models.group_status', category: 'chat', group: 'nope', request_id: 'ms-bad2' }, 'error')).code, 'invalid_chat_options')
+    } finally { await modelStatusFixture.cleanup() }
+
+    // Full local history cache differential sync (bucket manifest + range fetch + mutation/delete detection)
+    const syncFixture = await fixture({ registration_mode: 'open' })
+    try {
+        const wire = await syncFixture.connect()
+        await wire.wait('server.hello')
+        const auth = await register(wire, 'sync_alice')
+        const owner = mobileMemoryUserId(auth.account)
+
+        // Seed 205 rows across 2 ID buckets (bucket 0: 1..200, bucket 1: 201..205), mixing mobile and QQ sources
+        for (let batchStart = 0; batchStart < 205; batchStart += 25) {
+            const turns = []
+            for (let i = batchStart; i < Math.min(205, batchStart + 25); i++) {
+                const isMobile = i % 3 !== 0
+                const isAssistant = i % 2 === 1
+                turns.push({
+                    role: isAssistant ? 'model' : 'user',
+                    parts: [{ text: `sync-msg-${i + 1}` }],
+                    meta: {
+                        source: isMobile ? 'mobile_chat' : 'direct_chat',
+                        scope: 'private',
+                        created_at_ms: 1765500000000 + i * 1000,
+                        ...(isAssistant ? { model_id: 'gemini-3.8-flash-c', input_tokens: 100 + i, output_tokens: 20 + i, elapsed_ms: 900 } : {})
+                    },
+                    date_str: '2026-12-12'
+                })
+            }
+            await syncFixture.manager.appendUserHistory(owner, turns)
+        }
+
+        const manifest1 = await wire.request({ type: 'chat.history.sync_manifest', scope: 'all', request_id: 'sm-1' }, 'chat.history.sync_manifest')
+        assert.equal(manifest1.total_count, 205)
+        assert.equal(manifest1.mobile_count + manifest1.qq_count, 205)
+        assert.ok(manifest1.mobile_count > 0 && manifest1.qq_count > 0)
+        assert.equal(manifest1.bucket_size, 200)
+        assert.equal(manifest1.buckets.length, 2)
+        assert.equal(manifest1.buckets[0].count, 200)
+        assert.equal(manifest1.buckets[1].count, 5)
+
+        // Fetch bucket 0 via paginated sync_range and verify client-side canonical hash matches server manifest bit-for-bit
+        const fetchedBucket0 = []
+        let afterId = undefined
+        while (true) {
+            const page = await wire.request({
+                type: 'chat.history.sync_range',
+                scope: 'all',
+                start_id: manifest1.buckets[0].start_id,
+                end_id: manifest1.buckets[0].end_id,
+                ...(afterId !== undefined ? { after_id: afterId } : {}),
+                limit: 80,
+                request_id: `sr-0-${fetchedBucket0.length}`
+            }, 'chat.history.sync_range')
+            fetchedBucket0.push(...page.items)
+            if (!page.has_more) break
+            afterId = page.next_after_id
+        }
+        assert.equal(fetchedBucket0.length, 200)
+        const clientHasher = createHash('sha256')
+        fetchedBucket0.forEach((item, idx) => {
+            if (idx > 0) clientHasher.update('\u001e', 'utf8')
+            clientHasher.update(computeMobileHistorySyncCanonical(item), 'utf8')
+        })
+        assert.equal(clientHasher.digest('hex').slice(0, 16), manifest1.buckets[0].hash)
+
+        // Deleting 1 row in bucket 1 must NOT change bucket 0 hash (no cascading invalidation!)
+        await new Promise((resolve, reject) => {
+            syncFixture.db.db.run('DELETE FROM user_histories WHERE user_id = ? AND id = ?', [owner, manifest1.max_id], err => err ? reject(err) : resolve())
+        })
+        const manifest2 = await wire.request({ type: 'chat.history.sync_manifest', scope: 'all', request_id: 'sm-2' }, 'chat.history.sync_manifest')
+        assert.equal(manifest2.total_count, 204)
+        assert.equal(manifest2.buckets[0].hash, manifest1.buckets[0].hash)
+        assert.notEqual(manifest2.buckets[1].hash, manifest1.buckets[1].hash)
+        assert.equal(manifest2.buckets[1].count, 4)
+
+        // Invalid range checks
+        assert.equal((await wire.request({ type: 'chat.history.sync_range', start_id: 200, end_id: 100, request_id: 'sr-bad1' }, 'chat.error')).code, 'invalid_chat_options')
+        assert.equal((await wire.request({ type: 'chat.history.sync_range', start_id: 1, end_id: 5000, request_id: 'sr-bad2' }, 'chat.error')).code, 'invalid_chat_options')
+        assert.equal((await wire.request({ type: 'chat.history.sync_range', start_id: 1, end_id: 100, limit: 500, request_id: 'sr-bad3' }, 'chat.error')).code, 'invalid_chat_options')
+    } finally { await syncFixture.cleanup() }
 
         console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, 5m invite/onboarding access codes, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {

@@ -331,6 +331,22 @@ export class ConversationManager {
         return this.db.getConversationHistoryAround(userIdStr, targetId, options)
     }
 
+    async getUserHistoryRange(userId, options = {}) {
+        const userIdStr = String(userId || '')
+        if (!userIdStr || typeof this.db?.getConversationHistoryRange !== 'function') {
+            return { items: [], hasMore: false, nextAfterId: null }
+        }
+        return this.db.getConversationHistoryRange(userIdStr, options)
+    }
+
+    async forEachUserHistoryBatch(userId, options = {}, onBatch) {
+        const userIdStr = String(userId || '')
+        if (!userIdStr || typeof this.db?.forEachConversationHistoryBatch !== 'function') {
+            return { createdAtOffset: 'Z' }
+        }
+        return this.db.forEachConversationHistoryBatch(userIdStr, options, onBatch)
+    }
+
     async saveUserHistory(userId, history) {
         const key = String(userId || '')
         const previous = historySaveQueues.get(key) || Promise.resolve()

@@ -113,6 +113,11 @@ const MOBILE_TASK_CONTEXT_CONTINUATION_TOOLS = new Set([
 ])
 const MAX_MOBILE_TOOL_RESULT_CHARS = 6000
 const MAX_MOBILE_TOTAL_OBSERVATION_CHARS = 36000
+const MOBILE_HISTORY_SYNC_BUCKET_SIZE = 200
+const MAX_MOBILE_SYNC_RANGE_SPAN = 1000
+const DEFAULT_MOBILE_SYNC_RANGE_LIMIT = 100
+const MAX_MOBILE_SYNC_RANGE_LIMIT = 200
+const MAX_MOBILE_SYNC_RANGE_CHARS = 384 * 1024
 const MAX_MOBILE_MODEL_ID_CHARS = 160
 const DEFAULT_MOBILE_HISTORY_LIMIT = 30
 const MAX_MOBILE_HISTORY_LIMIT = 50
@@ -192,7 +197,10 @@ const FIELDS = {
     'chat.history': ['before_id', 'after_id', 'limit', 'scope'],
     'chat.history.search': ['query', 'role', 'scope', 'before_id', 'limit'],
     'chat.history.around': ['target_id', 'scope', 'before', 'after'],
-    'chat.media.get': ['media_id']
+    'chat.history.sync_manifest': ['scope'],
+    'chat.history.sync_range': ['start_id', 'end_id', 'after_id', 'limit', 'scope'],
+    'chat.media.get': ['media_id'],
+    'models.group_status': ['category', 'group']
 }
 function decodeCanonicalBase64(value) {
     if (typeof value !== 'string' || value.length < 4 || value.length % 4 !== 0) return null
@@ -653,6 +661,124 @@ function formatMobileHistoryRow(row, maxChars = 24000, createdAtOffset = 'Z') {
             }
         } : {})
     }
+}
+export function computeMobileHistorySyncCanonical(item) {
+    const images = Array.isArray(item?.images)
+        ? item.images.map(img => `${img.id}:${img.mime_type}:${img.size_bytes}:${img.caption || ''}`).join(',')
+        : ''
+    const usage = item?.usage && typeof item.usage === 'object' ? item.usage : null
+    return [
+        String(item?.id ?? ''),
+        item?.role === 'assistant' ? 'assistant' : 'user',
+        String(item?.source || 'mobile'),
+        String(item?.date || ''),
+        item?.created_at_ms !== undefined && item?.created_at_ms !== null ? String(item.created_at_ms) : '',
+        item?.draw_only === true ? '1' : '0',
+        String(item?.model_id || ''),
+        usage?.input_tokens !== undefined && usage?.input_tokens !== null ? String(usage.input_tokens) : '',
+        usage?.output_tokens !== undefined && usage?.output_tokens !== null ? String(usage.output_tokens) : '',
+        item?.elapsed_ms !== undefined && item?.elapsed_ms !== null ? String(item.elapsed_ms) : '',
+        usage?.incomplete === true ? '1' : '0',
+        images,
+        String(item?.text || '')
+    ].join('\u001f')
+}
+function buildMobileModelStatusEntry(client, { provider, modelConfig, modelId, modelKey, statusKey }) {
+    const status = client?.modelStatus?.[statusKey] || null
+    const disabled = Boolean(client?.disabledModels?.has?.(statusKey))
+    const successCount = sanitizeNonNegativeInt(status?.success_count) ?? 0
+    const failCount = sanitizeNonNegativeInt(status?.fail_count) ?? 0
+    const totalCount = successCount + failCount
+    const successRate = totalCount > 0 ? Math.round((successCount / totalCount) * 1000) / 10 : null
+    const rawLatency = Number(status?.avg_latency_ms)
+    const avgLatencyMs = Number.isFinite(rawLatency) && rawLatency > 0 ? Math.round(rawLatency) : null
+    const rawLastUsed = Number(status?.last_used)
+    const lastUsedMs = Number.isFinite(rawLastUsed) && rawLastUsed > 0 ? Math.trunc(rawLastUsed) : null
+    const safeModelId = String(modelId || modelConfig?.model_id || modelKey || '').trim().slice(0, 128)
+    const rawAlias = typeof modelConfig?.alias === 'string' ? modelConfig.alias.trim().slice(0, 128) : ''
+    const alias = rawAlias && rawAlias !== safeModelId ? rawAlias : ''
+    const providerName = String(provider?.name || provider?.id || '').trim().slice(0, 80)
+    return {
+        model_id: safeModelId,
+        ...(alias ? { alias } : {}),
+        display_name: alias || safeModelId,
+        provider_name: providerName,
+        disabled,
+        multimodal: modelConfig?.multimodal !== false,
+        per_call: modelConfig?.per_call === true,
+        success_count: successCount,
+        fail_count: failCount,
+        total_count: totalCount,
+        success_rate: successRate,
+        avg_latency_ms: avgLatencyMs,
+        last_used_ms: lastUsedMs
+    }
+}
+export function buildMobileModelGroupStatusPayload(client, allowedChatGroups = [], allowedDrawGroups = [], { category = 'all', group = null } = {}) {
+    const wantChat = category === 'all' || category === 'chat'
+    const wantDraw = category === 'all' || category === 'draw'
+    const targetChatGroups = wantChat
+        ? allowedChatGroups.filter(g => !group || g === group)
+        : []
+    const targetDrawGroups = wantDraw
+        ? allowedDrawGroups.filter(g => !group || g === group)
+        : []
+    const chatGroups = Object.fromEntries(targetChatGroups.map(g => [g, []]))
+    const drawGroups = Object.fromEntries(targetDrawGroups.map(g => [g, []]))
+    const providers = Array.isArray(client?.modelsConfig) ? client.modelsConfig : []
+    if (providers.length > 0) {
+        const resolveCfg = (ref, providerId) => typeof client?.resolveModelConfig === 'function'
+            ? client.resolveModelConfig(ref, providerId)
+            : null
+        for (const provider of providers) {
+            const groupsObj = provider?.model_groups
+            if (!groupsObj || typeof groupsObj !== 'object') continue
+            for (const g of targetChatGroups) {
+                const refs = groupsObj[g]?.chat_models
+                if (!Array.isArray(refs)) continue
+                for (const ref of refs) {
+                    const modelConfig = resolveCfg(ref, provider.id)
+                    const modelKey = modelConfig?.id || String(ref)
+                    const modelId = modelConfig?.model_id || String(ref)
+                    const statusKey = `${provider.id}-${modelKey}`
+                    chatGroups[g].push(buildMobileModelStatusEntry(client, { provider, modelConfig, modelId, modelKey, statusKey }))
+                }
+            }
+            for (const g of targetDrawGroups) {
+                const refs = groupsObj[g]?.draw_models
+                if (!Array.isArray(refs)) continue
+                for (const ref of refs) {
+                    const modelConfig = resolveCfg(ref, provider.id)
+                    const modelKey = modelConfig?.id || String(ref)
+                    const modelId = modelConfig?.model_id || String(ref)
+                    const statusKey = `${provider.id}-${modelKey}`
+                    drawGroups[g].push(buildMobileModelStatusEntry(client, { provider, modelConfig, modelId, modelKey, statusKey }))
+                }
+            }
+        }
+    } else if (client?.activeModelPools && typeof client.activeModelPools === 'object') {
+        for (const g of targetChatGroups) {
+            const pool = Array.isArray(client.activeModelPools[g]?.chat) ? client.activeModelPools[g].chat : []
+            for (const item of pool) {
+                const provider = item?.provider || { id: item?.provider_id || 'default', name: item?.providerName || item?.provider?.name || '' }
+                const modelKey = item?.modelKey || item?.modelConfig?.id || item?.modelId || 'unknown'
+                const modelId = item?.modelId || item?.modelConfig?.model_id || modelKey
+                const statusKey = item?.statusKey || `${provider.id}-${modelKey}`
+                chatGroups[g].push(buildMobileModelStatusEntry(client, { provider, modelConfig: item?.modelConfig || null, modelId, modelKey, statusKey }))
+            }
+        }
+        for (const g of targetDrawGroups) {
+            const pool = Array.isArray(client.activeModelPools[g]?.image) ? client.activeModelPools[g].image : []
+            for (const item of pool) {
+                const provider = item?.provider || { id: item?.provider_id || 'default', name: item?.providerName || item?.provider?.name || '' }
+                const modelKey = item?.modelKey || item?.modelConfig?.id || item?.modelId || 'unknown'
+                const modelId = item?.modelId || item?.modelConfig?.model_id || modelKey
+                const statusKey = item?.statusKey || `${provider.id}-${modelKey}`
+                drawGroups[g].push(buildMobileModelStatusEntry(client, { provider, modelConfig: item?.modelConfig || null, modelId, modelKey, statusKey }))
+            }
+        }
+    }
+    return { chat_groups: chatGroups, draw_groups: drawGroups }
 }
 function sliceSafeCodeUnits(text, start, end) {
     let safeStart = Math.max(0, Math.min(text.length, start))
@@ -1207,7 +1333,7 @@ export class MobileWsServer {
                 draw_available: this.availableDrawModelGroups
             },
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
-            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, request_id_required: true } })
+            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, request_id_required: true } })
     }
     _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
     notifyAccountBound(account, { except = null } = {}) {
@@ -1369,7 +1495,7 @@ export class MobileWsServer {
         const allowed = new Set(['type', 'request_id', ...FIELDS[message.type]])
         if (Object.keys(message).some(key => !allowed.has(key))) { this._error(socket, message, 'unsupported_fields'); return }
         const arrayFields = new Set(['chat.send.images', 'chat.image_upload.start.images'])
-        const numericFields = new Set(['admin.invite.create.max_uses', 'admin.invite.create.ttl_minutes', 'admin.invite.create.ttl_seconds', 'chat.image_upload.chunk.image_index', 'chat.image_upload.chunk.offset', 'chat.history.before_id', 'chat.history.after_id', 'chat.history.limit', 'chat.history.search.before_id', 'chat.history.search.limit', 'chat.history.around.target_id', 'chat.history.around.before', 'chat.history.around.after'])
+        const numericFields = new Set(['admin.invite.create.max_uses', 'admin.invite.create.ttl_minutes', 'admin.invite.create.ttl_seconds', 'chat.image_upload.chunk.image_index', 'chat.image_upload.chunk.offset', 'chat.history.before_id', 'chat.history.after_id', 'chat.history.limit', 'chat.history.search.before_id', 'chat.history.search.limit', 'chat.history.around.target_id', 'chat.history.around.before', 'chat.history.around.after', 'chat.history.sync_range.start_id', 'chat.history.sync_range.end_id', 'chat.history.sync_range.after_id', 'chat.history.sync_range.limit'])
         const booleanFields = new Set(['chat.send.allow_draw', 'chat.send.draw_only'])
         if (FIELDS[message.type].some(key => {
             if (message[key] === undefined) return false
@@ -1495,7 +1621,10 @@ export class MobileWsServer {
                 case 'chat.history': await this._handleHistory(socket, state, session, message); return
                 case 'chat.history.search': await this._handleHistorySearch(socket, state, session, message); return
                 case 'chat.history.around': await this._handleHistoryAround(socket, state, session, message); return
+                case 'chat.history.sync_manifest': await this._handleHistorySyncManifest(socket, state, session, message); return
+                case 'chat.history.sync_range': await this._handleHistorySyncRange(socket, state, session, message); return
                 case 'chat.media.get': await this._handleMediaGet(socket, state, session, message); return
+                case 'models.group_status': this._handleModelsGroupStatus(socket, state, session, message); return
                 case 'admin.enrollment.request': this._requestAdminEnrollment(socket, state, session, message); return
                 case 'admin.enrollment.confirm': this._confirmAdminEnrollment(socket, state, session, message); return
                 case 'admin.invite.list': await this._handleAdminInviteList(socket, state, session, message); return
@@ -2433,6 +2562,175 @@ export class MobileWsServer {
             next_before_id: nextBeforeId,
             next_after_id: nextAfterId,
             scope
+        })
+    }
+    _handleModelsGroupStatus(socket, state, session, message) {
+        if (!this._limit('models-group-status-account', session.account.id, 60)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+        const category = message.category === undefined ? 'all' : String(message.category).trim().toLowerCase()
+        if (!['all', 'chat', 'draw'].includes(category)) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const group = message.group === undefined ? null : String(message.group).trim().toLowerCase()
+        if (group !== null && !MOBILE_MODEL_GROUPS.includes(group)) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const drawAllowed = this.drawImageAvailable || this.drawOnlyAvailable ? this.availableDrawModelGroups : []
+        if (group !== null) {
+            const validChat = (category === 'all' || category === 'chat') && this.availableModelGroups.includes(group)
+            const validDraw = (category === 'all' || category === 'draw') && drawAllowed.includes(group)
+            if (!validChat && !validDraw) {
+                this._error(socket, message, 'model_group_unavailable'); return
+            }
+        }
+        const payload = buildMobileModelGroupStatusPayload(this.client, this.availableModelGroups, drawAllowed, { category, group })
+        send(socket, {
+            type: 'models.group_status',
+            ...(message.request_id ? { request_id: message.request_id } : {}),
+            generated_at: Date.now(),
+            ...payload
+        })
+    }
+    async _handleHistorySyncManifest(socket, state, session, message) {
+        if (!this._limit('history-sync-manifest-account', session.account.id, 30)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+        const scope = message.scope === undefined ? 'all' : message.scope
+        if (!['all', 'mobile'].includes(scope)) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const scanner = typeof this.conversationManager?.forEachUserHistoryBatch === 'function'
+            ? (owner, opts, cb) => this.conversationManager.forEachUserHistoryBatch(owner, opts, cb)
+            : typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function'
+                ? (owner, opts, cb) => this.conversationManager.db.forEachConversationHistoryBatch(owner, opts, cb)
+                : null
+        if (!scanner) {
+            this._error(socket, message, 'history_unavailable'); return
+        }
+        const owner = mobileMemoryUserId(session.account)
+        const ownerKey = createHash('sha256').update(String(owner)).digest('hex').slice(0, 16)
+        const bucketMap = new Map()
+        let totalCount = 0
+        let mobileCount = 0
+        let qqCount = 0
+        let minId = null
+        let maxId = null
+
+        await scanner(owner, { source: scope, batchSize: 500 }, (rows, createdAtOffset) => {
+            for (const row of rows) {
+                const formatted = formatMobileHistoryRow(row, this.config.maxOutputChars, createdAtOffset)
+                if (!formatted) continue
+                const id = formatted.id
+                totalCount++
+                if (formatted.source === 'mobile') mobileCount++
+                else qqCount++
+                if (minId === null || id < minId) minId = id
+                if (maxId === null || id > maxId) maxId = id
+                const bucketIdx = Math.floor((id - 1) / MOBILE_HISTORY_SYNC_BUCKET_SIZE)
+                let entry = bucketMap.get(bucketIdx)
+                if (!entry) {
+                    entry = {
+                        bucket: bucketIdx,
+                        start_id: bucketIdx * MOBILE_HISTORY_SYNC_BUCKET_SIZE + 1,
+                        end_id: (bucketIdx + 1) * MOBILE_HISTORY_SYNC_BUCKET_SIZE,
+                        count: 0,
+                        hasher: createHash('sha256')
+                    }
+                    bucketMap.set(bucketIdx, entry)
+                } else {
+                    entry.hasher.update('\u001e', 'utf8')
+                }
+                entry.hasher.update(computeMobileHistorySyncCanonical(formatted), 'utf8')
+                entry.count++
+            }
+        })
+        if (socket.readyState !== 1) return
+        const buckets = [...bucketMap.values()]
+            .sort((a, b) => a.bucket - b.bucket)
+            .map(entry => ({
+                bucket: entry.bucket,
+                start_id: entry.start_id,
+                end_id: entry.end_id,
+                count: entry.count,
+                hash: entry.hasher.digest('hex').slice(0, 16)
+            }))
+        send(socket, {
+            type: 'chat.history.sync_manifest',
+            ...(message.request_id ? { request_id: message.request_id } : {}),
+            scope,
+            owner_key: ownerKey,
+            bucket_size: MOBILE_HISTORY_SYNC_BUCKET_SIZE,
+            total_count: totalCount,
+            mobile_count: mobileCount,
+            qq_count: qqCount,
+            min_id: minId,
+            max_id: maxId,
+            buckets
+        })
+    }
+    async _handleHistorySyncRange(socket, state, session, message) {
+        if (!this._limit('history-sync-range-account', session.account.id, 180)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+        const startId = message.start_id
+        const endId = message.end_id
+        if (!Number.isSafeInteger(startId) || !Number.isSafeInteger(endId) || startId < 1 || endId < startId || (endId - startId) > MAX_MOBILE_SYNC_RANGE_SPAN) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const afterId = message.after_id === undefined ? null : message.after_id
+        if (afterId !== null && (!Number.isSafeInteger(afterId) || afterId < 1)) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const limit = message.limit === undefined ? DEFAULT_MOBILE_SYNC_RANGE_LIMIT : message.limit
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_MOBILE_SYNC_RANGE_LIMIT) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const scope = message.scope === undefined ? 'all' : message.scope
+        if (!['all', 'mobile'].includes(scope)) {
+            this._error(socket, message, 'invalid_chat_options'); return
+        }
+        const loader = typeof this.conversationManager?.getUserHistoryRange === 'function'
+            ? (owner, opts) => this.conversationManager.getUserHistoryRange(owner, opts)
+            : typeof this.conversationManager?.db?.getConversationHistoryRange === 'function'
+                ? (owner, opts) => this.conversationManager.db.getConversationHistoryRange(owner, opts)
+                : null
+        if (!loader) {
+            this._error(socket, message, 'history_unavailable'); return
+        }
+        const owner = mobileMemoryUserId(session.account)
+        const range = await loader(owner, { startId, endId, afterId, limit, source: scope })
+        if (socket.readyState !== 1) return
+        const createdAtOffset = range?.createdAtOffset
+            || this.conversationManager?.db?.getUserHistoriesCreatedAtOffset?.()
+            || 'Z'
+        const formattedAll = (Array.isArray(range?.items) ? range.items : [])
+            .map(row => formatMobileHistoryRow(row, this.config.maxOutputChars, createdAtOffset))
+            .filter(Boolean)
+        const bounded = []
+        let totalChars = 0
+        let budgetTrimmed = false
+        for (const item of formattedAll) {
+            if (bounded.length > 0 && totalChars + item.text.length > MAX_MOBILE_SYNC_RANGE_CHARS) {
+                budgetTrimmed = true
+                break
+            }
+            bounded.push(item)
+            totalChars += item.text.length
+        }
+        const hasMore = Boolean(range?.hasMore || budgetTrimmed)
+        const nextAfterId = hasMore
+            ? (budgetTrimmed ? (bounded[bounded.length - 1]?.id ?? null) : (range?.nextAfterId ?? bounded[bounded.length - 1]?.id ?? null))
+            : null
+        send(socket, {
+            type: 'chat.history.sync_range',
+            ...(message.request_id ? { request_id: message.request_id } : {}),
+            scope,
+            start_id: startId,
+            end_id: endId,
+            items: bounded,
+            has_more: hasMore,
+            next_after_id: nextAfterId
         })
     }
     _resolveRequestTimeoutSeconds(modelGroup, allowDraw, drawOnly, hasImages = false) {

@@ -599,6 +599,103 @@ export class AIDatabase {
         return { items, hasMore, nextBeforeId, nextAfterId, createdAtOffset: this.getUserHistoriesCreatedAtOffset() }
     }
 
+    async getConversationHistoryRange(userId, options = {}) {
+        await this.waitForReady()
+        const userIdStr = String(userId || '')
+        const createdAtOffset = this.getUserHistoriesCreatedAtOffset()
+        const startId = Number.isSafeInteger(options.startId) && options.startId > 0 ? options.startId : null
+        const endId = Number.isSafeInteger(options.endId) && options.endId > 0 ? options.endId : null
+        if (!userIdStr || startId === null || endId === null || endId < startId) {
+            return { items: [], hasMore: false, nextAfterId: null, createdAtOffset }
+        }
+        const afterId = Number.isSafeInteger(options.afterId) && options.afterId > 0 ? options.afterId : null
+        const effectiveMinId = afterId !== null ? Math.max(startId, afterId + 1) : startId
+        if (effectiveMinId > endId) {
+            return { items: [], hasMore: false, nextAfterId: null, createdAtOffset }
+        }
+        const limit = Math.max(1, Math.min(200, Math.floor(Number(options.limit) || 100)))
+        const source = options.source === 'mobile' ? 'mobile' : 'all'
+        const chunkSize = source === 'all' ? limit + 1 : Math.min(400, Math.max(limit * 2, 120))
+        const matched = []
+        let cursor = effectiveMinId - 1
+        let exhausted = false
+
+        while (matched.length <= limit) {
+            const rows = await new Promise((resolve, reject) => {
+                this.db.all(
+                    'SELECT id, role, parts, meta, date_str, created_at FROM user_histories WHERE user_id = ? AND id > ? AND id <= ? ORDER BY id ASC LIMIT ?',
+                    [userIdStr, cursor, endId, chunkSize],
+                    (err, result) => {
+                        if (err) reject(err)
+                        else resolve(result || [])
+                    }
+                )
+            })
+            if (rows.length === 0) {
+                exhausted = true
+                break
+            }
+            let brokeEarly = false
+            for (const row of rows) {
+                cursor = row.id
+                const parsed = this._parseUserHistoryRow(row)
+                if (source === 'mobile' && parsed.meta.source !== 'mobile_chat') continue
+                matched.push(parsed)
+                if (matched.length > limit) {
+                    brokeEarly = true
+                    break
+                }
+            }
+            if (!brokeEarly && (rows.length < chunkSize || cursor >= endId)) {
+                exhausted = true
+                break
+            }
+        }
+
+        const hasExtraMatch = matched.length > limit
+        const items = hasExtraMatch ? matched.slice(0, limit) : matched
+        const hasMore = hasExtraMatch || !exhausted
+        const nextAfterId = hasMore ? (items[items.length - 1]?.id ?? cursor) : null
+        return { items, hasMore, nextAfterId, createdAtOffset }
+    }
+
+    async forEachConversationHistoryBatch(userId, options = {}, onBatch) {
+        await this.waitForReady()
+        const userIdStr = String(userId || '')
+        const createdAtOffset = this.getUserHistoriesCreatedAtOffset()
+        if (!userIdStr || typeof onBatch !== 'function') {
+            return { createdAtOffset }
+        }
+        const source = options.source === 'mobile' ? 'mobile' : 'all'
+        const batchSize = Math.max(50, Math.min(1000, Math.floor(Number(options.batchSize) || 500)))
+        let cursor = 0
+        while (true) {
+            const rows = await new Promise((resolve, reject) => {
+                this.db.all(
+                    'SELECT id, role, parts, meta, date_str, created_at FROM user_histories WHERE user_id = ? AND id > ? ORDER BY id ASC LIMIT ?',
+                    [userIdStr, cursor, batchSize],
+                    (err, result) => {
+                        if (err) reject(err)
+                        else resolve(result || [])
+                    }
+                )
+            })
+            if (rows.length === 0) break
+            cursor = rows[rows.length - 1].id
+            const parsedBatch = []
+            for (const row of rows) {
+                const parsed = this._parseUserHistoryRow(row)
+                if (source === 'mobile' && parsed.meta.source !== 'mobile_chat') continue
+                parsedBatch.push(parsed)
+            }
+            if (parsedBatch.length > 0) {
+                await onBatch(parsedBatch, createdAtOffset)
+            }
+            if (rows.length < batchSize) break
+        }
+        return { createdAtOffset }
+    }
+
     async searchConversationHistory(userId, options = {}) {
         await this.waitForReady()
         const userIdStr = String(userId || '')
