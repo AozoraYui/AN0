@@ -154,6 +154,10 @@ const defaultConfig = {
     VECTOR_SERVER_PORT: 9901,
     // 自动注入最终回复模型的语义相关记忆最大字符数
     VECTOR_AUTO_CONTEXT_MAX_CHARS: 6000,
+    // 个人档案更新时传给模型的旧档案保留上限（字符数；0 表示不截断，默认 24000）
+    USER_PROFILE_MAX_CHARS: 24000,
+    // 个人档案更新时单次生成的最大输出 Token 预算（默认 16384，兼顾思考链与长档案）
+    USER_PROFILE_OUTPUT_MAX_TOKENS: 16384,
     version: 'v1.0.0'
 }
 
@@ -573,6 +577,52 @@ export const Config = {
     set VECTOR_SERVER_PORT(val) { config.VECTOR_SERVER_PORT = parsePositiveInteger(val, defaultConfig.VECTOR_SERVER_PORT) },
     get VECTOR_AUTO_CONTEXT_MAX_CHARS() { return config.VECTOR_AUTO_CONTEXT_MAX_CHARS ?? defaultConfig.VECTOR_AUTO_CONTEXT_MAX_CHARS },
     set VECTOR_AUTO_CONTEXT_MAX_CHARS(val) { config.VECTOR_AUTO_CONTEXT_MAX_CHARS = parsePositiveInteger(val, defaultConfig.VECTOR_AUTO_CONTEXT_MAX_CHARS) },
+    get USER_PROFILE_MAX_CHARS() {
+        const raw = config.USER_PROFILE_MAX_CHARS ?? defaultConfig.USER_PROFILE_MAX_CHARS
+        const num = Number(raw)
+        if (!Number.isFinite(num)) return defaultConfig.USER_PROFILE_MAX_CHARS
+        const intVal = Math.floor(num)
+        if (intVal === 0) return 0
+        if (intVal < 0) return defaultConfig.USER_PROFILE_MAX_CHARS
+        return Math.max(2000, Math.min(200000, intVal))
+    },
+    set USER_PROFILE_MAX_CHARS(val) {
+        if (val === undefined || val === null || val === '') {
+            config.USER_PROFILE_MAX_CHARS = defaultConfig.USER_PROFILE_MAX_CHARS
+            return
+        }
+        const num = Number(val)
+        if (!Number.isFinite(num)) {
+            config.USER_PROFILE_MAX_CHARS = defaultConfig.USER_PROFILE_MAX_CHARS
+            return
+        }
+        const intVal = Math.floor(num)
+        if (intVal === 0) {
+            config.USER_PROFILE_MAX_CHARS = 0
+            return
+        }
+        if (intVal < 0) {
+            config.USER_PROFILE_MAX_CHARS = defaultConfig.USER_PROFILE_MAX_CHARS
+            return
+        }
+        config.USER_PROFILE_MAX_CHARS = Math.max(2000, Math.min(200000, intVal))
+    },
+    get USER_PROFILE_OUTPUT_MAX_TOKENS() {
+        return parseBoundedInteger(
+            config.USER_PROFILE_OUTPUT_MAX_TOKENS ?? defaultConfig.USER_PROFILE_OUTPUT_MAX_TOKENS,
+            defaultConfig.USER_PROFILE_OUTPUT_MAX_TOKENS,
+            1024,
+            32768
+        )
+    },
+    set USER_PROFILE_OUTPUT_MAX_TOKENS(val) {
+        config.USER_PROFILE_OUTPUT_MAX_TOKENS = parseBoundedInteger(
+            val,
+            defaultConfig.USER_PROFILE_OUTPUT_MAX_TOKENS,
+            1024,
+            32768
+        )
+    },
     presets,
     reloadPresets() {
         this.presets = loadPresetsSync()

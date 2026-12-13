@@ -3138,6 +3138,35 @@ try {
             userDev2.socket.close()
         } finally { await accountMgmtFixture.cleanup() }
 
+        // Mobile profile_max_chars: default 24000 preserves >8000 profiles; 0 disables truncation completely
+        const profileLimitFixture = await fixture({ registration_enabled: true })
+        try {
+            assert.equal(profileLimitFixture.server.config.profileMaxChars, 24000)
+            const wire = await profileLimitFixture.connect()
+            await wire.wait('server.hello')
+            const auth = await wire.request({ type: 'account.register', username: 'profile_user', password, request_id: 'prof-reg' }, 'account.authenticated')
+            const ownerKey = `mobile_${auth.account.id}`
+            const profile12k = 'A'.repeat(11980) + 'MARKER_12K_END'
+            await profileLimitFixture.db.saveUserProfile(ownerKey, profile12k)
+            await wire.request({ type: 'chat.send', text: '测试档案长度', request_id: 'prof-chat-1' }, 'chat.done')
+            const firstCallText = JSON.stringify(profileLimitFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1).payload.contents)
+            assert.ok(firstCallText.includes('MARKER_12K_END'), 'default 24000 limit should include 12k profile without truncation')
+
+            // Over 24k gets middle-truncated at default 24000
+            const profile28k = 'B'.repeat(17500) + 'MARKER_28K_MID' + 'C'.repeat(11000)
+            await profileLimitFixture.db.saveUserProfile(ownerKey, profile28k)
+            await wire.request({ type: 'chat.send', text: '测试超长档案默认截断', request_id: 'prof-chat-2' }, 'chat.done')
+            const secondCallText = JSON.stringify(profileLimitFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1).payload.contents)
+            assert.ok(!secondCallText.includes('MARKER_28K_MID'), '28k profile middle should be truncated under default 24000 limit')
+
+            // Setting profileMaxChars = 0 passes full 28k profile without truncation
+            profileLimitFixture.server.config.profileMaxChars = 0
+            await wire.request({ type: 'chat.send', text: '测试不截断档案', request_id: 'prof-chat-3' }, 'chat.done')
+            const thirdCallText = JSON.stringify(profileLimitFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1).payload.contents)
+            assert.ok(thirdCallText.includes('MARKER_28K_MID'), 'profile_max_chars=0 should preserve full 28k profile')
+            wire.socket.close()
+        } finally { await profileLimitFixture.cleanup() }
+
         console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, 5m invite/onboarding access codes, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {
     process.chdir(cwd)

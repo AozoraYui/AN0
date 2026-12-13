@@ -283,6 +283,8 @@ web_fetch_allowed_private_origins: []
 #   VECTOR_MODEL: 本地向量模型名，默认 shibing624/text2vec-base-chinese
 #   VECTOR_SERVER_PORT: 本地向量服务端口，默认 9901
 #   VECTOR_AUTO_CONTEXT_MAX_CHARS: 每轮自动注入的语义相关记忆字符上限，默认 6000
+#   USER_PROFILE_MAX_CHARS: 维护/更新个人档案时旧档案保留字符上限，默认 24000（2000-200000；设为 0 表示不截断）
+#   USER_PROFILE_OUTPUT_MAX_TOKENS: 维护/更新个人档案时的单次模型最大输出 Token 预算，默认 16384（1024-32768）
 #   开启后会索引普通对话历史、全量/增量总结、个人档案和畅聊群流水，并提供 memory_search 工具。
 #   SQLite 是原始记忆库；支持断点续传（#ai向量继续 / #ai向量暂停 / 重启自动续传）与损坏自愈，必要时可用 #ai向量重建 或 #ai向量强制重建 全量重建。
 #
@@ -317,6 +319,8 @@ web_fetch_allowed_private_origins: []
 # VECTOR_MODEL: shibing624/text2vec-base-chinese
 # VECTOR_SERVER_PORT: 9901
 # VECTOR_AUTO_CONTEXT_MAX_CHARS: 6000
+# USER_PROFILE_MAX_CHARS: 24000          # 个人档案维护时的旧档案保留上限（0=不截断）
+# USER_PROFILE_OUTPUT_MAX_TOKENS: 16384  # 个人档案维护时的单次输出 Token 上限
 # show_thinking_notice: false
 # draw_review_after_generate: false
 # enable_content_safety: true

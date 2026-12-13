@@ -71,6 +71,8 @@ const DEFAULT_MOBILE_MAX_TOKENS = 16384
 const MAX_MOBILE_MAX_TOKENS = 32768
 const DEFAULT_MOBILE_MAX_OUTPUT_CHARS = 32000
 const MAX_MOBILE_OUTPUT_CHARS = 64000
+const DEFAULT_MOBILE_PROFILE_MAX_CHARS = 24000
+const MAX_MOBILE_PROFILE_MAX_CHARS = 200000
 const MAX_MOBILE_HISTORY_RELOAD_IMAGES = 6
 const MAX_MOBILE_EXPLICIT_IMAGE_LOOKBACK_USER_TURNS = 6
 const MAX_MOBILE_FOLLOWUP_IMAGE_LOOKBACK_USER_TURNS = 3
@@ -290,6 +292,7 @@ function normalizeConfig(raw = {}) {
         maxTextChars: integer(raw.max_text_chars ?? raw.maxTextChars, 12000, 1, 20000),
         maxOutputChars: integer(raw.max_output_chars ?? raw.maxOutputChars, DEFAULT_MOBILE_MAX_OUTPUT_CHARS, 1000, MAX_MOBILE_OUTPUT_CHARS),
         contextMessages: integer(raw.context_messages ?? raw.contextMessages, 12, 0, 40),
+        profileMaxChars: integer(raw.profile_max_chars ?? raw.profileMaxChars, DEFAULT_MOBILE_PROFILE_MAX_CHARS, 0, MAX_MOBILE_PROFILE_MAX_CHARS),
         maxRequestsPerMinute: integer(raw.max_requests_per_minute ?? raw.maxRequestsPerMinute, 20, 1, 120),
         maxAuthPerMinute: integer(raw.max_auth_per_minute ?? raw.maxAuthPerMinute, 20, 1, 120),
         maxAuthQueue: integer(raw.max_auth_queue ?? raw.maxAuthQueue, 8, 0, 32),
@@ -4889,7 +4892,7 @@ ${imageHistorySuffix}` : trimmedUserText)
             stageStartedAt = Date.now()
             const memory = await abortable(loadUserMemoryContext(this.conversationManager, owner, {
                 includeHistory: this.config.contextMessages > 0, maxHistoryTurns: this.config.contextMessages,
-                checkpointMaxChars: 12000, profileMaxChars: 8000, logPrefix: '[AI-Plugin] [移动端]', requestId: traceId
+                checkpointMaxChars: 12000, profileMaxChars: this.config.profileMaxChars === 0 ? Infinity : this.config.profileMaxChars, logPrefix: '[AI-Plugin] [移动端]', requestId: traceId
             }), signal)
             const history = boundedHistory(memory.history, this.config.contextMessages)
             logMobileStage(traceId, 'mobile_memory_load', stageStartedAt, `history_turns=${history.length}, checkpoint_chars=${memory.incrementalCheckpoint.length}, profile_chars=${memory.userProfileText.length}`)

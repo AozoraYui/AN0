@@ -47,7 +47,7 @@ const FAST_CHAT_CAPTURE_CHUNK_CHARS = 4000
 const FAST_CHAT_REPLY_CONTEXT_MAX_LOGS = 80
 const FAST_CHAT_REPLY_CONTEXT_MAX_CHARS = 42000
 const FAST_CHAT_TOOL_CONTEXT_MAX_CHARS = 52000
-const FAST_CHAT_PROFILE_CONTEXT_MAX_CHARS = 9000
+const FAST_CHAT_PROFILE_CONTEXT_MAX_CHARS = 16000
 const FAST_CHAT_TRIGGER_CONTEXT_MAX_CHARS = 9000
 const FAST_CHAT_FINAL_PROMPT_TARGET_CHARS = 120000
 const FAST_CHAT_TEXT_COMPACT_CHUNK_CHARS = 60000
@@ -1032,7 +1032,7 @@ async function compactFastChatFinalTextContext(client, context, normalized, opti
         { key: 'toolContextText', label: '本轮工具结果', minChars: 8000, targetChars: 14000 },
         { key: 'contextText', label: '最近群聊上下文', minChars: 12000, targetChars: 12000 },
         { key: 'semanticMemoryContext', label: '语义相关记忆', minChars: 8000, targetChars: 7000 },
-        { key: 'userProfileText', label: '触发者个人档案', minChars: 8000, targetChars: 6500 },
+        { key: 'userProfileText', label: '触发者个人档案', minChars: 14000, targetChars: 10000 },
         { key: 'personalMemory', label: '触发者个人记忆摘要', minChars: 6000, targetChars: 4500 },
         { key: 'imageSummaryText', label: '本轮分批读图摘要', minChars: 8000, targetChars: 7000 },
         { key: 'groupAliasMemoryText', label: '本群称呼记忆', minChars: 6000, targetChars: 4500 },

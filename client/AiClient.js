@@ -835,6 +835,8 @@ export class AiClient {
                 value.VECTOR_MODEL !== undefined ||
                 value.VECTOR_SERVER_PORT !== undefined ||
                 value.VECTOR_AUTO_CONTEXT_MAX_CHARS !== undefined ||
+                value.USER_PROFILE_MAX_CHARS !== undefined ||
+                value.USER_PROFILE_OUTPUT_MAX_TOKENS !== undefined ||
                 value.MODEL_CHAT_REQUEST_TIMEOUT_MS !== undefined ||
                 value.MODEL_IMAGE_REQUEST_TIMEOUT_MS !== undefined ||
                 value.MODEL_LONG_REQUEST_TIMEOUT_MS !== undefined ||
@@ -972,7 +974,7 @@ export class AiClient {
                 for (const key of ['SHELL_EXEC_TIMEOUT_MS', 'SHELL_EXEC_MAX_TIMEOUT_MS', 'SHELL_EXEC_MAX_OUTPUT_CHARS', 'SHELL_EXEC_FOLLOWUP_MAX_ROUNDS', 'SHELL_EXEC_FOLLOWUP_CONTEXT_CHARS', 'SHELL_EXEC_MAX_BUFFER', 'SHELL_SESSION_NAME', 'SHELL_SESSION_CAPTURE_LINES', 'SHELL_SESSION_MAX_OUTPUT_CHARS', 'SHELL_SESSION_AFTER_SEND_DELAY_MS', 'SHELL_SESSION_AFTER_SEND_TIMEOUT_MS', 'SHELL_SESSION_AFTER_SEND_POLL_MS', 'MODEL_CHAT_REQUEST_TIMEOUT_MS', 'MODEL_IMAGE_REQUEST_TIMEOUT_MS', 'MODEL_LONG_REQUEST_TIMEOUT_MS', 'MODEL_MAX_ATTEMPTS']) {
                     if (rawConfig[key] !== undefined) Config[key] = rawConfig[key]
                 }
-                for (const key of ['VECTOR_MODEL', 'VECTOR_SERVER_PORT', 'VECTOR_AUTO_CONTEXT_MAX_CHARS']) {
+                for (const key of ['VECTOR_MODEL', 'VECTOR_SERVER_PORT', 'VECTOR_AUTO_CONTEXT_MAX_CHARS', 'USER_PROFILE_MAX_CHARS', 'USER_PROFILE_OUTPUT_MAX_TOKENS']) {
                     if (rawConfig[key] !== undefined) Config[key] = rawConfig[key]
                 }
                 if (this.enableShellExec) {
