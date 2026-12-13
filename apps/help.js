@@ -4,7 +4,7 @@ import { resolveModelDisplay, resolveModelGroup } from '../utils/common.js'
 
 const AN0_COMMANDS_DOC_URL = 'gitea.uninstall.run/AozoraYui/AN0/src/branch/main/docs/commands.md'
 
-export function buildHelpText({
+function buildHelpText({
     aiName = Config.AI_NAME,
     chatCmd = Config.CHAT_COMMAND,
     drawCmd = Config.DRAW_COMMAND,

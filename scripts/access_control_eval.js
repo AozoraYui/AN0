@@ -435,4 +435,17 @@ try {
     Config.trustedGroups = originalTrustedGroups
 }
 
+
+check('apps/*.js only export plugin subclasses so index.js loader never crashes', () => {
+    const appsDir = new URL('../apps/', import.meta.url)
+    for (const file of fs.readdirSync(appsDir).filter(f => f.endsWith('.js'))) {
+        const src = fs.readFileSync(new URL(file, appsDir), 'utf8')
+        const exports = [...src.matchAll(/^export\s+(.+)$/gm)].map(m => m[1].trim())
+        assert.ok(exports.length > 0, `${file} should export at least one plugin class`)
+        for (const line of exports) {
+            assert.match(line, /^class\s+\w+\s+extends\s+plugin\b/, `${file} has non-plugin export: ${line}`)
+        }
+    }
+})
+
 console.log(`Access control eval: ${passed} passed, 0 failed`)
