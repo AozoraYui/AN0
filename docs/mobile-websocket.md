@@ -77,6 +77,7 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
   "invite_required": true,
   "onboarding_only": false,
   "app_releases_url": "https://gitea.example.com/owner/AN0-APP/releases",
+  "app_releases_direct_url": "https://an0.example.com:8700/owner/AN0-APP/releases",
   "model_groups": {
     "default": "flash",
     "available": ["flash", "pro"],

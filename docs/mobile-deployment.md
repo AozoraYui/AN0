@@ -277,6 +277,8 @@ sudo certbot renew --dry-run
    # 可选：客户端版本更新检查的公网 HTTPS 仓库 Releases 地址（支持 Gitea / Forgejo / GitHub）
    # 配置后客户端在「设置 → 连接 → 检测更新」原位内联展示新版本并支持一键下载覆盖安装（全程无弹窗）
    app_releases_url: https://gitea.example.com/owner/AN0-APP/releases
+   # 可选：高速直连 HTTPS Releases 地址（如复用移动端 Nginx 端口只读反代 Gitea Releases，客户端优先使用、失败回退 app_releases_url）
+   app_releases_direct_url: https://an0.example.com:8700/owner/AN0-APP/releases
    ```
 
 3. **重启云崽并保存全局服务器接入码**：

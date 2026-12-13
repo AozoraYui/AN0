@@ -121,3 +121,9 @@ allowed_origins: []
 #   https://gitea.example.com/owner/AN0-APP/releases
 # 配置后服务端会在 WebSocket server.hello 中下发该地址，供客户端在「设置 → 连接 → 检测更新」中内联展示新版本说明并支持一键下载覆盖安装（无弹窗打扰）；留空则隐藏客户端检测更新入口。
 app_releases_url: ""
+
+# 可选：移动客户端版本更新与 APK 下载的高速直连 Releases 地址（字符串，默认 "" 不启用）。
+# 仍强制使用公网 HTTPS（推荐在同机 Nginx 的移动端 HTTPS 入口中仅只读反代目标仓库的 Releases 与 API 路径），例如：
+#   https://an0.example.com:8700/owner/AN0-APP/releases
+# 配置后，客户端在检测更新、App 内下载 APK 以及“浏览器打开”时优先使用直连地址，若不可达再自动回退至 app_releases_url。
+app_releases_direct_url: ""

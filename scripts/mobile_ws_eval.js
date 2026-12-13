@@ -2573,13 +2573,30 @@ try {
     assert.throws(() => normalizeAppReleasesUrl('https://user:pass@gitea.uninstall.run/AozoraYui/AN0-APP'), /认证凭据/)
     assert.throws(() => normalizeAppReleasesUrl('https://gitea.uninstall.run/only-one-segment'), /路径须为/)
 
-    const updateFixture = await fixture({ app_releases_url: 'https://gitea.uninstall.run/AozoraYui/AN0-APP' })
+    const updateFixture = await fixture({
+        app_releases_url: 'https://gitea.uninstall.run/AozoraYui/AN0-APP',
+        app_releases_direct_url: 'https://an0.uninstall.run:8700/AozoraYui/AN0-APP'
+    })
     try {
         const w = await updateFixture.connect()
         const hello = await w.wait('server.hello')
         assert.equal(hello.app_releases_url, 'https://gitea.uninstall.run/AozoraYui/AN0-APP/releases')
+        assert.equal(hello.app_releases_direct_url, 'https://an0.uninstall.run:8700/AozoraYui/AN0-APP/releases')
         assert.equal(hello.features.app_update, true)
     } finally { await updateFixture.cleanup() }
+
+    // Direct-only release URL still enables app_update feature and rejects non-HTTPS direct URL
+    assert.throws(() => normalizeAppReleasesUrl('http://1.13.179.251:3001/AozoraYui/AN0-APP/releases', 'app_releases_direct_url'), /app_releases_direct_url.*https:/)
+    const directOnlyUpdateFixture = await fixture({
+        app_releases_direct_url: 'https://an0.uninstall.run:8700/AozoraYui/AN0-APP/releases/'
+    })
+    try {
+        const w = await directOnlyUpdateFixture.connect()
+        const hello = await w.wait('server.hello')
+        assert.equal(hello.app_releases_url, undefined)
+        assert.equal(hello.app_releases_direct_url, 'https://an0.uninstall.run:8700/AozoraYui/AN0-APP/releases')
+        assert.equal(hello.features.app_update, true)
+    } finally { await directOnlyUpdateFixture.cleanup() }
 
     // Admin user QQ binding management (list / bind / rebind / unbind / non-admin forbidden / live push)
     const adminBindFixture = await fixture({ registration_mode: 'open' })

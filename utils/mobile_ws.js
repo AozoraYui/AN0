@@ -220,26 +220,26 @@ function integer(value, fallback, min, max) {
     const n = Number(value)
     return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.floor(n))) : fallback
 }
-export function normalizeAppReleasesUrl(rawValue) {
+export function normalizeAppReleasesUrl(rawValue, fieldName = 'app_releases_url') {
     if (rawValue === undefined || rawValue === null) return ''
-    if (typeof rawValue !== 'string') throw new Error('app_releases_url 必须是字符串')
+    if (typeof rawValue !== 'string') throw new Error(`${fieldName} 必须是字符串`)
     const trimmed = rawValue.trim()
     if (!trimmed) return ''
-    if (trimmed.length > 300 || /[\x00-\x1f\x7f\s]/.test(trimmed)) throw new Error('app_releases_url 长度或字符无效')
+    if (trimmed.length > 300 || /[\x00-\x1f\x7f\s]/.test(trimmed)) throw new Error(`${fieldName} 长度或字符无效`)
     let parsed
-    try { parsed = new URL(trimmed) } catch { throw new Error('app_releases_url 不是合法的 URL') }
+    try { parsed = new URL(trimmed) } catch { throw new Error(`${fieldName} 不是合法的 URL`) }
     const isLoopback = ['127.0.0.1', 'localhost', '[::1]', '10.0.2.2'].includes(parsed.hostname.toLowerCase())
     if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
-        throw new Error('app_releases_url 必须使用 https://（仅本机回环测试允许 http://）')
+        throw new Error(`${fieldName} 必须使用 https://（仅本机回环测试允许 http://）`)
     }
     if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-        throw new Error('app_releases_url 不得包含认证凭据、查询参数或片段')
+        throw new Error(`${fieldName} 不得包含认证凭据、查询参数或片段`)
     }
     const segments = parsed.pathname.split('/').filter(Boolean)
     const hasReleasesSuffix = segments.length >= 3 && segments.at(-1).toLowerCase() === 'releases'
     const repoSegments = hasReleasesSuffix ? segments.slice(0, -1) : segments
     if (repoSegments.length < 2 || repoSegments.some(seg => !/^[A-Za-z0-9_.-]{1,100}$/.test(seg) || seg === '.' || seg === '..')) {
-        throw new Error('app_releases_url 路径须为 /<owner>/<repo> 或 /<owner>/<repo>/releases')
+        throw new Error(`${fieldName} 路径须为 /<owner>/<repo> 或 /<owner>/<repo>/releases`)
     }
     return `${parsed.origin}/${repoSegments.join('/')}/releases`
 }
@@ -294,7 +294,8 @@ function normalizeConfig(raw = {}) {
         maxTokens: integer(raw.max_tokens ?? raw.maxTokens, DEFAULT_MOBILE_MAX_TOKENS, 128, MAX_MOBILE_MAX_TOKENS),
         allowedOrigins: Array.isArray(raw.allowed_origins ?? raw.allowedOrigins)
             ? (raw.allowed_origins ?? raw.allowedOrigins).filter(origin => typeof origin === 'string' && origin.length <= 300) : [],
-        appReleasesUrl: normalizeAppReleasesUrl(raw.app_releases_url ?? raw.appReleasesUrl),
+        appReleasesUrl: normalizeAppReleasesUrl(raw.app_releases_url ?? raw.appReleasesUrl, 'app_releases_url'),
+        appReleasesDirectUrl: normalizeAppReleasesUrl(raw.app_releases_direct_url ?? raw.appReleasesDirectUrl, 'app_releases_direct_url'),
         adminAccountIds: [...new Set((rawAdminIds || []).map(id => id.toLowerCase()))]
     }
 }
@@ -1327,6 +1328,7 @@ export class MobileWsServer {
                 ...(Number.isFinite(effectiveHandshake.ttlSeconds) ? { onboarding_ttl_seconds: effectiveHandshake.ttlSeconds } : {})
             } : {}),
             ...(this.config.appReleasesUrl ? { app_releases_url: this.config.appReleasesUrl } : {}),
+            ...(this.config.appReleasesDirectUrl ? { app_releases_direct_url: this.config.appReleasesDirectUrl } : {}),
             authentication: authMethods,
             model_groups: {
                 default: this.config.modelGroup,
@@ -1335,7 +1337,7 @@ export class MobileWsServer {
                 draw_available: this.availableDrawModelGroups
             },
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
-            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, request_id_required: true } })
+            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesDirectUrl || this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, request_id_required: true } })
     }
     _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
     notifyAccountBound(account, { except = null } = {}) {
