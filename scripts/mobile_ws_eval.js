@@ -3053,6 +3053,91 @@ try {
         assert.equal((await wire.request({ type: 'chat.history.sync_range', start_id: 1, end_id: 100, limit: 500, request_id: 'sr-bad3' }, 'chat.error')).code, 'invalid_chat_options')
     } finally { await syncFixture.cleanup() }
 
+        // Self username rename, admin account rename, and hardened password change
+        const accountMgmtFixture = await fixture({ registration_enabled: true })
+        try {
+            const adminA = await accountMgmtFixture.connect()
+            const helloA = await adminA.wait('server.hello')
+            assert.equal(helloA.features.username_change, true)
+            assert.equal(helloA.features.password_change, true)
+            const adminAAuth = await adminA.request({ type: 'account.register', username: 'aozorayui', password, device_name: 'PhoneA', request_id: 'rn-reg-a' }, 'account.authenticated')
+            const adminB = await accountMgmtFixture.connect()
+            await adminB.wait('server.hello')
+            const adminBAuth = await adminB.request({ type: 'account.register', username: 'second_admin', password, device_name: 'PhoneB', request_id: 'rn-reg-b' }, 'account.authenticated')
+            accountMgmtFixture.server.adminAccountIds.add(adminAAuth.account.id.toLowerCase())
+            accountMgmtFixture.server.adminAccountIds.add(adminBAuth.account.id.toLowerCase())
+
+            const userDev1 = await accountMgmtFixture.connect()
+            await userDev1.wait('server.hello')
+            const userAuth = await userDev1.request({ type: 'account.register', username: 'normal_one', password, device_name: 'UserPhone1', request_id: 'rn-reg-u1' }, 'account.authenticated')
+            const userDev2 = await accountMgmtFixture.connect()
+            await userDev2.wait('server.hello')
+            await userDev2.request({ type: 'account.login', username: 'normal_one', password, device_name: 'UserPhone2', request_id: 'rn-log-u2' }, 'account.authenticated')
+
+            // Create an active QQ bind challenge before renaming to verify cleanup
+            await userDev1.request({ type: 'account.qq_bind_challenge', qq: '555666777', request_id: 'rn-qq-ch' }, 'account.qq_bind_challenge')
+
+            // Self rename validation & duplicate checks
+            assert.equal((await userDev1.request({ type: 'account.rename', username: 'normal_one', request_id: 'rn-same' }, 'error')).code, 'username_unchanged')
+            assert.equal((await userDev1.request({ type: 'account.rename', username: 'AOZORAYUI', request_id: 'rn-taken' }, 'error')).code, 'username_taken')
+            assert.equal((await userDev1.request({ type: 'account.rename', username: 'ab', request_id: 'rn-short' }, 'error')).code, 'invalid_username')
+
+            // Self rename succeeds and syncs to other online device silently
+            const selfRenamed = await userDev1.request({ type: 'account.rename', username: 'Normal_Two', request_id: 'rn-ok-1' }, 'account.renamed')
+            assert.equal(selfRenamed.previous_username, 'normal_one')
+            assert.equal(selfRenamed.account.username, 'normal_two')
+            const pushedRename = await userDev2.wait('account.changed')
+            assert.equal(pushedRename.account.username, 'normal_two')
+            // Verify stale QQ bind challenge was cleared
+            const staleChallenge = await accountMgmtFixture.store._get('SELECT * FROM mobile_qq_bind_challenges WHERE account_id = ?', [userAuth.account.id])
+            assert.equal(staleChallenge, null)
+
+            // Non-admin cannot call admin.account.rename
+            assert.equal((await userDev1.request({ type: 'admin.account.rename', account_id: adminAAuth.account.id, username: 'hacked_name', request_id: 'rn-adm-deny' }, 'error')).code, 'forbidden')
+
+            // Admin cannot rename ANOTHER admin, but CAN rename self and normal users
+            assert.equal((await adminA.request({ type: 'admin.account.rename', account_id: adminBAuth.account.id, username: 'other_name', request_id: 'rn-other-adm' }, 'error')).code, 'cannot_modify_admin')
+            const adminSelfRename = await adminA.request({ type: 'admin.account.rename', account_id: adminAAuth.account.id, username: 'aozoraaoi', request_id: 'rn-self-adm' }, 'admin.account.renamed')
+            assert.equal(adminSelfRename.previous_username, 'aozorayui')
+            assert.equal(adminSelfRename.account.username, 'aozoraaoi')
+            const adminRenameUser = await adminA.request({ type: 'admin.account.rename', account_id: userAuth.account.id, username: 'normal_three', request_id: 'rn-user-adm' }, 'admin.account.renamed')
+            assert.equal(adminRenameUser.previous_username, 'normal_two')
+            assert.equal(adminRenameUser.account.username, 'normal_three')
+            assert.equal((await userDev1.wait('account.changed')).account.username, 'normal_three')
+            assert.equal((await userDev2.wait('account.changed')).account.username, 'normal_three')
+
+            // Old username fails login, new username succeeds
+            const verifyLoginWire = await accountMgmtFixture.connect()
+            await verifyLoginWire.wait('server.hello')
+            assert.equal((await verifyLoginWire.request({ type: 'account.login', username: 'aozorayui', password, request_id: 'rn-old-login' }, 'error')).code, 'authentication_failed')
+            const newNameAuth = await verifyLoginWire.request({ type: 'account.login', username: 'aozoraaoi', password, request_id: 'rn-new-login' }, 'account.authenticated')
+            assert.equal(newNameAuth.account.id, adminAAuth.account.id)
+            assert.equal(newNameAuth.account.username, 'aozoraaoi')
+            verifyLoginWire.socket.close()
+
+            // Hardened password change: wrong current password returns invalid_current_password without killing session; same password rejected; valid change revokes other devices only
+            const wrongCurr = await userDev1.request({ type: 'account.change_password', current_password: 'wrong-password-999', new_password: 'brand-new-password-123', request_id: 'pwd-bad-curr' }, 'error')
+            assert.equal(wrongCurr.code, 'invalid_current_password')
+            const stillAlive = await userDev1.request({ type: 'account.info', request_id: 'pwd-still-alive' }, 'account.info')
+            assert.equal(stillAlive.account.username, 'normal_three')
+
+            const samePwd = await userDev1.request({ type: 'account.change_password', current_password: password, new_password: password, request_id: 'pwd-same' }, 'error')
+            assert.equal(samePwd.code, 'password_unchanged')
+
+            const pwdChanged = await userDev1.request({ type: 'account.change_password', current_password: password, new_password: 'brand-new-password-123', request_id: 'pwd-ok' }, 'account.authenticated')
+            assert.equal(pwdChanged.request_id, 'pwd-ok')
+            assert.equal(pwdChanged.account.username, 'normal_three')
+            assert.equal((await userDev2.wait('account.invalidated')).code, 'session_revoked')
+            // Current device stays usable with refreshed session
+            const afterPwdInfo = await userDev1.request({ type: 'account.info', request_id: 'pwd-after-info' }, 'account.info')
+            assert.equal(afterPwdInfo.account.username, 'normal_three')
+
+            adminA.socket.close()
+            adminB.socket.close()
+            userDev1.socket.close()
+            userDev2.socket.close()
+        } finally { await accountMgmtFixture.cleanup() }
+
         console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, 5m invite/onboarding access codes, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {
     process.chdir(cwd)

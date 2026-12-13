@@ -180,6 +180,7 @@ const FIELDS = {
     'account.revoke_session': ['session_id'],
     'account.backup_session': ['device_name'],
     'account.logout': [],
+    'account.rename': ['username'],
     'account.change_password': ['current_password', 'new_password'],
     'admin.enrollment.request': [],
     'admin.enrollment.confirm': ['code'],
@@ -192,6 +193,7 @@ const FIELDS = {
     'admin.account.list': [],
     'admin.account.bind_qq': ['account_id', 'qq'],
     'admin.account.unbind_qq': ['account_id'],
+    'admin.account.rename': ['account_id', 'username'],
     'admin.account.delete': ['account_id'],
     'chat.image_upload.start': ['images'],
     'chat.image_upload.chunk': ['upload_id', 'image_index', 'offset', 'data'],
@@ -1271,6 +1273,11 @@ export class MobileWsServer {
         this.recentRequests.set(key, now + 30 * 60000)
         return ''
     }
+    _isRateLimited(kind, key, count) {
+        const now = Date.now(), id = `${kind}:${createHash('sha256').update(String(key)).digest('hex')}`
+        const bucket = this.rateLimits.get(id)
+        return Boolean(bucket && bucket.until > now && bucket.count >= count)
+    }
     _limit(kind, key, count, windowMs = 60000) {
         const now = Date.now(), id = `${kind}:${createHash('sha256').update(String(key)).digest('hex')}`
         let bucket = this.rateLimits.get(id)
@@ -1357,7 +1364,7 @@ export class MobileWsServer {
                 draw_available: this.availableDrawModelGroups
             },
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
-            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesDirectUrl || this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, admin_user_management: true, onboarding_login: true, invite_prune_expired: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, request_id_required: true } })
+            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesDirectUrl || this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, admin_user_management: true, onboarding_login: true, invite_prune_expired: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, password_change: true, username_change: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, request_id_required: true } })
     }
     _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
     notifyAccountBound(account, { except = null } = {}) {
@@ -1371,6 +1378,16 @@ export class MobileWsServer {
             }
             if (other !== except) {
                 send(other, { type: 'account.changed', account: this._accountPayload(account), memory: memoryPayload(account) })
+            }
+        }
+    }
+    notifyAccountProfileUpdated(account, { except = null } = {}) {
+        if (!account?.id) return
+        for (const [other, current] of this.connectionStates) {
+            if (current.session?.account.id !== account.id) continue
+            current.session.account = { ...current.session.account, username: account.username }
+            if (other !== except) {
+                send(other, { type: 'account.changed', account: this._accountPayload(current.session.account), memory: memoryPayload(current.session.account) })
             }
         }
     }
@@ -1685,6 +1702,7 @@ export class MobileWsServer {
                 case 'admin.account.list': await this._handleAdminAccountList(socket, state, session, message); return
                 case 'admin.account.bind_qq': await this._handleAdminAccountBindQq(socket, state, session, message); return
                 case 'admin.account.unbind_qq': await this._handleAdminAccountUnbindQq(socket, state, session, message); return
+                case 'admin.account.rename': await this._handleAdminAccountRename(socket, state, session, message); return
                 case 'admin.account.delete': await this._handleAdminAccountDelete(socket, state, session, message); return
                 case 'account.info': reply({ type: 'account.info', account: this._accountPayload(session.account), memory: memoryPayload(session.account) }); return
                 case 'account.sessions': {
@@ -1746,10 +1764,34 @@ export class MobileWsServer {
                         ttl_seconds: challenge.ttlSeconds
                     }); return
                 }
+                case 'account.rename': {
+                    if (!message.request_id) { this._error(socket, message, 'request_id_required'); return }
+                    if (typeof message.username !== 'string') { this._error(socket, message, 'invalid_field_type'); return }
+                    const candidate = message.username.trim().toLowerCase()
+                    if (!/^[a-z0-9_.-]{3,32}$/.test(candidate)) { this._error(socket, message, 'invalid_username', '用户名须为 3-32 位字母、数字或 ._-'); return }
+                    if (candidate === session.account.username) { this._error(socket, message, 'username_unchanged', '新用户名与当前用户名相同'); return }
+                    if (!this._limit('account-rename-attempt', session.account.id, 15, 10 * 60000)) { this._error(socket, message, 'rate_limited', '操作过于频繁，请 10 分钟后再试'); return }
+                    if (this._isRateLimited('account-rename-success', session.account.id, 3)) { this._error(socket, message, 'rate_limited', '修改用户名过于频繁，请 10 分钟后再试'); return }
+                    const renamed = await this.accountStore.renameUsername(session.sessionId, candidate, session.tokenVersion)
+                    this._limit('account-rename-success', session.account.id, 3, 10 * 60000)
+                    state.session.account = renamed.account
+                    this.notifyAccountProfileUpdated(renamed.account, { except: socket })
+                    this._audit('account_renamed', state.peer)
+                    logger.info(`[AN0] • 修改用户名 | ${renamed.previousUsername} → ${renamed.account.username}(${formatShortId(renamed.account.id)})`)
+                    reply({
+                        type: 'account.renamed',
+                        account: this._accountPayload(renamed.account),
+                        previous_username: renamed.previousUsername
+                    }); return
+                }
                 case 'account.change_password': {
-                    if (!this._limit('password-change', session.account.id, 5)) { this._error(socket, message, 'rate_limited'); return }
+                    if (typeof message.current_password !== 'string' || typeof message.new_password !== 'string') { this._error(socket, message, 'invalid_field_type'); return }
+                    if (message.current_password.length > 512 || message.new_password.length > 512) { this._error(socket, message, 'invalid_password', '密码须为 10-128 个字符，最多 512 字节'); return }
+                    if (!this._limit('password-change', session.account.id, 5, 10 * 60000)) { this._error(socket, message, 'rate_limited', '修改密码过于频繁，请稍后再试'); return }
                     const result = await this._authOperation(() => this.accountStore.changePassword(session.sessionId, message.current_password, message.new_password, session.tokenVersion))
                     this.invalidateSessions({ accountId: session.account.id, except: socket })
+                    this._audit('password_changed', state.peer)
+                    logger.info(`[AN0] • 修改密码 | ${result.account.username}(${formatShortId(result.account.id)}) · 已下线其他设备会话`)
                     if (await this._setAuthenticated(socket, state, result, message)) this._authReply(socket, message, result); return
                 }
             }
@@ -1759,6 +1801,9 @@ export class MobileWsServer {
                 if (error.code === 'authentication_failed') {
                     this._audit('authentication_failed', state.peer)
                     if (++state.failedAuth >= 3) close(socket, 1008, 'authentication failed')
+                }
+                if (error.code === 'invalid_current_password') {
+                    this._audit('invalid_current_password', state.peer)
                 }
                 if (error.code === 'invalid_invite_code') {
                     this._audit('invalid_invite_code', state.peer)
@@ -2024,6 +2069,50 @@ export class MobileWsServer {
                 qq_user_id: null,
                 is_admin: this.isAdminAccount(updated.id),
                 online: onlineIds.has(updated.id)
+            }
+        })
+    }
+    async _handleAdminAccountRename(socket, state, session, message) {
+        if (!this._requireAdminMessage(socket, session, message)) return
+        if (typeof message.account_id !== 'string' || typeof message.username !== 'string') {
+            this._error(socket, message, 'invalid_field_type'); return
+        }
+        const targetId = message.account_id.trim().toLowerCase()
+        if (!/^[0-9a-f-]{36}$/i.test(targetId)) {
+            this._error(socket, message, 'account_not_found', '目标用户不存在'); return
+        }
+        if (message.username.trim().length > 32) {
+            this._error(socket, message, 'invalid_username', '用户名须为 3-32 位字母、数字或 ._-'); return
+        }
+        const isSelf = targetId === session.account.id.toLowerCase()
+        if (!isSelf && this.isAdminAccount(targetId)) {
+            this._error(socket, message, 'cannot_modify_admin', '不能直接修改其他管理员的用户名'); return
+        }
+        if (!this._limit('admin-account-rename', session.account.id, 20, 10 * 60000)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+        const updated = await this.accountStore.renameAccountByAdmin({ accountId: targetId, newUsername: message.username })
+        const accountObj = { id: updated.id, username: updated.username, qqUserId: updated.qqUserId }
+        if (isSelf && state.session) {
+            state.session.account = { ...state.session.account, username: updated.username }
+        }
+        this.notifyAccountProfileUpdated(accountObj, { except: isSelf ? socket : null })
+        this._audit('admin_account_renamed', state.peer)
+        logger.info(`[AN0] • 管理员改名 | ${session.account.username}(${formatShortId(session.account.id)}) 将 ${updated.previousUsername} 修改为 ${updated.username}(${formatShortId(updated.id)})`)
+        const onlineIds = this._onlineAccountIds()
+        send(socket, {
+            type: 'admin.account.renamed',
+            request_id: message.request_id,
+            previous_username: updated.previousUsername,
+            account: {
+                id: updated.id,
+                username: updated.username,
+                qq_user_id: updated.qqUserId || null,
+                is_admin: this.isAdminAccount(updated.id),
+                online: onlineIds.has(updated.id),
+                created_at: updated.createdAt,
+                last_seen_at: updated.lastSeenAt || null,
+                bound_at: updated.boundAt
             }
         })
     }

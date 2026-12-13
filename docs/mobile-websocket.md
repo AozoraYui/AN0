@@ -361,7 +361,9 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
   ```
   为客户端导出 `.an0bak` 加密配置包专门签发一条独立的设备会话（有效期 7 天），返回 `account.backup_session`（含 `account` 与新 `session`）。这样新手机导入备份恢复登录态时，**不会顶掉旧手机当前正在使用的旋转会话 token**。
 - **退出当前设备**：`{"type":"account.logout","request_id":"logout-1"}` → 撤销当前会话并关闭连接。
-- **已登录修改密码**：`{"type":"account.change_password","current_password":"...","new_password":"...","request_id":"pwd-1"}` → 撤销所有旧会话并向当前设备签发新 `account.authenticated`；忘记密码时则通过前文所述的 `#ai移动端找回码 用户名` + `account.password_reset` 重置。
+- **自助修改用户名**：`{"type":"account.rename","username":"new_name","request_id":"rn-1"}` → 校验格式（3–32 位字母/数字/`._-`）与唯一性（大小写不敏感），返回 `account.renamed` 并向同账号其他在线设备静默推送 `account.changed`（不中断会话或历史记忆，不需密码，每 10 分钟最多 3 次）。
+- **已登录修改密码**：`{"type":"account.change_password","current_password":"...","new_password":"...","request_id":"pwd-1"}` → 校验当前密码（错误返回 `invalid_current_password` 且不断开当前会话）及新旧密码不同（相同返回 `password_unchanged`），成功后撤销其他设备旧会话并向当前设备签发新 `account.authenticated`；忘记密码时可通过 `#ai移动端找回码 用户名` + `account.password_reset` 重置。
+- **管理员用户管理**：除 `admin.account.list`（含 `last_seen_at`）、`admin.account.bind_qq`、`admin.account.unbind_qq` 外，还支持 `admin.account.rename`（代改普通用户或本人用户名，禁止修改其他管理员）与 `admin.account.delete`（删除普通用户账号及会话/凭据/QQ 绑定，保留历史记忆，禁止删除本人或其他管理员）。
 
 ## 数据、限制与错误码
 

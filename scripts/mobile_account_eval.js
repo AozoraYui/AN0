@@ -82,7 +82,8 @@ try {
     current = restored
     const other = await store.login('alice', password, 'other phone')
     const newPassword = 'new-password-😀-123456789'
-    await assert.rejects(store.changePassword(current.sessionId, 'wrong-password', newPassword), errorCode('authentication_failed'))
+    await assert.rejects(store.changePassword(current.sessionId, 'wrong-password', newPassword), errorCode('invalid_current_password'))
+    await assert.rejects(store.changePassword(current.sessionId, password, password), errorCode('password_unchanged'))
     const changed = await store.changePassword(current.sessionId, password, newPassword)
     assert.equal(await store.resumeSession(other.token), null)
     assert.equal(await store.resumeSession(current.token), null)

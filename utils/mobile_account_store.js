@@ -505,11 +505,33 @@ export class MobileAccountStore extends EventEmitter {
             const session = await this._requireSession(sessionId, tokenVersion)
             passwordOf(newPassword)
             const row = await this._get('SELECT * FROM mobile_accounts WHERE account_id = ?', [session.account.id])
-            if (!await this._passwordMatches(row, currentPassword)) fail('authentication_failed', '当前密码错误')
+            if (!await this._passwordMatches(row, currentPassword)) fail('invalid_current_password', '当前密码错误')
+            if (currentPassword === newPassword) fail('password_unchanged', '新密码不能与当前密码相同')
+            const prevSession = await this._get('SELECT device_name FROM mobile_account_sessions WHERE session_id = ?', [sessionId])
             const salt = randomBytes(16), digest = await this._digest(newPassword, salt)
+            const now = this.clock()
             await this._run("UPDATE mobile_accounts SET password_salt = ?, password_hash = ?, password_kdf = 'scrypt-v2' WHERE account_id = ?", [salt.toString('hex'), digest.toString('hex'), session.account.id])
-            await this._run('UPDATE mobile_account_sessions SET revoked_at = ? WHERE account_id = ?', [this.clock(), session.account.id])
-            return { account: session.account, ...await this._issueSession(session.account.id, '') }
+            await this._run('UPDATE mobile_account_sessions SET revoked_at = ? WHERE account_id = ? AND revoked_at IS NULL', [now, session.account.id])
+            return { account: session.account, ...await this._issueSession(session.account.id, prevSession?.device_name || '') }
+        }))
+    }
+    renameUsername(sessionId, newUsername, tokenVersion) {
+        return this._op(() => this._transaction(async () => {
+            const session = await this._requireSession(sessionId, tokenVersion)
+            const normalized = usernameOf(newUsername)
+            const previousUsername = session.account.username
+            if (normalized === previousUsername) fail('username_unchanged', '新用户名与当前用户名相同')
+            try {
+                await this._run('UPDATE mobile_accounts SET username = ? WHERE account_id = ?', [normalized, session.account.id])
+            } catch (error) {
+                if (error.code === 'SQLITE_CONSTRAINT') fail('username_taken', '用户名已被使用')
+                throw error
+            }
+            await this._run('DELETE FROM mobile_qq_bind_challenges WHERE account_id = ?', [session.account.id])
+            return {
+                account: { ...session.account, username: normalized },
+                previousUsername
+            }
         }))
     }
     createPasswordResetToken(username) {
@@ -660,6 +682,37 @@ export class MobileAccountStore extends EventEmitter {
                 boundAt: row.bound_at || null
             }))
         })
+    }
+    renameAccountByAdmin({ accountId, newUsername } = {}) {
+        return this._op(() => this._transaction(async () => {
+            const id = String(accountId ?? '').trim().toLowerCase()
+            if (!/^[0-9a-f-]{36}$/i.test(id)) fail('account_not_found', '目标用户不存在')
+            const normalized = usernameOf(newUsername)
+            const row = await this._get(`SELECT a.account_id, a.username, a.created_at,
+                    COALESCE(a.last_seen_at, (SELECT MAX(s.created_at) FROM mobile_account_sessions s WHERE s.account_id = a.account_id)) AS last_seen_at,
+                    l.qq_user_id, l.created_at AS bound_at
+                FROM mobile_accounts a
+                LEFT JOIN mobile_qq_links l ON l.account_id = a.account_id
+                WHERE a.account_id = ? AND a.disabled_at IS NULL`, [id])
+            if (!row) fail('account_not_found', '目标移动账号不存在或已停用')
+            if (row.username === normalized) fail('username_unchanged', '新用户名与当前用户名相同')
+            try {
+                await this._run('UPDATE mobile_accounts SET username = ? WHERE account_id = ?', [normalized, id])
+            } catch (error) {
+                if (error.code === 'SQLITE_CONSTRAINT') fail('username_taken', '用户名已被使用')
+                throw error
+            }
+            await this._run('DELETE FROM mobile_qq_bind_challenges WHERE account_id = ?', [id])
+            return {
+                id: row.account_id,
+                username: normalized,
+                previousUsername: row.username,
+                qqUserId: row.qq_user_id || '',
+                createdAt: row.created_at,
+                lastSeenAt: row.last_seen_at || null,
+                boundAt: row.bound_at || null
+            }
+        }))
     }
     deleteAccountByAdmin({ accountId } = {}) {
         return this._op(() => this._transaction(async () => {
