@@ -403,6 +403,22 @@ function testErrorClassification() {
     assert.equal(missingModel.retryable, false)
     assert.equal(missingModel.scope, 'model')
 
+    const noCapacityModel = client._classifyRequestError('HTTP状态码: 503，响应: {"error":{"message":"No capacity available for model gemini-4-carbon on the server","type":"upstream_error","code":503}}')
+    assert.equal(noCapacityModel.retryable, true)
+    assert.equal(noCapacityModel.scope, 'model')
+
+    const overloadedModel = client._classifyRequestError('HTTP状态码: 529，响应: {"error":{"type":"overloaded_error","message":"The model is currently overloaded"}}')
+    assert.equal(overloadedModel.retryable, true)
+    assert.equal(overloadedModel.scope, 'model')
+
+    const rateLimitForModel = client._classifyRequestError('HTTP状态码: 429，响应: {"error":{"message":"Rate limit exceeded for model gemini-4-neon-c"}}')
+    assert.equal(rateLimitForModel.retryable, true)
+    assert.equal(rateLimitForModel.scope, 'model')
+
+    const generic503 = client._classifyRequestError('HTTP状态码: 503，Service Unavailable')
+    assert.equal(generic503.retryable, true)
+    assert.equal(generic503.scope, 'provider')
+
     const network = client._classifyRequestError('AggregateError: connect ECONNRESET')
     assert.equal(network.retryable, true)
     assert.equal(network.scope, 'provider')
@@ -888,8 +904,76 @@ function testFinishReasonAndMultimodalTimeout() {
     }
 }
 
+async function testModelCapacityFailureStaysWithinSameProviderOrder() {
+    const calls = []
+    const client = createClient([
+        model('qianye', 'gemini-4-carbon-c', 0),
+        model('qianye', 'gemini-4-neon-c', 1),
+        model('deepseek-official', 'deepseek-v4-pro', 2)
+    ])
+    client.attemptRequest = async (_type, _payload, provider, modelId) => {
+        calls.push(`${provider.id}/${modelId}`)
+        if (modelId === 'gemini-4-carbon-c') {
+            return {
+                success: false,
+                error: '模型请求失败',
+                internalError: 'HTTP状态码: 503，响应: {"error":{"message":"No capacity available for model gemini-4-carbon on the server","type":"upstream_error","code":503}}'
+            }
+        }
+        return { success: true, data: 'ok' }
+    }
+
+    const result = await client.makeRequest('chat', { contents: [{ role: 'user', parts: [{ text: '再想想' }] }] }, 'flash', 8192, { suppressErrorDetails: true })
+    assert.equal(result.success, true)
+    assert.deepEqual(calls, ['qianye/gemini-4-carbon-c', 'qianye/gemini-4-neon-c'])
+}
+
+async function testSuppressErrorDetailsLogsSanitizedRealErrorWhileKeepingReturnGeneric() {
+    const server = http.createServer((_req, res) => {
+        res.writeHead(503, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({
+            error: {
+                message: 'No capacity available for model gemini-4-carbon (api_key=sk-supersecretkey1234567890)',
+                type: 'upstream_error',
+                code: 503
+            }
+        }))
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+    const captured = []
+    const prevWarn = global.logger.warn
+    const prevError = global.logger.error
+    global.logger.warn = (...args) => captured.push(args.join(' '))
+    global.logger.error = (...args) => captured.push(args.join(' '))
+    try {
+        const provider = { id: 'qianye-newapi', name: 'qianye', base_url: `http://127.0.0.1:${port}`, api_key: 'sk-supersecretkey1234567890' }
+        const client = createClient([
+            { provider, modelId: 'gemini-4-carbon-c', modelKey: 'gemini-4-carbon-c', modelConfig: { multimodal: true }, perCall: false, statusKey: 'qianye-newapi-gemini-4-carbon-c' }
+        ])
+        const result = await client.makeRequest('chat', { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }, 'flash', 256, {
+            requestId: 'mobile-log-check',
+            stage: 'mobile_chat',
+            suppressErrorDetails: true
+        })
+        assert.equal(result.success, false)
+        assert.doesNotMatch(result.error, /No capacity available/, 'returned error string for mobile caller remains generic')
+        const joined = captured.join('\n')
+        assert.match(joined, /No capacity available for model gemini-4-carbon/, 'server log must include real upstream error reason')
+        assert.match(joined, /scope=model/, 'server log must include scope=model diagnostic')
+        assert.doesNotMatch(joined, /上游错误详情已隐藏/, 'server log must no longer hide real upstream error')
+        assert.doesNotMatch(joined, /sk-supersecretkey1234567890/, 'server log must redact secrets')
+    } finally {
+        global.logger.warn = prevWarn
+        global.logger.error = prevError
+        await new Promise(resolve => server.close(resolve))
+    }
+}
+
 await testAttemptRequestPassesCancellationSignal()
 await testAnimatedImageEndpointOptionsAndMime()
 await testTimeoutClassificationAndNoSameModelRetry()
 testFinishReasonAndMultimodalTimeout()
-console.log('Resilience eval: 23 passed, 0 failed')
+await testModelCapacityFailureStaysWithinSameProviderOrder()
+await testSuppressErrorDetailsLogsSanitizedRealErrorWhileKeepingReturnGeneric()
+console.log('Resilience eval: 25 passed, 0 failed')

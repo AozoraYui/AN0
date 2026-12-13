@@ -6,7 +6,7 @@ import path from 'node:path'
 import yaml from 'yaml'
 import { Config, MOBILE_WS_CONFIG_FILE, MOBILE_WS_TEMPLATE_FILE } from './config.js'
 import { PLUGIN_MOBILE_CLIENT_DIR } from './plugin_paths.js'
-import { formatLogPreview, formatShortId, pluginLogger as logger, runWithPluginLogContext } from './plugin_logger.js'
+import { formatLogPreview, formatShortId, pluginLogger as logger, runWithPluginLogContext, sanitizeLogText } from './plugin_logger.js'
 import { DEFAULT_INVITE_TTL_MS, MIN_INVITE_TTL_MS, MAX_INVITE_TTL_MS, getMobileAccountStore, mobileMemoryUserId, MobileAccountError } from './mobile_account_store.js'
 import { loadUserMemoryContext, compactConversationHistory, buildAutoSemanticMemoryContext } from './memory_context.js'
 import { buildSpeakerMeta, formatTurnTimestampForModel, getTurnText, stripLeadingHistorySourceMarker, toModelHistoryTurn } from './speaker_context.js'
@@ -943,7 +943,8 @@ function mobileErrorDiagnostic(error) {
     const status = Number(text.match(/(?:HTTP(?:\s*状态码)?|status(?:\s*code)?)[：:\s]*(\d{3})/i)?.[1] || 0)
     const code = String(error?.code || '').match(/^[A-Z][A-Z0-9_-]{1,31}$/)?.[0] || ''
     const type = String(error?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'Error'
-    return `type=${type}${status ? `, http_status=${status}` : ''}${code ? `, error_code=${code}` : ''}`
+    const detail = sanitizeLogText(text).replace(/\r?\n+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300)
+    return `type=${type}${status ? `, http_status=${status}` : ''}${code ? `, error_code=${code}` : ''}${detail ? `, detail=${detail}` : ''}`
 }
 function logMobileStage(traceId, stage, startedAt, details = '') {
     logger.debug(`[AN0] • 阶段耗时 [request=${traceId}/${stage}] | ${Date.now() - startedAt}ms${details ? ` · ${details}` : ''}`)

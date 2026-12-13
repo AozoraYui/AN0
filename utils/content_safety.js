@@ -1,4 +1,4 @@
-import { pluginLogger as logger } from './plugin_logger.js'
+import { pluginLogger as logger, sanitizeLogText } from './plugin_logger.js'
 import { Config } from './config.js'
 
 export const CONTENT_SAFETY_CONFIDENCE_THRESHOLD = 0.92
@@ -327,7 +327,8 @@ export async function reviewContentForSubmission({ client, text = '', imageParts
         }
     } catch (error) {
         if (signal?.aborted || error?.name === 'AbortError' || error?.code === 'AGENT_CANCELLED') throw error
-        logger.warn(`[AN0] ⚠ 内容审核 | 审核调用失败 [request=${requestId || 'unknown'}/${stage}]${suppressErrorDetails ? ' · 错误详情已隐藏' : ` · error=${String(error?.message || error).slice(0, 240)}`}`)
+        const safeError = sanitizeLogText(String(error?.message || error)).replace(/\r?\n+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300)
+        logger.warn(`[AN0] ⚠ 内容审核 | 审核调用失败 [request=${requestId || 'unknown'}/${stage}] · error=${safeError || 'unknown'}`)
         return unavailableResult('review_request_failed')
     }
 }
