@@ -37,8 +37,13 @@ function getCurrentGroupId(context = {}) {
 function buildSearchOptions(args = {}, context = {}) {
     const actorUserId = getActorUserId(context)
     const currentGroupId = getCurrentGroupId(context)
-    const isMaster = context.isMaster === true || context.event?.isMaster === true
-    const scope = normalizeScope(args.scope)
+    const isMobile = context.platform === 'mobile_client'
+    const isMobileAdmin = isMobile && context.mobileAdmin === true
+    const isMaster = context.isMaster === true || context.event?.isMaster === true || isMobileAdmin
+    const requestedScope = normalizeScope(args.scope)
+    let scope = requestedScope
+    let scopeDowngradedFrom = ''
+    let deniedError = ''
     const options = {
         actorUserId,
         currentGroupId,
@@ -48,15 +53,39 @@ function buildSearchOptions(args = {}, context = {}) {
 
     const requestedUserId = String(args.user_id || '').trim()
     const requestedGroupId = String(args.group_id || '').trim()
+    const requestsOtherUser = Boolean(requestedUserId && requestedUserId !== actorUserId)
+
+    if (isMobile && !isMaster) {
+        if (requestsOtherUser) {
+            deniedError = '权限不足：普通移动端账号只能检索自己的跨端个人记忆。'
+        } else if (requestedGroupId) {
+            deniedError = '权限不足：跨群指定群聊检索仅限管理员使用。'
+        } else {
+            if (requestedScope === 'all' || requestedScope === 'current_group' || requestedScope === 'specific_group') {
+                scope = 'my_memory'
+                scopeDowngradedFrom = requestedScope
+            }
+            if (actorUserId) options.userId = actorUserId
+        }
+        return { scope, requestedScope, scopeDowngradedFrom, deniedError, options, actorUserId, currentGroupId, isMaster }
+    }
 
     if (scope === 'current_group') {
-        if (currentGroupId) options.groupId = currentGroupId
+        if (currentGroupId) {
+            options.groupId = currentGroupId
+        } else if (isMobile && isMaster) {
+            // 移动端没有“当前群”，管理员在移动端查群消息时提升为跨群检索
+            scope = 'all'
+            options.allowCrossGroup = true
+        }
     } else if (scope === 'specific_group') {
         if (requestedGroupId && (isMaster || requestedGroupId === currentGroupId)) {
             options.groupId = requestedGroupId
             options.allowCrossGroup = isMaster && requestedGroupId !== currentGroupId
         } else if (currentGroupId) {
             options.groupId = currentGroupId
+        } else if (isMaster) {
+            options.allowCrossGroup = true
         }
     } else if (scope === 'my_memory') {
         if (actorUserId) options.userId = actorUserId
@@ -74,9 +103,13 @@ function buildSearchOptions(args = {}, context = {}) {
             options.groupId = requestedGroupId
             options.allowCrossGroup = isMaster && requestedGroupId !== currentGroupId
         }
+        if (isMobile && isMaster && !requestedUserId && !requestedGroupId) {
+            // 移动端管理员默认 auto 范围覆盖跨端与已索引群聊线索，但优先可跨群召回
+            options.allowCrossGroup = true
+        }
     }
 
-    return { scope, options, actorUserId, currentGroupId, isMaster }
+    return { scope, requestedScope, scopeDowngradedFrom, deniedError, options, actorUserId, currentGroupId, isMaster }
 }
 
 export const memorySearchTool = {
@@ -134,7 +167,10 @@ export const memorySearchTool = {
             }
         }
 
-        const { scope, options, isMaster } = buildSearchOptions(args, context)
+        const { scope, scopeDowngradedFrom, deniedError, options, isMaster } = buildSearchOptions(args, context)
+        if (deniedError) {
+            return { ok: false, error: deniedError }
+        }
         if (scope === 'all' && !isMaster) {
             return { ok: false, error: '权限不足：跨群全局语义检索仅限主人使用。' }
         }
@@ -148,6 +184,7 @@ export const memorySearchTool = {
             ok: true,
             query,
             scope,
+            ...(scopeDowngradedFrom ? { scopeDowngradedFrom } : {}),
             hits,
             count: hits.length
         }
@@ -157,10 +194,13 @@ export const memorySearchTool = {
         if (!data || data.ok === false) {
             return `\n\n【语义记忆检索失败】${data?.error || '未知错误'}`
         }
+        const scopeNote = data.scopeDowngradedFrom
+            ? `（移动端普通账号已自动收敛为个人跨端记忆 my_memory，不包含他人群聊消息）`
+            : ''
         if (!data.hits?.length) {
-            return `\n\n【语义记忆检索结果】未找到与「${data.query || ''}」明显相关的本地记忆片段。`
+            return `\n\n【语义记忆检索结果】未找到与「${data.query || ''}」明显相关的本地记忆片段${scopeNote}。`
         }
-        return `\n\n【语义记忆检索结果】query=${data.query || ''}，scope=${data.scope || 'auto'}，命中 ${data.count || data.hits.length} 条。${formatSemanticMemoryContext(data.hits, { maxChars: 12000 })}`
+        return `\n\n【语义记忆检索结果】query=${data.query || ''}，scope=${data.scope || 'auto'}${scopeNote}，命中 ${data.count || data.hits.length} 条。${formatSemanticMemoryContext(data.hits, { maxChars: 12000 })}`
     }
 }
 

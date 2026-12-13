@@ -4,13 +4,34 @@ const CONTENT_REJECTION_RE = /违禁词|敏感词|内容(?:违规|不合规)|消
 const TRANSPORT_FAILURE_RE = /网络连接异常|网络错误|连接(?:异常|失败|断开)|请求超时|timeout|timed out|ECONN(?:RESET|REFUSED|ABORTED)|socket hang up|network error/i
 const INVALID_REQUEST_RE = /参数(?:错误|无效)|请求参数|invalid (?:param(?:eter)?|request)|bad request|unsupported|not supported|不支持|消息格式|消息类型|内容(?:过长|太长)|too long|forward.*(?:unavailable|unsupported)|method.*(?:unavailable|unsupported)/i
 
+function hasMeaningfulErrorValue(value, depth = 0, visited = new Set()) {
+    if (value === null || value === undefined || value === false || depth > 4) return false
+    if (value instanceof Error) return true
+    if (typeof value === 'string') return value.trim().length > 0
+    if (typeof value === 'number') return Number.isFinite(value) && value !== 0
+    if (typeof value === 'boolean') return value === true
+    if (typeof value !== 'object' || visited.has(value)) return false
+    visited.add(value)
+    if (Array.isArray(value)) {
+        return value.some(item => hasMeaningfulErrorValue(item, depth + 1, visited))
+    }
+    for (const key of ['message', 'msg', 'wording', 'error', 'errors', 'cause']) {
+        if (value[key] !== undefined && hasMeaningfulErrorValue(value[key], depth + 1, visited)) return true
+    }
+    const keys = Object.keys(value)
+    if (keys.length === 0) return false
+    return keys.some(key => hasMeaningfulErrorValue(value[key], depth + 1, visited))
+}
+
 export function extractMessageSendError(result) {
     if (result === false) return '发送接口返回 false，可能被本地发送拦截器拒绝'
     if (!result || typeof result !== 'object') return ''
 
     const failedStatus = /^(?:failed|error|fail)$/i.test(String(result.status || ''))
-    const failedRetcode = Number.isFinite(Number(result.retcode)) && ![0, 1].includes(Number(result.retcode))
-    if (!result.error && !result.errors && !failedStatus && !failedRetcode) return ''
+    const hasRetcode = result.retcode !== undefined && result.retcode !== null && result.retcode !== ''
+    const failedRetcode = hasRetcode && Number.isFinite(Number(result.retcode)) && ![0, 1].includes(Number(result.retcode))
+    const hasError = hasMeaningfulErrorValue(result.error) || hasMeaningfulErrorValue(result.errors)
+    if (!hasError && !failedStatus && !failedRetcode) return ''
 
     const messages = []
     const visited = new Set()

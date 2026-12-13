@@ -15,6 +15,7 @@ const {
     clearDeliveryState,
     getDeliveryState
 } = await import('../utils/reply_delivery.js')
+const { extractMessageSendError } = await import('../utils/message_delivery.js')
 
 function assertSafeChunks(chunks, maxBytes = 3500) {
     for (const chunk of chunks) {
@@ -346,6 +347,25 @@ async function testFastPathUsesReplyOnlyOnceForShortText() {
     assert.equal(sent[0][1], true)
 }
 
+async function testQQOfficialBotEmptyErrorArrayIsTreatedAsSent() {
+    const qqBotSuccessResult = {
+        message_id: ['ROBOT1.0_2JgPT6fM8TJZn9.sample'],
+        error: []
+    }
+    assert.equal(extractMessageSendError(qqBotSuccessResult), '')
+    assert.equal(extractMessageSendError({ message_id: ['x'], error: [null, '', '  ', {}], errors: [] }), '')
+    assert.equal(extractMessageSendError({ status: 'ok', retcode: 0, error: [] }), '')
+    assert.match(extractMessageSendError({ message_id: [], error: [new Error('包含违禁词')] }), /包含违禁词/)
+    assert.match(extractMessageSendError({ errors: ['rate limit'] }), /rate limit/)
+
+    const delivery = await sendTextInChunks({
+        text: 'QQ官方Bot回复',
+        sendReply: async () => qqBotSuccessResult
+    })
+    assert.equal(delivery.error, '')
+    assert.equal(delivery.deliveryStatus, 'sent')
+}
+
 await testByteSafeSplitting()
 await testForwardSelectionUsesWholeReplyBudget()
 await testForwardSuccess()
@@ -361,4 +381,5 @@ await testPendingStateIsPersistedBeforeSend()
 await testPersistedSentDeliverySurvivesProcessCacheReset()
 await testPersistedPendingDeliveryIsNotRetried()
 await testFastPathUsesReplyOnlyOnceForShortText()
-console.log('Reply delivery eval: 15 passed, 0 failed')
+await testQQOfficialBotEmptyErrorArrayIsTreatedAsSent()
+console.log('Reply delivery eval: 16 passed, 0 failed')

@@ -601,15 +601,17 @@ function extractFastChatTriggerText(raw = '') {
     }
     return body.trim()
 }
-function mobileHistorySourceCode(meta = {}) {
+export function mobileHistorySourceCode(meta = {}) {
     const src = String(meta?.source || '').trim()
     const scope = String(meta?.scope || '').trim()
+    const isGroup = scope === 'group' || Boolean(String(meta?.group_id || '').trim())
     if (src === 'mobile_chat') return 'mobile'
+    if (src === 'qq_official_bot') return isGroup ? 'qq_official_group' : 'qq_official_private'
     if (src === 'fast_chat') return 'qq_group'
-    if (src === 'qq_official_bot' || src === 'direct' || src === 'direct_chat') {
-        return scope === 'group' ? 'qq_group' : 'qq_private'
+    if (src === 'direct' || src === 'direct_chat') {
+        return isGroup ? 'qq_group' : 'qq_private'
     }
-    return scope === 'group' ? 'qq_group' : 'other'
+    return isGroup ? 'qq_group' : 'other'
 }
 function formatMobileHistoryRow(row, maxChars = 24000, createdAtOffset = 'Z') {
     const id = Number(row?.id)
@@ -3980,6 +3982,7 @@ ${observationText}
             userMessage: text,
             originalUserMessage: text,
             platform: 'mobile_client',
+            mobileAdmin: isAdmin,
             contentSafetyAdmin: isAdmin,
             mobileFullAccess,
             confirmedPendingAction: mobileFullAccess,

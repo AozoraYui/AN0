@@ -18,7 +18,7 @@ globalThis.redis = { async get(key) { return cache.get(key) }, async set(key, va
 const { Config } = await import('../utils/config.js')
 Config.enable_vector_memory = false
 Config.AUTO_SUMMARY_THRESHOLD = 0
-const { MobileWsServer, computeMobileHistorySyncCanonical, normalizeAppReleasesUrl, parseMobileClientAgent, selectRecentMobileHistoryImagesToReload } = await import('../utils/mobile_ws.js')
+const { MobileWsServer, computeMobileHistorySyncCanonical, mobileHistorySourceCode, normalizeAppReleasesUrl, parseMobileClientAgent, selectRecentMobileHistoryImagesToReload } = await import('../utils/mobile_ws.js')
 const { MobileAccountStore, mobileMemoryUserId } = await import('../utils/mobile_account_store.js')
 const { ConversationManager } = await import('../model/conversation.js')
 const { AIDatabase } = await import('../utils/database.js')
@@ -2833,6 +2833,100 @@ try {
         assert.equal(manifest2.buckets[0].hash, manifest1.buckets[0].hash)
         assert.notEqual(manifest2.buckets[1].hash, manifest1.buckets[1].hash)
         assert.equal(manifest2.buckets[1].count, 4)
+
+        // Granular platform source codes: mobile / qq_private / qq_group / qq_official_private / qq_official_group / other
+        assert.equal(mobileHistorySourceCode({ source: 'mobile_chat', scope: 'private' }), 'mobile')
+        assert.equal(mobileHistorySourceCode({ source: 'direct_chat', scope: 'private' }), 'qq_private')
+        assert.equal(mobileHistorySourceCode({ source: 'direct', scope: 'private' }), 'qq_private')
+        assert.equal(mobileHistorySourceCode({ source: 'direct_chat', scope: 'group', group_id: '10001' }), 'qq_group')
+        assert.equal(mobileHistorySourceCode({ source: 'fast_chat', scope: 'group', group_id: '10001' }), 'qq_group')
+        assert.equal(mobileHistorySourceCode({ source: 'qq_official_bot', scope: 'private' }), 'qq_official_private')
+        assert.equal(mobileHistorySourceCode({ source: 'qq_official_bot', scope: 'group', group_id: 'OPENID_GROUP' }), 'qq_official_group')
+        assert.equal(mobileHistorySourceCode({ source: 'qq_official_bot', group_id: 'OPENID_GROUP' }), 'qq_official_group')
+        assert.equal(mobileHistorySourceCode({}), 'other')
+
+        // Append QQ official bot group & private messages and verify sync_range surfaces granular source codes
+        await syncFixture.manager.appendUserHistory(owner, [
+            { role: 'user', parts: [{ text: '官Bot群聊问题' }], meta: { source: 'qq_official_bot', scope: 'group', group_id: '86977ABEB27014AC', created_at_ms: 1765600001000 }, date_str: '2026-12-13' },
+            { role: 'model', parts: [{ text: '官Bot群聊回答' }], meta: { source: 'qq_official_bot', scope: 'group', group_id: '86977ABEB27014AC', created_at_ms: 1765600002000 }, date_str: '2026-12-13' },
+            { role: 'user', parts: [{ text: '官Bot私聊问题' }], meta: { source: 'qq_official_bot', scope: 'private', created_at_ms: 1765600003000 }, date_str: '2026-12-13' },
+            { role: 'user', parts: [{ text: '协议端群聊问题' }], meta: { source: 'direct_chat', scope: 'group', group_id: '123456', created_at_ms: 1765600004000 }, date_str: '2026-12-13' }
+        ])
+        const manifest3 = await wire.request({ type: 'chat.history.sync_manifest', scope: 'all', request_id: 'sm-3' }, 'chat.history.sync_manifest')
+        const lastBucket = manifest3.buckets.at(-1)
+        const latestRange = await wire.request({
+            type: 'chat.history.sync_range',
+            scope: 'all',
+            start_id: lastBucket.start_id,
+            end_id: lastBucket.end_id,
+            limit: 100,
+            request_id: 'sr-sources'
+        }, 'chat.history.sync_range')
+        const byText = new Map(latestRange.items.map(it => [it.text, it.source]))
+        assert.equal(byText.get('官Bot群聊问题'), 'qq_official_group')
+        assert.equal(byText.get('官Bot群聊回答'), 'qq_official_group')
+        assert.equal(byText.get('官Bot私聊问题'), 'qq_official_private')
+        assert.equal(byText.get('协议端群聊问题'), 'qq_group')
+
+        // Mobile memory_search scope handling: regular user downgrades scope=all to own cross-platform memory, blocks others; admin can search cross-group
+        const realMemorySearch = realToolRegistry.get('memory_search')
+        assert.ok(realMemorySearch)
+        const prevVectorEnabled = Config.enable_vector_memory
+        const prevWaitForReady = vectorDB.waitForReady
+        const prevSearch = vectorDB.search
+        const capturedVectorCalls = []
+        try {
+            Config.enable_vector_memory = true
+            vectorDB.waitForReady = async () => true
+            vectorDB.search = async (q, limit, opts) => {
+                capturedVectorCalls.push({ q, limit, opts })
+                return [
+                    { id: 'doc-own-group', text: '我在QQ群里讨论反编译', metadata: { source: 'group_message', user_id: '956753394', group_id: 'G1', nickname: 'yui' }, distance: 0.1 },
+                    { id: 'doc-other-group', text: '别人在群里聊天气', metadata: { source: 'group_message', user_id: '888888', group_id: 'G2', nickname: 'other' }, distance: 0.12 },
+                    { id: 'doc-own-history', text: '官Bot群聊记录内容', metadata: { source: 'user_history', user_id: '956753394', role: 'user' }, distance: 0.08 }
+                ]
+            }
+            const regularAll = await realMemorySearch.execute(
+                { query: '反编译', scope: 'all', limit: 5 },
+                { platform: 'mobile_client', mobileAdmin: false, isMaster: false, userId: '956753394' }
+            )
+            assert.equal(regularAll.ok, true)
+            assert.equal(regularAll.scope, 'my_memory')
+            assert.equal(regularAll.scopeDowngradedFrom, 'all')
+            assert.equal(capturedVectorCalls.at(-1).opts?.where?.user_id, '956753394')
+            assert.ok(regularAll.hits.every(hit => hit.metadata.user_id === '956753394'))
+            assert.match(realMemorySearch.formatResult(regularAll), /my_memory/)
+
+            const regularCrossUser = await realMemorySearch.execute(
+                { query: '反编译', scope: 'user_memory', user_id: '888888' },
+                { platform: 'mobile_client', mobileAdmin: false, isMaster: false, userId: '956753394' }
+            )
+            assert.equal(regularCrossUser.ok, false)
+
+            const regularCrossGroup = await realMemorySearch.execute(
+                { query: '反编译', scope: 'specific_group', group_id: 'G2' },
+                { platform: 'mobile_client', mobileAdmin: false, isMaster: false, userId: '956753394' }
+            )
+            assert.equal(regularCrossGroup.ok, false)
+
+            const adminAll = await realMemorySearch.execute(
+                { query: '反编译', scope: 'all', limit: 5 },
+                { platform: 'mobile_client', mobileAdmin: true, isMaster: false, userId: '956753394' }
+            )
+            assert.equal(adminAll.ok, true)
+            assert.equal(adminAll.scope, 'all')
+            assert.equal(adminAll.hits.length, 3)
+
+            const nonMobileNonMasterAll = await realMemorySearch.execute(
+                { query: '反编译', scope: 'all', limit: 5 },
+                { platform: 'onebot', isMaster: false, userId: '956753394', groupId: 'G1' }
+            )
+            assert.equal(nonMobileNonMasterAll.ok, false)
+        } finally {
+            Config.enable_vector_memory = prevVectorEnabled
+            vectorDB.waitForReady = prevWaitForReady
+            vectorDB.search = prevSearch
+        }
 
         // Invalid range checks
         assert.equal((await wire.request({ type: 'chat.history.sync_range', start_id: 200, end_id: 100, request_id: 'sr-bad1' }, 'chat.error')).code, 'invalid_chat_options')
