@@ -2,10 +2,10 @@ import { pluginLogger as logger } from './plugin_logger.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import yaml from 'yaml'
+import { getPluginConfigDir, PLUGIN_CONFIG_TEMPLATE_DIR } from './plugin_paths.js'
 
-const _path = process.cwd()
-const DATA_DIR = path.join(_path, 'plugins', 'AI-Plugin', 'config')
-const TEMPLATE_DIR = path.join(_path, 'plugins', 'AI-Plugin', 'config_template')
+const DATA_DIR = getPluginConfigDir()
+const TEMPLATE_DIR = PLUGIN_CONFIG_TEMPLATE_DIR
 
 const defaultConfig = {
     USE_PROXY: false,

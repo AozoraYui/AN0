@@ -1,6 +1,7 @@
 import { pluginLogger as logger } from './utils/plugin_logger.js'
 import fs from 'node:fs'
 import { Config, HISTORY_DIR } from './utils/config.js'
+import { PLUGIN_APPS_DIR } from './utils/plugin_paths.js'
 import { AiClient } from './client/AiClient.js'
 import { startMobileWsServer } from './utils/mobile_ws.js'
 import { ConversationManager } from './model/conversation.js'
@@ -70,7 +71,7 @@ if (migrationStatus.json_migrated) {
 global.AIPluginScheduler = new AIScheduler(global.AIPluginClient)
 global.AIPluginScheduler.start()
 
-const files = fs.readdirSync('./plugins/AI-Plugin/apps').filter(file => file.endsWith('.js'))
+const files = fs.readdirSync(PLUGIN_APPS_DIR).filter(file => file.endsWith('.js'))
 
 let ret = []
 

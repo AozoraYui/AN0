@@ -2,7 +2,7 @@
 # AN0 移动客户端账户与 WebSocket 服务配置（协议 v3）
 # - 修改本文件后需重启云崽生效（管理员在客户端在线切换注册策略或授权管理员除外）。
 # - 移动端 AI 回复保留 Markdown 原文并由客户端原生渲染；QQ 渠道仍保持纯文本规则。
-# - 账户数据库独立存储于：plugins/AI-Plugin/data/mobile_client_db/account.db
+# - 账户数据库独立存储于：plugins/AN0/data/mobile_client_db/account.db
 # ==============================================================================
 
 # 是否启用移动客户端 WebSocket 服务（布尔值，默认 false）。

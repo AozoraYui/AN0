@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { PLUGIN_ROOT, PLUGIN_DIR_NAME } from './plugin_paths.js'
 
 function stripQuotes(value = '') {
     return String(value || '').trim().replace(/^['"]|['"]$/g, '')
@@ -10,6 +11,16 @@ function normalizePath(value) {
     return path.resolve(String(value))
 }
 
+const KNOWN_PLUGIN_DIR_NAMES = [...new Set([PLUGIN_DIR_NAME, 'AN0', 'AI-Plugin'])]
+
+function detectPluginRootInPluginsDir(pluginsRoot) {
+    for (const candidateName of KNOWN_PLUGIN_DIR_NAMES) {
+        const candidate = path.join(pluginsRoot, candidateName)
+        if (fs.existsSync(candidate)) return candidate
+    }
+    return path.join(pluginsRoot, PLUGIN_DIR_NAME)
+}
+
 export function getRuntimeRootHints(baseDirectory = process.cwd()) {
     const cwd = normalizePath(baseDirectory || process.cwd())
     const basename = path.basename(cwd)
@@ -18,9 +29,13 @@ export function getRuntimeRootHints(baseDirectory = process.cwd()) {
 
     let botRoot = cwd
     let pluginsRoot = path.join(cwd, 'plugins')
-    let pluginRoot = path.join(pluginsRoot, 'AI-Plugin')
+    let pluginRoot = detectPluginRootInPluginsDir(pluginsRoot)
 
-    if (basename === 'AI-Plugin') {
+    const isPluginDir = cwd === PLUGIN_ROOT
+        || KNOWN_PLUGIN_DIR_NAMES.includes(basename)
+        || (parentName === 'plugins' && fs.existsSync(path.join(cwd, 'index.js')) && fs.existsSync(path.join(cwd, 'utils', 'plugin_paths.js')))
+
+    if (isPluginDir) {
         pluginRoot = cwd
         pluginsRoot = parent
         botRoot = parentName === 'plugins' ? path.dirname(parent) : parent
@@ -42,12 +57,14 @@ export function inferExpectedDirectory({ userMessage = '', baseDirectory = proce
     const text = String(userMessage || '').toLowerCase()
 
     const explicitPluginIntent = includesAny(text, [
+        /\ban0\b/i,
+        /plugins\/an0/i,
         /ai-plugin/i,
         /plugins\/ai-plugin/i,
         /(当前|这个|本|ai).{0,8}插件/i
     ])
     if (explicitPluginIntent) {
-        return { expectedDirectory: roots.pluginRoot, reason: '用户指向当前 AI-Plugin 插件根目录。', allowInside: true, roots }
+        return { expectedDirectory: roots.pluginRoot, reason: '用户指向当前 AN0 插件根目录。', allowInside: true, roots }
     }
 
     const allPluginsIntent = includesAny(text, [
@@ -74,7 +91,7 @@ export function inferExpectedDirectory({ userMessage = '', baseDirectory = proce
         /插件.{0,12}(更新|拉取|pull)/i
     ])
     if (pluginIntent) {
-        return { expectedDirectory: roots.pluginRoot, reason: '用户指向当前 AI-Plugin 插件根目录。', allowInside: true, roots }
+        return { expectedDirectory: roots.pluginRoot, reason: '用户指向当前 AN0 插件根目录。', allowInside: true, roots }
     }
 
     return { expectedDirectory: '', reason: '', allowInside: false, roots }

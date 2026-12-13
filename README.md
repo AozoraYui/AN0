@@ -91,11 +91,11 @@
 
 1. **克隆插件到 plugins 目录（确保在云崽根目录执行）**
 ```bash
-git clone http://192.168.2.194:3001/AozoraYui/AN0.git ./plugins/AI-Plugin
+git clone http://192.168.2.194:3001/AozoraYui/AN0.git ./plugins/AN0
 ```
-> 注：运行时插件加载与配置目录固定为 `plugins/AI-Plugin`（代码中按此目录路径读取配置与数据库），请保持安装目录名为 `AI-Plugin`。
+> 注：插件运行时已自动根据所在目录定位配置、数据、日志与脚本路径，推荐使用 `plugins/AN0`；仍兼容旧目录名 `plugins/AI-Plugin`，且若检测到旧库 `data/database/ai_plugin.db`（含 `-wal`/`-shm`）会在启动时自动无损迁移为 `data/database/an0.db`。
 
-2. **安装依赖（进入插件目录 `plugins/AI-Plugin` 执行）**
+2. **安装依赖（进入插件目录 `plugins/AN0` 执行）**
 ```bash
 pnpm install
 # 或 npm install
@@ -103,7 +103,7 @@ pnpm install
 
 3. **配置 API**
 
-在 `plugins/AI-Plugin/config/` 目录下创建或编辑以下文件（请根据模型能力以及响应速度综合评估后手动排序归类，此排序归类与模型名称无直接关联）：
+在 `plugins/AN0/config/` 目录下创建或编辑以下文件（请根据模型能力以及响应速度综合评估后手动排序归类，此排序归类与模型名称无直接关联）：
 
 **`models_config.yaml`** - 模型供应商与独立模型配置（YAML 多文档格式，用 `---` 分隔）
 
@@ -452,7 +452,7 @@ AI 在 `#chat` 对话中会自动识别意图并调用以下工具，**无需单
 ## 目录结构
 
 ```
-plugins/AI-Plugin/           # AN0 服务端插件根目录
+plugins/AN0/                 # AN0 服务端插件根目录（兼容旧目录名 plugins/AI-Plugin）
 ├── apps/                    # 功能模块
 │   ├── chat.js             # 对话功能
 │   ├── fast_chat.js        # 畅聊模式（群消息捕获、自然触发回复）
@@ -500,6 +500,7 @@ plugins/AI-Plugin/           # AN0 服务端插件根目录
 │   ├── web_fetch.js        # 网页抓取（HTTP / 浏览器渲染 / Reader / GitHub API）
 │   └── vision_relay.js     # 图文转述
 ├── utils/                   # 核心运行时与工具函数
+│   ├── plugin_paths.js     # 动态插件根目录与配置/数据/数据库路径解析
 │   ├── config.js           # 配置加载与校验
 │   ├── agent_runtime.js    # 多渠道共享的 Agent 工具执行内核
 │   ├── agent_task_runtime.js # Agent 任务状态与步骤持久化
@@ -518,7 +519,7 @@ plugins/AI-Plugin/           # AN0 服务端插件根目录
 │   ├── access.js           # 白名单/黑名单权限控制
 │   ├── image.js            # 图片与多帧 GIF 处理
 │   └── summarizer.js       # 分块/增量摘要与个人档案提炼
-├── scripts/                 # 本地向量服务与 35 套自动化回归评测脚本（npm test）
+├── scripts/                 # 本地向量服务与 36 套自动化回归评测脚本（npm test）
 │   ├── vector_server.py    # 本地向量 HTTP 服务（独占文件锁 + SIGTERM 优雅落盘 + HNSW 自愈）
 │   └── requirements.txt    # 向量记忆 Python 依赖
 ├── index.js                 # 入口文件
@@ -528,7 +529,7 @@ plugins/AI-Plugin/           # AN0 服务端插件根目录
 ## 配置说明
 
 ### 数据文件
-配置文件主要存储在 `plugins/AI-Plugin/config/` 目录；运行数据也可能写入插件的 `data/` 目录：
+配置文件主要存储在 `plugins/AN0/config/` 目录；运行数据也可能写入插件的 `data/` 目录：
 
 | 文件 | 说明 |
 |------|------|
@@ -541,7 +542,7 @@ plugins/AI-Plugin/           # AN0 服务端插件根目录
 | `mobile_ws.yaml` | AN0 移动客户端 WebSocket v3 服务、注册策略（`registration_mode`）与管理员账户配置 |
 | `draw_presets.yaml` | 作图预设配置 |
 | `access_control.yaml` | 权限控制配置 |
-| `data/database/ai_plugin.db` | SQLite 主记忆数据库（对话历史、记忆锚点、摘要缓存、个人档案、Agent 任务） |
+| `data/database/an0.db` | SQLite 主记忆数据库（对话历史、记忆锚点、摘要缓存、个人档案、Agent 任务；兼容自动迁移旧版 `ai_plugin.db`） |
 | `data/mobile_client_db/account.db` | 移动端独立账户数据库（账户、会话、限时邀请码、个人接入凭据、QQ/官方绑定） |
 | `data/mobile_client/pictures/` | 移动端用户发送原图持久化目录 |
 | `data/mobile_client/ai_pictures/` | 移动端 AI 生成/回复原图独立持久化目录 |
@@ -594,7 +595,7 @@ models:
 8. **全量总结分块**：对话记录超过 128 条时自动分块总结再合并，避免超长上下文导致 API 失败
 9. **Token 统计**：全量/增量总结会在日志中记录 Token 消耗，对话回复底部显示 Token 用量
 10. **插件更新**：使用 `#ai插件更新` 一键 git pull，`#ai插件强制更新` 强制覆盖本地修改
-11. **独立日志**：插件日志位于 `plugins/AI-Plugin/logs/`，仅记录 AN0 自身运行日志；实际触发 AI 的输入和最终文本回复以限长摘要记录（包括发送失败时已生成的答复），工具执行只记录结果类型/大小等元数据，不写入原始结果；QQ 号、群号等诊断标识保留，API Key、Token、Cookie、签名参数、密码和图片/Base64 内容会自动脱敏或替换为摘要。
+11. **独立日志**：插件日志位于 `plugins/AN0/logs/`，仅记录 AN0 自身运行日志；实际触发 AI 的输入和最终文本回复以限长摘要记录（包括发送失败时已生成的答复），工具执行只记录结果类型/大小等元数据，不写入原始结果；QQ 号、群号等诊断标识保留，API Key、Token、Cookie、签名参数、密码和图片/Base64 内容会自动脱敏或替换为摘要。
 12. **模型容灾**：模型级失败优先走同供应商备用，供应商级故障优先切换其他供应商；单轮最多尝试固定数量，避免异常上游拖垮整轮请求
 13. **Vision Relay**：非多模态模型通过 Vision 模型描述图片后间接理解图片；有图请求会优先使用多模态模型，避免纯文本模型直接接收图片
 14. **作图兼容**：chat/completions 不支持图片时自动重试 `/images/edits`（multipart 传图）或 `/images/generations`（纯文本）

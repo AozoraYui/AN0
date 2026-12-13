@@ -58,8 +58,8 @@ export async function handleMobileQqSelfBindCommand(event, { store, server, cloc
 
     const [, username, code] = match
     try {
-        store ||= getMobileAccountStore()
         server ||= globalThis[Symbol.for('ai-plugin.mobile-ws-server')]
+        store ||= server?.accountStore || getMobileAccountStore()
         const account = await store.confirmQqBindChallenge({ senderQq, username, code })
         server?.notifyAccountBound?.(account)
         logger.info(`[AN0] • QQ绑定 | ${account.username}(${formatShortId(account.id)}) ⇄ QQ ${senderQq} (QQ自助验证)`)
@@ -82,8 +82,8 @@ export async function handleMobileAccountCommand(event, { store, server, stdout 
     const action = resetMatch ? '找回码' : match[1] || match[3] || match[4]
     const qq = match?.[2], username = resetMatch?.[1], accountId = match?.[5]
     try {
-        store ||= getMobileAccountStore()
         server ||= globalThis[Symbol.for('ai-plugin.mobile-ws-server')]
+        store ||= server?.accountStore || getMobileAccountStore()
         if (action === '管理员列表') {
             const ids = server?.getAdminAccountIds?.()
             if (!ids) await event.reply('移动端 WebSocket 服务未运行，无法读取当前管理员列表。')

@@ -3,6 +3,7 @@ import plugin from '../../../lib/plugins/plugin.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { Config, MODELS_CONFIG_FILE } from '../utils/config.js'
+import { PLUGIN_CHARACTERS_DIR } from '../utils/plugin_paths.js'
 import { AiClient, formatTokenUsageInfo } from '../client/AiClient.js'
 import { ConversationManager } from '../model/conversation.js'
 import { checkAccess } from '../utils/access.js'
@@ -869,7 +870,7 @@ function loadCharacterAliasesForRoute() {
     const aliases = [
         { id: 'noa', names: ['诺亚', '生盐诺亚', 'noa', 'noah', '你自己'] }
     ]
-    const root = path.join(process.cwd(), 'plugins', 'AI-Plugin', 'data', 'characters')
+    const root = PLUGIN_CHARACTERS_DIR
     if (!fs.existsSync(root)) return aliases
 
     try {
@@ -2736,12 +2737,12 @@ ${visualDescription}`
                             if (pluginUpdateArgs) {
                                 logger.warn('[AI-Plugin] 主模型规划失败，启用受限降级: 主人明确要求更新当前 AI-Plugin，执行 git pull')
                                 toolAnalysis = {
-                                    intent: '规划模型不可用时的受限降级：主人明确要求更新当前 AI-Plugin。',
+                                    intent: '规划模型不可用时的受限降级：主人明确要求更新当前 AN0 插件。',
                                     tools: [{ name: 'shell_exec', args: pluginUpdateArgs }],
                                     routedBy: 'planner_failure_fallback',
                                     plan: {
                                         need_tools: true,
-                                        resolved_request: '更新当前 AI-Plugin 仓库到远端最新版本',
+                                        resolved_request: '更新当前 AN0 插件仓库到远端最新版本',
                                         task_kind: 'single_step',
                                         requires_followup_check: false,
                                         success_criteria: ['git pull 返回成功结果'],

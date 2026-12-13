@@ -5,17 +5,19 @@ import sqlite3 from 'sqlite3'
 import { getDBTimestamp, ensureDir } from './common.js'
 import { normalizeAgentTaskPlan } from './agent_plan.js'
 import { queueDeleteVectorWhere, queueGroupMessageVectorIndex, queueHistoryRowsVectorIndex, queueSummaryVectorIndex, queueUserProfileVectorIndex, replaceHistoryRowsVectorIndex } from './vector_memory.js'
+import { PLUGIN_ROOT, PLUGIN_DATABASE_DIR, getPluginConfigDir } from './plugin_paths.js'
 
 const _path = process.cwd()
-const PLUGIN_DIR = path.join(_path, 'plugins', 'AI-Plugin')
-const DATA_DIR = path.join(PLUGIN_DIR, 'data', 'database')
+const PLUGIN_DIR = PLUGIN_ROOT
+const DATA_DIR = PLUGIN_DATABASE_DIR
 const LEGACY_DB_DIRS = [
-    path.join(PLUGIN_DIR, 'config'),
+    DATA_DIR,
+    getPluginConfigDir(),
     path.join(_path, 'data', 'ai_assistant')
 ]
 const LEGACY_DB_FILES = ['ai_plugin.db', 'ai_assistant.db']
 
-export const DB_FILE = path.join(DATA_DIR, 'ai_plugin.db')
+export const DB_FILE = path.join(DATA_DIR, 'an0.db')
 
 export function escapeLikePattern(value) {
     return String(value ?? '').replace(/[\\%_]/g, '\\$&')
@@ -31,32 +33,34 @@ function moveFileSync(from, to) {
     }
 }
 
-function migrateLegacyDatabase() {
-    ensureDir(DATA_DIR)
+export function migrateLegacyDatabase(targetDbFile = DB_FILE, legacyDirs = LEGACY_DB_DIRS) {
+    const resolvedTarget = path.resolve(targetDbFile)
+    ensureDir(path.dirname(resolvedTarget))
 
-    if (fs.existsSync(DB_FILE)) return
+    if (fs.existsSync(resolvedTarget)) return { migrated: false, path: resolvedTarget }
 
-    for (const legacyDir of LEGACY_DB_DIRS) {
+    for (const legacyDir of legacyDirs) {
         for (const legacyName of LEGACY_DB_FILES) {
-            const legacyFile = path.join(legacyDir, legacyName)
-            if (!fs.existsSync(legacyFile)) continue
+            const legacyFile = path.resolve(legacyDir, legacyName)
+            if (legacyFile === resolvedTarget || !fs.existsSync(legacyFile)) continue
 
             try {
                 const suffixes = ['', '-wal', '-shm']
                 for (const suffix of suffixes) {
                     const from = legacyFile + suffix
                     if (!fs.existsSync(from)) continue
-                    const to = DB_FILE + suffix
+                    const to = resolvedTarget + suffix
                     moveFileSync(from, to)
                 }
-                logger.info(`[AI-Plugin] 已迁移 SQLite 数据库到新目录: ${DB_FILE}`)
-                return
+                logger.info(`[AI-Plugin] 已将旧 SQLite 数据库迁移至: ${resolvedTarget}`)
+                return { migrated: true, from: legacyFile, path: resolvedTarget }
             } catch (err) {
                 logger.error(`[AI-Plugin] 迁移旧 SQLite 数据库失败: ${err.message}`)
-                return
+                return { migrated: false, error: err.message, path: resolvedTarget }
             }
         }
     }
+    return { migrated: false, path: resolvedTarget }
 }
 
 function normalizeGroupMessageRow(row) {

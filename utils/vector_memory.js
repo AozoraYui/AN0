@@ -2,8 +2,8 @@ import { pluginLogger as logger, runWithPluginLogContext } from './plugin_logger
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { Config } from './config.js'
+import { PLUGIN_ROOT } from './plugin_paths.js'
 import { buildSpeakerMeta, getTurnChannelLabel, getTurnSpeakerLabel, getTurnText, normalizeTurnMeta } from './speaker_context.js'
 import { ensureDir, formatDBTimestampToBeijing, getDBTimestamp, getTodayDateStr } from './common.js'
 import { isChromaCorruptionText, vectorDB } from './vector_db.js'
@@ -13,7 +13,7 @@ const AUTO_CONTEXT_TOP_K = 6
 const AUTO_CONTEXT_MAX_CHARS = 6000
 const BACKFILL_HISTORY_TURNS_PER_USER = 120
 const BACKFILL_GROUP_LOGS = 300
-const PLUGIN_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+const PLUGIN_DIR = PLUGIN_ROOT
 const VECTOR_STATE_FILE = path.join(PLUGIN_DIR, 'data', 'vector_index_state.json')
 const VECTOR_INDEX_SCHEMA_VERSION = 2
 const VECTOR_MIGRATION_BATCH_SIZE = 96

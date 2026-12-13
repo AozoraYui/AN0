@@ -10,6 +10,7 @@ import { pluginLogger as logger } from '../utils/plugin_logger.js'
 
 import { toolRegistry } from './registry.js'
 import { Config } from '../utils/config.js'
+import { PLUGIN_CHARACTERS_DIR } from '../utils/plugin_paths.js'
 import { setMsgEmojiLike, takeSourceMsg, getAvatarUrl, urlToBuffer, getImageMimeType, resolveModelDisplay } from '../utils/common.js'
 import { isAnimatedImageRequested, processImageBufferForAI, processImagesInBatches } from '../utils/image.js'
 import { getContentSafetyBlockMessage, reviewContentForSubmission } from '../utils/content_safety.js'
@@ -19,7 +20,7 @@ import path from 'node:path'
 import yaml from 'yaml'
 
 // 角色参考图库目录：插件根目录 data/characters/{角色ID}/profile.yaml + 0.png/1.png...
-const CHARACTER_ROOT_DIR = path.join(process.cwd(), 'plugins', 'AI-Plugin', 'data', 'characters')
+const CHARACTER_ROOT_DIR = PLUGIN_CHARACTERS_DIR
 const IMG_EXT = ['.png', '.jpg', '.jpeg', '.webp', '.gif']
 // 每个角色最多取用的本地参考图数量（过多会让 /images/edits 上传超时）
 const CHARACTER_MAX_REF = 1

@@ -6,7 +6,7 @@
 
 ## 启用与访问地址
 
-1. 编辑云崽下的 `plugins/AI-Plugin/config/mobile_ws.yaml`，设置 `enabled: true`，并按需设置 `path` 与 `registration_mode`（推荐 `invite_only`）。首次加载插件会从 `config_template/mobile_ws.yaml` 复制默认配置。
+1. 编辑云崽下的 `plugins/AN0/config/mobile_ws.yaml`，设置 `enabled: true`，并按需设置 `path` 与 `registration_mode`（推荐 `invite_only`）。首次加载插件会从 `config_template/mobile_ws.yaml` 复制默认配置。
 2. 确认 `model_group` 对应的对话模型可用，然后重启云崽。首次成功启动时，控制台显示一条 43 位全局服务器接入码，请妥善保存；后续重启不会再次显示明文。遗失或泄露时由机器人主人发送 `#ai移动端重置接入码`，从控制台取得新码。
 3. 同机测试可使用 `ws://127.0.0.1:8700<path>`。Android 远程访问需要同机反向代理提供 WSS；客户端必须填写包含完整路径的 `wss://` 地址（AN0 客户端 `v0.5.7+` 不再隐式追加 `/ai-plugin/mobile` 默认路径）。插件的 `8700` 是回环端口，直接从手机连接明文 `ws://服务器IP:8700` 不会连通。客户端可选配置「直连 IP」绕过 DNS 解析，但仍会严格校验域名对应的 TLS 证书。
 4. Android 服务器设置将接入凭据保存在本机加密存储，在握手中设置 `Authorization: Bearer <接入凭据>`，并在 `User-Agent` 中携带客户端版本（如 `AN0/0.5.8 (Build 41; Android)`）。不要把接入码放入 URL、聊天消息或硬编码进 APK。
@@ -365,7 +365,7 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
 
 ## 数据、限制与错误码
 
-账户、会话、邀请码、个人接入凭据、每日对话配额、QQ 绑定与官方机器人身份映射均存储在独立的 `plugins/AI-Plugin/data/mobile_client_db/account.db`（目录 `0700`、文件 `0600`、开启 WAL 与 `secure_delete`）。
+账户、会话、邀请码、个人接入凭据、每日对话配额、QQ 绑定与官方机器人身份映射均存储在独立的 `plugins/AN0/data/mobile_client_db/account.db`（目录 `0700`、文件 `0600`、开启 WAL 与 `secure_delete`）。
 
 默认限额（可在 `config/mobile_ws.yaml` 调整）：
 

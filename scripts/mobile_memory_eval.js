@@ -5,6 +5,7 @@ import path from 'node:path'
 
 const cwd = process.cwd(), dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-mobile-memory-'))
 process.chdir(dir)
+process.env.AN0_CONFIG_DIR = path.join(dir, 'config')
 globalThis.logger = { debug() {}, info() {}, warn() {}, error() {} }
 const cache = new Map()
 globalThis.redis = { async get(key) { return cache.get(key) }, async set(key, value) { cache.set(key, value) }, async del(key) { cache.delete(key) }, async expire() {} }

@@ -7,6 +7,7 @@ import sharp from 'sharp'
 const originalCwd = process.cwd()
 const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-image-gen-mobile-'))
 process.chdir(tempDir)
+process.env.AN0_CONFIG_DIR = path.join(tempDir, 'config')
 globalThis.logger = { info() {}, warn() {}, error() {}, debug() {} }
 
 try {

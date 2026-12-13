@@ -11,6 +11,7 @@ import sharp from 'sharp'
 
 const cwd = process.cwd(), dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-mobile-ws-'))
 process.chdir(dir)
+process.env.AN0_CONFIG_DIR = path.join(dir, 'config')
 const logEntries = []
 globalThis.logger = Object.fromEntries(['debug', 'info', 'warn', 'error'].map(level => [level, (...args) => logEntries.push(`${level} ${args.map(String).join(' ')}`)]))
 const cache = new Map()
@@ -161,7 +162,7 @@ function fakeToolRegistry(ai) {
 }
 async function fixture(config = {}, options = {}) {
     const id = String(++fixtureNumber), folder = path.join(dir, id)
-    const configFile = path.join(folder, 'plugins', 'AI-Plugin', 'config', 'mobile_ws.yaml')
+    const configFile = path.join(folder, 'config', 'mobile_ws.yaml')
     await fs.mkdir(path.dirname(configFile), { recursive: true })
     await fs.writeFile(configFile, '# Keep operator comments and unrelated settings.\nenabled: true\nadmin_account_ids: []\noperator_note: preserved\n')
     const store = new MobileAccountStore({ dbPath: path.join(folder, 'account.db') })
@@ -174,7 +175,7 @@ async function fixture(config = {}, options = {}) {
     async function restart() {
         await server?.close()
         const persisted = yaml.parse(await fs.readFile(configFile, 'utf8')) || {}
-        server = new MobileWsServer({ client: ai.client, accountStore: store, conversationManager: manager, toolRegistry, configFile,
+        server = new MobileWsServer({ client: ai.client, accountStore: store, conversationManager: manager, toolRegistry, configFile, picturesDir: path.join(folder, 'pictures'),
             stdout: { write(text) { output.push(text); return true } }, config: { ...resolved, admin_account_ids: persisted.admin_account_ids || [] } })
         await server.start()
     }
@@ -285,13 +286,15 @@ try {
         const request = f.ai.calls.filter(call => call.options.stage === 'mobile_chat').at(-1)
         const contents = JSON.stringify(request.payload.contents)
         assert.match(contents, /当前会话来源：移动客户端/)
-        const serverTimePart = request.payload.contents[0].parts.find(part => part.text?.startsWith('【服务器时间 - 最高优先级】'))?.text
+        const systemTurn = request.payload.contents.find(turn => turn.role === 'system' && turn.parts?.some(part => part.text?.includes('当前会话来源：移动客户端')))
+        assert.ok(systemTurn, 'mobile_chat payload must include a system turn')
+        const serverTimePart = systemTurn.parts.find(part => part.text?.startsWith('【服务器时间 - 最高优先级】'))?.text
         assert.ok(serverTimePart, 'mobile_chat system prompt must inject authoritative server time')
         assert.match(serverTimePart, /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} 星期[日一二三四五六] (?:凌晨|早上|上午|中午|下午|晚上|深夜) \(北京时间\)/)
         assert.match(contents, /【历史对话背景 - 低优先级】/)
         assert.match(contents, /【历史对话背景结束】当前真实服务器时间为：/)
         assert.match(contents, /历史对话来源：QQ 私聊 · 时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2} 星期[日一二三四五六]/)
-        const identityPrompt = request.payload.contents[0].parts.find(part => part.text?.startsWith('【服务端身份映射】'))?.text
+        const identityPrompt = systemTurn.parts.find(part => part.text?.startsWith('【服务端身份映射】'))?.text
         assert.ok(identityPrompt)
         const identityMap = JSON.parse(identityPrompt.slice(identityPrompt.indexOf('\n') + 1))
         assert.equal(identityMap.canonical_user_id, 'qq:123456789')

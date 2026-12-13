@@ -4,6 +4,8 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
+const { PLUGIN_RELATIVE_PATH } = await import('../utils/plugin_paths.js')
+
 const {
     extractUrlsFromText,
     filterToolCallsByIntent,
@@ -1249,7 +1251,7 @@ check('工具路由 JSON 解析优先保留外层对象而不是截断到内层�
 })())
 check('明确更新当前插件可生成规划失败降级参数', (() => {
     const request = parsePluginUpdateRequest('#c诺亚更新一下插件')
-    return request?.command === 'git pull' && request?.cwd === 'plugins/AI-Plugin'
+    return request?.command === 'git pull' && request?.cwd === PLUGIN_RELATIVE_PATH
 })())
 check('规划失败生成的插件更新命令可通过第二道Shell意图门', (() => {
     const request = parsePluginUpdateRequest('#c诺亚更新一下插件')

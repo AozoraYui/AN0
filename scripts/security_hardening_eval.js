@@ -505,6 +505,7 @@ print('py-ok')
             accountStore: store,
             conversationManager: cm,
             configFile: path.join(wsDir, 'mobile_ws.yaml'),
+            picturesDir: path.join(wsDir, 'pictures'),
             stdout: { write: text => output.push(text) },
             config: {
                 enabled: true,

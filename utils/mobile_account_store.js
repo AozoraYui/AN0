@@ -6,6 +6,7 @@ import sqlite3 from 'sqlite3'
 import { EventEmitter } from 'node:events'
 import { digestMobileSecret, matchesMobileAccessKey } from './mobile_ws_security.js'
 import { isSupportedPlatformId } from './platform_compat.js'
+import { PLUGIN_MOBILE_ACCOUNT_DB_FILE } from './plugin_paths.js'
 
 const scrypt = promisify(scryptCallback)
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
@@ -77,7 +78,7 @@ export function normalizeInviteCode(value) {
 }
 const publicAccount = row => row ? { id: row.account_id, username: row.username, qqUserId: row.qq_user_id || '' } : null
 
-export const MOBILE_ACCOUNT_DB_FILE = path.join(process.cwd(), 'plugins', 'AI-Plugin', 'data', 'mobile_client_db', 'account.db')
+export const MOBILE_ACCOUNT_DB_FILE = PLUGIN_MOBILE_ACCOUNT_DB_FILE
 export const mobileMemoryUserId = account => account.qqUserId || `mobile_${account.id}`
 
 export class MobileAccountStore extends EventEmitter {

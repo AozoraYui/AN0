@@ -13,7 +13,7 @@ export class UpdateHandler extends plugin {
     constructor() {
         super({
             name: '[AI插件]AI插件更新',
-            dsc: 'git pull 更新 AI-Plugin',
+            dsc: 'git pull 更新 AN0',
             event: 'message',
             priority: 1150,
             rule: [
@@ -65,7 +65,7 @@ export class UpdateHandler extends plugin {
     }
 
     _createDivergenceBackup() {
-        const branchName = `ai-plugin-update-backup-${Date.now()}`
+        const branchName = `an0-update-backup-${Date.now()}`
         const result = this._runGit(['branch', branchName, 'HEAD'])
         return result.success ? branchName : ''
     }
@@ -129,7 +129,7 @@ export class UpdateHandler extends plugin {
 
             let msg = ''
             if (changelog && changelog.length > 0) {
-                msg += `AI-Plugin 更新日志，共 ${changelog.length} 条\n\n`
+                msg += `AN0 更新日志，共 ${changelog.length} 条\n\n`
                 msg += changelog.join('\n')
                 msg += `\n\n`
             }
@@ -173,7 +173,7 @@ export class UpdateHandler extends plugin {
 
         let msg = ''
         if (changelog && changelog.length > 0) {
-            msg += `AI-Plugin 更新日志，共 ${changelog.length} 条\n\n`
+            msg += `AN0 更新日志，共 ${changelog.length} 条\n\n`
             msg += changelog.join('\n')
             msg += `\n\n`
         }

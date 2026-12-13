@@ -1,16 +1,15 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { PLUGIN_ROOT, getPluginConfigDir } from './plugin_paths.js'
 
-const __filename = fileURLToPath(import.meta.url)
-const __dirname = path.dirname(__filename)
-const PLUGIN_DIR = path.resolve(__dirname, '..')
+const PLUGIN_DIR = PLUGIN_ROOT
+const PLUGIN_CFG_DIR = getPluginConfigDir()
 
 const COMMON_PATH_ALIASES = [
     { keywords: ['日志', 'log', '控制台日志'], paths: [path.join(process.cwd(), 'log.txt'), path.resolve(process.cwd(), '..', 'log.txt')] },
-    { keywords: ['插件目录', '当前插件', 'ai-plugin', 'AI-Plugin'], paths: [path.join(process.cwd(), 'plugins', 'AI-Plugin'), PLUGIN_DIR, process.cwd()], mobileSafe: true },
-    { keywords: ['配置', '配置文件', 'config'], paths: [path.join(process.cwd(), 'plugins', 'AI-Plugin', 'config'), path.join(process.cwd(), 'config')] },
-    { keywords: ['模型配置', 'models_config'], paths: [path.join(process.cwd(), 'plugins', 'AI-Plugin', 'config', 'models_config.yaml'), path.join(process.cwd(), 'config', 'models_config.yaml')] },
+    { keywords: ['插件目录', '当前插件', 'an0', 'AN0', 'ai-plugin', 'AI-Plugin'], paths: [PLUGIN_DIR, path.join(process.cwd(), 'plugins', 'AN0'), path.join(process.cwd(), 'plugins', 'AI-Plugin'), process.cwd()], mobileSafe: true },
+    { keywords: ['配置', '配置文件', 'config'], paths: [PLUGIN_CFG_DIR, path.join(process.cwd(), 'config')] },
+    { keywords: ['模型配置', 'models_config'], paths: [path.join(PLUGIN_CFG_DIR, 'models_config.yaml'), path.join(process.cwd(), 'config', 'models_config.yaml')] },
     { keywords: ['云崽data', 'yunzai data', 'data目录'], paths: [path.join(process.cwd(), 'data'), '/root/Yunzai/data'] },
 ]
 

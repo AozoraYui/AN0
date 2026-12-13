@@ -1,4 +1,5 @@
 import { checkToolAuthorizationScope } from './tool_scope.js'
+import { PLUGIN_RELATIVE_PATH } from './plugin_paths.js'
 
 const DELEGATE_WORDS = '(?:帮我|替我|代我|帮忙|麻烦你?|拜托你?|请你?|劳烦你?)'
 const SEND_VERBS = '(?:发送|群发|代发|转达|带(?:个|句)?话|捎(?:个|句)?话|传(?:个|句)?话|告诉(?:一下|一声)?|说(?:一下|一声|一句)?|发(?:一下|一条|一句|个消息|消息|(?=[：:，,\\s“”"\'「」『』])))'
@@ -486,17 +487,17 @@ export function parsePluginUpdateRequest(text) {
     const asksHow = /(?:怎么|如何|怎样|教程|方法).{0,24}(?:更新|升级|同步|拉取|pull)|(?:更新|升级|同步|拉取|pull).{0,24}(?:怎么|如何|怎样)/i.test(value)
     const asksStatus = /(?:更新了吗|更新了没|有没有更新|是否更新|是不是最新|当前版本|最新版本|版本号)/i.test(value)
     const action = /(?:更新|升级|同步|拉取|git\s+pull|pull)/i.test(value)
-    const explicitTarget = /(?:AI[-_ ]?Plugin|AI插件|这个插件|本插件|当前插件)/i.test(value)
+    const explicitTarget = /(?:\bAN0\b|AI[-_ ]?Plugin|AI插件|这个插件|本插件|当前插件)/i.test(value)
     const genericSelfTarget = /^(?:(?:帮我|给我|请|麻烦你?|你来|你去|直接|现在|立刻|赶紧)\s*)?(?:再|继续|接着|重新)?\s*(?:更新|升级|同步|拉取|git\s+pull|pull)(?:一下|下)?\s*(?:插件|插件代码|插件仓库)(?:一下|下|吧)?[。！!\s]*$/i.test(value)
         || /^(?:插件|插件代码|插件仓库)\s*(?:更新|升级|同步|拉取)(?:一下|下|吧)?[。！!\s]*$/i.test(value)
     const delegated = /(?:帮我|给我|请|麻烦你?|你来|你去|直接|现在|立刻|赶紧|替我|为我|我要你|需要你)/i.test(value)
         || /^(?:再|继续|接着|重新)?\s*(?:更新|升级|同步|拉取|git\s+pull|pull)/i.test(value)
-        || /(?:插件|AI[-_ ]?Plugin|AI插件).{0,10}(?:更新|升级|同步|拉取)(?:一下|下|吧)?[。！!\s]*$/i.test(value)
+        || /(?:插件|\bAN0\b|AI[-_ ]?Plugin|AI插件).{0,10}(?:更新|升级|同步|拉取)(?:一下|下|吧)?[。！!\s]*$/i.test(value)
 
     if (!action || (!explicitTarget && !genericSelfTarget) || !delegated || asksHow || asksStatus) return null
     return {
         command: 'git pull',
-        cwd: 'plugins/AI-Plugin'
+        cwd: PLUGIN_RELATIVE_PATH
     }
 }
 
@@ -577,7 +578,7 @@ export function parseRecentGroupChatFollowupRequest(text, previousArgs = {}, use
 
 function hasNonChatRecordDomain(value = '') {
     const text = String(value || '')
-    const nonChatDomain = /(?:git|commit|提交|提交记录|变更记录|更新记录|改动记录|changelog|change\s*log|代码变更|仓库|repo|repository|分支|branch|diff|pull|插件|AI-Plugin)/i.test(text)
+    const nonChatDomain = /(?:git|commit|提交|提交记录|变更记录|更新记录|改动记录|changelog|change\s*log|代码变更|仓库|repo|repository|分支|branch|diff|pull|插件|\bAN0\b|AI-Plugin)/i.test(text)
         && /(?:看|查看|查|查询|列出|读取|读|总结|整理|回顾|分析|最近|前|最新|历史|记录|日志|log|变更|改动|提交)/i.test(text)
     if (!nonChatDomain) return false
     const explicitChatContext = /(?:群聊|群消息|聊天记录|消息记录|消息流水|畅聊记录|群上下文|大家|他们|她们|别人|群友|所有群|全部群|跨群|各群|别的群|其他群|其它群|本群|当前群|这个群|这群)/i.test(text)
@@ -884,7 +885,7 @@ export function hasExplicitShellIntent(text, toolName = '') {
     if (new RegExp(`(?:用|通过)\\s*(?:${commandKeywords})\\b.{0,20}(?:调用|请求|访问|上传|发送|下载)`, 'i').test(value)) return true
     if (new RegExp(`(?:${commandKeywords}).{0,10}(?:命令).{0,16}(?:查|看|读取|查询|检查|列出)`, 'i').test(value)) return true
     if (/(?:git|commit|提交|提交记录|变更记录|更新记录|改动记录|changelog|change\s*log).{0,40}(?:记录|历史|日志|log|提交|commit|变更|改动|更新|最近|最新|前\s*\d{1,4}\s*条)|(?:记录|历史|日志|log|提交|commit|变更|改动|更新|最近|最新|前\s*\d{1,4}\s*条).{0,40}(?:git|commit|提交|提交记录|变更记录|更新记录|改动记录|changelog|change\s*log)/i.test(value)) return true
-    if (/(?:插件|AI-Plugin|仓库|repo|repository|代码).{0,40}(?:git|commit|提交|提交记录|变更记录|更新记录|改动记录|changelog|change\s*log|历史|日志)|(?:git|commit|提交|提交记录|变更记录|更新记录|改动记录|changelog|change\s*log|历史|日志).{0,40}(?:插件|AI-Plugin|仓库|repo|repository|代码)/i.test(value)) return true
+    if (/(?:插件|\bAN0\b|AI-Plugin|仓库|repo|repository|代码).{0,40}(?:git|commit|提交|提交记录|变更记录|更新记录|改动记录|changelog|change\s*log|历史|日志)|(?:git|commit|提交|提交记录|变更记录|更新记录|改动记录|changelog|change\s*log|历史|日志).{0,40}(?:插件|\bAN0\b|AI-Plugin|仓库|repo|repository|代码)/i.test(value)) return true
     if (!isHardwareOrSystemHowToQuestion(value)) {
         if (/(?:更新|拉取|重启|启动|停止|检查|检测|诊断|排查|搜索|查(?:一下|下|查)?|查看|查询|看(?:一下|下|看|一眼)?|读(?:一下|下|一读)?|读取|获取).{0,24}(?:插件|仓库|代码|服务|进程|容器|日志|服务器|系统|主机)/i.test(value)) return true
         if (/(?:插件|仓库|代码|服务|进程|容器|日志|服务器|系统|主机).{0,24}(?:更新|拉取|重启|启动|停止|检查|检测|诊断|排查|搜索|查(?:一下|下|查)?|查看|查询|看(?:一下|下|看|一眼)?|读(?:一下|下|一读)?|读取|获取)/i.test(value)) return true

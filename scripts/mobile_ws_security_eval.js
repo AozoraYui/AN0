@@ -10,6 +10,7 @@ import WebSocket from 'ws'
 
 const cwd = process.cwd(), dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-mobile-security-'))
 process.chdir(dir)
+process.env.AN0_CONFIG_DIR = path.join(dir, 'config')
 const logs = []
 globalThis.logger = Object.fromEntries(['debug', 'info', 'warn', 'error'].map(level => [level, (...args) => logs.push(args.join(' '))]))
 const { Config } = await import('../utils/config.js')
@@ -101,6 +102,7 @@ async function fixture(config = {}) {
         async restart() {
             await server?.close()
             server = new MobileWsServer({ client, accountStore: store, conversationManager: manager,
+                configFile: path.join(dir, 'config', 'mobile_ws.yaml'), picturesDir: path.join(dir, 'pictures'),
                 config: resolved, stdout: { write: text => output.push(text) } })
             await server.start()
             accessToken ||= output.join('\n').split('\n').find(line => /^[A-Za-z0-9_-]{43}$/.test(line))

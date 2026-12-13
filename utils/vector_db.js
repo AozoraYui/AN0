@@ -4,13 +4,13 @@ import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawn, execFile } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
 import { Config } from './config.js'
+import { PLUGIN_ROOT, PLUGIN_DIR_NAME, PLUGIN_CHROMA_DIR, PLUGIN_SCRIPTS_DIR } from './plugin_paths.js'
 
-const PLUGIN_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
-const VECTOR_DB_DIR = path.join(PLUGIN_DIR, 'data', 'chroma_db')
-const PYTHON_SCRIPT = path.join(PLUGIN_DIR, 'scripts', 'vector_server.py')
-const REQUIREMENTS_FILE = path.join(PLUGIN_DIR, 'scripts', 'requirements.txt')
+const PLUGIN_DIR = PLUGIN_ROOT
+const VECTOR_DB_DIR = PLUGIN_CHROMA_DIR
+const PYTHON_SCRIPT = path.join(PLUGIN_SCRIPTS_DIR, 'vector_server.py')
+const REQUIREMENTS_FILE = path.join(PLUGIN_SCRIPTS_DIR, 'requirements.txt')
 const DEFAULT_HOST = '127.0.0.1'
 const DEFAULT_PORT = 9901
 const HEALTH_TIMEOUT_MS = 5000
@@ -202,7 +202,7 @@ function vectorServerArgMatches(arg) {
     const text = String(arg || '')
     if (!text) return false
     if (text === PYTHON_SCRIPT) return true
-    if (text.endsWith('/AI-Plugin/scripts/vector_server.py')) return true
+    if (text.endsWith(`/${PLUGIN_DIR_NAME}/scripts/vector_server.py`) || text.endsWith('/AN0/scripts/vector_server.py') || text.endsWith('/AI-Plugin/scripts/vector_server.py')) return true
     try {
         return path.resolve(text) === PYTHON_SCRIPT
     } catch {
@@ -530,7 +530,7 @@ export class VectorDBClient {
     async stopOwnedVectorServer(reason = '') {
         const processes = findOwnedVectorServerProcesses(this.port)
         if (processes.length === 0) {
-            this.lastError = `${reason || this.lastError || '向量服务异常'}；未找到可安全停止的 AI-Plugin 向量服务进程，请手动执行 pkill -f 'AI-Plugin/scripts/vector_server.py'`
+            this.lastError = `${reason || this.lastError || '向量服务异常'}；未找到可安全停止的 AN0 向量服务进程，请手动执行 pkill -f '${PLUGIN_DIR_NAME}/scripts/vector_server.py'`
             return false
         }
         const pids = processes.map(item => item.pid)

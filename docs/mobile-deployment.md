@@ -78,7 +78,7 @@ AN0 Android 客户端
 | 3 | **公网可达入口与端口** | 一台具有公网 IP 的服务器（直接跑云崽，或跑 `frps` 穿透回内网主机），并在云厂商安全组与系统防火墙放行选定的 TCP 端口（如 `8700` 或 `8443`）。 | 必需 |
 | 4 | **受信任的 TLS 证书** | 由 Let's Encrypt / ZeroSSL 等公认 CA 签发，需包含**完整证书链 `fullchain.pem`** 与**私钥 `privkey.pem`**（不可使用自签证书或不含中间链的单张 `cert.pem`）。 | 必需 |
 | 5 | **Nginx 反向代理** | 需包含 `--with-http_ssl_module` 模块；若使用 FRP `PROXY Protocol` 或 Cloudflare CDN 还原真实 IP，还需包含 `--with-http_realip_module`（主流发行版官方包默认均已内置）。 | 必需 |
-| 6 | **云崽与 AN0 服务端** | 已将 AN0 服务端安装于云崽 `plugins/AI-Plugin` 目录并正常运行，且 `config/models_config.yaml` 中至少已配通一个对话模型组（如 `flash`）。 | 必需 |
+| 6 | **云崽与 AN0 服务端** | 已将 AN0 服务端安装于云崽 `plugins/AN0` 目录并正常运行（兼容旧目录名 `plugins/AI-Plugin`），且 `config/models_config.yaml` 中至少已配通一个对话模型组（如 `flash`）。 | 必需 |
 | 7 | **AN0 Android 客户端** | 正式签名的 `AN0` APK（包名 `an0.assistant.a01`，建议 `v0.5.8+`，支持自定义窗口期邀请码与「从剪贴板获取」一键填表）。 | 必需 |
 
 ---
@@ -226,12 +226,12 @@ sudo certbot renew --dry-run
 
 1. 若尚未启动过插件，先从模板复制生成配置文件并设置安全权限：
    ```bash
-   cd /path/to/Yunzai/plugins/AI-Plugin
+   cd /path/to/Yunzai/plugins/AN0
    cp -n config_template/mobile_ws.yaml config/mobile_ws.yaml
    chmod 600 config/mobile_ws.yaml
    ```
 
-2. 编辑 `plugins/AI-Plugin/config/mobile_ws.yaml`，重点确认以下核心字段（完整 29 个字段的逐项说明可直接查看 `config_template/mobile_ws.yaml` 内的注释）：
+2. 编辑 `plugins/AN0/config/mobile_ws.yaml`，重点确认以下核心字段（完整 29 个字段的逐项说明可直接查看 `config_template/mobile_ws.yaml` 内的注释）：
 
    ```yaml
    # 启用移动客户端服务
@@ -535,7 +535,7 @@ curl -i --resolve an0.example.com:8700:203.0.113.10 \
   ```bash
   tail -n 5 /var/log/nginx/an0_access.log
   ```
-  Nginx 日志第一列应当显示你当前测试机器的**真实公网 IP**（而非 `127.0.0.1`）；同时云崽控制台与 `plugins/AI-Plugin/logs/an0.YYYY-MM-DD.log` 中的安全事件、登录/注册成功及每条移动端消息日志（`[mobile <真实IP> #<追踪短码>]`）也会同步显示该真实来源 IP（可在插件目录执行 `npm run log -- --mobile -f` 实时着色查看）。
+  Nginx 日志第一列应当显示你当前测试机器的**真实公网 IP**（而非 `127.0.0.1`）；同时云崽控制台与 `plugins/AN0/logs/an0.YYYY-MM-DD.log` 中的安全事件、登录/注册成功及每条移动端消息日志（`[mobile <真实IP> #<追踪短码>]`）也会同步显示该真实来源 IP（可在插件目录执行 `npm run log -- --mobile -f` 实时着色查看）。
 
 ---
 
