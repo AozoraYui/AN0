@@ -306,8 +306,9 @@ function loadTrustedGroups() {
         const fileContent = fs.readFileSync(TRUSTED_GROUPS_FILE, 'utf8')
         const data = yaml.parse(fileContent)
         if (data && Array.isArray(data.groups)) {
-            logger.info(`[AI-Plugin] 已加载 ${data.groups.length} 个信任群聊`)
-            return data.groups
+            const normalized = data.groups.map(v => String(v ?? '').trim()).filter(Boolean)
+            logger.info(`[AI-Plugin] 已加载 ${normalized.length} 个信任群聊`)
+            return normalized
         }
         return []
     } catch (error) {
@@ -320,7 +321,8 @@ function saveTrustedGroups(groups) {
     try {
         ensureDataDir()
         const tempFile = TRUSTED_GROUPS_FILE + '.tmp'
-        fs.writeFileSync(tempFile, yaml.stringify({ groups }), 'utf8')
+        const normalizedGroups = Array.isArray(groups) ? groups.map(v => String(v ?? '').trim()).filter(Boolean) : []
+        fs.writeFileSync(tempFile, yaml.stringify({ groups: normalizedGroups }), 'utf8')
         fs.renameSync(tempFile, TRUSTED_GROUPS_FILE)
     } catch (error) {
         logger.error(`[AI-Plugin] 保存信任群聊失败: ${error.message}`)

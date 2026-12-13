@@ -11,7 +11,7 @@ import { formatRecentGroupContentSafetyContext, getContentSafetyBlockMessage, re
 import { buildEnvironmentHint, buildParticipantIdentityHint, expandForwardMsg, expandInlineContent, extractCardInfo, isThirdPartySubjectQuery, resolvePrivateMemorySubject } from '../utils/message_context.js'
 import { buildEventSpeakerMeta, buildSpeakerMeta } from '../utils/speaker_context.js'
 import { resolveMemoryUserId } from '../utils/qq_official_identity.js'
-import { getEventPlatformName, getEventPlatformSource, isQQOfficialBot } from '../utils/platform_compat.js'
+import { getEventPlatformName, getEventPlatformSource, isQQOfficialBot, matchesPlatformIdList } from '../utils/platform_compat.js'
 import { describeQQFaceSegment } from '../utils/qq_face.js'
 import { buildGroupAliasMemoryText, captureGroupMemberAliases, extractMentionedUserIds } from '../utils/group_alias.js'
 import { buildGroupContextImageSummary, formatGroupContextImageSummary, isExpiredGroupContextImageUrl, isGroupContextImageQuestion, shouldReadGroupContextImages } from '../utils/group_context_images.js'
@@ -355,7 +355,8 @@ function isBlacklistedForCapture(e) {
     const accessConfig = getAccessConfig()
     const userId = String(e.user_id || '')
     const groupId = String(e.group_id || '')
-    return accessConfig.blacklist_users?.includes(userId) || accessConfig.blacklist_groups?.includes(groupId)
+    return matchesPlatformIdList(accessConfig.blacklist_users, userId, e)
+        || matchesPlatformIdList(accessConfig.blacklist_groups, groupId, e)
 }
 
 async function checkCaptureAccess(e) {

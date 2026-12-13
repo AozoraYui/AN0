@@ -6,13 +6,99 @@ export function normalizePlatformId(value) {
     return String(value ?? '').trim()
 }
 
+const RAW_OPENID_PATTERN = /^[a-f\d]{32}$/i
+const PREFIXED_OPENID_PATTERN = /^(\d{5,20})([:_\uF03A-])([a-f\d]{32})$/i
+
 export function isSupportedPlatformId(value) {
     const id = normalizePlatformId(value)
-    if (/^\d{5,15}$/.test(id)) return true
-    if (/^[a-f\d]{32}$/i.test(id)) return true
-    if (/^\d{5,15}[:_\uF03A-][a-f\d]{32}$/i.test(id)) return true
-    if (/^qg_[a-z\d_-]{1,120}$/i.test(id)) return true
+    if (/^\d{5,20}$/.test(id)) return true
+    if (RAW_OPENID_PATTERN.test(id)) return true
+    if (PREFIXED_OPENID_PATTERN.test(id)) return true
+    if (/^qg_[a-z\d_:\uF03A-]{1,120}$/i.test(id)) return true
     return false
+}
+
+export function normalizePlatformIdForStorage(value) {
+    const id = normalizePlatformId(value)
+    if (!id) return ''
+    if (RAW_OPENID_PATTERN.test(id)) return id.toUpperCase()
+    const prefixed = id.match(PREFIXED_OPENID_PATTERN)
+    if (prefixed) return `${prefixed[1]}${prefixed[2]}${prefixed[3].toUpperCase()}`
+    return id
+}
+
+export function stripOfficialBotSelfPrefix(value, event = null) {
+    const normalized = normalizePlatformIdForStorage(value)
+    if (!normalized || !event || !isQQOfficialBot(event)) return ''
+    if (RAW_OPENID_PATTERN.test(normalized)) return normalized
+
+    const selfId = normalizePlatformId(event.self_id ?? event.bot?.self_id ?? event.bot?.uin)
+    const adapter = event.bot?.adapter
+    if (typeof adapter?.stripSelfId === 'function' && selfId) {
+        try {
+            const stripped = normalizePlatformIdForStorage(adapter.stripSelfId(normalized, selfId))
+            if (RAW_OPENID_PATTERN.test(stripped)) return stripped
+        } catch {
+            // Fall through to explicit prefix matching below.
+        }
+    }
+
+    const prefixed = normalized.match(PREFIXED_OPENID_PATTERN)
+    if (!prefixed) return ''
+    const knownPrefixes = new Set(
+        [selfId, normalizePlatformId(event.bot?.info?.appid)].filter(Boolean)
+    )
+    return knownPrefixes.has(prefixed[1]) ? prefixed[3].toUpperCase() : ''
+}
+
+export function buildPlatformIdMatchKeys(value, event = null) {
+    const keys = new Set()
+    const normalized = normalizePlatformIdForStorage(value)
+    if (!normalized) return keys
+    keys.add(normalized)
+    if (event && isQQOfficialBot(event)) {
+        const bare = stripOfficialBotSelfPrefix(normalized, event)
+        if (bare) keys.add(bare)
+    }
+    return keys
+}
+
+export function findPlatformIdIndex(list, value, event = null) {
+    if (!Array.isArray(list) || list.length === 0) return -1
+    const targetKeys = buildPlatformIdMatchKeys(value, event)
+    if (targetKeys.size === 0) return -1
+    for (let i = 0; i < list.length; i++) {
+        const entryKeys = buildPlatformIdMatchKeys(list[i], event)
+        for (const key of entryKeys) {
+            if (targetKeys.has(key)) return i
+        }
+    }
+    return -1
+}
+
+export function matchesPlatformIdList(list, value, event = null) {
+    return findPlatformIdIndex(list, value, event) !== -1
+}
+
+export function removePlatformIdEntries(list, value, event = null) {
+    if (!Array.isArray(list) || list.length === 0) return { next: [], removed: [] }
+    const targetKeys = buildPlatformIdMatchKeys(value, event)
+    if (targetKeys.size === 0) return { next: [...list], removed: [] }
+    const next = []
+    const removed = []
+    for (const item of list) {
+        const entryKeys = buildPlatformIdMatchKeys(item, event)
+        let matched = false
+        for (const key of entryKeys) {
+            if (targetKeys.has(key)) {
+                matched = true
+                break
+            }
+        }
+        if (matched) removed.push(normalizePlatformId(item))
+        else next.push(item)
+    }
+    return { next, removed }
 }
 
 export function isQQOfficialBot(botOrEvent) {

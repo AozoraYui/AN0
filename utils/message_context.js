@@ -1,5 +1,6 @@
 import { pluginLogger as logger } from './plugin_logger.js'
 import { Config, expandPrompt } from './config.js'
+import { matchesPlatformIdList } from './platform_compat.js'
 import { describeQQFaceSegment } from './qq_face.js'
 
 function normalizeParticipantIds(ids = [], actorUserId = '') {
@@ -331,7 +332,7 @@ export function buildEnvironmentHint(e = {}) {
     let environmentText = ''
     if (e.isGroup || e.group_id) {
         const groupId = String(e.group_id)
-        if (trustedGroups.includes(groupId)) {
+        if (matchesPlatformIdList(trustedGroups, groupId, e)) {
             environmentText = expandPrompt(prompts?.environment?.trusted_group, { group_id: groupId }) || `【当前聊天环境】这是一个受信任的群聊环境（群号：${groupId}）。你可以正常交流，但仍需遵守基本的隐私保护规则。`
         } else {
             environmentText = expandPrompt(prompts?.environment?.public_group, { group_id: groupId }) || `【当前聊天环境】这是一个公开的 QQ 群聊（群号：${groupId}），属于公开场合。请严格遵守隐私保护规则，不要主动透露与用户相关的个人信息或敏感内容。`

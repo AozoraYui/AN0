@@ -2,6 +2,7 @@ import { pluginLogger as logger } from '../utils/plugin_logger.js'
 import plugin from '../../../lib/plugins/plugin.js'
 import { Config } from '../utils/config.js'
 import { getAccessConfig } from '../utils/access.js'
+import { matchesPlatformIdList } from '../utils/platform_compat.js'
 import { getDBTimestamp } from '../utils/common.js'
 import { isMobileQqBindControlMessage } from '../utils/mobile_account_admin.js'
 import { isQQOfficialIdentityControlMessage } from '../utils/qq_official_identity.js'
@@ -37,7 +38,7 @@ function captureAllowed(e) {
     const accessConfig = getAccessConfig()
     const userId = String(e?.user_id || '')
     const groupId = String(e?.group_id || '')
-    return !accessConfig.blacklist_users?.includes(userId) && !accessConfig.blacklist_groups?.includes(groupId)
+    return !matchesPlatformIdList(accessConfig.blacklist_users, userId, e) && !matchesPlatformIdList(accessConfig.blacklist_groups, groupId, e)
 }
 
 function getDirectMessageScope(e) {

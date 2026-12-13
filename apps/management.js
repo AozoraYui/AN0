@@ -3,10 +3,17 @@ import plugin from '../../../lib/plugins/plugin.js'
 import fs from 'node:fs'
 import yaml from 'yaml'
 import { Config, MODELS_CONFIG_FILE } from '../utils/config.js'
-import { getAccessConfig, saveAccessConfig } from '../utils/access.js'
+import {
+    ACCESS_MODIFY_REG,
+    TRUSTED_GROUP_MODIFY_REG,
+    applyAccessListChange,
+    getAccessConfig,
+    resolveGroupAccessTargets,
+    resolveUserAccessTargets,
+    saveAccessConfig
+} from '../utils/access.js'
 import { vectorMemory } from '../utils/vector_memory.js'
 import { handleMobileAccountCommand, handleMobileQqSelfBindCommand } from '../utils/mobile_account_admin.js'
-import { isSupportedPlatformId } from '../utils/platform_compat.js'
 import { handleQQOfficialIdentityCommand } from '../utils/qq_official_identity.js'
 
 function saveRuntimeSwitch(key, value) {
@@ -65,9 +72,9 @@ export class ManagementHandler extends plugin {
                 { reg: /^#ai模型测试(?:\s+(.+))?$/i, fnc: 'testModel', permission: 'master' },
                 { reg: /^#ai(禁用|启用)\s*(.+)$/i, fnc: 'toggleModelDisabledState', permission: 'master' },
                 { reg: /^#ai权限模式\s*(whitelist|blacklist)$/i, fnc: 'switchAccessMode', permission: 'master' },
-                { reg: /^#ai权限(添加|删除)\s*(白名单群|黑名单群|白名单用户|黑名单用户)(?:\s+([A-Za-z0-9:_\uF03A_-]+))?$/i, fnc: 'modifyAccess', permission: 'master' },
+                { reg: ACCESS_MODIFY_REG, fnc: 'modifyAccess', permission: 'master' },
                 { reg: /^#ai权限列表$/i, fnc: 'listAccessControl', permission: 'master' },
-                { reg: /^#ai信任群(添加|删除)\s+([A-Za-z0-9:_\uF03A_-]+)$/i, fnc: 'modifyTrustedGroup', permission: 'master' },
+                { reg: TRUSTED_GROUP_MODIFY_REG, fnc: 'modifyTrustedGroup', permission: 'master' },
                 { reg: /^#ai信任群列表$/i, fnc: 'listTrustedGroups', permission: 'master' },
                 { reg: /^#?ai(开启|关闭)群管理$/i, fnc: 'switchGroupAdmin', permission: 'master' },
                 { reg: /^#?ai(开启|关闭)代发$/i, fnc: 'switchGroupSend', permission: 'master' },
@@ -126,59 +133,77 @@ export class ManagementHandler extends plugin {
         await e.reply(msg)
     }
 
+    _formatTargetDisplay(target, entityType) {
+        if (target?.source === 'current_group') return `当前群 ${target.id}`
+        if (target?.label) return `${entityType} ${target.label} (${target.id})`
+        return `${entityType} ${target?.id ?? target}`
+    }
+
     async modifyAccess(e) {
-        const textMatch = e.msg.match(/^#ai权限(添加|删除)\s*(白名单群|黑名单群|白名单用户|黑名单用户)(?:\s+([A-Za-z0-9:_\uF03A_-]+))?$/i)
-        let action, typeKeyword, id
-        if (!textMatch || !textMatch[3]) {
-            const atMatch = e.msg.match(/^#ai权限(添加|删除)\s*(白名单群|黑名单群|白名单用户|黑名单用户)\s*$/i)
-            if (!atMatch) return
-            const atSeg = e.message?.find(m => m.type === 'at')
-            if (!atSeg?.qq) return
-            action = atMatch[1]
-            typeKeyword = atMatch[2]
-            id = String(atSeg.qq)
-        } else {
-            action = textMatch[1]
-            typeKeyword = textMatch[2]
-            id = textMatch[3]
+        const match = String(e.msg || '').trim().match(ACCESS_MODIFY_REG)
+        if (!match) return false
+
+        const action = match[1]
+        const listKind = match[2]
+        const entityKind = match[3].startsWith('群') ? '群' : '用户'
+        const typeKeyword = `${listKind}${entityKind}`
+        const rawArg = match[4] || ''
+
+        const listMap = {
+            '白名单群': { key: 'whitelist_groups', entityType: '群' },
+            '黑名单群': { key: 'blacklist_groups', entityType: '群' },
+            '白名单用户': { key: 'whitelist_users', entityType: '用户' },
+            '黑名单用户': { key: 'blacklist_users', entityType: '用户' }
         }
+        const meta = listMap[typeKeyword]
+        if (!meta) return false
 
-        // 输入验证
-        if (!isSupportedPlatformId(id)) {
-            const entityType = typeKeyword.includes('群') ? '群号' : '用户ID'
-            return e.reply(`❌ ${entityType}格式不正确，请输入有效的${entityType}（支持 QQ 号或官方机器人 OpenID）`)
-        }
+        const resolved = entityKind === '群'
+            ? resolveGroupAccessTargets(e, rawArg, { commandHint: `#ai权限${action}${typeKeyword}` })
+            : await resolveUserAccessTargets(e, rawArg, { action, typeKeyword })
 
-        let targetListKey
-        let entityType
-
-        switch (typeKeyword) {
-            case '白名单群': targetListKey = 'whitelist_groups'; entityType = '群'; break
-            case '黑名单群': targetListKey = 'blacklist_groups'; entityType = '群'; break
-            case '白名单用户': targetListKey = 'whitelist_users'; entityType = '用户'; break
-            case '黑名单用户': targetListKey = 'blacklist_users'; entityType = '用户'; break
+        if (!resolved.ok) {
+            await e.reply(resolved.error)
+            return true
         }
 
         const config = getAccessConfig()
+        const { next, changed, unchanged } = applyAccessListChange(
+            config[meta.key],
+            action,
+            resolved.targets,
+            e
+        )
 
-        if (action === '添加') {
-            if (!config[targetListKey].includes(id)) {
-                config[targetListKey].push(id)
-                saveAccessConfig(config)
-                await e.reply(`✅ 已将${entityType} ${id} 添加到${typeKeyword}。`)
-            } else {
-                await e.reply(`${entityType} ${id} 已在${typeKeyword}中。`)
-            }
-        } else {
-            const index = config[targetListKey].indexOf(id)
-            if (index !== -1) {
-                config[targetListKey].splice(index, 1)
-                saveAccessConfig(config)
-                await e.reply(`✅ 已将${entityType} ${id} 从${typeKeyword}中删除。`)
-            } else {
-                await e.reply(`${entityType} ${id} 不在${typeKeyword}中。`)
-            }
+        if (changed.length > 0) {
+            saveAccessConfig({ ...config, [meta.key]: next })
         }
+
+        if (resolved.targets.length === 1) {
+            const desc = this._formatTargetDisplay(resolved.targets[0], meta.entityType)
+            if (action === '添加') {
+                await e.reply(changed.length > 0 ? `✅ 已将${desc}添加到${typeKeyword}。` : `${desc}已在${typeKeyword}中。`)
+            } else {
+                await e.reply(changed.length > 0 ? `✅ 已将${desc}从${typeKeyword}中删除。` : `${desc}不在${typeKeyword}中。`)
+            }
+            return true
+        }
+
+        const lines = []
+        if (changed.length > 0) {
+            const items = changed.map(t => this._formatTargetDisplay(t, meta.entityType)).join('、')
+            lines.push(action === '添加'
+                ? `✅ 已添加到${typeKeyword}：${items}`
+                : `✅ 已从${typeKeyword}中删除：${items}`)
+        }
+        if (unchanged.length > 0) {
+            const items = unchanged.map(t => this._formatTargetDisplay(t, meta.entityType)).join('、')
+            lines.push(action === '添加'
+                ? `ℹ️ 已在${typeKeyword}中：${items}`
+                : `ℹ️ 不在${typeKeyword}中：${items}`)
+        }
+        await e.reply(lines.join('\n'))
+        return true
     }
 
     async switchAccessMode(e) {
@@ -705,37 +730,52 @@ export class ManagementHandler extends plugin {
     }
 
     async modifyTrustedGroup(e) {
-        const match = e.msg.match(/^#ai信任群(添加|删除)\s+([A-Za-z0-9:_\uF03A_-]+)$/i)
-        if (!match) return
+        const match = String(e.msg || '').trim().match(TRUSTED_GROUP_MODIFY_REG)
+        if (!match) return false
 
         const action = match[1]
-        const groupId = match[2]
-
-        // 输入验证
-        if (!isSupportedPlatformId(groupId)) {
-            return e.reply(`❌ 群号格式不正确，请输入有效的群号或官方机器人群 OpenID`)
+        const rawArg = match[2] || ''
+        const resolved = resolveGroupAccessTargets(e, rawArg, { commandHint: `#ai信任群${action}` })
+        if (!resolved.ok) {
+            await e.reply(resolved.error)
+            return true
         }
 
-        let trustedGroups = Config.trustedGroups
-
-        if (action === '添加') {
-            if (!trustedGroups.includes(groupId)) {
-                trustedGroups.push(groupId)
-                Config.trustedGroups = trustedGroups
-                await e.reply(`✅ 已将群 ${groupId} 添加到信任群列表`)
-            } else {
-                await e.reply(`群 ${groupId} 已在信任群列表中`)
-            }
-        } else {
-            const index = trustedGroups.indexOf(groupId)
-            if (index !== -1) {
-                trustedGroups.splice(index, 1)
-                Config.trustedGroups = trustedGroups
-                await e.reply(`✅ 已从信任群列表删除群 ${groupId}`)
-            } else {
-                await e.reply(`群 ${groupId} 不在信任群列表中`)
-            }
+        const { next, changed, unchanged } = applyAccessListChange(
+            Config.trustedGroups,
+            action,
+            resolved.targets,
+            e
+        )
+        if (changed.length > 0) {
+            Config.trustedGroups = next
         }
+
+        if (resolved.targets.length === 1) {
+            const desc = this._formatTargetDisplay(resolved.targets[0], '群')
+            if (action === '添加') {
+                await e.reply(changed.length > 0 ? `✅ 已将${desc}添加到信任群列表` : `${desc}已在信任群列表中`)
+            } else {
+                await e.reply(changed.length > 0 ? `✅ 已从信任群列表删除${desc}` : `${desc}不在信任群列表中`)
+            }
+            return true
+        }
+
+        const lines = []
+        if (changed.length > 0) {
+            const items = changed.map(t => this._formatTargetDisplay(t, '群')).join('、')
+            lines.push(action === '添加'
+                ? `✅ 已添加到信任群列表：${items}`
+                : `✅ 已从信任群列表删除：${items}`)
+        }
+        if (unchanged.length > 0) {
+            const items = unchanged.map(t => this._formatTargetDisplay(t, '群')).join('、')
+            lines.push(action === '添加'
+                ? `ℹ️ 已在信任群列表中：${items}`
+                : `ℹ️ 不在信任群列表中：${items}`)
+        }
+        await e.reply(lines.join('\n'))
+        return true
     }
 
     async listTrustedGroups(e) {
