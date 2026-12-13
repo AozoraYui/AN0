@@ -77,9 +77,10 @@ export async function handleMobileAccountCommand(event, { store, server, stdout 
     if (event?.isMaster !== true) return false
     const message = String(event.msg || '')
     const resetMatch = message.match(/^#ai移动端找回码\s+([a-z0-9_.-]{3,32})$/i)
+    const rotateAllMatch = message.match(/^#ai移动端重置接入码\s+(全部|all)$/i)
     const match = message.match(/^#ai移动端(?:(绑定码|绑定状态|解绑)\s+(\d{5,12})|(重置接入码|状态|管理员列表)|(管理员移除)\s+([0-9a-f-]{36}))$/i)
-    if (!match && !resetMatch) return false
-    const action = resetMatch ? '找回码' : match[1] || match[3] || match[4]
+    if (!match && !resetMatch && !rotateAllMatch) return false
+    const action = resetMatch ? '找回码' : rotateAllMatch ? '重置接入码全部' : match[1] || match[3] || match[4]
     const qq = match?.[2], username = resetMatch?.[1], accountId = match?.[5]
     try {
         server ||= globalThis[Symbol.for('ai-plugin.mobile-ws-server')]
@@ -99,9 +100,13 @@ export async function handleMobileAccountCommand(event, { store, server, stdout 
             if (!status?.started) await event.reply('移动端 WebSocket 当前未启动。')
             else await event.reply(`移动端协议 v${status.protocol}；接入码版本 ${status.accessKeyVersion}；注册${status.registrationEnabled ? '开启' : '关闭'}；管理员 ${status.adminAccounts ?? 0} 个。\n连接 ${status.connections}（已登录 ${status.authenticated}）；对话任务 ${status.requests}，待完成模型调用 ${status.pendingModelCalls}。\n安全拦截累计：${JSON.stringify(status.security)}`)
         } else if (action === '重置接入码') {
-            const key = await store.rotateServerAccessKey()
-            writeMobileConsoleSecret(stdout, '移动端服务器接入码已重置（旧接入码失效，请在客户端更新）：', key.token)
-            await event.reply('新的服务器接入码已输出到控制台，旧接入码已失效，旧连接已关闭。客户端更新接入码后，可继续使用各自的账号登录。')
+            const key = await store.rotateServerAccessKey({ revokeClientKeys: false, revokeInvites: false })
+            writeMobileConsoleSecret(stdout, '移动端服务器主接入码已重置（仅旧主接入码失效，已换发个人专属接入凭据的用户不受影响）：', key.token)
+            await event.reply('新的服务器主接入码已输出到控制台，旧主接入码及其在线连接已失效。已通过邀请换发个人专属接入凭据的用户不受影响；如需全员清场，请发送「#ai移动端重置接入码 全部」。')
+        } else if (action === '重置接入码全部') {
+            const key = await store.rotateServerAccessKey({ revokeClientKeys: true, revokeInvites: true })
+            writeMobileConsoleSecret(stdout, '移动端服务器接入码已全员重置（旧主接入码、全部个人专属凭据与未用邀请码均已失效）：', key.token)
+            await event.reply('新的服务器主接入码已输出到控制台，已全员吊销旧主接入码、所有用户个人专属接入凭据及未使用邀请码，全部连接已关闭。')
         } else if (action === '绑定码') {
             const pairing = await store.createPairingToken(qq)
             // Intentional console-only secret output, never passed to the persistent plugin logger

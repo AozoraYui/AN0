@@ -2394,12 +2394,17 @@ try {
         const friendHello = await friendWire.wait('server.hello')
         assert.equal(friendHello.onboarding_only, true)
         assert.equal(friendHello.invite_required, true)
-        assert.deepEqual(friendHello.authentication, ['account.register'])
+        assert.deepEqual(friendHello.authentication, ['account.login', 'account.register'])
         assert.equal(friendHello.features.password_reset, false)
+        assert.equal(friendHello.features.onboarding_login, true)
+        assert.equal(friendHello.features.admin_user_management, true)
+        assert.equal(friendHello.features.invite_prune_expired, true)
 
-        // Temporary onboarding access code cannot be used for login or password reset
-        const loginBlocked = await friendWire.request({ type: 'account.login', username: 'inv_admin', password, device_name: 'Android', request_id: 'f-login-deny' }, 'error')
-        assert.equal(loginBlocked.code, 'onboarding_register_only')
+        // Temporary onboarding access code still blocks session resume & password reset
+        const sessionBlocked = await friendWire.request({ type: 'account.session', token: 'a'.repeat(43), device_name: 'Android', request_id: 'f-sess-deny' }, 'error')
+        assert.equal(sessionBlocked.code, 'onboarding_register_only')
+        const pwdResetBlocked = await friendWire.request({ type: 'account.password_reset', username: 'inv_admin', token: 'a'.repeat(43), new_password: password, request_id: 'f-reset-deny' }, 'error')
+        assert.equal(pwdResetBlocked.code, 'onboarding_register_only')
 
         // Invalid password must NOT consume the 1-use invite code
         const badPwdErr = await friendWire.request({ type: 'account.register', username: 'friend_a', password: 'short', invite_code: inv.invite_code, device_name: 'Android', request_id: 'f-reg-badpwd' }, 'error')
@@ -2561,9 +2566,103 @@ try {
         assert.equal(pushedChange.account.qq_user_id, '888999111')
         assert.equal(pushedChange.memory.shared_with_qq, true)
 
-        // Global server access key rotation invalidates per-account client_access_code too
-        await inviteFixture.store.rotateServerAccessKey()
+        // Temporary onboarding access code can also log in an EXISTING user without invite_code
+        // (even when registration_mode is closed), issuing a fresh personal client_access_code without overwriting QQ binding
+        const closedModeRes = await adminWire.request({ type: 'admin.invite.set_mode', request_id: 'a-mode-closed', registration_mode: 'closed' }, 'admin.invite.mode_updated')
+        assert.equal(closedModeRes.registration_mode, 'closed')
+        const loginInv = (await adminWire.request({
+            type: 'admin.invite.create',
+            note: '老用户换机',
+            bound_qq: '123123123',
+            ttl_minutes: 5,
+            request_id: 'a-inv-login-existing'
+        }, 'admin.invite.created')).invite
+        const existingLoginWire = await inviteFixture.connect({ headers: { Authorization: `Bearer ${loginInv.access_code}` } })
+        const existingHello = await existingLoginWire.wait('server.hello')
+        assert.equal(existingHello.onboarding_only, true)
+        assert.equal(existingHello.registration_enabled, false)
+        assert.deepEqual(existingHello.authentication, ['account.login'])
+        const closedRegErr = await existingLoginWire.request({
+            type: 'account.register', username: 'cannot_reg_closed', password, invite_code: loginInv.invite_code, request_id: 'closed-reg-deny'
+        }, 'error')
+        assert.equal(closedRegErr.code, 'registration_disabled')
+        // Login existing bound user zhou_friend (bound to 666777888) without passing invite_code
+        const existingLoginAuth = await existingLoginWire.request({
+            type: 'account.login', username: 'zhou_friend', password, device_name: 'NewPhone', request_id: 'existing-onb-login'
+        }, 'account.authenticated')
+        assert.equal(existingLoginAuth.account.username, 'zhou_friend')
+        assert.equal(existingLoginAuth.account.qq_user_id, '666777888')
+        assert.match(existingLoginAuth.client_access_code, /^[A-Za-z0-9_-]{43}$/)
+        assert.notEqual(existingLoginAuth.client_access_code, loginInv.access_code)
+        // One-time temporary access_code is consumed immediately after login
+        await assert.rejects(() => inviteFixture.connect({ headers: { Authorization: `Bearer ${loginInv.access_code}` } }), /401/)
+        existingLoginWire.socket.close()
+        await adminWire.request({ type: 'admin.invite.set_mode', request_id: 'a-mode-inv-restore', registration_mode: 'invite_only' }, 'admin.invite.mode_updated')
+
+        // Invite cleanup: delete single expired/revoked unused invite & batch prune_expired
+        const activeInvForCheck = (await adminWire.request({ type: 'admin.invite.create', note: '有效中', ttl_minutes: 30, request_id: 'a-inv-still-active' }, 'admin.invite.created')).invite
+        const expInvA = (await adminWire.request({ type: 'admin.invite.create', note: '待清理A', ttl_minutes: 1, request_id: 'a-inv-exp-a' }, 'admin.invite.created')).invite
+        const expInvB = (await adminWire.request({ type: 'admin.invite.create', note: '待清理B', ttl_minutes: 1, request_id: 'a-inv-exp-b' }, 'admin.invite.created')).invite
+        // Active invite cannot be deleted directly; used invite cannot be deleted
+        assert.equal((await adminWire.request({ type: 'admin.invite.delete', invite_id: activeInvForCheck.id, request_id: 'a-del-active-deny' }, 'error')).code, 'invite_still_active')
+        assert.equal((await adminWire.request({ type: 'admin.invite.delete', invite_id: inv.id, request_id: 'a-del-used-deny' }, 'error')).code, 'invite_used_protected')
+        nowMs += 2 * 60 * 1000
+        // Delete one expired unused invite individually
+        const delOne = await adminWire.request({ type: 'admin.invite.delete', invite_id: expInvA.id, request_id: 'a-del-exp-one' }, 'admin.invite.deleted')
+        assert.equal(delOne.invite_id, expInvA.id)
+        // Batch prune remaining expired unused invites (expInvB + earlier created2)
+        const pruned = await adminWire.request({ type: 'admin.invite.prune_expired', request_id: 'a-prune-exp' }, 'admin.invite.pruned')
+        assert.ok(pruned.deleted_count >= 2)
+        const listAfterPrune = await adminWire.request({ type: 'admin.invite.list', request_id: 'a-list-after-prune' }, 'admin.invite.list')
+        assert.equal(listAfterPrune.invites.some(item => item.id === expInvA.id || item.id === expInvB.id), false)
+        assert.equal(listAfterPrune.invites.some(item => item.id === activeInvForCheck.id), true)
+        assert.equal(listAfterPrune.invites.some(item => item.id === inv.id), true)
+
+        // Admin user management: list includes last_seen_at; delete enforces self/admin protection and kicks target
+        const acctList = await adminWire.request({ type: 'admin.account.list', request_id: 'a-acct-list' }, 'admin.account.list')
+        const friendEntry = acctList.accounts.find(a => a.id === friendAuth.account.id)
+        assert.ok(friendEntry)
+        assert.equal(typeof friendEntry.last_seen_at, 'number')
+        assert.ok(friendEntry.last_seen_at > 0)
+        // Non-admin forbidden
+        assert.equal((await friendReconnect.request({ type: 'admin.account.delete', account_id: preboundAuth.account.id, request_id: 'u-del-deny' }, 'error')).code, 'forbidden')
+        // Admin cannot delete self
+        assert.equal((await adminWire.request({ type: 'admin.account.delete', account_id: adminAuth.account.id, request_id: 'a-del-self' }, 'error')).code, 'cannot_delete_self')
+        // Admin deletes normal user zhou_friend (keeps QQ memory intact, disconnects active sessions)
+        const zhouLive = await inviteFixture.connect({ headers: { Authorization: `Bearer ${existingLoginAuth.client_access_code}` } })
+        await zhouLive.wait('server.hello')
+        await zhouLive.request({ type: 'account.session', token: existingLoginAuth.session.token, request_id: 'zhou-live-res' }, 'account.authenticated')
+        const delUserRes = await adminWire.request({ type: 'admin.account.delete', account_id: preboundAuth.account.id, request_id: 'a-del-zhou' }, 'admin.account.deleted')
+        assert.equal(delUserRes.account_id, preboundAuth.account.id)
+        assert.equal(delUserRes.username, 'zhou_friend')
+        assert.equal((await zhouLive.wait('account.invalidated')).code, 'session_revoked')
+        // Deleted user's client_access_code is now rejected
+        await assert.rejects(() => inviteFixture.connect({ headers: { Authorization: `Bearer ${existingLoginAuth.client_access_code}` } }), /401/)
+        // QQ memory in conversation manager is untouched
+        const qHistory = await inviteFixture.db.getConversationHistory('666777888')
+        assert.ok(JSON.stringify(qHistory).includes('抹茶千层'))
+
+        // Scheme A server access key rotation:
+        // 1) Default rotation rotates ONLY global key -> global connections disconnect, personal client_access_code stays alive and reconnectable!
+        const nextGlobal = await inviteFixture.store.rotateServerAccessKey()
+        assert.equal((await adminWire.wait('account.invalidated')).code, 'server_access_rotated')
+        // Existing client_key socket (friendReconnect) is NOT kicked and can keep communicating
+        const infoStillAlive = await friendReconnect.request({ type: 'account.info', request_id: 'ck-still-alive' }, 'account.info')
+        assert.equal(infoStillAlive.account.username, 'friend_a')
+        // Reconnecting with personal client_access_code still succeeds after default global rotation
+        const friendAfterDefaultRot = await inviteFixture.connect({ headers: { Authorization: `Bearer ${friendAuth.client_access_code}` } })
+        await friendAfterDefaultRot.wait('server.hello')
+        // Old global access token is rejected, new global token works
+        await assert.rejects(() => inviteFixture.connect({ headers: { Authorization: `Bearer ${inviteFixture.accessToken}` } }), /401/)
+        const adminReconnected = await inviteFixture.connect({ headers: { Authorization: `Bearer ${nextGlobal.token}` } })
+        await adminReconnected.wait('server.hello')
+
+        // 2) Full rotation ({ revokeClientKeys: true, revokeInvites: true }) invalidates ALL personal client_access_codes and invites
+        await inviteFixture.store.rotateServerAccessKey({ revokeClientKeys: true, revokeInvites: true })
+        assert.equal((await friendReconnect.wait('account.invalidated')).code, 'server_access_rotated')
         await assert.rejects(() => inviteFixture.connect({ headers: { Authorization: `Bearer ${friendAuth.client_access_code}` } }), /401/)
+        friendAfterDefaultRot.socket.close()
+        adminReconnected.socket.close()
     } finally { await inviteFixture.cleanup() }
 
     // app_releases_url normalization & server.hello delivery

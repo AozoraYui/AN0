@@ -186,10 +186,13 @@ const FIELDS = {
     'admin.invite.list': [],
     'admin.invite.create': ['note', 'max_uses', 'ttl_minutes', 'ttl_seconds', 'bound_qq'],
     'admin.invite.revoke': ['invite_id'],
+    'admin.invite.delete': ['invite_id'],
+    'admin.invite.prune_expired': [],
     'admin.invite.set_mode': ['registration_mode'],
     'admin.account.list': [],
     'admin.account.bind_qq': ['account_id', 'qq'],
     'admin.account.unbind_qq': ['account_id'],
+    'admin.account.delete': ['account_id'],
     'chat.image_upload.start': ['images'],
     'chat.image_upload.chunk': ['upload_id', 'image_index', 'offset', 'data'],
     'chat.send': ['text', 'images', 'upload_id', 'model_group', 'allow_draw', 'draw_model_group', 'draw_only', 'approval_mode'],
@@ -1068,6 +1071,7 @@ export class MobileWsServer {
         this.aiPicturesDir = path.resolve(aiPicturesDir || defaultMobileAiPicturesDir(picturesDir))
         this.adminAccountIds = new Set(this.config.adminAccountIds)
         this.adminChallenges = new Map()
+        this.lastSeenWrittenAt = new Map()
         this.host = host
         this.accountStore = accountStore
         this.conversationManager = conversationManager
@@ -1114,10 +1118,24 @@ export class MobileWsServer {
         this.accessKey = initialKey
         this.adminAccountIds = new Set(this.config.adminAccountIds)
         this.onAccessKeyChanged = key => {
-            this.accessKey = key
+            const revokeClientKeys = key?.revokeClientKeys === true
+            const revokeInvites = key?.revokeInvites === true
+            this.accessKey = { tokenHash: key.tokenHash, version: key.version, updatedAt: key.updatedAt }
             this.adminChallenges.clear()
-            for (const socket of this.connections) this._invalidateSocket(socket, 'server_access_rotated')
-            this._audit('access_rotated')
+            for (const socket of [...this.connections]) {
+                const st = this.connectionStates.get(socket)
+                const scope = st?.handshake?.scope || 'global'
+                const shouldKick = scope === 'global'
+                    || (scope === 'client_key' && revokeClientKeys)
+                    || (scope === 'invite_onboarding' && (revokeClientKeys || revokeInvites))
+                if (shouldKick) {
+                    this._invalidateSocket(socket, 'server_access_rotated')
+                } else if (st) {
+                    st.accessVersion = key.version
+                    if (st.handshake) st.handshake.accessVersion = key.version
+                }
+            }
+            this._audit(revokeClientKeys ? 'access_rotated_all' : 'access_rotated')
         }
         this.accountStore.on('server-access-changed', this.onAccessKeyChanged)
         this.httpServer = createServer({ maxHeaderSize: 8192, connectionsCheckingInterval: 1000 }, (request, response) => {
@@ -1158,9 +1176,7 @@ export class MobileWsServer {
             if (!handshake || handshake.accessVersion !== this.accessKey.version) {
                 this._rejectUpgrade(socket, 401, 'server_access_denied', peer); return
             }
-            if (handshake.scope === 'invite_onboarding' && this.config.registrationMode === 'closed') {
-                this._rejectUpgrade(socket, 401, 'server_access_denied', peer); return
-            }
+
             const peers = [...this.connectionStates.values()].filter(state => state.peer === peer).length
             const unauthenticated = [...this.connectionStates.values()].filter(state => !state.session).length
             if (this.connections.size >= this.config.maxConnections || unauthenticated >= this.config.maxUnauthenticated || peers >= this.config.maxConnectionsPerIp) {
@@ -1308,8 +1324,10 @@ export class MobileWsServer {
             state.activeMediaTransfers.clear()
             for (const uploadId of state.imageUploads.keys()) this._releaseImageUpload(state, uploadId)
             if (state.session) {
-                const challenge = this.adminChallenges.get(state.session.account.id)
-                if (challenge?.sessionId === state.session.sessionId) this.adminChallenges.delete(state.session.account.id)
+                const accountId = state.session.account.id
+                this._touchLastSeen(accountId, { force: true })
+                const challenge = this.adminChallenges.get(accountId)
+                if (challenge?.sessionId === state.session.sessionId) this.adminChallenges.delete(accountId)
             }
             this.connections.delete(socket); this.connectionStates.delete(socket)
         })
@@ -1319,7 +1337,7 @@ export class MobileWsServer {
         const registrationAllowed = !clientKeyOnly && this.config.registrationEnabled
         const inviteRequired = onboardingOnly || this.config.registrationMode === 'invite_only'
         const authMethods = onboardingOnly
-            ? ['account.register']
+            ? ['account.login', ...(registrationAllowed ? ['account.register'] : [])]
             : ['account.login', 'account.session', 'account.password_reset', ...(registrationAllowed ? ['account.register'] : [])]
         send(socket, { type: 'server.hello', protocol: MOBILE_WS_PROTOCOL, registration_enabled: registrationAllowed,
             registration_mode: this.config.registrationMode,
@@ -1339,7 +1357,7 @@ export class MobileWsServer {
                 draw_available: this.availableDrawModelGroups
             },
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
-            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesDirectUrl || this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, request_id_required: true } })
+            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesDirectUrl || this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, admin_user_management: true, onboarding_login: true, invite_prune_expired: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, request_id_required: true } })
     }
     _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
     notifyAccountBound(account, { except = null } = {}) {
@@ -1483,6 +1501,17 @@ export class MobileWsServer {
         clearTimeout(state.authTimer)
         return true
     }
+    _touchLastSeen(accountId, { force = false } = {}) {
+        if (!accountId || this.stopping || typeof this.accountStore?.touchAccountLastSeen !== 'function') return
+        const now = Date.now()
+        const prev = this.lastSeenWrittenAt.get(accountId) || 0
+        if (!force && now - prev < 60_000) return
+        this.lastSeenWrittenAt.set(accountId, now)
+        if (this.lastSeenWrittenAt.size > 2048) {
+            for (const [k, t] of this.lastSeenWrittenAt) if (now - t > 10 * 60_000) this.lastSeenWrittenAt.delete(k)
+        }
+        void this.accountStore.touchAccountLastSeen(accountId, now).catch(() => {})
+    }
     _authReply(socket, message, result) {
         send(socket, { type: 'account.authenticated', protocol: MOBILE_WS_PROTOCOL, ...(message.request_id ? { request_id: message.request_id } : {}),
             account: this._accountPayload(result.account), memory: memoryPayload(result.account),
@@ -1589,15 +1618,28 @@ export class MobileWsServer {
                     }
                 } else {
                     if (state.handshake?.scope === 'invite_onboarding') {
-                        this._error(socket, message, 'onboarding_register_only', '临时接入码仅可用于注册新账号'); return
-                    }
-                    if (message.type === 'account.login') result = await this._authOperation(() => this.accountStore.login(message.username, message.password, message.device_name))
-                    else { if (socket.readyState !== 1) return; result = await this.accountStore.resumeSession(message.token, message.device_name) }
-                    if (result && state.handshake?.scope === 'client_key' && result.account.id !== state.handshake.accountId) {
-                        if (message.type === 'account.login') {
-                            await this.accountStore.logout(result.sessionId, result.tokenVersion).catch(() => {})
+                        if (message.type !== 'account.login') {
+                            this._error(socket, message, 'onboarding_register_only', '临时接入码仅可用于登录已有账号或注册新账号'); return
                         }
-                        throw new MobileAccountError('authentication_failed', '登录凭据无效')
+                        result = await this._authOperation(() => this.accountStore.loginWithOnboardingInvite(
+                            message.username,
+                            message.password,
+                            message.device_name,
+                            {
+                                requiredInviteId: state.handshake.inviteId,
+                                serverAccessVersion: this.accessKey.version
+                            }
+                        ))
+                        this._audit('onboarding_login_completed', state.peer)
+                    } else {
+                        if (message.type === 'account.login') result = await this._authOperation(() => this.accountStore.login(message.username, message.password, message.device_name))
+                        else { if (socket.readyState !== 1) return; result = await this.accountStore.resumeSession(message.token, message.device_name) }
+                        if (result && state.handshake?.scope === 'client_key' && result.account.id !== state.handshake.accountId) {
+                            if (message.type === 'account.login') {
+                                await this.accountStore.logout(result.sessionId, result.tokenVersion).catch(() => {})
+                            }
+                            throw new MobileAccountError('authentication_failed', '登录凭据无效')
+                        }
                     }
                 }
                 if (!result) throw new MobileAccountError('authentication_failed', '登录凭据无效')
@@ -1618,6 +1660,7 @@ export class MobileWsServer {
             if (message.type === 'chat.cancel') { this._cancelRequest(socket, state, message); return }
             const session = await this._authorized(socket, state)
             if (!session || socket.readyState !== 1) return
+            this._touchLastSeen(session.account.id)
             const reply = payload => send(socket, { ...payload, ...(message.request_id ? { request_id: message.request_id } : {}) })
             switch (message.type) {
                 case 'chat.image_upload.start': this._startImageUpload(socket, state, session, message); return
@@ -1636,10 +1679,13 @@ export class MobileWsServer {
                 case 'admin.invite.list': await this._handleAdminInviteList(socket, state, session, message); return
                 case 'admin.invite.create': await this._handleAdminInviteCreate(socket, state, session, message); return
                 case 'admin.invite.revoke': await this._handleAdminInviteRevoke(socket, state, session, message); return
+                case 'admin.invite.delete': await this._handleAdminInviteDelete(socket, state, session, message); return
+                case 'admin.invite.prune_expired': await this._handleAdminInvitePruneExpired(socket, state, session, message); return
                 case 'admin.invite.set_mode': await this._handleAdminInviteSetMode(socket, state, session, message); return
                 case 'admin.account.list': await this._handleAdminAccountList(socket, state, session, message); return
                 case 'admin.account.bind_qq': await this._handleAdminAccountBindQq(socket, state, session, message); return
                 case 'admin.account.unbind_qq': await this._handleAdminAccountUnbindQq(socket, state, session, message); return
+                case 'admin.account.delete': await this._handleAdminAccountDelete(socket, state, session, message); return
                 case 'account.info': reply({ type: 'account.info', account: this._accountPayload(session.account), memory: memoryPayload(session.account) }); return
                 case 'account.sessions': {
                     const sessions = await this.accountStore.listSessions(session.sessionId, session.tokenVersion)
@@ -1768,9 +1814,7 @@ export class MobileWsServer {
     }
     async _handleAdminInviteCreate(socket, state, session, message) {
         if (!this._requireAdminMessage(socket, session, message)) return
-        if (this.config.registrationMode === 'closed') {
-            this._error(socket, message, 'registration_disabled', '当前已关闭注册，请先切换为「仅邀请码注册」'); return
-        }
+
         if (message.note !== undefined && message.note.length > 40) {
             this._error(socket, message, 'invalid_field_length', '备注最多 40 个字符'); return
         }
@@ -1843,6 +1887,35 @@ export class MobileWsServer {
             revoked_at: revoked.revokedAt
         })
     }
+    async _handleAdminInviteDelete(socket, state, session, message) {
+        if (!this._requireAdminMessage(socket, session, message)) return
+        if (typeof message.invite_id !== 'string' || message.invite_id.length > 64) {
+            this._error(socket, message, 'invalid_field_value', '邀请码 ID 无效'); return
+        }
+        if (!this._limit('admin-invite-delete', session.account.id, 30, 10 * 60000)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+        const deleted = await this.accountStore.deleteRegistrationInvite(message.invite_id)
+        this._audit('invite_deleted', state.peer)
+        send(socket, {
+            type: 'admin.invite.deleted',
+            request_id: message.request_id,
+            invite_id: deleted.inviteId
+        })
+    }
+    async _handleAdminInvitePruneExpired(socket, state, session, message) {
+        if (!this._requireAdminMessage(socket, session, message)) return
+        if (!this._limit('admin-invite-prune', session.account.id, 15, 10 * 60000)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+        const result = await this.accountStore.pruneExpiredUnusedInvites()
+        this._audit('invite_expired_pruned', state.peer)
+        send(socket, {
+            type: 'admin.invite.pruned',
+            request_id: message.request_id,
+            deleted_count: result.deletedCount
+        })
+    }
     async _handleAdminInviteSetMode(socket, state, session, message) {
         if (!this._requireAdminMessage(socket, session, message)) return
         const mode = typeof message.registration_mode === 'string' ? message.registration_mode.trim().toLowerCase() : ''
@@ -1850,7 +1923,6 @@ export class MobileWsServer {
             this._error(socket, message, 'invalid_field_value', '注册模式仅支持 invite_only、open、closed'); return
         }
         this._writeRegistrationMode(mode)
-        if (mode === 'closed') this._closeOnboardingSockets()
         this._audit('registration_mode_changed', state.peer)
         send(socket, {
             type: 'admin.invite.mode_updated',
@@ -1883,6 +1955,7 @@ export class MobileWsServer {
                 is_admin: this.isAdminAccount(item.id),
                 online: onlineIds.has(item.id),
                 created_at: item.createdAt,
+                last_seen_at: item.lastSeenAt || null,
                 bound_at: item.boundAt
             }))
         })
@@ -1952,6 +2025,37 @@ export class MobileWsServer {
                 is_admin: this.isAdminAccount(updated.id),
                 online: onlineIds.has(updated.id)
             }
+        })
+    }
+    async _handleAdminAccountDelete(socket, state, session, message) {
+        if (!this._requireAdminMessage(socket, session, message)) return
+        if (typeof message.account_id !== 'string') {
+            this._error(socket, message, 'invalid_field_type'); return
+        }
+        const targetId = message.account_id.trim().toLowerCase()
+        if (!/^[0-9a-f-]{36}$/i.test(targetId)) {
+            this._error(socket, message, 'account_not_found', '目标用户不存在'); return
+        }
+        if (targetId === session.account.id.toLowerCase()) {
+            this._error(socket, message, 'cannot_delete_self', '不能删除当前登录的管理员账号'); return
+        }
+        if (this.isAdminAccount(targetId)) {
+            this._error(socket, message, 'cannot_delete_admin', '不能直接删除管理员账号，请先在服务端使用 #ai移动端管理员移除 降权'); return
+        }
+        if (!this._limit('admin-account-delete', session.account.id, 15, 10 * 60000)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+        const deleted = await this.accountStore.deleteAccountByAdmin({ accountId: targetId })
+        this.lastSeenWrittenAt.delete(deleted.id)
+        this.adminChallenges.delete(deleted.id)
+        this.invalidateSessions({ accountId: deleted.id })
+        this._audit('admin_account_deleted', state.peer)
+        logger.info(`[AN0] • 管理员删除用户 | ${session.account.username}(${formatShortId(session.account.id)}) 删除了 ${deleted.username}(${formatShortId(deleted.id)})${deleted.qqUserId ? ` · 原绑QQ=${deleted.qqUserId}` : ''}`)
+        send(socket, {
+            type: 'admin.account.deleted',
+            request_id: message.request_id,
+            account_id: deleted.id,
+            username: deleted.username
         })
     }
     _requestAdminEnrollment(socket, state, session, message) {

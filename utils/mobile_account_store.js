@@ -116,7 +116,7 @@ export class MobileAccountStore extends EventEmitter {
                 account_id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 password_salt TEXT NOT NULL, password_hash TEXT NOT NULL,
                 password_kdf TEXT NOT NULL DEFAULT 'scrypt-v2',
-                created_at INTEGER NOT NULL, disabled_at INTEGER
+                created_at INTEGER NOT NULL, last_seen_at INTEGER, disabled_at INTEGER
             );
             CREATE TABLE IF NOT EXISTS mobile_account_sessions (
                 session_id TEXT PRIMARY KEY,
@@ -209,6 +209,9 @@ export class MobileAccountStore extends EventEmitter {
         const accountColumns = await this._all('PRAGMA table_info(mobile_accounts)')
         if (!accountColumns.some(row => row.name === 'password_kdf')) {
             await this._exec("ALTER TABLE mobile_accounts ADD COLUMN password_kdf TEXT NOT NULL DEFAULT 'scrypt-v1'")
+        }
+        if (!accountColumns.some(row => row.name === 'last_seen_at')) {
+            await this._exec('ALTER TABLE mobile_accounts ADD COLUMN last_seen_at INTEGER')
         }
         const inviteColumns = await this._all('PRAGMA table_info(mobile_registration_invites)')
         if (!inviteColumns.some(row => row.name === 'bound_qq_user_id')) {
@@ -309,8 +312,9 @@ export class MobileAccountStore extends EventEmitter {
             const salt = randomBytes(16), digest = await this._digest(password, salt), accountId = randomUUID()
             try {
                 return await this._transaction(async () => {
-                    await this._run(`INSERT INTO mobile_accounts (account_id, username, password_salt, password_hash, created_at, password_kdf)
-                        VALUES (?, ?, ?, ?, ?, 'scrypt-v2')`, [accountId, username, salt.toString('hex'), digest.toString('hex'), this.clock()])
+                    const now = this.clock()
+                    await this._run(`INSERT INTO mobile_accounts (account_id, username, password_salt, password_hash, created_at, last_seen_at, password_kdf)
+                        VALUES (?, ?, ?, ?, ?, ?, 'scrypt-v2')`, [accountId, username, salt.toString('hex'), digest.toString('hex'), now, now])
                     return { account: { id: accountId, username, qqUserId: '' }, ...await this._issueSession(accountId, deviceName) }
                 })
             } catch (error) {
@@ -331,8 +335,59 @@ export class MobileAccountStore extends EventEmitter {
                     await this._run("UPDATE mobile_accounts SET password_salt = ?, password_hash = ?, password_kdf = 'scrypt-v2' WHERE account_id = ?",
                         [salt.toString('hex'), digest.toString('hex'), row.account_id])
                 }
+                const now = this.clock()
+                await this._run('UPDATE mobile_accounts SET last_seen_at = ? WHERE account_id = ?', [now, row.account_id])
                 return { account: publicAccount(row), ...await this._issueSession(row.account_id, deviceName) }
             })
+        })
+    }
+    loginWithOnboardingInvite(username, password, deviceName = '', { requiredInviteId = null, serverAccessVersion = 1 } = {}) {
+        return this._op(async () => {
+            try { username = usernameOf(username) } catch { username = '' }
+            const row = await this._get(`SELECT a.*, l.qq_user_id FROM mobile_accounts a
+                LEFT JOIN mobile_qq_links l ON l.account_id = a.account_id WHERE a.username = ?`, [username])
+            if (!await this._passwordMatches(row, password) || row.disabled_at !== null) fail('authentication_failed', '用户名或密码错误')
+            const inviteId = typeof requiredInviteId === 'string' ? requiredInviteId.trim().toLowerCase() : ''
+            if (!/^[0-9a-f-]{36}$/i.test(inviteId)) {
+                fail('invalid_invite_code', '临时接入码无效、已过期或已用完')
+            }
+            return this._transaction(async () => {
+                const now = this.clock()
+                const updated = await this._run(`UPDATE mobile_registration_invites
+                    SET used_count = used_count + 1
+                    WHERE invite_id = ? AND revoked_at IS NULL AND expires_at > ? AND used_count < max_uses`,
+                [inviteId, now])
+                if (updated.changes !== 1) fail('invalid_invite_code', '临时接入码无效、已过期或已用完')
+                if (row.password_kdf !== 'scrypt-v2') {
+                    const salt = randomBytes(16), digest = await this._digest(password, salt)
+                    await this._run("UPDATE mobile_accounts SET password_salt = ?, password_hash = ?, password_kdf = 'scrypt-v2', last_seen_at = ? WHERE account_id = ?",
+                        [salt.toString('hex'), digest.toString('hex'), now, row.account_id])
+                } else {
+                    await this._run('UPDATE mobile_accounts SET last_seen_at = ? WHERE account_id = ?', [now, row.account_id])
+                }
+                const session = await this._issueSession(row.account_id, deviceName)
+                const clientAccessCode = randomBytes(32).toString('base64url')
+                await this._run(`INSERT INTO mobile_client_access_keys (key_id, account_id, token_hash, server_access_version, created_at)
+                    VALUES (?, ?, ?, ?, ?)`,
+                [randomUUID(), row.account_id, digestMobileSecret(clientAccessCode), serverAccessVersion, now])
+                return {
+                    account: publicAccount(row),
+                    ...session,
+                    clientAccessCode
+                }
+            })
+        })
+    }
+    touchAccountLastSeen(accountId, timestamp = this.clock()) {
+        const id = String(accountId ?? '').trim().toLowerCase()
+        if (!/^[0-9a-f-]{36}$/i.test(id)) return Promise.resolve(false)
+        const ts = Number.isFinite(timestamp) && timestamp > 0 ? Math.floor(timestamp) : this.clock()
+        return this._op(async () => {
+            const res = await this._run(
+                'UPDATE mobile_accounts SET last_seen_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < ? THEN ? ELSE last_seen_at END WHERE account_id = ?',
+                [ts, ts, id]
+            )
+            return res.changes > 0
         })
     }
     resumeSession(token, deviceName = '') {
@@ -341,24 +396,32 @@ export class MobileAccountStore extends EventEmitter {
             const row = await this._get('SELECT session_id FROM mobile_account_sessions WHERE token_hash = ?', [hashToken(token)])
             const current = row && await this._session(row.session_id)
             if (!current) return null
-            const next = randomBytes(32).toString('base64url'), expiresAt = this.clock() + SESSION_TTL_MS
+            const now = this.clock()
+            const next = randomBytes(32).toString('base64url'), expiresAt = now + SESSION_TTL_MS
             await this._run(`UPDATE mobile_account_sessions SET token_hash = ?, token_version = token_version + 1,
                 expires_at = ?, device_name = CASE WHEN ? = '' THEN device_name ELSE ? END WHERE session_id = ?`,
             [hashToken(next), expiresAt, deviceOf(deviceName), deviceOf(deviceName), current.sessionId])
+            await this._run('UPDATE mobile_accounts SET last_seen_at = ? WHERE account_id = ?', [now, current.account.id])
             return { ...current, token: next, tokenVersion: current.tokenVersion + 1, expiresAt }
         }))
     }
-    async _replaceServerAccessKey() {
+    async _replaceServerAccessKey({ revokeClientKeys = false, revokeInvites = false } = {}) {
         const token = randomBytes(32).toString('base64url')
+        const shouldRevokeClientKeys = revokeClientKeys === true
+        const shouldRevokeInvites = revokeInvites === true
         const result = await this._transaction(async () => {
             const row = await this._get('SELECT version FROM mobile_server_access WHERE id = 1')
             const version = (row?.version || 0) + 1, updatedAt = this.clock(), tokenHash = digestMobileSecret(token)
             await this._run(`INSERT INTO mobile_server_access (id, token_hash, version, updated_at) VALUES (1, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET token_hash = excluded.token_hash, version = excluded.version, updated_at = excluded.updated_at`,
             [tokenHash, version, updatedAt])
-            await this._run('UPDATE mobile_client_access_keys SET revoked_at = ? WHERE revoked_at IS NULL', [updatedAt])
-            await this._run('UPDATE mobile_registration_invites SET revoked_at = ? WHERE revoked_at IS NULL', [updatedAt])
-            return { tokenHash, version, updatedAt }
+            if (shouldRevokeClientKeys) {
+                await this._run('UPDATE mobile_client_access_keys SET revoked_at = ? WHERE revoked_at IS NULL', [updatedAt])
+            }
+            if (shouldRevokeInvites) {
+                await this._run('UPDATE mobile_registration_invites SET revoked_at = ? WHERE revoked_at IS NULL', [updatedAt])
+            }
+            return { tokenHash, version, updatedAt, revokeClientKeys: shouldRevokeClientKeys, revokeInvites: shouldRevokeInvites }
         })
         // Publish only after commit; never include the plaintext in an event.
         this.emit('server-access-changed', result)
@@ -367,12 +430,12 @@ export class MobileAccountStore extends EventEmitter {
     ensureServerAccessKey() {
         return this._op(async () => {
             const row = await this._get('SELECT token_hash, version, updated_at FROM mobile_server_access WHERE id = 1')
-            if (!row) return this._replaceServerAccessKey()
+            if (!row) return this._replaceServerAccessKey({ revokeClientKeys: false, revokeInvites: false })
             if (!/^[a-f0-9]{64}$/.test(row.token_hash) || !Number.isSafeInteger(row.version) || row.version < 1) throw new Error('Invalid mobile server access key record')
             return { tokenHash: row.token_hash, version: row.version, updatedAt: row.updated_at }
         })
     }
-    rotateServerAccessKey() { return this._op(() => this._replaceServerAccessKey()) }
+    rotateServerAccessKey(options = {}) { return this._op(() => this._replaceServerAccessKey(options)) }
     reserveChatQuota(sessionId, tokenVersion, expectedQq, { accountLimit, serverLimit }) {
         return this._op(() => this._transaction(async () => {
             const session = await this._requireSession(sessionId, tokenVersion)
@@ -580,7 +643,9 @@ export class MobileAccountStore extends EventEmitter {
     listAccountsForAdmin(limit = 200) {
         const safeLimit = Number.isInteger(limit) ? Math.max(1, Math.min(limit, 500)) : 200
         return this._op(async () => {
-            const rows = await this._all(`SELECT a.account_id, a.username, a.created_at, l.qq_user_id, l.created_at AS bound_at
+            const rows = await this._all(`SELECT a.account_id, a.username, a.created_at,
+                    COALESCE(a.last_seen_at, (SELECT MAX(s.created_at) FROM mobile_account_sessions s WHERE s.account_id = a.account_id)) AS last_seen_at,
+                    l.qq_user_id, l.created_at AS bound_at
                 FROM mobile_accounts a
                 LEFT JOIN mobile_qq_links l ON l.account_id = a.account_id
                 WHERE a.disabled_at IS NULL
@@ -591,9 +656,27 @@ export class MobileAccountStore extends EventEmitter {
                 username: row.username,
                 qqUserId: row.qq_user_id || '',
                 createdAt: row.created_at,
+                lastSeenAt: row.last_seen_at || null,
                 boundAt: row.bound_at || null
             }))
         })
+    }
+    deleteAccountByAdmin({ accountId } = {}) {
+        return this._op(() => this._transaction(async () => {
+            const id = String(accountId ?? '').trim().toLowerCase()
+            if (!/^[0-9a-f-]{36}$/i.test(id)) fail('account_not_found', '目标用户不存在')
+            const row = await this._get(`SELECT a.account_id, a.username, l.qq_user_id
+                FROM mobile_accounts a
+                LEFT JOIN mobile_qq_links l ON l.account_id = a.account_id
+                WHERE a.account_id = ?`, [id])
+            if (!row) fail('account_not_found', '目标用户不存在')
+            await this._run('DELETE FROM mobile_accounts WHERE account_id = ?', [id])
+            return {
+                id: row.account_id,
+                username: row.username,
+                qqUserId: row.qq_user_id || ''
+            }
+        }))
     }
     bindAccountQqByAdmin({ accountId, qqUserId } = {}) {
         return this._op(() => this._transaction(async () => {
@@ -956,6 +1039,33 @@ export class MobileAccountStore extends EventEmitter {
             return { inviteId: id, revokedAt }
         }))
     }
+    deleteRegistrationInvite(inviteId) {
+        return this._op(() => this._transaction(async () => {
+            if (typeof inviteId !== 'string' || !/^[0-9a-f-]{36}$/i.test(inviteId.trim())) {
+                fail('invite_not_found', '邀请码记录不存在')
+            }
+            const id = inviteId.trim().toLowerCase()
+            const now = this.clock()
+            const row = await this._get('SELECT invite_id, used_count, expires_at, revoked_at FROM mobile_registration_invites WHERE invite_id = ?', [id])
+            if (!row) fail('invite_not_found', '邀请码记录不存在')
+            if (row.used_count > 0) fail('invite_used_protected', '已使用过的邀请码会保留作审计记录，不支持删除')
+            if (row.revoked_at === null && row.expires_at > now) {
+                fail('invite_still_active', '该邀请码仍在有效期内，请先撤销后再清理')
+            }
+            await this._run('DELETE FROM mobile_registration_invites WHERE invite_id = ?', [id])
+            return { inviteId: id }
+        }))
+    }
+    pruneExpiredUnusedInvites() {
+        return this._op(() => this._transaction(async () => {
+            const now = this.clock()
+            const res = await this._run(
+                'DELETE FROM mobile_registration_invites WHERE used_count = 0 AND revoked_at IS NULL AND expires_at <= ?',
+                [now]
+            )
+            return { deletedCount: res.changes || 0 }
+        }))
+    }
     verifyHandshakeCredential(authHeader, serverAccessKey) {
         if (matchesMobileAccessKey(authHeader, serverAccessKey)) {
             return Promise.resolve({ scope: 'global', accessVersion: serverAccessKey.version })
@@ -969,14 +1079,14 @@ export class MobileAccountStore extends EventEmitter {
             const clientKey = await this._get(`SELECT k.key_id, k.account_id, k.server_access_version, a.disabled_at
                 FROM mobile_client_access_keys k
                 JOIN mobile_accounts a ON a.account_id = k.account_id
-                WHERE k.token_hash = ? AND k.revoked_at IS NULL AND k.server_access_version = ?`,
-            [tokenHash, serverAccessKey?.version || 0])
+                WHERE k.token_hash = ? AND k.revoked_at IS NULL`,
+            [tokenHash])
             if (clientKey && clientKey.disabled_at === null) {
                 return {
                     scope: 'client_key',
                     keyId: clientKey.key_id,
                     accountId: clientKey.account_id,
-                    accessVersion: clientKey.server_access_version
+                    accessVersion: serverAccessKey?.version || 0
                 }
             }
             const invite = await this._get(`SELECT invite_id, created_at, expires_at
@@ -1023,8 +1133,8 @@ export class MobileAccountStore extends EventEmitter {
                         WHERE invite_id = ? AND revoked_at IS NULL AND expires_at > ? AND used_count < max_uses`,
                     [invite.invite_id, now])
                     if (updated.changes !== 1) fail('invalid_invite_code', '邀请码无效、已过期或已用完')
-                    await this._run(`INSERT INTO mobile_accounts (account_id, username, password_salt, password_hash, created_at, password_kdf)
-                        VALUES (?, ?, ?, ?, ?, 'scrypt-v2')`, [accountId, username, salt.toString('hex'), digest.toString('hex'), now])
+                    await this._run(`INSERT INTO mobile_accounts (account_id, username, password_salt, password_hash, created_at, last_seen_at, password_kdf)
+                        VALUES (?, ?, ?, ?, ?, ?, 'scrypt-v2')`, [accountId, username, salt.toString('hex'), digest.toString('hex'), now, now])
                     if (preboundQq) {
                         await this._run('INSERT INTO mobile_qq_links (account_id, qq_user_id, created_at) VALUES (?, ?, ?)', [accountId, preboundQq, now])
                         await this._run('DELETE FROM mobile_qq_pairing_tokens WHERE qq_user_id = ?', [preboundQq])
