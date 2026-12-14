@@ -10,7 +10,13 @@ import { PLUGIN_MOBILE_ACCOUNT_DB_FILE } from './plugin_paths.js'
 
 const scrypt = promisify(scryptCallback)
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
-const BACKUP_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const DAY_MS = 24 * 60 * 60 * 1000
+const BACKUP_SESSION_TTL_MS = 7 * DAY_MS
+export const MIN_BACKUP_SESSION_TTL_DAYS = 1
+export const MAX_BACKUP_SESSION_TTL_DAYS = 365
+export const MAX_ACTIVE_BACKUP_SESSIONS = 5
+const SESSION_KIND_DEVICE = 'device'
+const SESSION_KIND_BACKUP = 'backup'
 const PAIRING_TTL_MS = 5 * 60 * 1000
 export const DEFAULT_INVITE_TTL_MS = 5 * 60 * 1000
 export const MIN_INVITE_TTL_MS = 60 * 1000
@@ -122,6 +128,7 @@ export class MobileAccountStore extends EventEmitter {
                 session_id TEXT PRIMARY KEY,
                 account_id TEXT NOT NULL REFERENCES mobile_accounts(account_id) ON DELETE CASCADE,
                 token_hash TEXT NOT NULL UNIQUE, token_version INTEGER NOT NULL DEFAULT 1,
+                session_kind TEXT NOT NULL DEFAULT 'device',
                 device_name TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL, revoked_at INTEGER
             );
@@ -206,6 +213,9 @@ export class MobileAccountStore extends EventEmitter {
         if (!columns.some(row => row.name === 'token_version')) {
             await this._exec('ALTER TABLE mobile_account_sessions ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1')
         }
+        if (!columns.some(row => row.name === 'session_kind')) {
+            await this._exec("ALTER TABLE mobile_account_sessions ADD COLUMN session_kind TEXT NOT NULL DEFAULT 'device'")
+        }
         const accountColumns = await this._all('PRAGMA table_info(mobile_accounts)')
         if (!accountColumns.some(row => row.name === 'password_kdf')) {
             await this._exec("ALTER TABLE mobile_accounts ADD COLUMN password_kdf TEXT NOT NULL DEFAULT 'scrypt-v1'")
@@ -273,33 +283,63 @@ export class MobileAccountStore extends EventEmitter {
         const expected = row ? Buffer.from(row.password_hash, 'hex') : Buffer.alloc(64)
         return actual.length === expected.length && timingSafeEqual(actual, expected) && valid && Boolean(row)
     }
-    async _issueSession(accountId, deviceName, { ttlMs = SESSION_TTL_MS, keepSessionId = null } = {}) {
-        const now = this.clock()
-        // Keep a bounded number of device sessions per account, removing old revoked/expired rows.
-        await this._run('DELETE FROM mobile_account_sessions WHERE account_id = ? AND (revoked_at IS NOT NULL OR expires_at <= ?)', [accountId, now])
+    async _pruneDeviceSessions(accountId, now, keepSessionId = null, maxOther = 9) {
         if (keepSessionId) {
             await this._run(`UPDATE mobile_account_sessions SET revoked_at = ? WHERE session_id IN (
-                SELECT session_id FROM mobile_account_sessions WHERE account_id = ? AND revoked_at IS NULL AND session_id != ?
-                ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 8
-            )`, [now, accountId, keepSessionId])
+                SELECT session_id FROM mobile_account_sessions
+                WHERE account_id = ? AND revoked_at IS NULL AND session_kind = ? AND session_id != ?
+                ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
+            )`, [now, accountId, SESSION_KIND_DEVICE, keepSessionId, maxOther])
         } else {
             await this._run(`UPDATE mobile_account_sessions SET revoked_at = ? WHERE session_id IN (
-                SELECT session_id FROM mobile_account_sessions WHERE account_id = ? AND revoked_at IS NULL
-                ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 9
-            )`, [now, accountId])
+                SELECT session_id FROM mobile_account_sessions
+                WHERE account_id = ? AND revoked_at IS NULL AND session_kind = ?
+                ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
+            )`, [now, accountId, SESSION_KIND_DEVICE, maxOther])
         }
-        const sessionId = randomUUID(), token = randomBytes(32).toString('base64url'), expiresAt = now + ttlMs
+    }
+    async _issueSession(accountId, deviceName, {
+        ttlMs = SESSION_TTL_MS,
+        keepSessionId = null,
+        sessionKind = SESSION_KIND_DEVICE,
+        neverExpires = false
+    } = {}) {
+        const now = this.clock()
+        const kind = sessionKind === SESSION_KIND_BACKUP ? SESSION_KIND_BACKUP : SESSION_KIND_DEVICE
+        const isNeverExpires = kind === SESSION_KIND_BACKUP && neverExpires === true
+        // Remove already revoked or time-expired rows (expires_at = 0 denotes non-expiring backup tokens).
+        await this._run('DELETE FROM mobile_account_sessions WHERE account_id = ? AND (revoked_at IS NOT NULL OR (expires_at > 0 AND expires_at <= ?))', [accountId, now])
+        if (kind === SESSION_KIND_BACKUP) {
+            // Backup transfer tokens live in an isolated pool so routine device logins never evict them,
+            // and issuing backup tokens never evicts active device sessions.
+            await this._run(`UPDATE mobile_account_sessions SET revoked_at = ? WHERE session_id IN (
+                SELECT session_id FROM mobile_account_sessions
+                WHERE account_id = ? AND revoked_at IS NULL AND session_kind = ?
+                ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?
+            )`, [now, accountId, SESSION_KIND_BACKUP, MAX_ACTIVE_BACKUP_SESSIONS - 1])
+        } else {
+            await this._pruneDeviceSessions(accountId, now, keepSessionId, keepSessionId ? 8 : 9)
+        }
+        const sessionId = randomUUID(), token = randomBytes(32).toString('base64url')
+        const expiresAt = isNeverExpires ? 0 : now + ttlMs
         await this._run(`INSERT INTO mobile_account_sessions
-            (session_id, account_id, token_hash, device_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
-        [sessionId, accountId, hashToken(token), deviceOf(deviceName), now, expiresAt])
-        return { sessionId, token, expiresAt, tokenVersion: 1 }
+            (session_id, account_id, token_hash, session_kind, device_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [sessionId, accountId, hashToken(token), kind, deviceOf(deviceName), now, expiresAt])
+        return { sessionId, token, expiresAt, neverExpires: isNeverExpires, sessionKind: kind, tokenVersion: 1 }
     }
     async _session(sessionId) {
         const row = await this._get(`SELECT s.*, a.username, a.disabled_at, l.qq_user_id
             FROM mobile_account_sessions s JOIN mobile_accounts a ON a.account_id = s.account_id
             LEFT JOIN mobile_qq_links l ON l.account_id = a.account_id WHERE s.session_id = ?`, [sessionId])
-        if (!row || row.revoked_at !== null || row.disabled_at !== null || row.expires_at <= this.clock()) return null
-        return { sessionId: row.session_id, tokenVersion: row.token_version, expiresAt: row.expires_at, account: publicAccount(row) }
+        if (!row || row.revoked_at !== null || row.disabled_at !== null || (row.expires_at > 0 && row.expires_at <= this.clock())) return null
+        return {
+            sessionId: row.session_id,
+            tokenVersion: row.token_version,
+            expiresAt: row.expires_at,
+            neverExpires: row.expires_at === 0,
+            sessionKind: row.session_kind || SESSION_KIND_DEVICE,
+            account: publicAccount(row)
+        }
     }
     async _requireSession(sessionId, tokenVersion) {
         const session = await this._session(sessionId)
@@ -398,11 +438,22 @@ export class MobileAccountStore extends EventEmitter {
             if (!current) return null
             const now = this.clock()
             const next = randomBytes(32).toString('base64url'), expiresAt = now + SESSION_TTL_MS
+            const promotedFromBackup = current.sessionKind === SESSION_KIND_BACKUP
             await this._run(`UPDATE mobile_account_sessions SET token_hash = ?, token_version = token_version + 1,
-                expires_at = ?, device_name = CASE WHEN ? = '' THEN device_name ELSE ? END WHERE session_id = ?`,
-            [hashToken(next), expiresAt, deviceOf(deviceName), deviceOf(deviceName), current.sessionId])
+                session_kind = ?, expires_at = ?, device_name = CASE WHEN ? = '' THEN device_name ELSE ? END WHERE session_id = ?`,
+            [hashToken(next), SESSION_KIND_DEVICE, expiresAt, deviceOf(deviceName), deviceOf(deviceName), current.sessionId])
+            if (promotedFromBackup) {
+                await this._pruneDeviceSessions(current.account.id, now, current.sessionId, 9)
+            }
             await this._run('UPDATE mobile_accounts SET last_seen_at = ? WHERE account_id = ?', [now, current.account.id])
-            return { ...current, token: next, tokenVersion: current.tokenVersion + 1, expiresAt }
+            return {
+                ...current,
+                token: next,
+                tokenVersion: current.tokenVersion + 1,
+                expiresAt,
+                neverExpires: false,
+                sessionKind: SESSION_KIND_DEVICE
+            }
         }))
     }
     async _replaceServerAccessKey({ revokeClientKeys = false, revokeInvites = false } = {}) {
@@ -475,9 +526,17 @@ export class MobileAccountStore extends EventEmitter {
     listSessions(sessionId, tokenVersion) {
         return this._op(async () => {
             const session = await this._requireSession(sessionId, tokenVersion)
-            return (await this._all(`SELECT session_id, device_name, created_at, expires_at FROM mobile_account_sessions
-                WHERE account_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at DESC`, [session.account.id, this.clock()]))
-                .map(row => ({ sessionId: row.session_id, deviceName: row.device_name, createdAt: row.created_at, expiresAt: row.expires_at, current: row.session_id === sessionId }))
+            return (await this._all(`SELECT session_id, session_kind, device_name, created_at, expires_at FROM mobile_account_sessions
+                WHERE account_id = ? AND revoked_at IS NULL AND (expires_at = 0 OR expires_at > ?) ORDER BY created_at DESC, rowid DESC`, [session.account.id, this.clock()]))
+                .map(row => ({
+                    sessionId: row.session_id,
+                    sessionKind: row.session_kind || SESSION_KIND_DEVICE,
+                    deviceName: row.device_name,
+                    createdAt: row.created_at,
+                    expiresAt: row.expires_at,
+                    neverExpires: row.expires_at === 0,
+                    current: row.session_id === sessionId
+                }))
         })
     }
     revokeSession(sessionId, targetId, tokenVersion) {
@@ -487,15 +546,50 @@ export class MobileAccountStore extends EventEmitter {
                 WHERE session_id = ? AND account_id = ? AND revoked_at IS NULL`, [this.clock(), targetId, session.account.id])).changes > 0
         })
     }
-    issueBackupSession(sessionId, tokenVersion, deviceName = '') {
+    revokeAllBackupSessions(sessionId, tokenVersion) {
         return this._op(() => this._transaction(async () => {
             const session = await this._requireSession(sessionId, tokenVersion)
-            const label = deviceOf(deviceName) || 'ANO 配置备份'
+            const now = this.clock()
+            const rows = await this._all(
+                `SELECT session_id FROM mobile_account_sessions
+                 WHERE account_id = ? AND session_kind = ? AND revoked_at IS NULL AND (expires_at = 0 OR expires_at > ?)`,
+                [session.account.id, SESSION_KIND_BACKUP, now]
+            )
+            if (rows.length === 0) return { revokedCount: 0, sessionIds: [] }
+            await this._run(
+                `UPDATE mobile_account_sessions SET revoked_at = ?
+                 WHERE account_id = ? AND session_kind = ? AND revoked_at IS NULL`,
+                [now, session.account.id, SESSION_KIND_BACKUP]
+            )
+            return { revokedCount: rows.length, sessionIds: rows.map(r => r.session_id) }
+        }))
+    }
+    issueBackupSession(sessionId, tokenVersion, deviceName = '', { ttlDays, neverExpires } = {}) {
+        return this._op(() => this._transaction(async () => {
+            const session = await this._requireSession(sessionId, tokenVersion)
+            if (neverExpires !== undefined && typeof neverExpires !== 'boolean') {
+                fail('invalid_backup_ttl', '备份令牌有效期参数无效')
+            }
+            const isNeverExpires = neverExpires === true
+            let ttlMs = BACKUP_SESSION_TTL_MS
+            if (isNeverExpires) {
+                if (ttlDays !== undefined && ttlDays !== null) {
+                    fail('invalid_backup_ttl', '长期有效与指定天数不能同时设置')
+                }
+                ttlMs = 0
+            } else if (ttlDays !== undefined && ttlDays !== null) {
+                if (!Number.isInteger(ttlDays) || ttlDays < MIN_BACKUP_SESSION_TTL_DAYS || ttlDays > MAX_BACKUP_SESSION_TTL_DAYS) {
+                    fail('invalid_backup_ttl', `备份令牌有效期须为 ${MIN_BACKUP_SESSION_TTL_DAYS}–${MAX_BACKUP_SESSION_TTL_DAYS} 天或选择长期有效`)
+                }
+                ttlMs = ttlDays * DAY_MS
+            }
+            const label = deviceOf(deviceName) || 'AN0 配置备份'
             return {
                 account: session.account,
                 ...await this._issueSession(session.account.id, label, {
-                    ttlMs: BACKUP_SESSION_TTL_MS,
-                    keepSessionId: session.sessionId
+                    ttlMs,
+                    sessionKind: SESSION_KIND_BACKUP,
+                    neverExpires: isNeverExpires
                 })
             }
         }))

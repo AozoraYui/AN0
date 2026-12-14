@@ -180,7 +180,8 @@ const FIELDS = {
     'account.qq_bind_challenge': ['qq'],
     'account.sessions': [],
     'account.revoke_session': ['session_id'],
-    'account.backup_session': ['device_name'],
+    'account.backup_session': ['device_name', 'ttl_days', 'never_expires'],
+    'account.revoke_backup_sessions': [],
     'account.logout': [],
     'account.rename': ['username'],
     'account.change_password': ['current_password', 'new_password'],
@@ -1367,7 +1368,7 @@ export class MobileWsServer {
                 draw_available: this.availableDrawModelGroups
             },
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
-            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesDirectUrl || this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, admin_user_management: true, onboarding_login: true, invite_prune_expired: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, password_change: true, username_change: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, request_id_required: true } })
+            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesDirectUrl || this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, admin_user_management: true, onboarding_login: true, invite_prune_expired: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, password_change: true, username_change: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, backup_session_ttl: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, request_id_required: true } })
     }
     _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
     notifyAccountBound(account, { except = null } = {}) {
@@ -1550,8 +1551,8 @@ export class MobileWsServer {
         const allowed = new Set(['type', 'request_id', ...FIELDS[message.type]])
         if (Object.keys(message).some(key => !allowed.has(key))) { this._error(socket, message, 'unsupported_fields'); return }
         const arrayFields = new Set(['chat.send.images', 'chat.image_upload.start.images'])
-        const numericFields = new Set(['admin.invite.create.max_uses', 'admin.invite.create.ttl_minutes', 'admin.invite.create.ttl_seconds', 'chat.image_upload.chunk.image_index', 'chat.image_upload.chunk.offset', 'chat.history.before_id', 'chat.history.after_id', 'chat.history.limit', 'chat.history.search.before_id', 'chat.history.search.limit', 'chat.history.around.target_id', 'chat.history.around.before', 'chat.history.around.after', 'chat.history.sync_range.start_id', 'chat.history.sync_range.end_id', 'chat.history.sync_range.after_id', 'chat.history.sync_range.limit'])
-        const booleanFields = new Set(['chat.send.allow_draw', 'chat.send.draw_only'])
+        const numericFields = new Set(['account.backup_session.ttl_days', 'admin.invite.create.max_uses', 'admin.invite.create.ttl_minutes', 'admin.invite.create.ttl_seconds', 'chat.image_upload.chunk.image_index', 'chat.image_upload.chunk.offset', 'chat.history.before_id', 'chat.history.after_id', 'chat.history.limit', 'chat.history.search.before_id', 'chat.history.search.limit', 'chat.history.around.target_id', 'chat.history.around.before', 'chat.history.around.after', 'chat.history.sync_range.start_id', 'chat.history.sync_range.end_id', 'chat.history.sync_range.after_id', 'chat.history.sync_range.limit'])
+        const booleanFields = new Set(['chat.send.allow_draw', 'chat.send.draw_only', 'account.backup_session.never_expires'])
         if (FIELDS[message.type].some(key => {
             if (message[key] === undefined) return false
             const fieldPath = `${message.type}.${key}`
@@ -1710,12 +1711,29 @@ export class MobileWsServer {
                 case 'account.info': reply({ type: 'account.info', account: this._accountPayload(session.account), memory: memoryPayload(session.account) }); return
                 case 'account.sessions': {
                     const sessions = await this.accountStore.listSessions(session.sessionId, session.tokenVersion)
-                    reply({ type: 'account.sessions', sessions: sessions.map(item => ({ id: item.sessionId, device_name: item.deviceName, created_at: item.createdAt, expires_at: item.expiresAt, current: item.current })) }); return
+                    reply({
+                        type: 'account.sessions',
+                        sessions: sessions.map(item => ({
+                            id: item.sessionId,
+                            kind: item.sessionKind,
+                            device_name: item.deviceName,
+                            created_at: item.createdAt,
+                            expires_at: item.expiresAt,
+                            never_expires: Boolean(item.neverExpires),
+                            current: item.current
+                        }))
+                    }); return
                 }
                 case 'account.backup_session': {
                     if (!message.request_id) { this._error(socket, message, 'request_id_required'); return }
                     if (message.device_name !== undefined && message.device_name.length > 80) {
                         this._error(socket, message, 'invalid_field_length'); return
+                    }
+                    if (message.never_expires === true && message.ttl_days !== undefined) {
+                        this._error(socket, message, 'invalid_backup_ttl', '长期有效与指定天数不能同时设置'); return
+                    }
+                    if (message.ttl_days !== undefined && (!Number.isInteger(message.ttl_days) || message.ttl_days < 1 || message.ttl_days > 365)) {
+                        this._error(socket, message, 'invalid_backup_ttl', '备份令牌有效期须为 1–365 天或选择长期有效'); return
                     }
                     if (!this._limit('backup-session-account', session.account.id, 5, 10 * 60000)
                         || !this._limit('backup-session-ip', state.peer, 10, 10 * 60000)) {
@@ -1724,14 +1742,34 @@ export class MobileWsServer {
                     const issued = await this.accountStore.issueBackupSession(
                         session.sessionId,
                         session.tokenVersion,
-                        message.device_name || 'ANO 配置备份'
+                        message.device_name || 'AN0 配置备份',
+                        { ttlDays: message.ttl_days, neverExpires: message.never_expires }
                     )
                     this._audit('backup_session_issued', state.peer)
                     reply({
                         type: 'account.backup_session',
                         account: this._accountPayload(issued.account),
-                        session: { id: issued.sessionId, token: issued.token, expires_at: issued.expiresAt }
+                        session: {
+                            id: issued.sessionId,
+                            kind: issued.sessionKind,
+                            token: issued.token,
+                            expires_at: issued.expiresAt,
+                            never_expires: Boolean(issued.neverExpires)
+                        }
                     })
+                    return
+                }
+                case 'account.revoke_backup_sessions': {
+                    const result = await this.accountStore.revokeAllBackupSessions(session.sessionId, session.tokenVersion)
+                    this._audit('backup_sessions_revoked', state.peer)
+                    reply({
+                        type: 'account.backup_sessions_revoked',
+                        revoked_count: result.revokedCount,
+                        session_ids: result.sessionIds
+                    })
+                    for (const id of result.sessionIds) {
+                        this.invalidateSessions({ sessionId: id })
+                    }
                     return
                 }
                 case 'account.revoke_session': {

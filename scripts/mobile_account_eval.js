@@ -160,8 +160,68 @@ try {
     assert.equal(await store.resumeSession(freshBackup.token, 'Replay Phone'), null)
     // Unused backup session expires after 7 days
     const expiringBackup = await store.issueBackupSession(bobPrimaryRotated.sessionId, bobPrimaryRotated.tokenVersion, 'Expiring Backup')
+    assert.equal(expiringBackup.sessionKind, 'backup')
+    assert.equal(expiringBackup.neverExpires, false)
     now += 8 * 24 * 60 * 60 * 1000
     assert.equal(await store.resumeSession(expiringBackup.token), null)
+
+    // Custom TTL (30d / 90d), never-expiring backup session, isolated pool (device logins never evict backups),
+    // single-use promotion to normal device session, password-change revocation & revokeAllBackupSessions
+    const bobLatest = await store.login('bob', 'bob-password-123', 'Primary Phone')
+    const backup30d = await store.issueBackupSession(bobLatest.sessionId, bobLatest.tokenVersion, 'Backup 30d', { ttlDays: 30 })
+    assert.equal(backup30d.expiresAt - now, 30 * 24 * 60 * 60 * 1000)
+    assert.equal(backup30d.neverExpires, false)
+    assert.equal(backup30d.sessionKind, 'backup')
+
+    const backupForever = await store.issueBackupSession(bobLatest.sessionId, bobLatest.tokenVersion, 'Forever Backup', { neverExpires: true })
+    assert.equal(backupForever.expiresAt, 0)
+    assert.equal(backupForever.neverExpires, true)
+    assert.equal(backupForever.sessionKind, 'backup')
+
+    // Invalid TTL rejections
+    await assert.rejects(store.issueBackupSession(bobLatest.sessionId, bobLatest.tokenVersion, 'Bad 0', { ttlDays: 0 }), errorCode('invalid_backup_ttl'))
+    await assert.rejects(store.issueBackupSession(bobLatest.sessionId, bobLatest.tokenVersion, 'Bad 366', { ttlDays: 366 }), errorCode('invalid_backup_ttl'))
+    await assert.rejects(store.issueBackupSession(bobLatest.sessionId, bobLatest.tokenVersion, 'Bad combo', { ttlDays: 30, neverExpires: true }), errorCode('invalid_backup_ttl'))
+
+    // Routine device logins (15 times > 10 device cap) MUST NOT evict isolated backup tokens!
+    let latestDevice = bobLatest
+    for (let i = 0; i < 15; i++) {
+        latestDevice = await store.login('bob', 'bob-password-123', `Routine Device ${i}`)
+    }
+    const sessionsBefore = await store.listSessions(latestDevice.sessionId, latestDevice.tokenVersion)
+    assert.ok(sessionsBefore.some(s => s.sessionId === backupForever.sessionId && s.sessionKind === 'backup' && s.neverExpires === true))
+    assert.ok(sessionsBefore.some(s => s.sessionId === backup30d.sessionId && s.sessionKind === 'backup' && s.neverExpires === false))
+    assert.ok(sessionsBefore.filter(s => s.sessionKind === 'device').length <= 10)
+
+    // Advance 400 days: 30d backup expires, never-expiring backup remains valid and promotes to single-use device session
+    now += 400 * 24 * 60 * 60 * 1000
+    assert.equal(await store.resumeSession(backup30d.token, 'Late Phone'), null)
+    const promoted = await store.resumeSession(backupForever.token, 'New Phone After Year')
+    assert.ok(promoted && promoted.sessionId === backupForever.sessionId)
+    assert.equal(promoted.sessionKind, 'device')
+    assert.equal(promoted.neverExpires, false)
+    assert.equal(promoted.expiresAt - now, 30 * 24 * 60 * 60 * 1000)
+    // Replay of consumed forever backup token MUST fail
+    assert.equal(await store.resumeSession(backupForever.token, 'Replay Phone'), null)
+
+    // Backup pool cap (5) & revokeAllBackupSessions only revokes backup tokens, keeping caller device alive
+    const bPool = []
+    for (let i = 0; i < 7; i++) {
+        bPool.push(await store.issueBackupSession(promoted.sessionId, promoted.tokenVersion, `Pool-${i}`, { neverExpires: true }))
+    }
+    const listedPool = await store.listSessions(promoted.sessionId, promoted.tokenVersion)
+    assert.equal(listedPool.filter(s => s.sessionKind === 'backup').length, 5)
+    assert.equal(await store.resumeSession(bPool[0].token), null)
+    const revokedAll = await store.revokeAllBackupSessions(promoted.sessionId, promoted.tokenVersion)
+    assert.equal(revokedAll.revokedCount, 5)
+    assert.ok(await store.getSession(promoted.sessionId))
+    assert.equal(await store.resumeSession(bPool.at(-1).token), null)
+
+    // Password change MUST also revoke never-expiring backup tokens
+    const prePwChangeBackup = await store.issueBackupSession(promoted.sessionId, promoted.tokenVersion, 'Pre-Change', { neverExpires: true })
+    const afterPwChange = await store.changePassword(promoted.sessionId, 'bob-password-123', 'bob-password-456', promoted.tokenVersion)
+    assert.equal(await store.resumeSession(prePwChangeBackup.token), null)
+    await store.changePassword(afterPwChange.sessionId, 'bob-password-456', 'bob-password-123', afterPwChange.tokenVersion)
 
     // Self-service QQ bind challenge & invite pre-bound QQ tests
     assert.equal(isMobileQqBindControlMessage('#an0绑定 alice 7H3K-9P2M'), true)

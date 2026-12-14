@@ -2236,6 +2236,48 @@ try {
         const replayErr = await replayPhone.wait('error', 'mig-replay')
         assert.equal(replayErr.code, 'authentication_failed')
         replayPhone.terminate()
+
+        // Custom TTL (90d) and never_expires backup sessions + listing kind + revoke_backup_sessions
+        assert.equal(oldHello.features.backup_session_ttl, true)
+        newPhone.send({ type: 'account.backup_session', device_name: 'AN0 90天备份', ttl_days: 90, request_id: 'mig-bak-90d' })
+        const bak90 = await newPhone.wait('account.backup_session', 'mig-bak-90d')
+        assert.equal(bak90.session.kind, 'backup')
+        assert.equal(bak90.session.never_expires, false)
+        assert.ok(bak90.session.expires_at > Date.now() + 80 * 86400_000)
+
+        newPhone.send({ type: 'account.backup_session', device_name: 'AN0 长期备份', never_expires: true, request_id: 'mig-bak-forever' })
+        const bakForever = await newPhone.wait('account.backup_session', 'mig-bak-forever')
+        assert.equal(bakForever.session.kind, 'backup')
+        assert.equal(bakForever.session.never_expires, true)
+        assert.equal(bakForever.session.expires_at, 0)
+
+        // Reject invalid ttl_days / conflicting never_expires + ttl_days
+        newPhone.send({ type: 'account.backup_session', ttl_days: 999, request_id: 'mig-bak-bad1' })
+        assert.equal((await newPhone.wait('error', 'mig-bak-bad1')).code, 'invalid_backup_ttl')
+        newPhone.send({ type: 'account.backup_session', ttl_days: 30, never_expires: true, request_id: 'mig-bak-bad2' })
+        assert.equal((await newPhone.wait('error', 'mig-bak-bad2')).code, 'invalid_backup_ttl')
+
+        // account.sessions lists both device and backup sessions with kind & never_expires
+        newPhone.send({ type: 'account.sessions', request_id: 'mig-sessions-1' })
+        const sessResp = await newPhone.wait('account.sessions', 'mig-sessions-1')
+        assert.ok(sessResp.sessions.some(s => s.id === bak90.session.id && s.kind === 'backup' && s.never_expires === false))
+        assert.ok(sessResp.sessions.some(s => s.id === bakForever.session.id && s.kind === 'backup' && s.never_expires === true && s.expires_at === 0))
+        assert.ok(sessResp.sessions.some(s => s.id === newAuth.session.id && s.kind === 'device' && s.current === true))
+
+        // Revoke all unused backup sessions atomically without disconnecting current device
+        newPhone.send({ type: 'account.revoke_backup_sessions', request_id: 'mig-revoke-all' })
+        const revokedAll = await newPhone.wait('account.backup_sessions_revoked', 'mig-revoke-all')
+        assert.equal(revokedAll.revoked_count, 2)
+        newPhone.send({ type: 'account.sessions', request_id: 'mig-sessions-2' })
+        const sessAfter = await newPhone.wait('account.sessions', 'mig-sessions-2')
+        assert.equal(sessAfter.sessions.filter(s => s.kind === 'backup').length, 0)
+
+        // Revoked never-expiring backup token must fail on resume
+        const deniedPhone = await backupFixture.connect()
+        await deniedPhone.wait('server.hello')
+        deniedPhone.send({ type: 'account.session', token: bakForever.session.token, device_name: 'Denied', request_id: 'mig-denied' })
+        assert.equal((await deniedPhone.wait('error', 'mig-denied')).code, 'authentication_failed')
+        deniedPhone.terminate()
         newPhone.terminate()
     } finally { await backupFixture.cleanup() }
 

@@ -59,7 +59,7 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
 | 限时临时接入码 | 仅允许受邀新用户在窗口期内握手并执行 `account.register`（禁止登录已有账号或重置密码） | 管理员在客户端签发邀请码时配套生成；**默认 5 分钟、支持 1 分钟–7 天自定义窗口期**，用满次数、管理员撤销或切为 `closed` 时立即 401 |
 | 限时注册邀请码 | 证明有权在 `invite_only` 或临时接入连接上创建普通用户账号 | 格式 `AN0-XXXX-XXXX-XXXX`，**与临时接入码同步窗口期（1 分钟–7 天）**、可设 1–10 次；用户名冲突或密码不合规等失败不会扣减次数 |
 | 账号专属接入凭据 (`client_access_code`) | 受邀注册成功后自动签发并替换客户端本地临时接入码；**仅允许该账号自身登录、续期与找回密码**，禁止注册新账号或登录其他账号 | 注册成功时单次返回客户端加密保存；随全局服务器接入码轮换或账号停用同步作废 |
-| 账号设备会话 token | 认证某个账号、某台设备的登录态；每次 `account.session` 续期自动轮换 | 登录/注册/续期返回，30 天有效，每账号最多 10 个活跃会话；另支持通过 `account.backup_session` 签发 7 天有效的独立备份迁移会话 |
+| 账号设备会话 token | 认证某个账号、某台设备的登录态；每次 `account.session` 续期自动轮换 | 登录/注册/续期返回，30 天有效，每账号最多 10 个常规设备会话；另支持通过 `account.backup_session` 在独立隔离池（每账号最多 5 条）中签发自定义有效期（默认 7 天、支持 1–365 天或长期有效、导入一次后单次轮换转为常规设备会话）的备份迁移令牌 |
 | QQ 一次性绑定码 / 密码恢复码 | 分别用于绑定指定 QQ 共享记忆、或在忘记密码时重置登录密码 | 均由主人在 QQ 发送管理指令生成并仅在服务器控制台输出；绑定码 5 分钟有效，恢复码 10 分钟有效，均限用一次 |
 
 全局接入码重置会立即中断所有旧连接和正在生成的任务，同时作废所有已签发的个人 `client_access_code` 与未过期邀请码；账号与设备会话本身保留（持有新接入码即可续期）。普通插件日志、QQ 回复、`server.hello`、邀请列表与状态查询绝不返回任何凭据明文。
@@ -116,6 +116,7 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
     "approval_modes": true,
     "interactive_approval": true,
     "backup_session": true,
+    "backup_session_ttl": true,
     "invite_codes": true,
     "streaming": false,
     "history_pagination": true,
@@ -353,13 +354,18 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
 
 ## 设备会话、改密与加密备份迁移会话
 
-- **查看设备会话**：`{"type":"account.sessions","request_id":"sessions-1"}` → 返回 `account.sessions`（绝不含明文 token）。
-- **撤销指定设备会话**：`{"type":"account.revoke_session","session_id":"target-uuid","request_id":"revoke-1"}` → 返回 `account.session_revoked`，目标在线连接立即收到 `account.invalidated` 并断开。
-- **签发独立备份迁移会话**（`features.backup_session: true`）：
+- **查看设备会话与迁移令牌**：`{"type":"account.sessions","request_id":"sessions-1"}` → 返回 `account.sessions`（每条含 `id`、`kind`（`"device"` 或 `"backup"`）、`device_name`、`created_at`、`expires_at`（长期有效为 `0`）、`never_expires`、`current`，绝不含明文 token）。
+- **撤销指定会话 / 迁移令牌**：`{"type":"account.revoke_session","session_id":"target-uuid","request_id":"revoke-1"}` → 返回 `account.session_revoked`，若目标为在线设备会话则立即断开。
+- **一键撤销全部未使用迁移令牌**：`{"type":"account.revoke_backup_sessions","request_id":"revoke-bak-all"}` → 仅作废本账号所有 `kind = "backup"` 的未使用迁移令牌，不影响当前及其他在线设备，返回 `account.backup_sessions_revoked`（`revoked_count`、`session_ids`）。
+- **签发独立备份迁移令牌**（`features.backup_session: true`，自定义时长见 `features.backup_session_ttl: true`）：
   ```json
-  {"type":"account.backup_session","device_name":"AN0 配置备份","request_id":"bak-1"}
+  {"type":"account.backup_session","device_name":"AN0 配置备份","ttl_days":30,"request_id":"bak-1"}
   ```
-  为客户端导出 `.an0bak` 加密配置包专门签发一条独立的设备会话（有效期 7 天），返回 `account.backup_session`（含 `account` 与新 `session`）。这样新手机导入备份恢复登录态时，**不会顶掉旧手机当前正在使用的旋转会话 token**。
+  或签发长期有效（未导入前不过期）：
+  ```json
+  {"type":"account.backup_session","device_name":"AN0 配置备份","never_expires":true,"request_id":"bak-2"}
+  ```
+  未传 `ttl_days` / `never_expires` 时默认 7 天；`ttl_days` 允许 `1–365` 天且与 `never_expires: true` 互斥。迁移令牌保存在独立隔离池（每账号最多 5 条，不被日常设备登录挤掉，也不会挤掉在线设备）；新设备导入消费一次后立即单次轮换并转为常规 30 天设备会话，原令牌作废；修改密码、重置密码或删号时所有迁移令牌自动同步作废。
 - **退出当前设备**：`{"type":"account.logout","request_id":"logout-1"}` → 撤销当前会话并关闭连接。
 - **自助修改用户名**：`{"type":"account.rename","username":"new_name","request_id":"rn-1"}` → 校验格式（3–32 位字母/数字/`._-`）与唯一性（大小写不敏感），返回 `account.renamed` 并向同账号其他在线设备静默推送 `account.changed`（不中断会话或历史记忆，不需密码，每 10 分钟最多 3 次）。
 - **已登录修改密码**：`{"type":"account.change_password","current_password":"...","new_password":"...","request_id":"pwd-1"}` → 校验当前密码（错误返回 `invalid_current_password` 且不断开当前会话）及新旧密码不同（相同返回 `password_unchanged`），成功后撤销其他设备旧会话并向当前设备签发新 `account.authenticated`；忘记密码时可通过 `#ai移动端找回码 用户名` + `account.password_reset` 重置。
