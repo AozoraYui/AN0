@@ -209,7 +209,9 @@ const FIELDS = {
     'chat.history.sync_manifest': ['scope'],
     'chat.history.sync_range': ['start_id', 'end_id', 'after_id', 'limit', 'scope'],
     'chat.media.get': ['media_id'],
-    'models.group_status': ['category', 'group']
+    'models.group_status': ['category', 'group'],
+    'admin.models.test': ['category', 'group', 'provider_id', 'model_key'],
+    'admin.models.test.cancel': ['test_id']
 }
 function decodeCanonicalBase64(value) {
     if (typeof value !== 'string' || value.length < 4 || value.length % 4 !== 0) return null
@@ -710,8 +712,12 @@ function buildMobileModelStatusEntry(client, { provider, modelConfig, modelId, m
     const safeModelId = String(modelId || modelConfig?.model_id || modelKey || '').trim().slice(0, 128)
     const rawAlias = typeof modelConfig?.alias === 'string' ? modelConfig.alias.trim().slice(0, 128) : ''
     const alias = rawAlias && rawAlias !== safeModelId ? rawAlias : ''
+    const providerId = String(provider?.id || '').trim().slice(0, 80)
+    const safeModelKey = String(modelKey || modelConfig?.id || safeModelId).trim().slice(0, 128)
     const providerName = String(provider?.name || provider?.id || '').trim().slice(0, 80)
     return {
+        provider_id: providerId,
+        model_key: safeModelKey,
         model_id: safeModelId,
         ...(alias ? { alias } : {}),
         display_name: alias || safeModelId,
@@ -1087,6 +1093,7 @@ export class MobileWsServer {
         this.reservedImageUploadBytes = 0
         this.reservedImageUploadBytesByAccount = new Map()
         this.inFlight = new Set()
+        this.activeModelTests = new Map()
         this.rateLimits = new Map()
         this.summaryOwners = new Set()
         this.started = false
@@ -1334,6 +1341,9 @@ export class MobileWsServer {
             for (const controller of state.activeMediaTransfers.values()) controller.abort()
             state.activeMediaTransfers.clear()
             for (const uploadId of state.imageUploads.keys()) this._releaseImageUpload(state, uploadId)
+            for (const [accId, activeTest] of this.activeModelTests) {
+                if (activeTest.socket === socket) activeTest.controller.abort()
+            }
             if (state.session) {
                 const accountId = state.session.account.id
                 this._touchLastSeen(accountId, { force: true })
@@ -1368,7 +1378,7 @@ export class MobileWsServer {
                 draw_available: this.availableDrawModelGroups
             },
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
-            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesDirectUrl || this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, admin_user_management: true, onboarding_login: true, invite_prune_expired: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, password_change: true, username_change: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, backup_session_ttl: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, request_id_required: true } })
+            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesDirectUrl || this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, admin_user_management: true, onboarding_login: true, invite_prune_expired: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, password_change: true, username_change: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, backup_session_ttl: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, admin_model_test: typeof this.client?.testModel === 'function', request_id_required: true } })
     }
     _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
     notifyAccountBound(account, { except = null } = {}) {
@@ -1498,11 +1508,18 @@ export class MobileWsServer {
         for (const task of state?.activeRequests.values() || []) task.controller.abort()
         for (const controller of state?.activeMediaTransfers.values() || []) controller.abort()
         state?.activeMediaTransfers.clear()
+        for (const activeTest of this.activeModelTests.values()) {
+            if (activeTest.socket === socket) activeTest.controller.abort()
+        }
         send(socket, { type: 'account.invalidated', code })
         close(socket, 1008, code)
     }
     invalidateSessions({ accountId, sessionId, except } = {}) {
-        if (accountId) this.adminChallenges.delete(String(accountId).toLowerCase())
+        if (accountId) {
+            const normalizedId = String(accountId).toLowerCase()
+            this.adminChallenges.delete(normalizedId)
+            this.activeModelTests.get(normalizedId)?.controller?.abort()
+        }
         else if (sessionId) {
             for (const [id, challenge] of this.adminChallenges) if (challenge.sessionId === sessionId) this.adminChallenges.delete(id)
         }
@@ -1695,6 +1712,8 @@ export class MobileWsServer {
                 case 'chat.history.sync_range': await this._handleHistorySyncRange(socket, state, session, message); return
                 case 'chat.media.get': await this._handleMediaGet(socket, state, session, message); return
                 case 'models.group_status': this._handleModelsGroupStatus(socket, state, session, message); return
+                case 'admin.models.test': this._handleAdminModelsTest(socket, state, session, message); return
+                case 'admin.models.test.cancel': this._handleAdminModelsTestCancel(socket, state, session, message); return
                 case 'admin.enrollment.request': this._requestAdminEnrollment(socket, state, session, message); return
                 case 'admin.enrollment.confirm': this._confirmAdminEnrollment(socket, state, session, message); return
                 case 'admin.invite.list': await this._handleAdminInviteList(socket, state, session, message); return
@@ -2830,6 +2849,235 @@ export class MobileWsServer {
             ...(message.request_id ? { request_id: message.request_id } : {}),
             generated_at: Date.now(),
             ...payload
+        })
+    }
+    _handleAdminModelsTest(socket, state, session, message) {
+        if (!this._requireAdminMessage(socket, session, message)) return
+        if (typeof this.client?.testModel !== 'function') {
+            this._error(socket, message, 'feature_unavailable', '当前服务端不支持模型连通性测试'); return
+        }
+        const category = String(message.category || '').trim().toLowerCase()
+        const group = String(message.group || '').trim().toLowerCase()
+        if (!['chat', 'draw'].includes(category) || !MOBILE_MODEL_GROUPS.includes(group)) {
+            this._error(socket, message, 'invalid_chat_options', '模型分组参数无效'); return
+        }
+        const drawAllowed = this.drawImageAvailable || this.drawOnlyAvailable ? this.availableDrawModelGroups : []
+        const allowedGroups = category === 'draw' ? drawAllowed : this.availableModelGroups
+        if (!allowedGroups.includes(group)) {
+            this._error(socket, message, 'model_group_unavailable', '该模型分组当前不可用'); return
+        }
+
+        const rawProviderId = message.provider_id === undefined ? '' : String(message.provider_id).trim()
+        const rawModelKey = message.model_key === undefined ? '' : String(message.model_key).trim()
+        if ((rawProviderId && !rawModelKey) || (!rawProviderId && rawModelKey)) {
+            this._error(socket, message, 'invalid_chat_options', '单模型测试需要同时提供供应商与模型标识'); return
+        }
+        if (rawProviderId.length > 80 || rawModelKey.length > 128) {
+            this._error(socket, message, 'invalid_field_length'); return
+        }
+        const isSingle = Boolean(rawProviderId && rawModelKey)
+
+        if (!this._limit('admin-model-test-account', session.account.id, 12, 60_000)
+            || !this._limit('admin-model-test-ip', state.peer, 20, 60_000)) {
+            this._error(socket, message, 'rate_limited', '测试过于频繁，请稍后再试'); return
+        }
+        if (this.activeModelTests.has(session.account.id)) {
+            this._error(socket, message, 'model_test_busy', '当前已有模型测试正在进行，请等待完成或先停止'); return
+        }
+
+        const snapshot = buildMobileModelGroupStatusPayload(this.client, this.availableModelGroups, drawAllowed, { category, group })
+        const groupModels = category === 'draw'
+            ? (snapshot.draw_groups?.[group] || [])
+            : (snapshot.chat_groups?.[group] || [])
+
+        let targets
+        if (isSingle) {
+            const matched = groupModels.find(m => m.provider_id === rawProviderId && m.model_key === rawModelKey)
+            if (!matched) {
+                this._error(socket, message, 'model_not_found', '当前分组内未找到指定模型'); return
+            }
+            if (matched.disabled) {
+                this._error(socket, message, 'model_disabled', '该模型已禁用，无法测试'); return
+            }
+            targets = [matched]
+        } else {
+            // Deduplicate identical provider_id/model_key within group and skip disabled models
+            const seen = new Set()
+            targets = []
+            for (const entry of groupModels) {
+                if (entry.disabled || !entry.provider_id || !entry.model_key) continue
+                const key = `${entry.provider_id}/${entry.model_key}`
+                if (seen.has(key)) continue
+                seen.add(key)
+                targets.push(entry)
+            }
+            if (targets.length === 0) {
+                this._error(socket, message, 'no_testable_models', '当前分组内没有已启用的可测试模型'); return
+            }
+        }
+
+        const testId = randomUUID()
+        const controller = new AbortController()
+        const accountId = session.account.id
+        const activeRecord = { testId, socket, controller, category, group }
+        this.activeModelTests.set(accountId, activeRecord)
+
+        const safeSend = payload => {
+            if (socket.readyState === 1 && !this.stopping) send(socket, payload)
+        }
+
+        safeSend({
+            type: 'admin.models.test.started',
+            request_id: message.request_id,
+            test_id: testId,
+            category,
+            group,
+            total: targets.length,
+            targets: targets.map(t => ({
+                provider_id: t.provider_id,
+                model_key: t.model_key,
+                model_id: t.model_id,
+                display_name: t.display_name
+            }))
+        })
+
+        const userLabel = `${session.account.username}(${formatShortId(accountId)})`
+        logger.info(`[AN0] ▶ 管理员模型测试 | ${userLabel} · ${category}/${group} · ${isSingle ? `${targets[0].provider_id}/${targets[0].model_key}` : `全组 ${targets.length} 个模型`}`)
+
+        const requestType = category === 'draw' ? 'image' : 'chat'
+        const concurrency = category === 'draw' ? 1 : Math.min(2, targets.length)
+        const pending = (async () => {
+            let nextIndex = 0
+            let completed = 0
+            let successCount = 0
+            let failCount = 0
+
+            const runOne = async target => {
+                if (controller.signal.aborted || this.stopping) return
+                const ref = `${target.provider_id}/${target.model_key}`
+                safeSend({
+                    type: 'admin.models.test.progress',
+                    test_id: testId,
+                    category,
+                    group,
+                    provider_id: target.provider_id,
+                    model_key: target.model_key,
+                    status: 'running',
+                    completed,
+                    total: targets.length
+                })
+
+                let result
+                const startedAt = Date.now()
+                try {
+                    result = await this.client.testModel(ref, {
+                        type: requestType,
+                        signal: controller.signal,
+                        persistNow: true
+                    })
+                } catch (err) {
+                    result = {
+                        success: false,
+                        cancelled: controller.signal.aborted,
+                        error: err?.message || String(err),
+                        elapsedMs: Math.max(1, Date.now() - startedAt)
+                    }
+                }
+
+                if (result?.cancelled || controller.signal.aborted) {
+                    return
+                }
+
+                completed += 1
+                const ok = Boolean(result?.success)
+                if (ok) successCount += 1
+                else failCount += 1
+
+                const refreshedSnapshot = buildMobileModelGroupStatusPayload(this.client, this.availableModelGroups, drawAllowed, { category, group })
+                const refreshedEntry = (category === 'draw'
+                    ? refreshedSnapshot.draw_groups?.[group]
+                    : refreshedSnapshot.chat_groups?.[group])?.find(
+                    m => m.provider_id === target.provider_id && m.model_key === target.model_key
+                ) || null
+
+                const rawErr = ok ? '' : sanitizeLogText(String(result?.internalError || result?.error || '测试失败')).replace(/\r?\n+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240)
+                const elapsedMs = Number.isFinite(Number(result?.elapsedMs)) && Number(result.elapsedMs) >= 0
+                    ? Math.round(Number(result.elapsedMs))
+                    : Math.max(1, Date.now() - startedAt)
+
+                safeSend({
+                    type: 'admin.models.test.result',
+                    test_id: testId,
+                    category,
+                    group,
+                    provider_id: target.provider_id,
+                    model_key: target.model_key,
+                    model_id: target.model_id,
+                    display_name: target.display_name,
+                    success: ok,
+                    elapsed_ms: elapsedMs,
+                    ...(rawErr ? { error: rawErr } : {}),
+                    ...(refreshedEntry ? { entry: refreshedEntry } : {}),
+                    completed,
+                    total: targets.length
+                })
+            }
+
+            const workers = Array.from({ length: concurrency }, async () => {
+                while (!controller.signal.aborted && !this.stopping) {
+                    const idx = nextIndex++
+                    if (idx >= targets.length) break
+                    await runOne(targets[idx])
+                }
+            })
+
+            await Promise.allSettled(workers)
+            try {
+                this.client.flushModelStatusSave?.()
+            } catch {}
+
+            const cancelled = controller.signal.aborted || this.stopping
+            const finalSnapshot = buildMobileModelGroupStatusPayload(this.client, this.availableModelGroups, drawAllowed, { category: 'all', group: null })
+            safeSend({
+                type: 'admin.models.test.done',
+                test_id: testId,
+                category,
+                group,
+                cancelled,
+                completed,
+                total: targets.length,
+                success_count: successCount,
+                fail_count: failCount,
+                generated_at: Date.now(),
+                ...finalSnapshot
+            })
+            logger.info(`[AN0] ${cancelled ? '⏹ 模型测试已停止' : '✔ 模型测试完成'} | ${userLabel} · ${category}/${group} · ${completed}/${targets.length}（成功 ${successCount} · 失败 ${failCount}）`)
+        })().finally(() => {
+            if (this.activeModelTests.get(accountId)?.testId === testId) {
+                this.activeModelTests.delete(accountId)
+            }
+            this.inFlight.delete(pending)
+        })
+        this.inFlight.add(pending)
+    }
+    _handleAdminModelsTestCancel(socket, state, session, message) {
+        if (!this._requireAdminMessage(socket, session, message)) return
+        const active = this.activeModelTests.get(session.account.id)
+        const requestedId = message.test_id ? String(message.test_id).trim() : ''
+        if (!active || (requestedId && active.testId !== requestedId)) {
+            send(socket, {
+                type: 'admin.models.test.cancelled',
+                request_id: message.request_id,
+                cancelled: false
+            })
+            return
+        }
+        active.controller.abort()
+        send(socket, {
+            type: 'admin.models.test.cancelled',
+            request_id: message.request_id,
+            test_id: active.testId,
+            cancelled: true
         })
     }
     async _handleHistorySyncManifest(socket, state, session, message) {
@@ -5361,6 +5609,7 @@ ${imageHistorySuffix}` : trimmedUserText)
             const frameQueues = [...this.connectionStates.values()].map(state => state.queue)
             clearInterval(this.heartbeatTimer)
             if (this.onAccessKeyChanged) this.accountStore?.off('server-access-changed', this.onAccessKeyChanged)
+            for (const activeTest of this.activeModelTests.values()) activeTest.controller.abort()
             for (const [socket, state] of this.connectionStates) {
                 for (const task of state.activeRequests.values()) task.controller.abort()
                 socket.terminate()

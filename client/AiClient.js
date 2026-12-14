@@ -372,7 +372,7 @@ export class AiClient {
         return [...targetMap.values()].flatMap(({ model, types }) => [...types].map(type => ({ model, type })))
     }
 
-    async testModel(reference, { type = 'auto', prompt = '', timeout = 0 } = {}) {
+    async testModel(reference, { type = 'auto', prompt = '', timeout = 0, signal = null, persistNow = false } = {}) {
         const candidates = this.findModelCandidates(reference)
         if (candidates.length === 0) {
             return { success: false, error: `未找到模型「${reference}」` }
@@ -395,6 +395,21 @@ export class AiClient {
             : type
         const requestType = inferredType === 'image' ? 'image' : 'chat'
         const statusKey = `${provider.id}-${modelConfig.id}`
+        if (signal?.aborted) {
+            return {
+                success: false,
+                cancelled: true,
+                error: '测试已取消',
+                provider: provider.name,
+                providerId: provider.id,
+                modelId: modelConfig.model_id,
+                modelKey: modelConfig.id,
+                alias: modelConfig.alias,
+                type: requestType,
+                elapsedMs: 0,
+                multimodal: modelConfig.multimodal !== false
+            }
+        }
         const requestTimeout = Number(timeout) > 0
             ? Number(timeout)
             : this._resolveRequestTimeout(requestType, 256, 'flash')
@@ -403,8 +418,34 @@ export class AiClient {
             : '请只回复：模型测试通过。')
         const payload = { contents: [{ role: 'user', parts: [{ text: String(testPrompt) }] }] }
         const startTime = Date.now()
-        const result = await this.attemptRequest(requestType, payload, provider, modelConfig.model_id, 256, requestTimeout, modelConfig)
-        const elapsedMs = Date.now() - startTime
+        const result = await this.attemptRequest(
+            requestType,
+            payload,
+            provider,
+            modelConfig.model_id,
+            256,
+            requestTimeout,
+            modelConfig,
+            signal ? { signal } : {}
+        )
+        const elapsedMs = Math.max(1, Date.now() - startTime)
+
+        if (result.cancelled || signal?.aborted) {
+            return {
+                ...result,
+                success: false,
+                cancelled: true,
+                error: '测试已取消',
+                provider: provider.name,
+                providerId: provider.id,
+                modelId: modelConfig.model_id,
+                modelKey: modelConfig.id,
+                alias: modelConfig.alias,
+                type: requestType,
+                elapsedMs,
+                multimodal: modelConfig.multimodal !== false
+            }
+        }
 
         if (result.success) {
             this._recordModelSuccess(statusKey, elapsedMs)
@@ -415,7 +456,11 @@ export class AiClient {
             this._recordProviderFail(provider.id, failure)
             result.failure = failure
         }
-        this.scheduleModelStatusSave()
+        if (persistNow) {
+            this.flushModelStatusSave()
+        } else {
+            this.scheduleModelStatusSave()
+        }
         return {
             ...result,
             provider: provider.name,
@@ -1110,6 +1155,14 @@ export class AiClient {
         } catch (error) {
             logger.error('[AI-Plugin] 保存模型状态文件失败:', error)
         }
+    }
+
+    flushModelStatusSave() {
+        if (this.modelStatusSaveTimer) {
+            clearTimeout(this.modelStatusSaveTimer)
+            this.modelStatusSaveTimer = null
+        }
+        this.saveModelStatus()
     }
 
     scheduleModelStatusSave(delayMs = 750) {

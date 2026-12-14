@@ -535,7 +535,22 @@ async function testDirectModelProbe() {
     assert.equal(calls[0].type, 'chat')
     assert.equal(calls[0].maxTokens, 256)
     assert.equal(client.modelStatus['p1-vision'].success_count, 1)
+    assert.ok(client.modelStatus['p1-vision'].avg_latency_ms >= 1)
     assert.equal(client.providerStatus.p1.success_count, 1)
+
+    // persistNow flushes immediately to saveModelStatus; cancelled probe must not record fail
+    let flushedCount = 0
+    client.saveModelStatus = () => { flushedCount += 1 }
+    const persisted = await client.testModel('p1/vision', { persistNow: true })
+    assert.equal(persisted.success, true)
+    assert.equal(flushedCount, 1)
+
+    const ac = new AbortController()
+    ac.abort()
+    const cancelled = await client.testModel('p1/vision', { signal: ac.signal, persistNow: true })
+    assert.equal(cancelled.cancelled, true)
+    assert.equal(client.modelStatus['p1-vision'].fail_count, 0)
+    assert.equal(flushedCount, 1)
 }
 
 async function testAllModelTargetsCoverChatAndImage() {

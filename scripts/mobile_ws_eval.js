@@ -2918,8 +2918,121 @@ try {
         assert.deepEqual(Object.keys(singleGroup.draw_groups), [])
         assert.equal(singleGroup.chat_groups.pro[0].per_call, true)
 
+        assert.equal(allStatus.chat_groups.flash[0].provider_id, 'p1')
+        assert.equal(allStatus.chat_groups.flash[0].model_key, 'm1')
         assert.equal((await wire.request({ type: 'models.group_status', category: 'bad', request_id: 'ms-bad1' }, 'error')).code, 'invalid_chat_options')
         assert.equal((await wire.request({ type: 'models.group_status', category: 'chat', group: 'nope', request_id: 'ms-bad2' }, 'error')).code, 'invalid_chat_options')
+
+        // Admin-only direct model test & group test (single-group scope, latency persistence, cancel, non-admin denied)
+        let statusFlushed = 0
+        const probedRefs = []
+        modelStatusFixture.ai.client.flushModelStatusSave = () => { statusFlushed += 1 }
+        modelStatusFixture.ai.client.testModel = async (ref, { type, signal, persistNow } = {}) => {
+            probedRefs.push({ ref, type, persistNow })
+            if (signal?.aborted) return { success: false, cancelled: true, elapsedMs: 0 }
+            const [pid, mkey] = ref.split('/')
+            const skey = `${pid}-${mkey}`
+            if (ref === 'p2/m4') {
+                // Simulate failure
+                const entry = modelStatusFixture.ai.client.modelStatus[skey] || { success_count: 0, fail_count: 0, avg_latency_ms: 0, last_used: 0 }
+                entry.fail_count += 1
+                entry.last_used = Date.now()
+                modelStatusFixture.ai.client.modelStatus[skey] = entry
+                if (persistNow) modelStatusFixture.ai.client.flushModelStatusSave()
+                return { success: false, error: 'HTTP 429 rate limited Bearer sk-secret-token-123456', elapsedMs: 320 }
+            }
+            const entry = modelStatusFixture.ai.client.modelStatus[skey] || { success_count: 0, fail_count: 0, avg_latency_ms: 0, last_used: 0 }
+            entry.success_count += 1
+            entry.avg_latency_ms = 840
+            entry.last_used = Date.now()
+            modelStatusFixture.ai.client.modelStatus[skey] = entry
+            if (persistNow) modelStatusFixture.ai.client.flushModelStatusSave()
+            return { success: true, elapsedMs: 840 }
+        }
+
+        // Non-admin MUST be rejected with forbidden
+        const nonAdminErr = await wire.request({ type: 'admin.models.test', category: 'chat', group: 'flash', request_id: 'mt-nonadmin' }, 'error')
+        assert.equal(nonAdminErr.code, 'forbidden')
+
+        // Promote a dedicated admin account and connect
+        const adminWire = await modelStatusFixture.connect()
+        const adminHello = await adminWire.wait('server.hello')
+        assert.equal(adminHello.features.admin_model_test, true)
+        const adminReg = await register(adminWire, 'status_admin')
+        modelStatusFixture.server.adminAccountIds.add(adminReg.account.id.toLowerCase())
+
+        // 1. Single disabled model rejected
+        const disabledErr = await adminWire.request({ type: 'admin.models.test', category: 'chat', group: 'flash', provider_id: 'p1', model_key: 'm2', request_id: 'mt-dis' }, 'error')
+        assert.equal(disabledErr.code, 'model_disabled')
+
+        // 2. Single model test in chat/flash updates latency & persists to model status file
+        const singleEvents = []
+        adminWire.send({ type: 'admin.models.test', category: 'chat', group: 'flash', provider_id: 'p1', model_key: 'm1', request_id: 'mt-one' })
+        const startedOne = await adminWire.wait('admin.models.test.started', 'mt-one')
+        assert.equal(startedOne.total, 1)
+        const resOne = await adminWire.wait('admin.models.test.result')
+        assert.equal(resOne.provider_id, 'p1')
+        assert.equal(resOne.model_key, 'm1')
+        assert.equal(resOne.success, true)
+        assert.equal(resOne.elapsed_ms, 840)
+        assert.equal(resOne.entry.avg_latency_ms, 840)
+        const doneOne = await adminWire.wait('admin.models.test.done')
+        assert.equal(doneOne.success_count, 1)
+        assert.equal(doneOne.fail_count, 0)
+        assert.ok(statusFlushed >= 1, 'latency stats must be flushed immediately to model_status.json')
+
+        // 3. Group test on chat/flash ONLY tests enabled models in chat/flash (p1/m1 and p2/m4), NOT disabled p1/m2, NOT pro p1/m3, NOT draw p1/d1
+        probedRefs.length = 0
+        adminWire.send({ type: 'admin.models.test', category: 'chat', group: 'flash', request_id: 'mt-grp' })
+        const startedGrp = await adminWire.wait('admin.models.test.started', 'mt-grp')
+        assert.equal(startedGrp.total, 2)
+        const grpResults = [
+            await adminWire.wait('admin.models.test.result'),
+            await adminWire.wait('admin.models.test.result')
+        ]
+        const grpDone = await adminWire.wait('admin.models.test.done')
+        assert.equal(grpDone.category, 'chat')
+        assert.equal(grpDone.group, 'flash')
+        assert.equal(grpDone.completed, 2)
+        assert.equal(grpDone.success_count, 1)
+        assert.equal(grpDone.fail_count, 1)
+        assert.deepEqual(probedRefs.map(x => x.ref).sort(), ['p1/m1', 'p2/m4'])
+        assert.ok(probedRefs.every(x => x.type === 'chat' && x.persistNow === true))
+        const failedItem = grpResults.find(r => r.provider_id === 'p2' && r.model_key === 'm4')
+        assert.ok(failedItem && failedItem.success === false)
+        assert.ok(!failedItem.error.includes('sk-secret-token-123456'), 'secret in upstream error must be sanitized')
+
+        // 4. Draw group test uses type='image' and only tests draw/flash
+        probedRefs.length = 0
+        adminWire.send({ type: 'admin.models.test', category: 'draw', group: 'flash', request_id: 'mt-draw' })
+        const startedDraw = await adminWire.wait('admin.models.test.started', 'mt-draw')
+        assert.equal(startedDraw.total, 1)
+        const doneDraw = await adminWire.wait('admin.models.test.done')
+        assert.equal(doneDraw.category, 'draw')
+        assert.equal(doneDraw.success_count, 1)
+        assert.deepEqual(probedRefs.map(x => `${x.type}:${x.ref}`), ['image:p1/d1'])
+
+        // 5. Cancel running model test cleanly aborts remaining work
+        const holdGate = gate()
+        const prevTestModel = modelStatusFixture.ai.client.testModel
+        modelStatusFixture.ai.client.testModel = async (ref, { signal } = {}) => {
+            holdGate.enter()
+            await new Promise(resolve => {
+                if (signal?.aborted) { resolve(); return }
+                signal?.addEventListener('abort', () => resolve(), { once: true })
+            })
+            return { success: false, cancelled: true, elapsedMs: 10 }
+        }
+        adminWire.send({ type: 'admin.models.test', category: 'chat', group: 'flash', request_id: 'mt-cancel-run' })
+        const startedCancel = await adminWire.wait('admin.models.test.started', 'mt-cancel-run')
+        await holdGate.entered
+        const cancelResp = await adminWire.request({ type: 'admin.models.test.cancel', test_id: startedCancel.test_id, request_id: 'mt-cancel-cmd' }, 'admin.models.test.cancelled')
+        assert.equal(cancelResp.cancelled, true)
+        const cancelledDone = await adminWire.wait('admin.models.test.done')
+        assert.equal(cancelledDone.cancelled, true)
+        modelStatusFixture.ai.client.testModel = prevTestModel
+
+        adminWire.terminate()
     } finally { await modelStatusFixture.cleanup() }
 
     // Full local history cache differential sync (bucket manifest + range fetch + mutation/delete detection)

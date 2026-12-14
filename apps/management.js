@@ -236,6 +236,7 @@ export class ManagementHandler extends plugin {
             : `正在直连测试模型「${reference}」，本次不会使用其他模型兜底…`, true)
         try {
             const results = runAll ? await this.client.testAllModels() : [await this.client.testModel(reference)]
+            this.client.flushModelStatusSave?.()
             if (results.length === 0) {
                 await e.reply('❌ 当前没有可测试的模型配置。', true)
                 return true

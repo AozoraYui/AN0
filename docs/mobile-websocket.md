@@ -123,6 +123,8 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
     "history_search": true,
     "history_around": true,
     "history_images": true,
+    "model_group_status": true,
+    "admin_model_test": true,
     "request_id_required": true
   }
 }
@@ -369,6 +371,10 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
 - **退出当前设备**：`{"type":"account.logout","request_id":"logout-1"}` → 撤销当前会话并关闭连接。
 - **自助修改用户名**：`{"type":"account.rename","username":"new_name","request_id":"rn-1"}` → 校验格式（3–32 位字母/数字/`._-`）与唯一性（大小写不敏感），返回 `account.renamed` 并向同账号其他在线设备静默推送 `account.changed`（不中断会话或历史记忆，不需密码，每 10 分钟最多 3 次）。
 - **已登录修改密码**：`{"type":"account.change_password","current_password":"...","new_password":"...","request_id":"pwd-1"}` → 校验当前密码（错误返回 `invalid_current_password` 且不断开当前会话）及新旧密码不同（相同返回 `password_unchanged`），成功后撤销其他设备旧会话并向当前设备签发新 `account.authenticated`；忘记密码时可通过 `#ai移动端找回码 用户名` + `account.password_reset` 重置。
+- **管理员模型连通性直测**（`features.admin_model_test: true`，仅管理员可用）：
+  - 发起单模型或当前分组全量直测：`{"type":"admin.models.test","category":"chat|draw","group":"flash|pro|ultra","provider_id":"可选","model_key":"可选","request_id":"mt-1"}`（同时传 `provider_id` 与 `model_key` 为单测，都不传则仅测试当前 `(category, group)` 下所有未禁用模型；不走模型池兜底）；
+  - 服务端流式推送 `admin.models.test.started` → `admin.models.test.progress` → `admin.models.test.result` → `admin.models.test.done`（对话最多 2 并发，绘图固定串行），每次测完立即将成功率与平均延迟落盘写入 `data/model_status.json`；
+  - 中途可发 `{"type":"admin.models.test.cancel","test_id":"可选","request_id":"mt-c1"}` 立即停止剩余队列，已取消项不计失败。
 - **管理员用户管理**：除 `admin.account.list`（含 `last_seen_at`）、`admin.account.bind_qq`、`admin.account.unbind_qq` 外，还支持 `admin.account.rename`（代改普通用户或本人用户名，禁止修改其他管理员）与 `admin.account.delete`（删除普通用户账号及会话/凭据/QQ 绑定，保留历史记忆，禁止删除本人或其他管理员）。
 
 ## 数据、限制与错误码
