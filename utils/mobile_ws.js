@@ -4,7 +4,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import fs from 'node:fs'
 import path from 'node:path'
 import yaml from 'yaml'
-import { Config, MOBILE_WS_CONFIG_FILE, MOBILE_WS_TEMPLATE_FILE } from './config.js'
+import { Config, MOBILE_WS_CONFIG_FILE, MOBILE_WS_TEMPLATE_FILE, PRESETS_FILE } from './config.js'
 import { PLUGIN_MOBILE_CLIENT_DIR } from './plugin_paths.js'
 import { formatLogPreview, formatShortId, pluginLogger as logger, runWithPluginLogContext, sanitizeLogText } from './plugin_logger.js'
 import { DEFAULT_INVITE_TTL_MS, MIN_INVITE_TTL_MS, MAX_INVITE_TTL_MS, getMobileAccountStore, mobileMemoryUserId, MobileAccountError } from './mobile_account_store.js'
@@ -200,7 +200,7 @@ const FIELDS = {
     'admin.account.delete': ['account_id'],
     'chat.image_upload.start': ['images'],
     'chat.image_upload.chunk': ['upload_id', 'image_index', 'offset', 'data'],
-    'chat.send': ['text', 'images', 'upload_id', 'model_group', 'allow_draw', 'draw_model_group', 'draw_only', 'approval_mode'],
+    'chat.send': ['text', 'images', 'upload_id', 'model_group', 'allow_draw', 'draw_model_group', 'draw_only', 'draw_preset', 'approval_mode'],
     'chat.cancel': [],
     'chat.approval.decision': ['approval_id', 'decision'],
     'chat.history': ['before_id', 'after_id', 'limit', 'scope'],
@@ -209,6 +209,7 @@ const FIELDS = {
     'chat.history.sync_manifest': ['scope'],
     'chat.history.sync_range': ['start_id', 'end_id', 'after_id', 'limit', 'scope'],
     'chat.media.get': ['media_id'],
+    'draw.presets': [],
     'models.group_status': ['category', 'group'],
     'admin.models.test': ['category', 'group', 'provider_id', 'model_key'],
     'admin.models.test.cancel': ['test_id']
@@ -1063,11 +1064,64 @@ export function selectRecentMobileHistoryImagesToReload(promptText = '', history
     return null
 }
 
+export function sanitizeMobileDrawPresets(rawPresets = []) {
+    if (!Array.isArray(rawPresets)) return []
+    const result = []
+    const seen = new Set()
+    for (const item of rawPresets) {
+        if (!item || typeof item !== 'object') continue
+        const command = String(item.command || '').trim().slice(0, 64)
+        const prompt = String(item.prompt || '').trim()
+        if (!command || !prompt) continue
+        const lower = command.toLowerCase()
+        if (seen.has(lower)) continue
+        seen.add(lower)
+        const name = String(item.name || command).trim().slice(0, 120) || command
+        const aliases = Array.isArray(item.aliases)
+            ? [...new Set(item.aliases.map(a => String(a || '').trim().slice(0, 64)).filter(Boolean))].slice(0, 8)
+            : []
+        result.push({
+            command,
+            name,
+            aliases,
+            prompt_preview: prompt.slice(0, 2000)
+        })
+        if (result.length >= 100) break
+    }
+    return result
+}
+
+export function resolveMobileDrawPreset(rawCommand, rawPresets = []) {
+    if (typeof rawCommand !== 'string') return null
+    const needle = rawCommand.trim().toLowerCase()
+    if (!needle || needle.length > 64 || !Array.isArray(rawPresets)) return null
+    for (const item of rawPresets) {
+        if (!item || typeof item !== 'object') continue
+        const command = String(item.command || '').trim()
+        const prompt = String(item.prompt || '').trim()
+        if (!command || !prompt) continue
+        const aliases = Array.isArray(item.aliases)
+            ? item.aliases.map(a => String(a || '').trim()).filter(Boolean)
+            : []
+        if (command.toLowerCase() === needle || aliases.some(a => a.toLowerCase() === needle)) {
+            return {
+                command: command.slice(0, 64),
+                name: String(item.name || command).trim().slice(0, 120) || command.slice(0, 64),
+                aliases,
+                prompt
+            }
+        }
+    }
+    return null
+}
+
 export class MobileWsServer {
-    constructor({ client, config = {}, configFile = MOBILE_WS_CONFIG_FILE, picturesDir, aiPicturesDir, host = BIND_HOST, accountStore, conversationManager, toolRegistry = defaultToolRegistry, stdout = process.stdout } = {}) {
+    constructor({ client, config = {}, configFile = MOBILE_WS_CONFIG_FILE, picturesDir, aiPicturesDir, host = BIND_HOST, accountStore, conversationManager, toolRegistry = defaultToolRegistry, drawPresetsProvider = null, stdout = process.stdout } = {}) {
         if (!client || typeof client.makeRequest !== 'function') throw new TypeError('MobileWsServer requires an AI client')
         if (host !== BIND_HOST) throw new Error('移动端 WebSocket 服务只允许绑定 127.0.0.1')
         this.stdout = stdout
+        this.drawPresetsProvider = typeof drawPresetsProvider === 'function' ? drawPresetsProvider : null
+        this._presetsFileMtimeMs = null
         this.rawConnections = new Set()
         this.pendingSubmissions = new Set()
         this.recentRequests = new Map()
@@ -1378,7 +1432,7 @@ export class MobileWsServer {
                 draw_available: this.availableDrawModelGroups
             },
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
-            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesDirectUrl || this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, admin_user_management: true, onboarding_login: true, invite_prune_expired: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, password_change: true, username_change: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, backup_session_ttl: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, admin_model_test: typeof this.client?.testModel === 'function', request_id_required: true } })
+            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesDirectUrl || this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, admin_user_management: true, onboarding_login: true, invite_prune_expired: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, password_change: true, username_change: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, draw_presets: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, backup_session_ttl: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, admin_model_test: typeof this.client?.testModel === 'function', request_id_required: true } })
     }
     _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
     notifyAccountBound(account, { except = null } = {}) {
@@ -1711,6 +1765,7 @@ export class MobileWsServer {
                 case 'chat.history.sync_manifest': await this._handleHistorySyncManifest(socket, state, session, message); return
                 case 'chat.history.sync_range': await this._handleHistorySyncRange(socket, state, session, message); return
                 case 'chat.media.get': await this._handleMediaGet(socket, state, session, message); return
+                case 'draw.presets': this._handleDrawPresets(socket, state, session, message); return
                 case 'models.group_status': this._handleModelsGroupStatus(socket, state, session, message); return
                 case 'admin.models.test': this._handleAdminModelsTest(socket, state, session, message); return
                 case 'admin.models.test.cancel': this._handleAdminModelsTestCancel(socket, state, session, message); return
@@ -2411,8 +2466,21 @@ export class MobileWsServer {
         if (typeof modelGroup !== 'string' || !this.availableModelGroups.includes(modelGroup)) {
             this._error(socket, message, 'model_group_unavailable'); return
         }
-        const drawOnly = message.draw_only === undefined ? false : message.draw_only
-        if (typeof drawOnly !== 'boolean') { this._error(socket, message, 'invalid_chat_options'); return }
+        const rawDrawPreset = message.draw_preset
+        let resolvedDrawPreset = null
+        if (rawDrawPreset !== undefined) {
+            if (typeof rawDrawPreset !== 'string' || !rawDrawPreset.trim() || rawDrawPreset.trim().length > 64) {
+                this._error(socket, message, 'invalid_chat_options'); return
+            }
+            if (!this.drawOnlyAvailable) { this._error(socket, message, 'draw_image_unavailable'); return }
+            resolvedDrawPreset = resolveMobileDrawPreset(rawDrawPreset, this._getDrawPresets({ checkDisk: true }))
+            if (!resolvedDrawPreset) {
+                this._error(socket, message, 'draw_preset_not_found', '未找到对应的作图预设，请刷新预设列表后重试'); return
+            }
+        }
+        const rawDrawOnly = message.draw_only === undefined ? false : message.draw_only
+        if (typeof rawDrawOnly !== 'boolean') { this._error(socket, message, 'invalid_chat_options'); return }
+        const drawOnly = resolvedDrawPreset ? true : rawDrawOnly
         const rawAllowDraw = message.allow_draw === undefined ? false : message.allow_draw
         if (typeof rawAllowDraw !== 'boolean') { this._error(socket, message, 'invalid_chat_options'); return }
         const allowDraw = drawOnly ? false : rawAllowDraw
@@ -2456,7 +2524,7 @@ export class MobileWsServer {
             if (images === null) return
         }
         const releaseUpload = () => { if (upload) this._releaseImageUpload(state, upload.id) }
-        if (!text.trim() && images.length === 0) { releaseUpload(); this._error(socket, message, 'empty_message'); return }
+        if (!text.trim() && images.length === 0 && !resolvedDrawPreset) { releaseUpload(); this._error(socket, message, 'empty_message'); return }
         const owner = mobileMemoryUserId(session.account)
         if (state.activeRequests.size || this.activeOwners.has(owner) || this.inFlight.size >= this.config.maxConnections || this.pendingSubmissions.size >= this.config.maxConnections) { releaseUpload(); this._error(socket, message, 'busy'); return }
         if (!this._limit('chat-account', session.account.id, this.config.maxRequestsPerMinute)) { releaseUpload(); this._error(socket, message, 'rate_limited'); return }
@@ -2488,6 +2556,7 @@ export class MobileWsServer {
             modelGroup,
             allowDraw,
             drawOnly,
+            drawPreset: resolvedDrawPreset,
             drawModelGroup,
             approvalMode,
             interactiveApproval,
@@ -2534,9 +2603,11 @@ export class MobileWsServer {
         const imageBytes = images.reduce((total, image) => total + image.buffer.length, 0)
         const userLabel = `${session.account.username}(${formatShortId(session.account.id)})${isAdmin ? `[admin/${approvalMode}]` : ''}`
         const clientLabel = state.clientInfo?.label ? ` · ${state.clientInfo.label}` : ''
-        const modeLabel = drawOnly ? `仅绘图/${drawModelGroup}` : (allowDraw ? `chat/${modelGroup}+draw(${drawModelGroup})` : `chat/${modelGroup}`)
+        const modeLabel = drawOnly
+            ? (resolvedDrawPreset ? `仅绘图/${drawModelGroup}·预设(${resolvedDrawPreset.command})` : `仅绘图/${drawModelGroup}`)
+            : (allowDraw ? `chat/${modelGroup}+draw(${drawModelGroup})` : `chat/${modelGroup}`)
         const mediaLabel = images.length > 0 ? ` · 图=${images.length}(${imageBytes >= 1024 ? `${Math.round(imageBytes / 1024)}KB` : `${imageBytes}B`})` : ''
-        const inputPreview = formatLogPreview(text.trim() || (images.length ? '[纯图片消息]' : ''))
+        const inputPreview = formatLogPreview(text.trim() || (resolvedDrawPreset ? `[作图预设: ${resolvedDrawPreset.command}]` : (images.length ? '[纯图片消息]' : '')))
         logger.info(`[AN0] ▶ 收到消息 | ${userLabel}${clientLabel} · ${modeLabel}${mediaLabel}\n└─ 输入: ${inputPreview}`)
         send(socket, { type: 'chat.started', request_id: requestId })
         const pending = this._runChat(socket, state, requestId, text, images, session, task).finally(() => {
@@ -2821,6 +2892,47 @@ export class MobileWsServer {
             next_before_id: nextBeforeId,
             next_after_id: nextAfterId,
             scope
+        })
+    }
+    _getDrawPresets({ checkDisk = false } = {}) {
+        if (this.drawPresetsProvider) {
+            const custom = this.drawPresetsProvider()
+            return Array.isArray(custom) ? custom : []
+        }
+        if (checkDisk) {
+            try {
+                if (fs.existsSync(PRESETS_FILE)) {
+                    const stat = fs.statSync(PRESETS_FILE)
+                    if (this._presetsFileMtimeMs === null) {
+                        this._presetsFileMtimeMs = stat.mtimeMs
+                    } else if (stat.mtimeMs !== this._presetsFileMtimeMs) {
+                        const parsed = yaml.parse(fs.readFileSync(PRESETS_FILE, 'utf8'))
+                        if (Array.isArray(parsed)) {
+                            Config.presets = parsed
+                            this._presetsFileMtimeMs = stat.mtimeMs
+                            logger.info(`[AN0] • 作图预设已自动热更新 | 共 ${parsed.length} 个预设`)
+                        }
+                    }
+                }
+            } catch (error) {
+                logger.warn(`[AN0] 读取 draw_presets.yaml 失败，继续使用内存中的预设: ${mobileErrorDiagnostic(error)}`)
+            }
+        }
+        return Array.isArray(Config.presets) ? Config.presets : []
+    }
+    _handleDrawPresets(socket, state, session, message) {
+        if (!this._limit('draw-presets-account', session.account.id, 60)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+        if (!this.drawOnlyAvailable) {
+            this._error(socket, message, 'draw_image_unavailable'); return
+        }
+        const presets = sanitizeMobileDrawPresets(this._getDrawPresets({ checkDisk: true }))
+        send(socket, {
+            type: 'draw.presets',
+            ...(message.request_id ? { request_id: message.request_id } : {}),
+            generated_at: Date.now(),
+            presets
         })
     }
     _handleModelsGroupStatus(socket, state, session, message) {
@@ -4922,6 +5034,10 @@ ${observationText}
         const requestStartedAt = Date.now()
         try {
             const trimmedUserText = text.trim()
+            const drawPreset = task.drawPreset || null
+            const effectivePromptText = drawPreset
+                ? (trimmedUserText ? `${drawPreset.prompt}\n${trimmedUserText}` : drawPreset.prompt)
+                : trimmedUserText
             const processedImageParts = []
             for (const image of images) {
                 if (signal.aborted || socket.readyState !== 1) return
@@ -4935,7 +5051,7 @@ ${observationText}
             }
             const parts = [
                 ...processedImageParts,
-                ...(trimmedUserText ? [{ text: trimmedUserText }] : [])
+                ...(effectivePromptText ? [{ text: effectivePromptText }] : [])
             ]
             if (parts.length === 0) {
                 send(socket, { type: 'chat.error', code: 'empty_message', request_id: requestId })
@@ -4944,7 +5060,7 @@ ${observationText}
             let stageStartedAt = Date.now()
             const reviewRequest = await this._submit(session, socket, signal, () => reviewContentForSubmission({
                 client: this.client,
-                text: trimmedUserText,
+                text: effectivePromptText,
                 imageParts: parts,
                 requestId: traceId,
                 stage: 'mobile_draw_only_input_safety',
@@ -4976,7 +5092,7 @@ ${observationText}
                 ? 'gif'
                 : undefined
             stageStartedAt = Date.now()
-            logger.debug(`[AN0] • 仅绘图开始 | group=${task.drawModelGroup} · 图=${images.length} · 字数=${trimmedUserText.length}`)
+            logger.debug(`[AN0] • 仅绘图开始 | group=${task.drawModelGroup}${drawPreset ? ` · 预设=${drawPreset.command}` : ''} · 图=${images.length} · 字数=${trimmedUserText.length}`)
             const drawRequest = await this._submit(session, socket, signal, () => this.client.makeRequest(
                 'image',
                 { contents: [{ parts }] },
@@ -5073,13 +5189,17 @@ ${observationText}
                         logger.warn(`[AI-Plugin] 保存移动端仅绘图结果失败: request=${traceId}, ${mobileErrorDiagnostic(error)}`)
                     }
                 }
-                const isImageOnlyUserTurn = !trimmedUserText && savedUserImages.length > 0
+                const presetLabelPrefix = drawPreset ? `[作图预设: ${drawPreset.command}]` : ''
+                const userDisplayText = drawPreset
+                    ? (trimmedUserText ? `${presetLabelPrefix} ${trimmedUserText}` : presetLabelPrefix)
+                    : trimmedUserText
+                const isImageOnlyUserTurn = !userDisplayText && savedUserImages.length > 0
                 const imageHistorySuffix = savedUserImages.length > 0
                     ? `[本轮附带 ${savedUserImages.length} 张图片]`
                     : (images.length ? `[本轮附带 ${images.length} 张图片；图片本体未持久化到对话历史。]` : '')
-                const userHistoryText = trimmedUserText
-                    ? (imageHistorySuffix ? `${trimmedUserText}
-${imageHistorySuffix}` : trimmedUserText)
+                const userHistoryText = userDisplayText
+                    ? (imageHistorySuffix ? `${userDisplayText}
+${imageHistorySuffix}` : userDisplayText)
                     : (imageHistorySuffix || '[图片]')
                 const isImageOnlyAssistantTurn = !finalText && savedAssistantImages.length > 0
                 const assistantHistoryText = finalText || '[仅绘图结果]'
@@ -5091,6 +5211,7 @@ ${imageHistorySuffix}` : trimmedUserText)
                             ...buildSpeakerMeta({ userId: current.account.qqUserId || owner, nickname: current.account.username, scope: 'private', source: 'mobile_chat' }),
                             created_at_ms: requestStartedAt,
                             draw_only: true,
+                            ...(drawPreset ? { draw_preset: drawPreset.command } : {}),
                             ...(isImageOnlyUserTurn ? { image_only: true } : {}),
                             ...(savedUserImages.length > 0 ? { images: savedUserImages } : {})
                         }
@@ -5102,6 +5223,7 @@ ${imageHistorySuffix}` : trimmedUserText)
                             ...buildSpeakerMeta({ nickname: Config.AI_NAME, isBot: true, scope: 'private', source: 'mobile_chat' }),
                             created_at_ms: completedAt,
                             draw_only: true,
+                            ...(drawPreset ? { draw_preset: drawPreset.command } : {}),
                             ...(isImageOnlyAssistantTurn ? { image_only: true } : {}),
                             ...(savedAssistantImages.length > 0 ? { images: savedAssistantImages } : {}),
                             ...(safeModelId ? { model_id: safeModelId } : {}),
@@ -5123,6 +5245,7 @@ ${imageHistorySuffix}` : trimmedUserText)
                     format: 'markdown',
                     saved: true,
                     draw_only: true,
+                    ...(drawPreset ? { draw_preset: drawPreset.command } : {}),
                     date: todayDate,
                     created_at_ms: completedAt,
                     ...(savedUserImages.length > 0 ? { user_images: savedUserImages } : {}),

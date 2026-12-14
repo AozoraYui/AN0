@@ -175,7 +175,7 @@ async function fixture(config = {}, options = {}) {
     async function restart() {
         await server?.close()
         const persisted = yaml.parse(await fs.readFile(configFile, 'utf8')) || {}
-        server = new MobileWsServer({ client: ai.client, accountStore: store, conversationManager: manager, toolRegistry, configFile, picturesDir: path.join(folder, 'pictures'),
+        server = new MobileWsServer({ client: ai.client, accountStore: store, conversationManager: manager, toolRegistry, drawPresetsProvider: options.drawPresetsProvider, configFile, picturesDir: path.join(folder, 'pictures'),
             stdout: { write(text) { output.push(text); return true } }, config: { ...resolved, admin_account_ids: persisted.admin_account_ids || [] } })
         await server.start()
     }
@@ -3321,6 +3321,78 @@ try {
             assert.ok(thirdCallText.includes('MARKER_28K_MID'), 'profile_max_chars=0 should preserve full 28k profile')
             wire.socket.close()
         } finally { await profileLimitFixture.cleanup() }
+
+        // Mobile draw presets: list presets, pure prompt generation without image, image+extra text, alias resolution, clean history without long prompt leakage
+        const presetFixture = await fixture(
+            { registration_enabled: true, draw_image_enabled: true },
+            {
+                drawPresetsProvider: () => [
+                    { command: '手办化', name: '强制全身手办化V1', prompt: 'LONG_SECRET_FIGURINE_PROMPT_V1' },
+                    { command: 'cos化', aliases: ['COS化', 'cosplay化'], name: '真人Cosplay', prompt: 'LONG_SECRET_COSPLAY_PROMPT' }
+                ]
+            }
+        )
+        try {
+            const presetTinyPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII='
+            presetFixture.ai.imageOutput = `data:image/png;base64,${presetTinyPng}`
+            const wire = await presetFixture.connect()
+            const hello = await wire.wait('server.hello')
+            assert.equal(hello.features.draw_only, true)
+            assert.equal(hello.features.draw_presets, true)
+            await register(wire, 'preset_artist', 'preset-reg')
+
+            const listed = await wire.request({ type: 'draw.presets', request_id: 'preset-list-1' }, 'draw.presets')
+            assert.equal(listed.presets.length, 2)
+            assert.equal(listed.presets[0].command, '手办化')
+            assert.equal(listed.presets[0].name, '强制全身手办化V1')
+            assert.equal(listed.presets[0].prompt_preview, 'LONG_SECRET_FIGURINE_PROMPT_V1')
+            assert.deepEqual(listed.presets[1].aliases, ['COS化', 'cosplay化'])
+
+            // Pure prompt preset generation with NO image and NO extra text
+            wire.send({ type: 'chat.send', text: '', draw_preset: '手办化', draw_model_group: 'pro', request_id: 'preset-run-1' })
+            await wire.wait('chat.started', 'preset-run-1')
+            const imgStart1 = await wire.wait('chat.image.start', 'preset-run-1')
+            assert.equal(imgStart1.mime_type, 'image/png')
+            const done1 = await wire.wait('chat.done', 'preset-run-1')
+            assert.equal(done1.draw_only, true)
+            assert.equal(done1.draw_preset, '手办化')
+            const imgCall1 = presetFixture.ai.calls.filter(c => c.type === 'image').at(-1)
+            assert.equal(imgCall1.group, 'pro')
+            assert.equal(imgCall1.payload.contents[0].parts.map(p => p.text).join(''), 'LONG_SECRET_FIGURINE_PROMPT_V1')
+
+            // Alias + image + extra instruction
+            wire.send({
+                type: 'chat.send',
+                text: '背景换成夜景',
+                images: [{ mime_type: 'image/png', data: presetTinyPng }],
+                draw_preset: 'cosplay化',
+                draw_only: true,
+                draw_model_group: 'flash',
+                request_id: 'preset-run-2'
+            })
+            await wire.wait('chat.started', 'preset-run-2')
+            const done2 = await wire.wait('chat.done', 'preset-run-2')
+            assert.equal(done2.draw_only, true)
+            assert.equal(done2.draw_preset, 'cos化')
+            const imgCall2 = presetFixture.ai.calls.filter(c => c.type === 'image').at(-1)
+            assert.equal(imgCall2.group, 'flash')
+            const textPart2 = imgCall2.payload.contents[0].parts.find(p => typeof p.text === 'string')?.text || ''
+            assert.ok(textPart2.includes('LONG_SECRET_COSPLAY_PROMPT'))
+            assert.ok(textPart2.includes('背景换成夜景'))
+            assert.equal(imgCall2.payload.contents[0].parts.filter(p => p.inline_data).length, 1)
+
+            // Unknown preset rejected cleanly
+            const badPreset = await wire.request({ type: 'chat.send', text: '', draw_preset: '不存在的预设', request_id: 'preset-bad-1' }, 'chat.error')
+            assert.equal(badPreset.code, 'draw_preset_not_found')
+
+            // History should keep clean preset label without dumping raw long English prompt
+            const hist = await wire.request({ type: 'chat.history', limit: 10, request_id: 'preset-hist-1' }, 'chat.history')
+            const userHistTexts = hist.items.filter(i => i.role === 'user').map(i => i.text)
+            assert.ok(userHistTexts.some(t => t === '[作图预设: 手办化]'), `expected clean preset-only turn, got ${JSON.stringify(userHistTexts)}`)
+            assert.ok(userHistTexts.some(t => t === '[作图预设: cos化] 背景换成夜景'), `expected preset+extra turn, got ${JSON.stringify(userHistTexts)}`)
+            assert.ok(userHistTexts.every(t => !t.includes('LONG_SECRET_')), 'history must not store raw long preset prompts')
+            wire.socket.close()
+        } finally { await presetFixture.cleanup() }
 
         console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, 5m invite/onboarding access codes, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {
