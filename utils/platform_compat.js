@@ -212,3 +212,15 @@ export function getEventPlatformName(event = {}) {
     const adapter = event?.bot?.adapter
     return String(adapter?.name || adapter?.id || '未知平台').replace(/[\x00-\x1f\x7f]/g, '').slice(0, 48)
 }
+
+const QQ_OFFICIAL_ATTACHMENT_TAG_RE = /<attachmentType\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,>]+)(?:(?:\s*,\s*|\s+)[a-zA-Z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,>]+))*\s*\/?>/gi
+
+export function stripQQOfficialAttachmentTags(text = '') {
+    const raw = String(text ?? '')
+    if (!raw || !raw.toLowerCase().includes('<attachmenttype')) return raw
+    return raw
+        .replace(QQ_OFFICIAL_ATTACHMENT_TAG_RE, '')
+        .replace(/[ \t]+\n/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim()
+}

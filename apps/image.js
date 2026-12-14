@@ -1,12 +1,16 @@
 import { formatLogPreview, formatShortId, pluginLogger as logger, runWithPluginLogContext } from '../utils/plugin_logger.js'
-import { getEventPlatformName, getEventPlatformSource } from '../utils/platform_compat.js'
+import { getEventPlatformName, getEventPlatformSource, isQQOfficialBot, stripQQOfficialAttachmentTags } from '../utils/platform_compat.js'
+import { resolveMemoryUserId } from '../utils/qq_official_identity.js'
+import { buildEventSpeakerMeta, buildSpeakerMeta } from '../utils/speaker_context.js'
+import { compactConversationHistory } from '../utils/memory_context.js'
+import { hasBoundMobileAccount, saveCrossPlatformImagesForOwner } from '../utils/history_media_store.js'
 import plugin from '../../../lib/plugins/plugin.js'
 import { Config } from '../utils/config.js'
 import { AiClient } from '../client/AiClient.js'
 import { ConversationManager } from '../model/conversation.js'
 import { checkAccess } from '../utils/access.js'
 import { sessionManager } from '../utils/session.js'
-import { setMsgEmojiLike, takeSourceMsg, getAvatarUrl, urlToBuffer, resolveModelGroup, resolveModelDisplay } from '../utils/common.js'
+import { setMsgEmojiLike, takeSourceMsg, getAvatarUrl, urlToBuffer, getImageMimeType, resolveModelGroup, resolveModelDisplay } from '../utils/common.js'
 import { isAnimatedImageRequested, processImagesInBatches } from '../utils/image.js'
 import { getContentSafetyBlockMessage, reviewContentForSubmission } from '../utils/content_safety.js'
 import { extractMessageSendError } from '../utils/message_delivery.js'
@@ -51,7 +55,7 @@ export class ImageHandler extends plugin {
     generateCommandRegex(presets) {
         const allCommands = presets.flatMap(p => [p.command, ...(p.aliases || [])]).filter(Boolean).map(escapeRegex)
         const pattern = allCommands.length > 0
-            ? `^#${DRAW_PREFIX_PATTERN}(${allCommands.join('|')})(?:\\s+(.*))?$`
+            ? `^#${DRAW_PREFIX_PATTERN}(${allCommands.join('|')})(?:(?:\\s+|(?=<attachmentType\\s*=))([\\s\\S]*))?$`
             : `^#无任何作图预设$`
         return new RegExp(pattern, 'i')
     }
@@ -96,7 +100,7 @@ export class ImageHandler extends plugin {
             match = drawMatch
             isCustomCommand = true
             const prefix = match[1].toLowerCase()
-            instruction = match[2].trim()
+            instruction = stripQQOfficialAttachmentTags(match[2]).trim()
             modelGroupKey = resolveModelGroup(prefix, Config.DEFAULT_MODEL_GROUP)
         } else {
             const dynamicRule = this.rule.find(r => r.key === 'dynamicImageCommand')
@@ -108,7 +112,7 @@ export class ImageHandler extends plugin {
                     isCustomCommand = false
                     const prefix = match[1].toLowerCase()
                     command = match[2]
-                    extraInstruction = (match[3] || '').trim()
+                    extraInstruction = stripQQOfficialAttachmentTags(match[3] || '').trim()
                     modelGroupKey = resolveModelGroup(prefix, Config.DEFAULT_MODEL_GROUP)
                 }
             }
@@ -118,7 +122,7 @@ export class ImageHandler extends plugin {
 
         const directImageCount = (e.message || []).filter(segment => segment?.type === 'image').length
         const startTime = Date.now()
-        logger.info(`[AN0] ▶ 收到作图 | ${getEventPlatformName(e)} · ${e.group_id ? `群 ${e.group_id}` : '私聊'} · 用户=${formatShortId(e.user_id || 'unknown')} · group=${modelGroupKey}${directImageCount ? ` · 图=${directImageCount}` : ''}${(e.message || []).some(segment => segment?.type === 'reply') ? ' · 引用' : ''}\n└─ 输入: ${formatLogPreview(e.msg)}`)
+        logger.info(`[AN0] ▶ 收到作图 | ${getEventPlatformName(e)} · ${e.group_id ? `群 ${e.group_id}` : '私聊'} · 用户=${formatShortId(e.user_id || 'unknown')} · group=${modelGroupKey}${directImageCount ? ` · 图=${directImageCount}` : ''}${(e.message || []).some(segment => segment?.type === 'reply') ? ' · 引用' : ''}\n└─ 输入: ${formatLogPreview(stripQQOfficialAttachmentTags(e.msg))}`)
 
         const cancellationHandle = registerAgentExecution({
             messageId: e.message_id || e.seq || '',
@@ -139,6 +143,10 @@ export class ImageHandler extends plugin {
 
             let parts = []
             let presetName = '自定义'
+            let presetCommand = ''
+            const memoryUserId = await resolveMemoryUserId(e)
+            const shouldSyncCrossPlatformMedia = Boolean(this.conversationManager?.appendUserHistory) && await hasBoundMobileAccount(memoryUserId)
+            const capturedOriginalUserImageMap = new Map()
 
             // 处理 @：回复消息时跳过第一个 @（QQ 自动加的）
             const hasReply = e.source || e.message?.find(m => m.type === 'reply')
@@ -167,7 +175,17 @@ export class ImageHandler extends plugin {
                 return e.reply("❌ 该功能需要附带图片才能使用哦！(可以回复图片或@某人)")
             }
 
-            const processedImages = await processImagesInBatches(imagesToProcess, { signal, preserveAnimation: true })
+            const processedImages = await processImagesInBatches(imagesToProcess, {
+                signal,
+                preserveAnimation: true,
+                onOriginalBuffer: shouldSyncCrossPlatformMedia
+                    ? item => {
+                        if (item?.url && !capturedOriginalUserImageMap.has(item.url)) {
+                            capturedOriginalUserImageMap.set(item.url, item)
+                        }
+                    }
+                    : undefined
+            })
             throwIfCancelled()
             logger.debug(`[AN0] • 图片预处理 | 引用=${Array.isArray(replyImages) ? replyImages.length : 0} · 当前=${currentImages.length} · 可用=${processedImages.length}/${imagesToProcess.length}`)
 
@@ -197,6 +215,7 @@ export class ImageHandler extends plugin {
                 const prompt = extraInstruction ? `${preset.prompt} ${extraInstruction}` : preset.prompt
                 parts.push({ "text": prompt })
                 presetName = preset.name
+                presetCommand = preset.command
             }
 
             if (processedImages.length !== imagesToProcess.length) {
@@ -260,12 +279,26 @@ export class ImageHandler extends plugin {
                         : `✅ 生成完成 (${elapsed}s${tokenInfo})｜预设：${presetName}${extraInstruction ? ` + 自定义` : ''} @${result.platform}`
 
                     let imageToSend = result.data
+                    let generatedBuffer = null
+                    let generatedMimeType = ''
                     if (result.data.startsWith('data:image/')) {
-                        imageToSend = `base64://${result.data.split(',')[1]}`
+                        const dataMatch = result.data.match(/^data:(image\/[^;]+)(?:;[^;,]+)*;base64,(.+)$/i)
+                        if (dataMatch) {
+                            generatedMimeType = dataMatch[1].toLowerCase()
+                            generatedBuffer = Buffer.from(dataMatch[2], 'base64')
+                            imageToSend = `base64://${dataMatch[2]}`
+                        } else {
+                            const rawB64 = result.data.split(',')[1] || ''
+                            generatedBuffer = rawB64 ? Buffer.from(rawB64, 'base64') : null
+                            generatedMimeType = generatedBuffer ? (getImageMimeType(generatedBuffer) || '') : ''
+                            imageToSend = `base64://${rawB64}`
+                        }
                     } else if (result.data.startsWith('http')) {
                         try {
                             const imageBuffer = await urlToBuffer(result.data, { signal })
-                            imageToSend = `base64://${imageBuffer.toString('base64')}`
+                            generatedBuffer = Buffer.from(imageBuffer)
+                            generatedMimeType = getImageMimeType(generatedBuffer) || ''
+                            imageToSend = `base64://${generatedBuffer.toString('base64')}`
                         } catch (downloadErr) {
                             logger.warn(`[AI-Plugin] 作图结果图片下载失败: request=${requestTraceId}, error=${formatLogPreview(downloadErr?.message || String(downloadErr), 300)}`)
                         }
@@ -280,6 +313,72 @@ export class ImageHandler extends plugin {
                         logger.info(`[AN0] ✔ 作图完成 | ${elapsed}s · ${result.platform || 'unknown'} · ${e.group_id ? `群 ${e.group_id}` : '私聊'} · preset=${isCustomCommand ? 'custom' : formatLogPreview(presetName, 80)}`)
                     }
                     await setMsgEmojiLike(e, sendError ? 10 : 144)
+                    if (shouldSyncCrossPlatformMedia && generatedBuffer?.length) {
+                        try {
+                            const orderedOriginalUserImages = [...new Set(imagesToProcess)].map(url => capturedOriginalUserImageMap.get(url)).filter(Boolean)
+                            const savedUserImages = orderedOriginalUserImages.length > 0
+                                ? await saveCrossPlatformImagesForOwner(memoryUserId, orderedOriginalUserImages, { category: 'user', skipBoundCheck: true, logger, logPrefix: '[AI-Plugin] [QQ作图跨端同步]' })
+                                : []
+                            const savedAssistantImages = await saveCrossPlatformImagesForOwner(
+                                memoryUserId,
+                                [{ buffer: generatedBuffer, mimeType: generatedMimeType, caption: '' }],
+                                { category: 'assistant', skipBoundCheck: true, logger, logPrefix: '[AI-Plugin] [QQ作图跨端同步]' }
+                            )
+                            if (savedAssistantImages.length > 0) {
+                                const completedAt = Date.now()
+                                const elapsedMs = Math.max(0, completedAt - startTime)
+                                const sourceCode = isQQOfficialBot(e) ? 'qq_official_bot' : 'direct_chat'
+                                const botUserId = String(e.self_id || e.bot?.uin || e.bot?.self_id || (typeof Bot !== 'undefined' ? Bot.uin : '') || '')
+                                const userDisplayText = !isCustomCommand && presetCommand
+                                    ? (extraInstruction ? `[作图预设: ${presetCommand}] ${extraInstruction}` : `[作图预设: ${presetCommand}]`)
+                                    : (instruction || (savedUserImages.length > 0 ? '[图片]' : '[作图请求]'))
+                                const isPureImageUserTurn = isCustomCommand && !instruction && savedUserImages.length > 0
+                                const modelId = typeof result?.modelId === 'string' ? result.modelId.trim() : ''
+                                const inputTokens = result?.usage?.prompt_tokens ?? result?.usage?.input_tokens ?? null
+                                const outputTokens = result?.usage?.completion_tokens ?? result?.usage?.output_tokens ?? null
+                                const drawTurns = compactConversationHistory([
+                                    {
+                                        role: 'user',
+                                        parts: [{ text: userDisplayText }],
+                                        meta: {
+                                            ...buildEventSpeakerMeta(e, { userId: memoryUserId, source: sourceCode }),
+                                            created_at_ms: startTime,
+                                            draw_only: true,
+                                            ...(!isCustomCommand && presetCommand ? { draw_preset: presetCommand } : {}),
+                                            ...(isPureImageUserTurn ? { image_only: true } : {}),
+                                            ...(savedUserImages.length > 0 ? { images: savedUserImages } : {})
+                                        }
+                                    },
+                                    {
+                                        role: 'model',
+                                        parts: [{ text: '[仅绘图结果]' }],
+                                        meta: {
+                                            ...buildSpeakerMeta({
+                                                userId: botUserId,
+                                                nickname: Config.AI_NAME,
+                                                isBot: true,
+                                                scope: e.group_id ? 'group' : 'private',
+                                                source: sourceCode,
+                                                groupId: e.group_id || ''
+                                            }),
+                                            created_at_ms: completedAt,
+                                            draw_only: true,
+                                            image_only: true,
+                                            ...(!isCustomCommand && presetCommand ? { draw_preset: presetCommand } : {}),
+                                            images: savedAssistantImages,
+                                            ...(modelId ? { model_id: modelId } : {}),
+                                            elapsed_ms: elapsedMs,
+                                            ...(Number.isFinite(Number(inputTokens)) && inputTokens !== null ? { input_tokens: Math.trunc(Number(inputTokens)) } : {}),
+                                            ...(Number.isFinite(Number(outputTokens)) && outputTokens !== null ? { output_tokens: Math.trunc(Number(outputTokens)) } : {})
+                                        }
+                                    }
+                                ])
+                                await this.conversationManager.appendUserHistory(memoryUserId, drawTurns)
+                            }
+                        } catch (syncErr) {
+                            logger.warn(`[AI-Plugin] [QQ作图跨端同步] 写入历史失败: ${syncErr?.message || syncErr}`)
+                        }
+                    }
                 } else {
                     const cleanResponseText = result.data.trim()
                     throwIfCancelled()

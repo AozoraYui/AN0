@@ -28,6 +28,8 @@ const { buildSpeakerMeta, toModelHistory } = await import('../utils/speaker_cont
 const { handleMobileAccountCommand, handleMobileQqSelfBindCommand } = await import('../utils/mobile_account_admin.js')
 const { toolRegistry: realToolRegistry } = await import('../tools/index.js')
 const { savePendingAction, loadPendingAction, clearPendingAction } = await import('../utils/pending_actions.js')
+const { stripQQOfficialAttachmentTags } = await import('../utils/platform_compat.js')
+const { hasBoundMobileAccount, ownerPictureDir, readPictureForOwner, saveCrossPlatformImagesForOwner } = await import('../utils/history_media_store.js')
 const password = 'test-password-123456789'
 let fixtureNumber = 0
 
@@ -3393,6 +3395,141 @@ try {
             assert.ok(userHistTexts.every(t => !t.includes('LONG_SECRET_')), 'history must not store raw long preset prompts')
             wire.socket.close()
         } finally { await presetFixture.cleanup() }
+
+        // Cross-platform QQ image sync + QQ official bot attachment tag stripping
+        const cpFixture = await fixture()
+        try {
+            assert.equal(
+                stripQQOfficialAttachmentTags('看看这个<attachmentType="image/png",attachmentIndex=0,description="eyJ0ZXh0IjoiJCBfIn0="><attachmentType="image/png",attachmentIndex=1,description="eyJ0ZXh0IjoiJCBfIn0=">'),
+                '看看这个'
+            )
+            assert.equal(
+                stripQQOfficialAttachmentTags('<attachmentType="image/jpeg",attachmentIndex=0,description="">'),
+                ''
+            )
+            assert.equal(
+                stripQQOfficialAttachmentTags('普通文本 <notAttachment a=1> 保留'),
+                '普通文本 <notAttachment a=1> 保留'
+            )
+
+            const cpWire = await cpFixture.connect()
+            await cpWire.wait('server.hello')
+            await register(cpWire, 'cp_media_user', 'cp-reg')
+            const boundQq = '1008611'
+            const unboundQq = '9999888'
+            const officialOpenId = '992E05D7DF37B4EE6B0111C01189F3DD'
+            const pairing = await cpFixture.store.createPairingToken(boundQq)
+            await cpWire.request({ type: 'account.bind_qq', qq: boundQq, token: pairing.token, request_id: 'cp-bind' }, 'account.bound')
+
+            assert.equal(await hasBoundMobileAccount(boundQq, { accountStore: cpFixture.store }), true)
+            assert.equal(await hasBoundMobileAccount(unboundQq, { accountStore: cpFixture.store }), false)
+            assert.equal(await hasBoundMobileAccount(officialOpenId, { accountStore: cpFixture.store }), false)
+
+            const origUserPng = await sharp({ create: { width: 12, height: 8, channels: 4, background: { r: 22, g: 140, b: 220, alpha: 1 } } }).png().toBuffer()
+            const origAiPng = await sharp({ create: { width: 10, height: 10, channels: 4, background: { r: 240, g: 120, b: 80, alpha: 1 } } }).png().toBuffer()
+            const mediaDirs = { picturesDir: cpFixture.server.picturesDir, aiPicturesDir: cpFixture.server.aiPicturesDir }
+
+            // Unbound QQ & raw OpenID must never write any files
+            const skippedUnbound = await saveCrossPlatformImagesForOwner(unboundQq, [{ buffer: origUserPng, mimeType: 'image/png' }], {
+                category: 'user', accountStore: cpFixture.store, ...mediaDirs
+            })
+            assert.equal(skippedUnbound.length, 0)
+            await assert.rejects(fs.access(ownerPictureDir(unboundQq, 'user', mediaDirs)))
+            const skippedOpenId = await saveCrossPlatformImagesForOwner(officialOpenId, [{ buffer: origUserPng, mimeType: 'image/png' }], {
+                category: 'user', accountStore: cpFixture.store, ...mediaDirs
+            })
+            assert.equal(skippedOpenId.length, 0)
+
+            // Bound QQ saves original bytes verbatim and trusts magic bytes over wrong mime hint
+            const savedUser = await saveCrossPlatformImagesForOwner(boundQq, [{ buffer: origUserPng, mimeType: 'image/jpeg' }], {
+                category: 'user', accountStore: cpFixture.store, ...mediaDirs
+            })
+            assert.equal(savedUser.length, 1)
+            assert.equal(savedUser[0].mime_type, 'image/png')
+            assert.equal(savedUser[0].size_bytes, origUserPng.length)
+            const savedAi = await saveCrossPlatformImagesForOwner(boundQq, [{ buffer: origAiPng, mimeType: 'image/png' }], {
+                category: 'assistant', accountStore: cpFixture.store, ...mediaDirs
+            })
+            assert.equal(savedAi.length, 1)
+            const directRead = await readPictureForOwner(boundQq, savedUser[0].id, mediaDirs)
+            assert.equal(Buffer.compare(directRead.buffer, origUserPng), 0)
+
+            const nowMs = Date.now()
+            await cpFixture.manager.appendUserHistory(boundQq, [
+                {
+                    role: 'user',
+                    parts: [{ text: '旧消息看看这个<attachmentType="image/png",attachmentIndex=0,description="eyJ0ZXh0IjoiJCBfIn0=">' }],
+                    meta: { ...buildSpeakerMeta({ userId: boundQq, nickname: 'A01', scope: 'group', source: 'qq_official_bot', groupId: 'G1' }), created_at_ms: nowMs - 6000 }
+                },
+                {
+                    role: 'user',
+                    parts: [{ text: '<attachmentType="image/png",attachmentIndex=0,description="abc=">' }],
+                    meta: { ...buildSpeakerMeta({ userId: boundQq, nickname: 'A01', scope: 'group', source: 'qq_official_bot', groupId: 'G1' }), created_at_ms: nowMs - 5000 }
+                },
+                {
+                    role: 'user',
+                    parts: [{ text: '看看这张原图' }],
+                    meta: { ...buildSpeakerMeta({ userId: boundQq, nickname: 'A01', scope: 'group', source: 'qq_official_bot', groupId: 'G1' }), created_at_ms: nowMs - 4000, images: savedUser }
+                },
+                {
+                    role: 'model',
+                    parts: [{ text: '画好啦' }],
+                    meta: { ...buildSpeakerMeta({ userId: 'bot', nickname: 'AN0', isBot: true, scope: 'group', source: 'qq_official_bot', groupId: 'G1' }), created_at_ms: nowMs - 3000, images: savedAi, model_id: 'gemini-3.8-flash-c' }
+                },
+                {
+                    role: 'user',
+                    parts: [{ text: '【畅聊模式记录】以下内容来自群聊畅聊模式\n群聊：测试群(G1)\n触发者：A01(1008611)\n触发消息：[图片]\n群聊中其他人的发言保存在群级流水' }],
+                    meta: { ...buildSpeakerMeta({ userId: boundQq, nickname: 'A01', scope: 'group', source: 'qq_official_bot', groupId: 'G1' }), created_at_ms: nowMs - 2500, image_only: true, images: savedUser }
+                },
+                {
+                    role: 'user',
+                    parts: [{ text: '[作图预设: 手办化]' }],
+                    meta: { ...buildSpeakerMeta({ userId: boundQq, nickname: 'A01', scope: 'group', source: 'qq_official_bot', groupId: 'G1' }), created_at_ms: nowMs - 2000, draw_only: true, draw_preset: '手办化', images: savedUser }
+                },
+                {
+                    role: 'model',
+                    parts: [{ text: '[仅绘图结果]' }],
+                    meta: { ...buildSpeakerMeta({ userId: 'bot', nickname: 'AN0', isBot: true, scope: 'group', source: 'qq_official_bot', groupId: 'G1' }), created_at_ms: nowMs - 1000, draw_only: true, image_only: true, draw_preset: '手办化', images: savedAi, model_id: 'gemini-nano-banana-3' }
+                }
+            ])
+
+            // draw_only rows must not leak into normal chat context history
+            const chatContextHistory = await cpFixture.db.getConversationHistory(boundQq, 20)
+            assert.equal(chatContextHistory.some(item => item?.meta?.draw_only === true), false)
+
+            const cpHist = await cpWire.request({ type: 'chat.history', limit: 20, scope: 'all', request_id: 'cp-hist-1' }, 'chat.history')
+            assert.equal(cpHist.items.length, 7)
+            assert.equal(cpHist.items[0].text, '旧消息看看这个')
+            assert.equal(cpHist.items[1].text, '[图片]')
+            assert.equal(cpHist.items[2].text, '看看这张原图')
+            assert.equal(cpHist.items[2].source, 'qq_official_group')
+            assert.equal(cpHist.items[2].images.length, 1)
+            assert.equal(cpHist.items[2].images[0].id, savedUser[0].id)
+            assert.equal(cpHist.items[3].images[0].id, savedAi[0].id)
+            assert.equal(cpHist.items[4].text, '')
+            assert.equal(cpHist.items[4].images[0].id, savedUser[0].id)
+            assert.equal(cpHist.items[5].draw_only, true)
+            assert.equal(cpHist.items[5].text, '[作图预设: 手办化]')
+            assert.equal(cpHist.items[6].draw_only, true)
+            assert.equal(cpHist.items[6].text, '')
+            assert.equal(cpHist.items[6].images[0].id, savedAi[0].id)
+
+            // Download original cross-platform image via chat.media.get and confirm byte-for-byte lossless match
+            cpWire.send({ type: 'chat.media.get', media_id: savedUser[0].id, request_id: 'cp-media-1' })
+            const mStart = await cpWire.wait('chat.media.start', 'cp-media-1')
+            assert.equal(mStart.mime_type, 'image/png')
+            const mChunks = []
+            while (true) {
+                const frame = await cpWire.waitAny(['chat.media.chunk', 'chat.media.end'], 'cp-media-1')
+                if (frame.type === 'chat.media.chunk') mChunks.push(Buffer.from(frame.data, 'base64'))
+                if (frame.type === 'chat.media.end') {
+                    assert.equal(frame.size_bytes, mStart.size_bytes)
+                    break
+                }
+            }
+            assert.equal(Buffer.compare(Buffer.concat(mChunks), origUserPng), 0)
+            cpWire.socket.close()
+        } finally { await cpFixture.cleanup() }
 
         console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, 5m invite/onboarding access codes, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {

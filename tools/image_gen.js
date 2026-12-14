@@ -493,6 +493,14 @@ export const imageGenTool = {
                     await context.sendImage(generatedBuffer, mimeType, caption)
                 } else {
                     await event.reply([segment.image(imageToSend), caption], true)
+                    if (typeof context.onGeneratedImage === 'function' && generatedBuffer?.length) {
+                        const mimeType = getImageMimeType(generatedBuffer) || ''
+                        if (['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(mimeType)) {
+                            try {
+                                await context.onGeneratedImage(generatedBuffer, mimeType, caption)
+                            } catch {}
+                        }
+                    }
                 }
                 throwIfCancelled()
                 await react(144)

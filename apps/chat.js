@@ -18,7 +18,8 @@ import { buildEnvironmentHint, buildParticipantIdentityHint, expandForwardMsg, e
 import { buildEventSpeakerMeta, buildSpeakerMeta, toModelHistory } from '../utils/speaker_context.js'
 import { resolveMemoryUserId } from '../utils/qq_official_identity.js'
 import { buildEventIdentityContext } from '../utils/identity_roster.js'
-import { getEventPlatformName, getEventPlatformSource, isQQOfficialBot, normalizeReplyQuote } from '../utils/platform_compat.js'
+import { getEventPlatformName, getEventPlatformSource, isQQOfficialBot, normalizeReplyQuote, stripQQOfficialAttachmentTags } from '../utils/platform_compat.js'
+import { hasBoundMobileAccount, saveCrossPlatformImagesForOwner } from '../utils/history_media_store.js'
 import { collectQQFaceImageUrls, describeQQFaceSegment, formatQQFaceSegments } from '../utils/qq_face.js'
 import { detectToolIntentFamilies, extractUrlsFromText, filterToolCallsByIntent, formatToolExecutionStatusContext, hasIncompleteToolExecutionOutcomes, getPrimaryUserInstruction, hasExplicitDrawIntent, hasExplicitFileSendIntent, hasExplicitGroupChatContextIntent, hasGroupChatContextQuestion, hasStrongGroupChatContextQuestion, hasExplicitHumanizeIntent, hasExplicitLocalFileReadIntent, hasExplicitUserProfileHistoryExtractionIntent, hasExplicitUserProfileUpdateIntent, hasExplicitWebFetchIntent, hasNegatedDrawIntent, hasSemanticValidationFamily, inferAutonomousUserProfileUpdate, isContinuationToolInstruction, parseExplicitLocalFileReadRequest, parseGroupChatDigestRequest, parseGroupLeaveRequest, parseGroupSendRequest, parseMemorySearchRequest, parseNamedGroupChatContextRequest, parsePluginUpdateRequest, parseQQUserLookupRequest, parseRecentGroupChatFollowupRequest, parseWebSearchRequest, parseWorkspaceSurveyRequest, selectToolCandidates, shouldSemanticallyValidateToolCandidates } from '../utils/tool_intent.js'
 import { claimPendingAction, clearPendingAction, loadPendingAction, parseStandalonePendingCommand, parseStrictPendingDecision, releasePendingActionClaim } from '../utils/pending_actions.js'
@@ -1941,7 +1942,7 @@ export class ChatHandler extends plugin {
 
         const prefix = match[1].toLowerCase()
         const flags = match[2].toLowerCase()
-        let userMessage = match[3].trim()
+        let userMessage = stripQQOfficialAttachmentTags(match[3]).trim()
         const currentFaceText = formatQQFaceSegments(e.message || [])
         if (currentFaceText) {
             userMessage = `${userMessage}${userMessage ? '\n' : ''}${currentFaceText}`
@@ -2035,7 +2036,7 @@ export class ChatHandler extends plugin {
                         }
 
                         if (m.type === 'text') {
-                            replyText += m.text || ''
+                            replyText += stripQQOfficialAttachmentTags(m.text || '')
                         } else if (m.type === 'image') {
                             const imgUrl = m.data?.url || m.url
                             if (imgUrl) {
@@ -2192,8 +2193,21 @@ export class ChatHandler extends plugin {
                 logger.info(`[AI-Plugin] 已附加头像图片输入: ${avatarImageInput.imageParts.length} 张`)
             }
 
+            const shouldSyncCrossPlatformMedia = !isSingleMode && await hasBoundMobileAccount(memoryUserId)
+            const capturedOriginalUserImageMap = new Map()
+            const generatedCrossPlatformImages = []
             const reviewedMessageImages = allImages.length > 0
-                ? await processImagesInBatches(allImages, { maxImages: allImages.length, signal: cancellationHandle?.signal })
+                ? await processImagesInBatches(allImages, {
+                    maxImages: allImages.length,
+                    signal: cancellationHandle?.signal,
+                    onOriginalBuffer: shouldSyncCrossPlatformMedia
+                        ? item => {
+                            if (item?.url && !capturedOriginalUserImageMap.has(item.url)) {
+                                capturedOriginalUserImageMap.set(item.url, item)
+                            }
+                        }
+                        : undefined
+                })
                 : []
             throwIfExecutionCancelled()
             if (reviewedMessageImages.length !== allImages.length) {
@@ -2919,7 +2933,7 @@ ${visualDescription}`
                         isMaster: e.isMaster,
                         budget: agentBudget,
                         telemetry: agentTelemetry,
-                        context: { userId: e.user_id, groupId: e.group_id, event: e, client: this.client, signal: cancellationHandle?.signal, userMessage: originalUserMessage, originalUserMessage, agentTaskId: agentTask?.taskId || '', enforceToolScope: true, authorizedToolNames: [...requestToolScope] },
+                        context: { userId: e.user_id, groupId: e.group_id, event: e, client: this.client, signal: cancellationHandle?.signal, userMessage: originalUserMessage, originalUserMessage, agentTaskId: agentTask?.taskId || '', enforceToolScope: true, authorizedToolNames: [...requestToolScope], onGeneratedImage: shouldSyncCrossPlatformMedia ? async (buffer, mimeType, caption) => { generatedCrossPlatformImages.push({ buffer, mimeType, caption }) } : undefined },
                         onExecution: async (execution) => {
                         throwIfExecutionCancelled()
                         const { call, index: roundCallIndex, key, result, protocol, formattedResult: runtimeFormattedResult, status: runtimeStatus, pending } = execution
@@ -4425,7 +4439,17 @@ ${visualDescription}`
 
                 if (!isSingleMode) {
                     throwIfExecutionCancelled()
-                    const cleanHistoryText = historyUserMessage || (allImages.length > 0 ? '【用户发送了图片】' : '')
+                    const orderedOriginalUserImages = shouldSyncCrossPlatformMedia
+                        ? allImages.map(url => capturedOriginalUserImageMap.get(url)).filter(Boolean)
+                        : []
+                    const savedCrossPlatformUserImages = shouldSyncCrossPlatformMedia && orderedOriginalUserImages.length > 0
+                        ? await saveCrossPlatformImagesForOwner(memoryUserId, orderedOriginalUserImages, { category: 'user', skipBoundCheck: true, logger, logPrefix: '[AI-Plugin] [QQ跨端图片]' })
+                        : []
+                    const savedCrossPlatformAssistantImages = shouldSyncCrossPlatformMedia && generatedCrossPlatformImages.length > 0
+                        ? await saveCrossPlatformImagesForOwner(memoryUserId, generatedCrossPlatformImages, { category: 'assistant', skipBoundCheck: true, logger, logPrefix: '[AI-Plugin] [QQ跨端图片]' })
+                        : []
+                    const isPureImageHistoryUserTurn = !historyUserMessage && savedCrossPlatformUserImages.length > 0
+                    const cleanHistoryText = historyUserMessage || (savedCrossPlatformUserImages.length > 0 ? '[图片]' : (allImages.length > 0 ? '【用户发送了图片】' : ''))
                     const historyUserTurnParts = cleanHistoryText ? [{ text: cleanHistoryText }] : []
                     const historyCompletedAt = Date.now()
                     const historyElapsedMs = Math.max(0, historyCompletedAt - startTime)
@@ -4443,7 +4467,9 @@ ${visualDescription}`
                             parts: historyUserTurnParts,
                             meta: {
                                 ...buildEventSpeakerMeta(e, { userId: memoryUserId, source: isQQOfficialBot(e) ? 'qq_official_bot' : 'direct_chat' }),
-                                created_at_ms: startTime
+                                created_at_ms: startTime,
+                                ...(isPureImageHistoryUserTurn ? { image_only: true } : {}),
+                                ...(savedCrossPlatformUserImages.length > 0 ? { images: savedCrossPlatformUserImages } : {})
                             }
                         },
                         {
@@ -4459,6 +4485,7 @@ ${visualDescription}`
                                     groupId: e.group_id || ''
                                 }),
                                 created_at_ms: historyCompletedAt,
+                                ...(savedCrossPlatformAssistantImages.length > 0 ? { images: savedCrossPlatformAssistantImages } : {}),
                                 ...(historyModelId ? { model_id: historyModelId } : {}),
                                 elapsed_ms: historyElapsedMs,
                                 ...(Number.isFinite(Number(historyInputTokens)) && historyInputTokens !== null ? { input_tokens: Math.trunc(Number(historyInputTokens)) } : {}),

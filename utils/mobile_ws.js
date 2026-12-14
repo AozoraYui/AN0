@@ -6,6 +6,8 @@ import path from 'node:path'
 import yaml from 'yaml'
 import { Config, MOBILE_WS_CONFIG_FILE, MOBILE_WS_TEMPLATE_FILE, PRESETS_FILE } from './config.js'
 import { PLUGIN_MOBILE_CLIENT_DIR } from './plugin_paths.js'
+import { HISTORY_IMAGE_MIME_TO_EXT, HISTORY_MEDIA_ID_PATTERN, ownerPictureDir, readPictureForOwner, savePictureForOwner } from './history_media_store.js'
+import { stripQQOfficialAttachmentTags } from './platform_compat.js'
 import { formatLogPreview, formatShortId, pluginLogger as logger, runWithPluginLogContext, sanitizeLogText } from './plugin_logger.js'
 import { DEFAULT_INVITE_TTL_MS, MIN_INVITE_TTL_MS, MAX_INVITE_TTL_MS, getMobileAccountStore, mobileMemoryUserId, MobileAccountError } from './mobile_account_store.js'
 import { loadUserMemoryContext, compactConversationHistory, buildAutoSemanticMemoryContext } from './memory_context.js'
@@ -41,20 +43,8 @@ const MAX_MOBILE_OUTPUT_IMAGE_BYTES = 16 * 1024 * 1024
 const MOBILE_OUTPUT_IMAGE_CHUNK_BYTES = 24 * 1024
 const MAX_MOBILE_HISTORY_IMAGE_BYTES = 64 * 1024 * 1024
 const MOBILE_MEDIA_CHUNK_BYTES = 64 * 1024
-const MOBILE_MEDIA_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
-const MOBILE_IMAGE_MIME_TO_EXT = Object.freeze({
-    'image/jpeg': 'jpg',
-    'image/png': 'png',
-    'image/webp': 'webp',
-    'image/gif': 'gif'
-})
-const MOBILE_IMAGE_EXT_TO_MIME = Object.freeze({
-    jpg: 'image/jpeg',
-    jpeg: 'image/jpeg',
-    png: 'image/png',
-    webp: 'image/webp',
-    gif: 'image/gif'
-})
+const MOBILE_MEDIA_ID_PATTERN = HISTORY_MEDIA_ID_PATTERN
+const MOBILE_IMAGE_MIME_TO_EXT = HISTORY_IMAGE_MIME_TO_EXT
 function defaultMobilePicturesDir() {
     return path.join(PLUGIN_MOBILE_CLIENT_DIR, 'pictures')
 }
@@ -637,15 +627,19 @@ function formatMobileHistoryRow(row, maxChars = 24000, createdAtOffset = 'Z') {
     if (!isAssistant && text.startsWith('【畅聊模式记录】')) {
         text = extractFastChatTriggerText(text) || '（群聊消息）'
     }
-    text = text.trim()
+    const rawTextBeforeStrip = text.trim()
+    text = stripQQOfficialAttachmentTags(rawTextBeforeStrip).trim()
     if (!isAssistant && images.length > 0) {
         text = text.replace(/(?:^|\n)\[本轮附带 \d+ 张图片(?:；[^\]\n]*)?\]$/u, '').trim()
-        if (meta.image_only === true && (text === '[图片]' || text === '请观察我附带的图片，并根据图片内容回答。')) {
+        if (meta.image_only === true && (text === '[图片]' || text === '【用户发送了图片】' || text === '请观察我附带的图片，并根据图片内容回答。')) {
             text = ''
         }
     }
     if (isAssistant && images.length > 0 && meta.image_only === true && text === '[仅绘图结果]') {
         text = ''
+    }
+    if (!text && images.length === 0 && rawTextBeforeStrip && rawTextBeforeStrip !== text) {
+        text = '[图片]'
     }
     if (!text && images.length === 0) return null
     if (text.length > maxChars) text = `${text.slice(0, maxChars)}\n\n（历史消息过长，已截断）`
@@ -3344,61 +3338,14 @@ export class MobileWsServer {
         return Math.max(base, extendedFloor)
     }
     _ownerPictureDir(owner, category = 'user') {
-        const ownerHash = createHash('sha256').update(String(owner)).digest('hex').slice(0, 32)
-        const baseDir = category === 'assistant' ? this.aiPicturesDir : this.picturesDir
-        return path.join(baseDir, ownerHash)
+        return ownerPictureDir(owner, category, { picturesDir: this.picturesDir, aiPicturesDir: this.aiPicturesDir })
     }
     async _savePictureForOwner(owner, buffer, mimeType, caption = '', category = 'user') {
-        const normalizedMime = String(mimeType || '').trim().toLowerCase()
-        const ext = MOBILE_IMAGE_MIME_TO_EXT[normalizedMime]
-        if (!ext || !Buffer.isBuffer(buffer) || buffer.length === 0) return null
-        const id = randomUUID()
-        const ownerDir = this._ownerPictureDir(owner, category)
-        await fs.promises.mkdir(ownerDir, { recursive: true, mode: 0o700 })
-        const targetPath = path.join(ownerDir, `${id}.${ext}`)
-        const tempPath = path.join(ownerDir, `.${id}.${process.pid}.${randomUUID()}.tmp`)
-        try {
-            await fs.promises.writeFile(tempPath, buffer, { mode: 0o600 })
-            await fs.promises.rename(tempPath, targetPath)
-        } catch (error) {
-            await fs.promises.unlink(tempPath).catch(() => {})
-            throw error
-        }
-        const safeCaption = typeof caption === 'string' ? caption.trim().slice(0, 240) : ''
-        return {
-            id,
-            mime_type: normalizedMime,
-            size_bytes: buffer.length,
-            ...(safeCaption ? { caption: safeCaption } : {})
-        }
+        return savePictureForOwner(owner, buffer, mimeType, caption, category, { picturesDir: this.picturesDir, aiPicturesDir: this.aiPicturesDir })
     }
     async _readPictureForOwner(owner, mediaId) {
-        const cleanId = String(mediaId || '').trim().toLowerCase()
-        if (!MOBILE_MEDIA_ID_PATTERN.test(cleanId)) return { error: 'invalid_media_id' }
         const maxBytes = Math.min(MAX_MOBILE_FRAME_LIMIT_BYTES, Math.max(MAX_MOBILE_HISTORY_IMAGE_BYTES, MAX_MOBILE_OUTPUT_IMAGE_BYTES, this.config.maxMessageBytes))
-        const searchDirs = [
-            this._ownerPictureDir(owner, 'assistant'),
-            this._ownerPictureDir(owner, 'user')
-        ]
-        for (const ownerDir of searchDirs) {
-            for (const ext of ['jpg', 'png', 'webp', 'gif']) {
-                const candidate = path.join(ownerDir, `${cleanId}.${ext}`)
-                let stat
-                try {
-                    stat = await fs.promises.lstat(candidate)
-                } catch (error) {
-                    if (error?.code === 'ENOENT') continue
-                    throw error
-                }
-                if (!stat.isFile() || stat.isSymbolicLink()) return { error: 'media_not_found' }
-                if (stat.size <= 0 || stat.size > maxBytes) return { error: 'media_too_large' }
-                const buffer = await fs.promises.readFile(candidate)
-                const detected = getImageMimeType(buffer) || MOBILE_IMAGE_EXT_TO_MIME[ext]
-                if (!Object.hasOwn(MOBILE_IMAGE_MIME_TO_EXT, detected)) return { error: 'media_not_found' }
-                return { buffer, mimeType: detected, sizeBytes: buffer.length }
-            }
-        }
-        return { error: 'media_not_found' }
+        return readPictureForOwner(owner, mediaId, { picturesDir: this.picturesDir, aiPicturesDir: this.aiPicturesDir, maxBytes })
     }
     async _loadRecentHistoryImages(owner, promptText, history, signal, traceId) {
         const selected = selectRecentMobileHistoryImagesToReload(promptText, history)

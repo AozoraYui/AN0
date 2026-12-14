@@ -312,7 +312,22 @@ export async function processImageForAI(imageUrl, options = {}) {
             logger.warn(`[AI-Plugin] 获取图片失败: ${imageUrl}`)
             return null
         }
-        return await processImageBufferForAI(imageBuffer, options)
+        const processed = await processImageBufferForAI(imageBuffer, options)
+        if (processed && typeof options.onOriginalBuffer === 'function') {
+            try {
+                const origMime = getImageMimeType(imageBuffer) || ''
+                if (['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(origMime)) {
+                    options.onOriginalBuffer({ url: imageUrl, buffer: imageBuffer, mimeType: origMime })
+                } else if (processed?.inline_data?.data) {
+                    options.onOriginalBuffer({
+                        url: imageUrl,
+                        buffer: Buffer.from(processed.inline_data.data, 'base64'),
+                        mimeType: processed.inline_data.mime_type || 'image/jpeg'
+                    })
+                }
+            } catch {}
+        }
+        return processed
     } catch (err) {
         if (isAbortError(err, options.signal)) throw err
         logger.warn(`[AI-Plugin] 图片处理异常: ${err.message}`)

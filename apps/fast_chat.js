@@ -11,7 +11,8 @@ import { formatRecentGroupContentSafetyContext, getContentSafetyBlockMessage, re
 import { buildEnvironmentHint, buildParticipantIdentityHint, expandForwardMsg, expandInlineContent, extractCardInfo, isThirdPartySubjectQuery, resolvePrivateMemorySubject } from '../utils/message_context.js'
 import { buildEventSpeakerMeta, buildSpeakerMeta } from '../utils/speaker_context.js'
 import { resolveMemoryUserId } from '../utils/qq_official_identity.js'
-import { getEventPlatformName, getEventPlatformSource, isQQOfficialBot, matchesPlatformIdList } from '../utils/platform_compat.js'
+import { getEventPlatformName, getEventPlatformSource, isQQOfficialBot, matchesPlatformIdList, stripQQOfficialAttachmentTags } from '../utils/platform_compat.js'
+import { hasBoundMobileAccount, saveCrossPlatformImagesForOwner } from '../utils/history_media_store.js'
 import { describeQQFaceSegment } from '../utils/qq_face.js'
 import { buildGroupAliasMemoryText, captureGroupMemberAliases, extractMentionedUserIds } from '../utils/group_alias.js'
 import { buildGroupContextImageSummary, formatGroupContextImageSummary, isExpiredGroupContextImageUrl, isGroupContextImageQuestion, shouldReadGroupContextImages } from '../utils/group_context_images.js'
@@ -331,7 +332,7 @@ async function normalizeSegments(e, segments = [], source = 'message') {
     }
 
     return {
-        text: textParts.join('').replace(/\n{3,}/g, '\n\n').trim(),
+        text: stripQQOfficialAttachmentTags(textParts.join('')).replace(/\n{3,}/g, '\n\n').trim(),
         imageMeta
     }
 }
@@ -348,7 +349,7 @@ function normalizeInstructionSegments(segments = []) {
             if (qq) textParts.push(`[@${qq}]`)
         }
     }
-    return textParts.join('').replace(/\n{3,}/g, '\n\n').trim()
+    return stripQQOfficialAttachmentTags(textParts.join('')).replace(/\n{3,}/g, '\n\n').trim()
 }
 
 function isBlacklistedForCapture(e) {
@@ -371,7 +372,7 @@ async function normalizeGroupMessage(e) {
     const current = await normalizeSegments(e, e.message || [], 'message')
     const currentImageCount = current.imageMeta.length
     const instructionText = normalizeInstructionSegments(e.message || [])
-    const currentText = current.text || String(e.msg || '').trim()
+    const currentText = current.text || stripQQOfficialAttachmentTags(String(e.msg || '')).trim()
     let normalizedText = currentText
     const imageMeta = [...current.imageMeta]
 
@@ -1435,10 +1436,24 @@ export class FastChatHandler extends plugin {
         const avatarImageInput = await buildAvatarImageInputContext(e, normalized.instructionText || normalized.currentText || normalized.normalizedText || '', {
             maxImages: Config.MAX_IMAGES_PER_MESSAGE
         })
+        const shouldSyncCrossPlatformMedia = await hasBoundMobileAccount(memoryUserId)
+        const currentTurnImageUrls = [...new Set((normalized.imageMeta || []).map(item => item?.url).filter(Boolean))]
+        const currentTurnImageUrlSet = new Set(currentTurnImageUrls)
+        const capturedOriginalUserImageMap = new Map()
+        const generatedCrossPlatformImages = []
         const imageReadPlan = buildImageReadPlan(normalized, logs)
         for (const line of imageReadPlan.logLines) logger.info(line)
         const reviewedImageParts = imageReadPlan.imageUrls.length > 0
-            ? await processImagesInBatches(imageReadPlan.imageUrls, { maxImages: imageReadPlan.imageUrls.length })
+            ? await processImagesInBatches(imageReadPlan.imageUrls, {
+                maxImages: imageReadPlan.imageUrls.length,
+                onOriginalBuffer: shouldSyncCrossPlatformMedia
+                    ? item => {
+                        if (item?.url && currentTurnImageUrlSet.has(item.url) && !capturedOriginalUserImageMap.has(item.url)) {
+                            capturedOriginalUserImageMap.set(item.url, item)
+                        }
+                    }
+                    : undefined
+            })
             : []
         if (reviewedImageParts.length !== imageReadPlan.imageUrls.length) {
             logger.warn('[AI-Plugin] [畅聊] 图片未能全部完成审核预处理，已阻止后续流程: request=' + replyRequestId)
@@ -1757,7 +1772,8 @@ export class FastChatHandler extends plugin {
                             originalUserMessage: toolRoutingText,
                             agentTaskId: fastAgentTask?.taskId || '',
                             enforceToolScope: true,
-                            authorizedToolNames: [...requestToolScope]
+                            authorizedToolNames: [...requestToolScope],
+                            onGeneratedImage: shouldSyncCrossPlatformMedia ? async (buffer, mimeType, caption) => { generatedCrossPlatformImages.push({ buffer, mimeType, caption }) } : undefined
                         },
                         onExecution: async (execution) => {
                         const { call, result, protocol } = execution
@@ -2392,11 +2408,17 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
             })
             logger.debug(`[AN0] ⚙ 畅聊Agent | 已收尾 ${fastAgentTask.taskId} (status=${fastAgentTask.status})`)
         }
+        const orderedOriginalUserImages = shouldSyncCrossPlatformMedia
+            ? currentTurnImageUrls.map(url => capturedOriginalUserImageMap.get(url)).filter(Boolean)
+            : []
         await this.saveFastChatToPersonalHistory(e, { ...normalized, memoryUserId }, replyText, {
             startedAt: replyStartedAt,
             completedAt: Date.now(),
             modelId: typeof result?.modelId === 'string' ? result.modelId.trim() : '',
-            usage: result?.usage || null
+            usage: result?.usage || null,
+            shouldSyncCrossPlatformMedia,
+            userOriginalImages: orderedOriginalUserImages,
+            assistantGeneratedImages: generatedCrossPlatformImages
         })
 
     }
@@ -2414,6 +2436,14 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
                 '群聊中其他人的发言保存在群级流水，不属于本用户的个人事实；不得把其他群成员的发言归入本用户。'
             ].filter(Boolean).join('\n')
 
+            const shouldSyncMedia = metrics?.shouldSyncCrossPlatformMedia === true
+            const savedUserImages = shouldSyncMedia && Array.isArray(metrics?.userOriginalImages) && metrics.userOriginalImages.length > 0
+                ? await saveCrossPlatformImagesForOwner(userId, metrics.userOriginalImages, { category: 'user', skipBoundCheck: true, logger, logPrefix: '[AI-Plugin] [畅聊跨端图片]' })
+                : []
+            const savedAssistantImages = shouldSyncMedia && Array.isArray(metrics?.assistantGeneratedImages) && metrics.assistantGeneratedImages.length > 0
+                ? await saveCrossPlatformImagesForOwner(userId, metrics.assistantGeneratedImages, { category: 'assistant', skipBoundCheck: true, logger, logPrefix: '[AI-Plugin] [畅聊跨端图片]' })
+                : []
+            const isPureImageTurn = savedUserImages.length > 0 && (!normalized.normalizedText || normalized.normalizedText === '[图片]')
             const completedAt = Number.isFinite(metrics?.completedAt) ? Math.trunc(metrics.completedAt) : Date.now()
             const startedAt = Number.isFinite(metrics?.startedAt) ? Math.trunc(metrics.startedAt) : completedAt
             const elapsedMs = Math.max(0, completedAt - startedAt)
@@ -2431,7 +2461,9 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
                             scope: 'group',
                             source: isQQOfficialBot(e) ? 'qq_official_bot' : 'fast_chat'
                         }),
-                        created_at_ms: startedAt
+                        created_at_ms: startedAt,
+                        ...(isPureImageTurn ? { image_only: true } : {}),
+                        ...(savedUserImages.length > 0 ? { images: savedUserImages } : {})
                     }
                 },
                 {
@@ -2447,6 +2479,7 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
                             groupId: normalized.groupId
                         }),
                         created_at_ms: completedAt,
+                        ...(savedAssistantImages.length > 0 ? { images: savedAssistantImages } : {}),
                         ...(modelId ? { model_id: modelId } : {}),
                         elapsed_ms: elapsedMs,
                         ...(Number.isFinite(Number(inputTokens)) && inputTokens !== null ? { input_tokens: Math.trunc(Number(inputTokens)) } : {}),
