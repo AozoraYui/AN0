@@ -2193,6 +2193,7 @@ export class ChatHandler extends plugin {
                 logger.info(`[AI-Plugin] 已附加头像图片输入: ${avatarImageInput.imageParts.length} 张`)
             }
 
+            const isSingleMode = e._singleMode === true
             const shouldSyncCrossPlatformMedia = !isSingleMode && await hasBoundMobileAccount(memoryUserId)
             const capturedOriginalUserImageMap = new Map()
             const generatedCrossPlatformImages = []
@@ -2239,7 +2240,6 @@ export class ChatHandler extends plugin {
             }
 
 
-            const isSingleMode = e._singleMode === true
             const userId = memoryUserId
             const memorySubjectUserId = privateMemorySubject.userId || memoryUserId
             const memorySubjectLabel = targetSubjectUserId ? `被 @ 成员 QQ ${targetSubjectUserId} 的` : '当前用户'
