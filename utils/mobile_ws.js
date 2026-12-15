@@ -16,7 +16,7 @@ import { getBeijingTimeStr, getTodayDateStr, getImageMimeType, urlToBuffer } fro
 import { isAnimatedImageRequested, processImageBufferForAI } from './image.js'
 import { getContentSafetyBlockMessage, reviewContentForSubmission } from './content_safety.js'
 import { buildMobileIdentityContext } from './identity_roster.js'
-import { buildFinalAnswerRetryInstruction, hasLeakedInternalAnalysis, hasLeakedToolCallProtocol, hasUnsupportedToolResultClaim, hasUnsupportedUserProfileClaim, isPlanOnlyResponse, sanitizeUserFacingOutput, shouldAuditUnsupportedToolClaim } from './model_output.js'
+import { buildFinalAnswerRetryInstruction, formatUnsupportedToolClaimLogDetail, hasLeakedInternalAnalysis, hasLeakedToolCallProtocol, hasUnsupportedUserProfileClaim, inspectUnsupportedToolResultClaim, isPlanOnlyResponse, sanitizeUserFacingOutput, shouldAuditUnsupportedToolClaim } from './model_output.js'
 import { MOBILE_WS_PROTOCOL, matchesMobileAccessKey, mobilePeer, writeMobileConsoleSecret } from './mobile_ws_security.js'
 import { executeAgentRound, planAgentContinuation, prepareAgentRound } from './agent_orchestrator.js'
 import { agentToolCallKey, buildAgentRoundFingerprint, createAgentBudget, createAgentOutcomeLedger, resolveAgentRoundCompletion, retainAgentContinuationTools, shouldContinueAgentRound, stableAgentStringify, updateAgentStagnationState } from './agent_runtime.js'
@@ -5422,11 +5422,14 @@ ${imageHistorySuffix}` : userDisplayText)
                 const finalText = stripLeadingHistorySourceMarker(sanitizeUserFacingOutput(rawText, { preserveMarkdown: true }))
                 const leakedToolCallProtocol = hasLeakedToolCallProtocol(finalText)
                 const leakedInternalAnalysis = hasLeakedInternalAnalysis(rawText)
-                const unsupportedToolClaim = auditUnsupportedToolClaim && hasUnsupportedToolResultClaim(finalText, {
-                    hasActualToolResults,
-                    hasTaskCompletionEvidence,
-                    hasVisualEvidence
-                })
+                const unsupportedToolClaimDetail = auditUnsupportedToolClaim
+                    ? inspectUnsupportedToolResultClaim(finalText, {
+                        hasActualToolResults,
+                        hasTaskCompletionEvidence,
+                        hasVisualEvidence
+                    })
+                    : { flagged: false, rule: null, match: '' }
+                const unsupportedToolClaim = unsupportedToolClaimDetail.flagged
                 const unsupportedProfileClaim = hasUnsupportedUserProfileClaim(finalText, {
                     hasSuccessfulProfileUpdate: toolResult.hasSuccessfulProfileUpdate === true,
                     shouldAuditProfileUpdate
@@ -5438,6 +5441,7 @@ ${imageHistorySuffix}` : userDisplayText)
                     leakedToolCallProtocol,
                     leakedInternalAnalysis,
                     unsupportedToolClaim,
+                    unsupportedToolClaimDetail,
                     unsupportedProfileClaim,
                     planOnlyResponse,
                     emptyResponse: !finalText
@@ -5459,7 +5463,10 @@ ${imageHistorySuffix}` : userDisplayText)
                     responseAudit.unsupportedToolClaim && 'unsupported_tool_claim',
                     responseAudit.unsupportedProfileClaim && 'unsupported_profile_claim'
                 ].filter(Boolean)
-                logger.warn(`[AN0] ↻ 回复校验 | 未通过 (categories=${categories.join(',')}) → 触发纠正重试`)
+                const claimLogDetail = (!responseAudit.leakedToolCallProtocol && !responseAudit.leakedInternalAnalysis)
+                    ? formatUnsupportedToolClaimLogDetail(responseAudit.unsupportedToolClaimDetail)
+                    : ''
+                logger.warn(`[AN0] ↻ 回复校验 | 未通过 (categories=${categories.join(',')}${claimLogDetail ? ` · ${claimLogDetail}` : ''}) → 触发纠正重试`)
                 const retryContents = [
                     ...contents,
                     {
@@ -5472,6 +5479,7 @@ ${imageHistorySuffix}` : userDisplayText)
                                 leakedToolCallProtocol: responseAudit.leakedToolCallProtocol,
                                 leakedInternalAnalysis: responseAudit.leakedInternalAnalysis,
                                 unsupportedToolClaim: responseAudit.unsupportedToolClaim,
+                                unsupportedToolClaimDetail: responseAudit.unsupportedToolClaimDetail,
                                 unsupportedProfileClaim: responseAudit.unsupportedProfileClaim,
                                 planOnlyResponse: responseAudit.planOnlyResponse,
                                 emptyResponse: responseAudit.emptyResponse
@@ -5498,6 +5506,9 @@ ${imageHistorySuffix}` : userDisplayText)
                 || responseAudit.leakedInternalAnalysis
                 || responseAudit.unsupportedToolClaim
                 || responseAudit.unsupportedProfileClaim) {
+                const rejectClaimDetail = (!responseAudit.leakedToolCallProtocol && !responseAudit.leakedInternalAnalysis)
+                    ? formatUnsupportedToolClaimLogDetail(responseAudit.unsupportedToolClaimDetail)
+                    : ''
                 logger.warn(`[AN0] ✖ 回复拦截 | 校验未通过，拒绝发送 (categories=${[
                     responseAudit.emptyResponse && 'empty',
                     responseAudit.planOnlyResponse && 'plan_only',
@@ -5505,7 +5516,7 @@ ${imageHistorySuffix}` : userDisplayText)
                     responseAudit.leakedInternalAnalysis && 'internal_analysis',
                     responseAudit.unsupportedToolClaim && 'unsupported_tool_claim',
                     responseAudit.unsupportedProfileClaim && 'unsupported_profile_claim'
-                ].filter(Boolean).join(',')})`)
+                ].filter(Boolean).join(',')}${rejectClaimDetail ? ` · ${rejectClaimDetail}` : ''})`)
                 send(socket, { type: 'chat.error', code: 'unsafe_model_output', request_id: requestId })
                 return
             }

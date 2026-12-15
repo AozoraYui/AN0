@@ -46,7 +46,7 @@ const {
     shouldSemanticallyValidateToolCandidates
 } = await import('../utils/tool_intent.js')
 const { classifyAgentRisk, classifyToolCallRisk, decideAgentContinuation, normalizeAgentPlan, summarizeDeterministicAgentRound } = await import('../utils/agent_policy.js')
-const { buildFinalAnswerRetryInstruction, hasLeakedToolCallProtocol, hasUnsupportedToolResultClaim, isPlanOnlyResponse, sanitizeModelOutput, sanitizePlainTextOutput, sanitizeUserFacingOutput, shouldAuditUnsupportedToolClaim } = await import('../utils/model_output.js')
+const { buildFinalAnswerRetryInstruction, formatUnsupportedToolClaimLogDetail, hasLeakedToolCallProtocol, hasUnsupportedToolResultClaim, inspectUnsupportedToolResultClaim, isPlanOnlyResponse, sanitizeModelOutput, sanitizePlainTextOutput, sanitizeUserFacingOutput, shouldAuditUnsupportedToolClaim } = await import('../utils/model_output.js')
 const { isExpiredGroupContextImageUrl, isGroupContextImageQuestion } = await import('../utils/group_context_images.js')
 const { buildParticipantIdentityHint, expandInlineContent, isThirdPartySubjectQuery, resolvePrivateMemorySubject, shouldLoadPrivateMemoryContext, shouldPrioritizeCurrentMultimodalTurn } = await import('../utils/message_context.js')
 const { describeQQFaceSegment, formatQQFaceSegment } = await import('../utils/qq_face.js')
@@ -1659,6 +1659,41 @@ check('操作建议不会被状态成功检查误伤', !hasUnsupportedToolResult
     '现在你可以在设置里修改难度，调整配置后再重启服务。',
     { hasActualToolResults: false }
 ))
+check('用户叙述个人刷机步骤不会误触发工具结果审查', !shouldAuditUnsupportedToolClaim(
+    '嗯，我设想中的流程是这样的：\n1. 利用 adb pull 把下载到手机上的 OS4 拉到电脑上\n2. 解压拿 payload.bin\n7. 等待刷入完成后直接 adb reboot bootloader 重启到 fastboot 模式'
+))
+check('用户自述计划或过往操作不会误触发工具结果审查', !shouldAuditUnsupportedToolClaim(
+    '我刚才把配置修改好了，打算一会儿把下载好的固件解压后直接重启进 recovery'
+))
+check('明确祈使修改与保存仍触发工具结果审查', shouldAuditUnsupportedToolClaim('把服务器难度修改为困难模式')
+    && shouldAuditUnsupportedToolClaim('帮我把这两张图片保存到本地目录')
+    && shouldAuditUnsupportedToolClaim('直接重启一下云崽'))
+check('点评刷机步骤与祝福语不会被误判为无依据工具声明', !hasUnsupportedToolResultClaim(
+    '我帮你检查了一下这套刷机流程，也查看了你列的这 9 个步骤。把所有已启用的模块全部关掉，等刷机成功进入桌面后再逐个开启；因为底层已经把槽位切换到 B 槽，等待刷入流程完成后再重启就行。祝你这次升级成功，一次点亮！',
+    { hasActualToolResults: false }
+))
+check('代码块中的部署成功示例不会误触发无依据工具声明', !hasUnsupportedToolResultClaim(
+    '示例脚本如下：\n```bash\n# 等刷机成功后再重启\necho "部署成功"\n```\n请按需参考。',
+    { hasActualToolResults: false }
+))
+check('混合祝福语和真实造假执行声明仍会被拦截', (() => {
+    const detail = inspectUnsupportedToolResultClaim(
+        '祝你升级成功！另外我已经为你运行 pnpm install，依赖已经安装完成。',
+        { hasActualToolResults: false }
+    )
+    return detail.flagged === true
+        && detail.rule === 'directExecutionClaim'
+        && formatUnsupportedToolClaimLogDetail(detail).includes('rule=directExecutionClaim')
+})())
+check('无工具审查服务器文件声称仍被拦截', hasUnsupportedToolResultClaim(
+    '我帮你检查了一下服务器配置文件 config.yaml，端口是 8700。',
+    { hasActualToolResults: false }
+))
+check('纠正提示根据命中规则给出精准指导', buildFinalAnswerRetryInstruction({
+    hasActualToolResults: false,
+    unsupportedToolClaim: true,
+    unsupportedToolClaimDetail: { flagged: true, rule: 'successConclusion', match: '刷机已经成功完成' }
+}).includes('已完成/已成功/已修改'))
 check('代码中出现图片字样不会误触发历史读图', !isGroupContextImageQuestion("dsc: '发送随机图片'"))
 check('明确询问刚才图片会触发历史读图', isGroupContextImageQuestion('刚才那张图里写了什么？'))
 check('过期QQ临时图片链接会被跳过', isExpiredGroupContextImageUrl('https://multimedia.nt.qq.com.cn/download?appid=1407&rkey=test', '2026-07-26 14:00:00', Date.parse('2026-07-26T14:10:01Z')))

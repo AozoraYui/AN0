@@ -1219,6 +1219,21 @@ try {
             const rejectedErr = await phone.wait('chat.error', 'profile-claim-rejected')
             assert.equal(rejectedErr.code, 'unsafe_model_output')
 
+            // 刷机/流程方案讨论：常规点评和祝福语不应误触发 unsupported_tool_claim
+            profileFixture.ai.outputQueue = ['我帮你检查了一下这套刷机流程，建议把所有已启用的模块全部关掉，等待刷入流程完成后再重启。因为底层已经把槽位切换到 B 槽，祝你这次升级成功！']
+            const flashPlanReply = await chat(phone, '我设想中的流程是这样的：\n1. 利用 adb pull 把下载到手机上的 OS4 拉到电脑\n2. 等待刷入完成后直接 adb reboot bootloader 重启到 fastboot', 'flash-plan-no-false-positive')
+            assert.match(flashPlanReply.text, /祝你这次升级成功/)
+
+            // 明确要求执行工具但零工具执行且模型造假完成声明：必须拦截并在日志输出命中子规则
+            const claimLogStart = logEntries.length
+            profileFixture.ai.outputQueue = ['我已经为你运行 pnpm install，依赖补全成功。', '我已经为你运行 pnpm install，依赖补全成功。']
+            phone.send({ type: 'chat.send', text: '帮我运行 pnpm install 修复依赖', request_id: 'fake-tool-claim-block' })
+            await phone.wait('chat.started', 'fake-tool-claim-block')
+            const fakeClaimErr = await phone.wait('chat.error', 'fake-tool-claim-block')
+            assert.equal(fakeClaimErr.code, 'unsafe_model_output')
+            const claimLogs = logEntries.slice(claimLogStart).join('\n')
+            assert.match(claimLogs, /categories=unsupported_tool_claim · rule=directExecutionClaim/)
+
             profileFixture.ai.outputQueue = null
             profileFixture.ai.toolDiscovery = { mode: 'chat', tools: [], confidence: 0 }
             await chat(phone, '帮我随便聊聊架构思路', 'user-role-scope-check')

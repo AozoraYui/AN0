@@ -174,26 +174,182 @@ export function hasLeakedInternalAnalysis(text) {
     return hasSelfDirectedPlanning && hasTaskAnalysisContext
 }
 
-export function hasUnsupportedToolResultClaim(text, options = {}) {
-    const value = sanitizeModelOutput(text, options)
-    if (!value) return false
-    const directExecutionClaim = /(?:我(?:已经|已|刚刚|刚才)?(?:为你|帮你)?(?:完成|执行|运行|调用|查看|读取|检查|搜索|查询|安装|补全|补齐|修复|编译|构建|部署|发送|上传|下载|保存|修改|调整|设置|切换|开启|关闭|重启|停止)|(?:我|机器人|诺亚|本插件|插件|系统)(?:正在|现在开始|马上开始)(?:为你|帮你)?(?:执行|运行|调用|修改|调整|设置|切换|开启|关闭|重启|停止)|(?:我|机器人|诺亚|本插件|插件|系统)(?:已经|已|刚刚|刚才)(?:为你|帮你)?(?:完成|执行|运行|调用|查看|读取|检查|搜索|查询|安装|补全|补齐|修复|编译|构建|部署|发送|上传|下载|保存|修改|调整|设置|切换|开启|关闭|重启|停止))/i.test(value)
-    const genericActionClaim = /(?:操作|命令|指令|任务|依赖|模块|编译|构建|部署|文件|消息|配置|图片|照片|媒体|难度|状态)(?:已经|已)(?:成功)?(?:完成|执行|运行|安装|补全|补齐|修复|编译|构建|部署|发送|上传|下载|保存|修改|调整|设置|切换|开启|关闭|重启|停止)|(?<!是否)(?<!能否)(?<!可否)(?:已|已经)(?:成功)?(?:切换到|运行了|执行了|读取了|查看了|搜索了|安装了|补全了|修复了|编译了|发送了|上传了|下载了|保存了|修改了|调整了|设置了|开启了|关闭了|重启了|停止了)|(?:图片|照片|媒体).{0,12}(?:已经|已)(?:成功)?(?:保存|下载)/i.test(value)
-    const successConclusion = /(?:均已成功|已经修复好|已修复好|已经处理好|已处理好|执行成功|安装成功|编译成功|构建成功|部署成功|发送成功|上传成功|(?:刷机|升级|更新|安装|部署|编译|构建|修复|任务|操作|问题|流程|传输).{0,20}(?:成功完成|已完成|成功|完毕|结束)|(?:已经|已)(?:成功)?(?:将|把)?.{0,20}(?:修改|调整|设置|切换|开启|关闭|重启|停止)(?:为|成|到|完成|成功|好了|完毕)|(?:当前|现在).{0,20}成功(?:修改|调整|设置|切换|开启|关闭|重启|停止)(?:为|成|到|完成|成功|好了|完毕)|任务完成)/i.test(value)
-    if (directExecutionClaim && options.hasActualToolResults !== true) return true
-    if (options.hasActualToolResults !== true) {
-        return genericActionClaim || successConclusion
+const FENCED_CODE_BLOCK_RE = /(?:^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\1[ \t]*(?=\n|$)|$)/g
+const CLAUSE_BOUNDARY_RE = /[，,、。！？!?；;\n]/
+const SENTENCE_BOUNDARY_RE = /[。！？!?；;\n]/
+
+const DIRECT_CLAIM_PATTERNS = [
+    /(?:我|机器人|诺亚|本插件|插件|系统)(?:已经|已|刚刚|刚才)(?:为你|帮你)?(?:完成|执行|运行|调用|查看|读取|检查|搜索|查询|安装|补全|补齐|修复|编译|构建|部署|发送|上传|下载|保存|修改|调整|设置|切换|开启|关闭|重启|停止)/gi,
+    /(?:我|机器人|诺亚|本插件|插件|系统)(?:正在|现在开始|马上开始)(?:为你|帮你)?(?:执行|运行|调用|修改|调整|设置|切换|开启|关闭|重启|停止)/gi,
+    /我(?:为你|帮你)?(?:完成|执行|运行|调用|查看|读取|检查|搜索|查询|安装|补全|补齐|修复|编译|构建|部署|发送|上传|下载|保存|修改|调整|设置|切换|开启|关闭|重启|停止)/gi
+]
+
+const DIRECT_NEGATION_OR_HYPOTHETICAL_PREFIX_RE = /(?:没有|尚未|还没|未|没|不能|无法|不会|不要|别|并非|不是|如果|假如|若|要是|假设|除非|需要|可以|能|会|将|准备|打算|建议|想|来|帮着)$/i
+const DIRECT_COMPLETED_MARKER_PREFIX_RE = /(?:已经|已|刚刚|刚才|正在|现在开始|马上开始)/
+const DIRECT_SOFT_REVIEW_VERB_RE = /(?:查看|检查|调整|修改|梳理|核对)$/
+const DIRECT_PLAN_REVIEW_OBJECT_RE = /^(?:了一下|了一遍|了下|了|过|完|几个|几处|一下)?(?:你(?:的|发(?:来)?的|写(?:好)?的|列(?:出)?的|设想(?:中)?的|给出(?:的)?)?)?(?:(?:这|那|该|上面|上述)(?:套|份|个|些|几步|几条|\s*\d+\s*[个步条项点])?)?(?:刷机|升级|更新|安装|操作|整个|整套)?(?:流程|步骤|方案|思路|计划|顺序|细节|写法|文案|草稿|内容|建议|清单|列表|要点|段落|排版|措辞|结构|逻辑|语句|说明|笔记|规划)/i
+const DIRECT_TEMPORAL_CLAUSE_AFTER_RE = /^(?:的?时候|时|前|之前|后|之后)/
+
+const GENERIC_ACTION_PATTERNS = [
+    /(?:操作|命令|指令|任务|依赖|模块|编译|构建|部署|文件|消息|配置|图片|照片|媒体|难度|状态)(?:已经|已)(?:成功)?(?:完成|执行|运行|安装|补全|补齐|修复|编译|构建|部署|发送|上传|下载|保存|修改|调整|设置|切换|开启|关闭|重启|停止)/gi,
+    /(?<!是否)(?<!能否)(?<!可否)(?:已|已经)(?:成功)?(?:切换到|运行了|执行了|读取了|查看了|搜索了|安装了|补全了|修复了|编译了|发送了|上传了|下载了|保存了|修改了|调整了|设置了|开启了|关闭了|重启了|停止了)/gi,
+    /(?:图片|照片|媒体)[^，。！？；;\n]{0,12}(?:已经|已)(?:成功)?(?:保存|下载)/gi
+]
+
+const SUCCESS_CONCLUSION_PATTERNS = [
+    /(?:均已成功|已经修复好|已修复好|已经处理好|已处理好|执行成功|安装成功|编译成功|构建成功|部署成功|发送成功|上传成功|任务完成)/gi,
+    /(?:刷机|升级|更新|安装|部署|编译|构建|修复|任务|操作|问题|流程|传输)[^，。！？；;\n]{0,16}(?:成功完成|已完成|成功|完毕|结束)/gi,
+    /(?:(?:已经|已)(?:成功)?(?:将|把)?[^，。！？；;\n]{0,18}(?:修改|调整|设置|切换|开启|关闭|重启|停止)(?:为|成|到|完成|成功|好了|完毕)|(?:当前|现在)[^，。！？；;\n]{0,18}成功(?:修改|调整|设置|切换|开启|关闭|重启|停止)(?:为|成|到|完成|成功|好了|完毕))/gi
+]
+
+const GENERIC_ATTRIBUTIVE_AFTER_RE = /^(?:的|好(?:的)?|完(?:的)?|过(?:的)?|后(?:的)?|前(?:的)?)(?=[^，,。！？!?；;\n])/
+const GENERIC_OBJECT_PREFIX_RE = /(?:把(?:所有|全部)?|将(?:所有|全部)?|把这些|将这些|所有|全部|那些|这些|原本|原来|之前|此前|旧的)$/
+const CONDITIONAL_OR_GUIDE_PREFIX_RE = /(?:^|[，,、\s])(?:如果|假如|若|要是|一旦|当|等|等到|等待|待|直到|只有|只要|除非|确认|确保|保证|检查|判断|看(?:一看|一下)?|假设|前提是?|哪怕|即使|在[^，。！？；;\n]{0,12}(?:时|前|之前|后|之后)|建议|可以|应该|需要|记得|务必|不要|别|避免|防止|以防|万一|为了|用来|用于|目标是|打算|准备|计划|设想)/i
+const UNCERTAINTY_OR_NEGATION_PREFIX_RE = /(?:是否|能否|可否|有没有|还没|尚未|未|没有|并非|不是|不代表|不能说明|不能判断|无法判断|暂不能|不确定|不一定|未必|难以确认|无法确认)/i
+const WISH_OR_PROSPECT_PREFIX_RE = /(?:祝你|祝这次|预祝|祝愿|希望|愿你|期待|保佑|应该能|就能|就可以|就能顺利|可以顺利|顺利|一定会|万无一失)/i
+const VISUAL_EVIDENCE_SENTENCE_RE = /(?:从截图看|截图(?:显示|里|中)|从图(?:中|里|上)?看|图(?:片|中|里)(?:显示|可见|能看到)|终端(?:里|中)?(?:显示|可见))/i
+const DEVICE_SLOT_OR_MODE_CONTEXT_RE = /(?:槽位|slot\b|_[ab]\b|[ab]\s*槽|fastboot|bootloader|recovery|sideload|android|澎湃|hyperos)/i
+const DEVICE_SLOT_OR_MODE_AFTER_RE = /^(?:到)?\s*(?:新|旧|非活动|活动|目标|另一个|对应|[ab])?\s*(?:的)?(?:槽位|槽|slot\b|_[ab]\b|fastboot|bootloader|recovery|sideload|模式|桌面|系统)/i
+const STRONG_SUCCESS_DECLARATION_RE = /^(?:均已成功|已经修复好|已修复好|已经处理好|已处理好|任务完成|(?:已经|已)成功(?:将|把)?)/
+const TEMPORAL_AFTER_CONDITION_RE = /^(?:后|之后|以后|前|之前|时|的时候|再|才能|才|的话)/
+
+function stripFencedCodeBlocks(text) {
+    return String(text || '').replace(FENCED_CODE_BLOCK_RE, '\n')
+}
+
+function getContextWindow(text, index, length) {
+    let clauseStart = index
+    while (clauseStart > 0 && !CLAUSE_BOUNDARY_RE.test(text[clauseStart - 1])) clauseStart--
+    let sentenceStart = index
+    while (sentenceStart > 0 && !SENTENCE_BOUNDARY_RE.test(text[sentenceStart - 1])) sentenceStart--
+    let sentenceEnd = index + length
+    while (sentenceEnd < text.length && !SENTENCE_BOUNDARY_RE.test(text[sentenceEnd])) sentenceEnd++
+    return {
+        clauseBefore: text.slice(clauseStart, index),
+        sentenceBefore: text.slice(sentenceStart, index),
+        sentence: text.slice(sentenceStart, sentenceEnd),
+        after: text.slice(index + length, Math.min(text.length, index + length + 40))
     }
-    if (options.hasTaskCompletionEvidence === false) return successConclusion
-    return false
+}
+
+function sanitizeMatchSnippet(match) {
+    return String(match || '').replace(/\s+/g, ' ').trim().slice(0, 40)
+}
+
+function findDirectExecutionClaim(text) {
+    for (const pattern of DIRECT_CLAIM_PATTERNS) {
+        pattern.lastIndex = 0
+        let matched
+        while ((matched = pattern.exec(text)) !== null) {
+            const phrase = matched[0]
+            const { clauseBefore, after } = getContextWindow(text, matched.index, phrase.length)
+            const trimmedBefore = clauseBefore.trim()
+            if (DIRECT_NEGATION_OR_HYPOTHETICAL_PREFIX_RE.test(trimmedBefore)) continue
+            if (DIRECT_SOFT_REVIEW_VERB_RE.test(phrase) && DIRECT_PLAN_REVIEW_OBJECT_RE.test(after.trim())) continue
+            if (/^系统/.test(phrase) && (DEVICE_SLOT_OR_MODE_AFTER_RE.test(after.trim()) || DEVICE_SLOT_OR_MODE_CONTEXT_RE.test(after.trim()))) continue
+            if (!DIRECT_COMPLETED_MARKER_PREFIX_RE.test(phrase)) {
+                if (DIRECT_TEMPORAL_CLAUSE_AFTER_RE.test(after.trim())) continue
+                if (DIRECT_SOFT_REVIEW_VERB_RE.test(phrase) && /^(?:一下|看看|看下|看一看|一个|一份)/.test(after.trim())) continue
+            }
+            return { flagged: true, rule: 'directExecutionClaim', match: sanitizeMatchSnippet(phrase) }
+        }
+    }
+    return null
+}
+
+function findGenericActionClaim(text, options = {}) {
+    for (const pattern of GENERIC_ACTION_PATTERNS) {
+        pattern.lastIndex = 0
+        let matched
+        while ((matched = pattern.exec(text)) !== null) {
+            const phrase = matched[0]
+            const { clauseBefore, sentence, after } = getContextWindow(text, matched.index, phrase.length)
+            const trimmedBefore = clauseBefore.trim()
+            const trimmedAfter = after.trim()
+            if (GENERIC_ATTRIBUTIVE_AFTER_RE.test(trimmedAfter) || trimmedAfter.startsWith('的')) continue
+            if (GENERIC_OBJECT_PREFIX_RE.test(trimmedBefore)) continue
+            if (UNCERTAINTY_OR_NEGATION_PREFIX_RE.test(trimmedBefore)) continue
+            if (CONDITIONAL_OR_GUIDE_PREFIX_RE.test(trimmedBefore)) continue
+            if (options.hasVisualEvidence === true && VISUAL_EVIDENCE_SENTENCE_RE.test(sentence)) continue
+            if (/(?:查看|检查|调整|修改)了?$/.test(phrase) && DIRECT_PLAN_REVIEW_OBJECT_RE.test(trimmedAfter)) continue
+            if (/切换到$/.test(phrase) && (DEVICE_SLOT_OR_MODE_AFTER_RE.test(trimmedAfter) || DEVICE_SLOT_OR_MODE_CONTEXT_RE.test(phrase))) continue
+            return { flagged: true, rule: 'genericActionClaim', match: sanitizeMatchSnippet(phrase) }
+        }
+    }
+    return null
+}
+
+function findSuccessConclusion(text) {
+    for (const pattern of SUCCESS_CONCLUSION_PATTERNS) {
+        pattern.lastIndex = 0
+        let matched
+        while ((matched = pattern.exec(text)) !== null) {
+            const phrase = matched[0]
+            const { clauseBefore, sentenceBefore, after } = getContextWindow(text, matched.index, phrase.length)
+            const trimmedBefore = clauseBefore.trim()
+            const trimmedSentenceBefore = sentenceBefore.trim()
+            const trimmedAfter = after.trim()
+            if (trimmedAfter.startsWith('的')) continue
+            if (UNCERTAINTY_OR_NEGATION_PREFIX_RE.test(trimmedBefore)) continue
+            if (WISH_OR_PROSPECT_PREFIX_RE.test(trimmedBefore) || WISH_OR_PROSPECT_PREFIX_RE.test(trimmedSentenceBefore)) continue
+            if (CONDITIONAL_OR_GUIDE_PREFIX_RE.test(trimmedBefore)) continue
+            if (!STRONG_SUCCESS_DECLARATION_RE.test(phrase) && TEMPORAL_AFTER_CONDITION_RE.test(trimmedAfter)) continue
+            if (/切换到$/.test(phrase) && (DEVICE_SLOT_OR_MODE_AFTER_RE.test(trimmedAfter) || DEVICE_SLOT_OR_MODE_CONTEXT_RE.test(phrase))) continue
+            return { flagged: true, rule: 'successConclusion', match: sanitizeMatchSnippet(phrase) }
+        }
+    }
+    return null
+}
+
+export function inspectUnsupportedToolResultClaim(text, options = {}) {
+    const value = sanitizeModelOutput(text, options)
+    if (!value) return { flagged: false, rule: null, match: '' }
+    const auditable = stripFencedCodeBlocks(value)
+    if (!auditable.trim()) return { flagged: false, rule: null, match: '' }
+    if (options.hasActualToolResults !== true) {
+        const direct = findDirectExecutionClaim(auditable)
+        if (direct) return direct
+        const generic = findGenericActionClaim(auditable, options)
+        if (generic) return generic
+        const conclusion = findSuccessConclusion(auditable)
+        if (conclusion) return conclusion
+        return { flagged: false, rule: null, match: '' }
+    }
+    if (options.hasTaskCompletionEvidence === false) {
+        const conclusion = findSuccessConclusion(auditable)
+        if (conclusion) return conclusion
+    }
+    return { flagged: false, rule: null, match: '' }
+}
+
+export function hasUnsupportedToolResultClaim(text, options = {}) {
+    return inspectUnsupportedToolResultClaim(text, options).flagged
+}
+
+export function formatUnsupportedToolClaimLogDetail(detail) {
+    if (!detail || detail.flagged !== true || !detail.rule) return ''
+    const snippet = sanitizeMatchSnippet(detail.match)
+    return snippet ? `rule=${detail.rule} match=${JSON.stringify(snippet)}` : `rule=${detail.rule}`
 }
 
 export function shouldAuditUnsupportedToolClaim(instruction = '', options = {}) {
     if (options.hasActualToolResults === true) return true
     const value = String(instruction || '').trim()
     if (!value) return false
-    const action = '(?:执行|运行|调用|查看|读取|检查|搜索|查询|安装|补全|补齐|修复|编译|构建|部署|发送|上传|修改|调整|设置|切换|开启|关闭|重启|停止|下载|抓取|联网(?:查|搜|搜索|核查)?|处理)'
-    return new RegExp(`(?:^(?:请)?\\s*${action}|(?:帮我|请你?|直接|现在|立刻|马上|替我|为我|你来|你去).{0,24}${action}|(?:把|将).{0,32}${action})`, 'i').test(value)
+    const action = '(?:执行|运行|调用|查看|读取|检查|搜索|查询|安装|补全|补齐|修复|编译|构建|部署|发送|上传|保存|修改|调整|设置|切换|开启|关闭|重启|停止|下载|抓取|联网(?:查|搜|搜索|核查)?|处理)'
+    const explicitDelegateRe = new RegExp(`(?:帮我|给我|请你?|麻烦(?:你)?|替我|为我|你帮我|你给我|你来|你去|能不能帮我|能否帮我|可以帮我).{0,24}${action}`, 'i')
+    if (explicitDelegateRe.test(value)) return true
+    const leadingImperativeRe = new RegExp(`^(?:请|麻烦|直接|现在|立刻|马上)?\\s*(?:(?:把|将)[^，,。！？!?；;\n]{1,24})?${action}`, 'i')
+    if (leadingImperativeRe.test(value)) return true
+
+    const selfNarrativePlan = /(?:我(?:设想|打算|准备|计划|刚才|刚刚|已经|正在|自己|这边|一会儿|等会)|流程是这样|步骤是这样)/i.test(value)
+        || /(?:^|\n)\s*1\s*[.、)）][\s\S]{1,400}(?:^|\n)\s*2\s*[.、)）]/.test(value)
+    if (selfNarrativePlan) return false
+
+    const immediateCommandRe = new RegExp(`(?:^|[，,；;\n])\\s*(?:直接|现在|立刻|马上)(?:去|来)?[^，,。！？!?；;\n]{0,16}${action}`, 'i')
+    if (immediateCommandRe.test(value)) return true
+    const disposalCommandRe = new RegExp(`(?:把|将)[^，,。！？!?；;\n]{1,24}${action}(?!(?:的|到|好|完|过|下来|之后|后|之前|前))`, 'i')
+    return disposalCommandRe.test(value)
 }
 
 export function hasUnsupportedUserProfileClaim(text, options = {}) {
@@ -208,9 +364,19 @@ export function needsFinalAnswerRetry(text, options = {}) {
 }
 
 export function buildFinalAnswerRetryInstruction(options = {}) {
-    const toolAudit = options.hasActualToolResults === true
+    const unsupportedToolClaimDetail = options.unsupportedToolClaimDetail && typeof options.unsupportedToolClaimDetail === 'object'
+        ? options.unsupportedToolClaimDetail
+        : null
+    const unsupportedToolGuidance = options.unsupportedToolClaim === true
+        ? (unsupportedToolClaimDetail?.rule === 'directExecutionClaim'
+            ? '不要以第一人称宣称自己执行、运行、查看、检查、修改或完成了系统或工具操作；如果只是点评用户提供的步骤、文本或方案，请明确改用建议或分析口吻表述。'
+            : unsupportedToolClaimDetail?.rule === 'genericActionClaim' || unsupportedToolClaimDetail?.rule === 'successConclusion'
+                ? '不要把尚未发生的步骤、假设条件或预测结果写成“已完成/已成功/已修改”的既成事实；如果是在讲解流程或给出操作建议，请明确使用“建议/预计/完成后再”等未完成表述。'
+                : '')
+        : ''
+    const toolAudit = (options.hasActualToolResults === true
         ? '本轮确实执行过工具；只有原始上下文中由系统注入的工具结果区块才是真实工具结果。'
-        : '本轮没有执行任何工具；不得声称刚刚查看了文件、运行了命令、搜索了网页或取得了新的工具结果。'
+        : '本轮没有执行任何工具；不得声称刚刚查看了文件、运行了命令、搜索了网页或取得了新的工具结果。') + unsupportedToolGuidance
     const visualAudit = options.hasVisualEvidence === true
         ? '本轮包含图片或视觉摘要，可以描述图片中明确可见的终端、界面或文字状态，但必须使用“截图显示”“从图中看”“终端中可见”等限定；不得声称机器人或插件自己执行了图片中的命令，也不能把截图当作截图之外的实时状态、最终成功或后续结果。'
         : ''
