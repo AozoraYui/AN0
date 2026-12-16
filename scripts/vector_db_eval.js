@@ -117,6 +117,21 @@ try {
     assert.equal(healthChecks, 0, 'non-transient errors do not probe or restart service')
     assert.match(client.lastError, /HTTP 400/)
 
+    let capturedQueryLen = 0
+    globalThis.fetch = async (url, init) => {
+        assert.match(String(url), /\/search$/)
+        const payload = JSON.parse(String(init?.body || '{}'))
+        capturedQueryLen = String(payload.query || '').length
+        assert.ok(capturedQueryLen > 0 && capturedQueryLen <= 4000, `oversized search query must be truncated safely, got ${capturedQueryLen}`)
+        return {
+            ok: true,
+            async json() { return { results: [{ id: 'long-1', text: 'ok' }] } }
+        }
+    }
+    const longHits = await client.search('长文本'.repeat(6000))
+    assert.deepEqual(longHits, [{ id: 'long-1', text: 'ok' }])
+    assert.equal(capturedQueryLen, 4000, 'oversized query should be capped at 4000 chars before hitting vector server')
+
     const recoveryClient = new VectorDBClient()
     let initCalls = 0
     recoveryClient.probeHealth = async () => ({ compatible: false, ready: false })

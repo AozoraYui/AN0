@@ -11,6 +11,7 @@ const PLUGIN_DIR = PLUGIN_ROOT
 const VECTOR_DB_DIR = PLUGIN_CHROMA_DIR
 const PYTHON_SCRIPT = path.join(PLUGIN_SCRIPTS_DIR, 'vector_server.py')
 const REQUIREMENTS_FILE = path.join(PLUGIN_SCRIPTS_DIR, 'requirements.txt')
+const MAX_VECTOR_QUERY_CHARS = 4000
 const DEFAULT_HOST = '127.0.0.1'
 const DEFAULT_PORT = 9901
 const HEALTH_TIMEOUT_MS = 5000
@@ -913,7 +914,11 @@ export class VectorDBClient {
         if (!this.enabled) return []
         const ready = await this.waitForReady(0)
         if (!ready) return []
-        const text = sanitizeVectorString(query, { trim: true })
+        const rawText = sanitizeVectorString(query, { trim: true })
+        if (!rawText) return []
+        const text = rawText.length > MAX_VECTOR_QUERY_CHARS
+            ? sanitizeVectorString(rawText.slice(0, MAX_VECTOR_QUERY_CHARS), { trim: true })
+            : rawText
         if (!text) return []
         const body = {
             query: text,

@@ -1313,7 +1313,8 @@ export class FastChatHandler extends plugin {
         }
 
         const replyRequestId = requestId
-        logger.info(`[AN0] ▶ 收到畅聊 | ${getEventPlatformName(e)} · 群 ${normalized.groupId} · 用户=${formatShortId(normalized.userId)} · 触发=${trigger.reason}${normalized.currentImageCount ? ` · 图=${normalized.currentImageCount}` : ''}\n└─ 输入: ${formatLogPreview(normalized.currentText || normalized.instructionText)}`)
+        const triggerLabel = trigger.matchedKeyword ? `${trigger.reason}(${trigger.matchedKeyword})` : trigger.reason
+        logger.info(`[AN0] ▶ 收到畅聊 | ${getEventPlatformName(e)} · 群 ${normalized.groupId} · 用户=${formatShortId(normalized.userId)} · 触发=${triggerLabel}${normalized.currentImageCount ? ` · 图=${normalized.currentImageCount}` : ''}\n└─ 输入: ${formatLogPreview(normalized.currentText || normalized.instructionText)}`)
 
         const cooldownMs = Math.max(0, Number(Config.FAST_CHAT_REPLY_COOLDOWN_MS) || 0)
         const cooldownKey = String(e.group_id)

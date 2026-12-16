@@ -82,7 +82,7 @@ const { default: sqlite3 } = await import('sqlite3')
 const { selectWorkspaceSurveyFiles } = await import('../utils/workspace_survey.js')
 const { findPendingWorkspaceVerification, normalizeAgentCompletionStatus, resolvePersistedAgentStatus } = await import('../utils/agent_completion.js')
 const { trimInlineImagesToPayloadLimit } = await import('../utils/image.js')
-const { getPureImageReplyPolicy, isReferentialBotKeywordMention, resolveFastChatImageDelivery, resolveFastChatTrigger } = await import('../utils/fast_chat_trigger.js')
+const { getPureImageReplyPolicy, isReferentialBotKeywordMention, matchesFastChatKeyword, resolveFastChatImageDelivery, resolveFastChatTrigger, sanitizeFastChatTriggerText } = await import('../utils/fast_chat_trigger.js')
 const { assessFetchedContent, assessSearchResults, buildWebEvidenceFingerprint, buildWebResearchRequirements, classifyWebUrl, getOfficialSearchDomains, getWebSourceAuthority, hasExplicitTerminalWebBlockResponse, hasExplicitWebUncertainty, hasInsufficientWebEvidenceForRequirements, hasOverconfidentLowEvidenceAnswer, hasUnsupportedWebResearchClaim, scoreWebSourceCandidate, updateWebEvidenceState } = await import('../utils/web_evidence.js')
 const { extractMessageSendError, isContentModerationSendError } = await import('../utils/message_delivery.js')
 const { cancelAgentExecutionsByRecalledMessage, getActiveAgentExecutionCount, parseRecallNotice, registerAgentExecution } = await import('../utils/agent_cancellation.js')
@@ -2497,6 +2497,41 @@ const referentialKeywordTrigger = resolveFastChatTrigger({
 })
 check('引用AI建议不触发畅聊回复', referentialKeywordTrigger.triggered === false
     && referentialKeywordTrigger.reason === 'keyword_reference')
+check('图片URL中的Base64片段noA不会误触发畅聊', (() => {
+    const t = resolveFastChatTrigger({
+        mentionedBot: false,
+        instructionText: '看看这个链接 https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=EhT2Ce0bEDBhWnoAVsA1fUZOLn0&spec=0',
+        keywords: ['诺亚', 'noa']
+    })
+    return t.triggered === false && t.reason === 'none'
+})())
+check('英文单词子串不会误触发noa关键词', (() => {
+    const t = resolveFastChatTrigger({
+        mentionedBot: false,
+        instructionText: 'Noah bought a monoaural pianoa yesterday',
+        keywords: ['诺亚', 'noa']
+    })
+    return t.triggered === false && t.reason === 'none'
+})())
+check('中英混排或独立英文呼唤noa仍可正常触发', (() => {
+    const t1 = resolveFastChatTrigger({ mentionedBot: false, instructionText: '问下noa这个怎么弄', keywords: ['诺亚', 'noa'] })
+    const t2 = resolveFastChatTrigger({ mentionedBot: false, instructionText: 'Hey NOA, 帮我查一下', keywords: ['诺亚', 'noa'] })
+    return t1.triggered === true && t1.matchedKeyword === 'noa'
+        && t2.triggered === true && t2.matchedKeyword === 'noa'
+})())
+check('QQ官方Bot合并转发聊天记录内含URL或诺亚字样不会自动触发畅聊', (() => {
+    const forwardMsg = '[群聊的聊天记录]\n=== 消息 1 ===\n[消息内容] 刚才提到诺亚和noa了\n[发送者] QQ用户\n[附件1] 类型:图片 文件名:noa_test.png URL:https://multimedia.nt.qq.com.cn/download?fileid=EDBhWnoAVsA1'
+    const t1 = resolveFastChatTrigger({ mentionedBot: false, instructionText: forwardMsg, keywords: ['诺亚', 'noa'] })
+    const t2 = resolveFastChatTrigger({ mentionedBot: true, instructionText: forwardMsg, keywords: ['诺亚', 'noa'] })
+    return t1.triggered === false && t1.reason === 'none'
+        && t2.triggered === true && t2.reason === 'mentioned_bot'
+})())
+check('代码块和附件元数据行里的关键词不会误触发畅聊', (() => {
+    const msg = '```js\nconst noa = 123\n```\n[附件1] 类型:图片 文件名:noa.png'
+    return sanitizeFastChatTriggerText(msg) === ''
+        && !matchesFastChatKeyword('noah', 'noa')
+        && matchesFastChatKeyword('找noa帮忙', 'noa')
+})())
 check('单条四张图片直接交给最终多模态模型', resolveFastChatImageDelivery(4, 4) === 'direct')
 check('单条五张图片进入原有分批摘要逻辑', resolveFastChatImageDelivery(5, 4) === 'batch')
 check('纯图片回复策略禁止机械描述和无关劝睡', (() => {
