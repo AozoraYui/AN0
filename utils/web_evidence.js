@@ -322,6 +322,44 @@ export function classifyWebUrl(rawUrl = '') {
     return { category: 'direct', domain, direct: true, autoFetchEligible: true, reason: '直接网页来源' }
 }
 
+function extractCandidateDomain(item = {}) {
+    if (item?.domain) return normalizeHost(item.domain)
+    const parsed = safeUrl(item?.url || item?.pageUrl || '')
+    return parsed ? normalizeHost(parsed.hostname) : ''
+}
+
+function orderCandidatesByDomainDiversity(candidates = []) {
+    const primary = []
+    const secondary = []
+    const seenDomains = new Set()
+    for (const item of Array.isArray(candidates) ? candidates : []) {
+        const domain = extractCandidateDomain(item)
+        if (domain && !seenDomains.has(domain)) {
+            seenDomains.add(domain)
+            primary.push(item)
+        } else {
+            secondary.push(item)
+        }
+    }
+    return [...primary, ...secondary]
+}
+
+export function selectDiverseAutoFetchCandidates(candidates = [], maxCount = 2, alreadyFetchedUrls = new Set()) {
+    const limit = Math.max(0, Number(maxCount) || 0)
+    if (limit === 0) return []
+    const deduped = []
+    const seenKeys = new Set()
+    for (const item of Array.isArray(candidates) ? candidates : []) {
+        const url = String(item?.url || '').trim()
+        if (!url || classifyWebUrl(url).autoFetchEligible !== true) continue
+        const key = normalizeWebUrlKey(url) || url
+        if (alreadyFetchedUrls?.has?.(key) || seenKeys.has(key)) continue
+        seenKeys.add(key)
+        deduped.push({ ...item, url, _urlKey: key })
+    }
+    return orderCandidatesByDomainDiversity(deduped).slice(0, limit)
+}
+
 export function assessSearchResults(results = [], query = '') {
     const enriched = (Array.isArray(results) ? results : []).map(item => {
         const urlInfo = classifyWebUrl(item?.url || item?.pageUrl || '')
@@ -359,7 +397,7 @@ export function assessSearchResults(results = [], query = '') {
         : (independentDomains.length >= 2 && evidenceKeys.length >= 2 ? 'medium' : 'low')
     const directCandidates = ranked.filter(item => item.autoFetchEligible)
     const authorityRank = { official: 3, claimed_official: 2, media: 1, unknown: 0 }
-    const autoFetchCandidates = directCandidates
+    const sortedAutoFetchCandidates = directCandidates
         .filter(item => item.usableEvidence || (isLikelyAuthoritativeWebDomain(item.domain) && item.sourceTier !== 'landing'))
         .sort((left, right) => {
             const leftLanding = left.sourceTier === 'landing' ? 1 : 0
@@ -370,6 +408,7 @@ export function assessSearchResults(results = [], query = '') {
             if (right.sourceScore !== left.sourceScore) return right.sourceScore - left.sourceScore
             return Number(right.relevanceScore || 0) - Number(left.relevanceScore || 0)
         })
+    const autoFetchCandidates = orderCandidatesByDomainDiversity(sortedAutoFetchCandidates)
     const autoFetchCandidate = autoFetchCandidates[0] || null
     return {
         results: ranked,
@@ -688,12 +727,26 @@ export function hasUnsupportedWebResearchClaim(answer = '', instruction = '', ev
     return /(?:经过|根据|结合|通过).{0,24}(?:联网|网络|搜索|相关信息|相关通报|资料|核查|查证|调查).{0,30}(?:可以明确|可以确认|明确|证实|证明|属实|真实|是真的|是假的|虚假|谣言|不实|发生过|没有发生)|(?:已经|已|刚刚|刚才)(?:联网|搜索|核查|查证|调查).{0,24}(?:到|出|确认|发现|证实|证明)|(?:官方|相关部门|新闻媒体|正规媒体).{0,20}(?:通报|证实|确认|证明).{0,20}(?:属实|真实|发生|不存在|虚假|谣言|不实)/i.test(value)
 }
 
-export function hasOverconfidentLowEvidenceAnswer(answer = '', instruction = '', evidenceState = {}) {
+export function hasMediaOrSourceCaveat(text = '') {
+    return /(?:非官方|并非官方|非正式官方|第三方(?:整理|汇总|媒体|统计|报道|资讯|来源)|媒体(?:报道|整理|汇总|消息|转述|资讯)|网传|爆料|民间整理|(?:暂未|未能|未|尚未|没有|缺少).{0,14}(?:获取|拿到|查到|找到|抓取|检索|看到|核对).{0,12}官方|以(?:[^，。；！？\n]{0,8})?官方.{0,12}为准|具体以官方|仅供参考|供参考|暂作参考)/i.test(String(text || ''))
+}
+
+function inspectWebEvidenceOverclaim(answer = '', instruction = '', evidenceState = {}) {
     const hasEvidenceAttempt = Number(evidenceState?.searchCount || 0) > 0 || Number(evidenceState?.fetchCount || 0) > 0
+    const hasFetchedPages = Number(evidenceState?.usableFetchCount || 0) >= 1
     const requirements = buildWebResearchRequirements(instruction)
-    if (evidenceState?.sufficientForSensitiveClaims === true && !hasInsufficientWebEvidenceForRequirements(evidenceState, requirements)) return false
+    if (evidenceState?.sufficientForSensitiveClaims === true && !hasInsufficientWebEvidenceForRequirements(evidenceState, requirements)) {
+        return {
+            flagged: false,
+            hardViolation: false,
+            incompleteResearchClaim: false,
+            uncertainty: false,
+            mediaCaveat: false
+        }
+    }
     const value = String(answer || '')
     const uncertainty = hasExplicitWebUncertainty(value)
+    const mediaCaveat = hasFetchedPages && hasMediaOrSourceCaveat(value)
     const sensitivePersonClaim = isSensitivePersonResearch(instruction)
         && /(?:违法|违规|犯罪|卖血|诈骗|造假|收取.{0,12}\d+|在20\d{2}年|事件发酵后|成为.{0,12}外号|引发.{0,20}讨论|事实是|可以确认)/i.test(value)
     const publicFactClaim = hasEvidenceAttempt && isPublicFactCheckRequest(instruction) && hasDefinitivePublicFactDenial(value)
@@ -703,6 +756,7 @@ export function hasOverconfidentLowEvidenceAnswer(answer = '', instruction = '',
     const incompleteResearchClaim = requirements.requiresFetch
         && hasInsufficientWebEvidenceForRequirements(evidenceState, requirements)
         && !uncertainty
+        && !mediaCaveat
         && /(?:官方|正式|最新|当前|截至|全部|完整|所有|名单|价格|版本|政策|公告|已经|可以确认|明确|确定|属实|真实|存在|支持|不支持|发生|没有)/i.test(value)
     const unverifiedScopeDenial = requirements.preserveScope
         && hasInsufficientWebEvidenceForRequirements(evidenceState, requirements)
@@ -712,34 +766,73 @@ export function hasOverconfidentLowEvidenceAnswer(answer = '', instruction = '',
     const releaseStageMismatch = requirements.asksRolloutList
         && onlyBetaEvidence
         && /(?:正式版|稳定版|正式推送|已开始正式推送|稳定版推送)/i.test(value)
-    return (sensitivePersonClaim || publicFactClaim || unavailableClaim || scopeMismatch || incompleteResearchClaim || unverifiedScopeDenial || releaseStageMismatch) && !uncertainty
+
+    const hardViolation = !uncertainty && (
+        sensitivePersonClaim
+        || publicFactClaim
+        || unavailableClaim
+        || scopeMismatch
+        || unverifiedScopeDenial
+        || releaseStageMismatch
+        || (incompleteResearchClaim && !hasFetchedPages)
+    )
+    const flagged = !uncertainty && (hardViolation || incompleteResearchClaim)
+    return {
+        flagged,
+        hardViolation,
+        incompleteResearchClaim,
+        uncertainty,
+        mediaCaveat
+    }
+}
+
+export function hasOverconfidentLowEvidenceAnswer(answer = '', instruction = '', evidenceState = {}) {
+    return inspectWebEvidenceOverclaim(answer, instruction, evidenceState).flagged
 }
 
 export function formatWebEvidenceLedgerText(webEvidenceState = {}, webResearchRequirements = {}) {
     const domains = (webEvidenceState.domains || []).join('、') || '无'
     const fetchedAuthoritativeDomains = (webEvidenceState.fetchedAuthoritativeDomains || []).join('、') || '无'
-    let text = `【联网证据账本】证据质量=${webEvidenceState.quality || 'low'}；可用正文抓取=${webEvidenceState.usableFetchCount || 0}；已抓取独立来源=${webEvidenceState.fetchedSourceCount || webEvidenceState.usableFetchCount || 0}；独立域名=${(webEvidenceState.domains || []).length}（${domains}）；已抓取高可信域名=${fetchedAuthoritativeDomains}；名单覆盖=${webEvidenceState.coverage || 'unknown'}；低质量/失败页面=${webEvidenceState.lowQualityCount || 0}；搜索不可用次数=${webEvidenceState.searchUnavailableCount || 0}。搜索摘要只是线索，不等于原文。必须优先比较多个独立直接来源，严格区分官方原文、媒体转述和搜索摘要；若证据质量不足或搜索链路不可用，必须明确说无法核实；不得把失败、熔断或零结果解释为目标不存在、事件未发生、从未报道或纯属虚构，也不得自行补全具体日期、金额、动机、违法性质、因果关系、他人反应和事件后续。`
+    const hasFetchedPages = Number(webEvidenceState.usableFetchCount || 0) >= 1
+    let text = `【联网证据账本】证据质量=${webEvidenceState.quality || 'low'}；可用正文抓取=${webEvidenceState.usableFetchCount || 0}；已抓取独立来源=${webEvidenceState.fetchedSourceCount || webEvidenceState.usableFetchCount || 0}；独立域名=${(webEvidenceState.domains || []).length}（${domains}）；已抓取高可信域名=${fetchedAuthoritativeDomains}；名单覆盖=${webEvidenceState.coverage || 'unknown'}；低质量/失败页面=${webEvidenceState.lowQualityCount || 0}；搜索不可用次数=${webEvidenceState.searchUnavailableCount || 0}。搜索摘要只是线索，不等于原文。必须优先比较多个独立直接来源，严格区分官方原文、媒体转述和搜索摘要；若搜索链路不可用或完全没有抓到可用正文，必须明确说无法核实；不得把失败、熔断或零结果解释为目标不存在、事件未发生、从未报道或纯属虚构，也不得自行补全具体日期、金额、动机、违法性质、因果关系、他人反应和事件后续。`
     if (hasInsufficientWebEvidenceForRequirements(webEvidenceState, webResearchRequirements)) {
-        text += '\n【联网研究硬门控】本任务仍缺少用户指定范围、时效性、官方核验或完整结果所需的可用正文。最终只能如实说明证据不足，不能擅自替换目标、断言目标不存在或把部分结果包装成完整结果。'
+        if (hasFetchedPages && webEvidenceState.searchUnavailable !== true && webEvidenceState.terminalFailure !== true) {
+            text += '\n【联网来源透明提示】本轮已成功抓取第三方/媒体网页正文，但暂未获取到官方原页或完整官方公告。请直接整理并清晰呈现已抓取正文中的具体内容（如机型名单、时间、参数等），同时在回答中明确注明这些内容来自媒体/第三方整理、暂未核对官方原页、最终以官方正式公告为准；切勿把媒体整理包装成官方原文，也不要因为缺少官方原页就拒绝提供已查到的有用信息。'
+        } else {
+            text += '\n【联网研究硬门控】本任务仍缺少用户指定范围、时效性、官方核验或完整结果所需的可用正文。最终只能如实说明证据不足，不能擅自替换目标、断言目标不存在或把部分结果包装成完整结果。'
+        }
     }
     return text
 }
 
-export function evaluateWebEvidenceReplyGuard(finalText = '', instruction = '', webEvidenceState = {}, webResearchRequirements = {}) {
-    const insufficientResearchEvidence = hasInsufficientWebEvidenceForRequirements(webEvidenceState, webResearchRequirements)
-    const lowEvidenceOverclaim = hasOverconfidentLowEvidenceAnswer(finalText, instruction, webEvidenceState)
+export function evaluateWebEvidenceReplyGuard(finalText = '', instruction = '', webEvidenceState = {}, webResearchRequirements = {}, options = {}) {
+    const hasEvidenceAttempt = Number(webEvidenceState?.searchCount || 0) > 0 || Number(webEvidenceState?.fetchCount || 0) > 0
+    const checkEvidence = options.webResearchUsed !== false || hasEvidenceAttempt
+    const hasFetchedPages = Number(webEvidenceState?.usableFetchCount || 0) >= 1
+    const insufficientResearchEvidence = checkEvidence && hasInsufficientWebEvidenceForRequirements(webEvidenceState, webResearchRequirements)
+    const overclaim = checkEvidence
+        ? inspectWebEvidenceOverclaim(finalText, instruction, webEvidenceState)
+        : { flagged: false, hardViolation: false, incompleteResearchClaim: false, uncertainty: false, mediaCaveat: false }
+    const lowEvidenceOverclaim = overclaim.flagged
     const unsupportedWebClaim = hasUnsupportedWebResearchClaim(finalText, instruction, webEvidenceState)
-    const hasResearchUncertainty = hasExplicitWebUncertainty(finalText)
+    const hasResearchUncertainty = overclaim.uncertainty
+    const hasSourceCaveat = hasResearchUncertainty || overclaim.mediaCaveat
     const blockedResearchClaim = insufficientResearchEvidence
-        && !hasResearchUncertainty
+        && !hasSourceCaveat
         && /(?:官方|正式|最新|当前|截至|全部|完整|所有|名单|价格|版本|政策|公告|已经|可以确认|明确|确定|属实|真实|存在|支持|不支持|发生|没有)/i.test(String(finalText || ''))
     const terminalWebAccessBlock = webEvidenceState?.terminalFailure === true
     const explicitTerminalWebBlockResponse = terminalWebAccessBlock
         && hasExplicitTerminalWebBlockResponse(finalText)
-    const failed = (lowEvidenceOverclaim || unsupportedWebClaim || blockedResearchClaim)
+    const hardViolation = overclaim.hardViolation
+        || unsupportedWebClaim
         || (terminalWebAccessBlock && !explicitTerminalWebBlockResponse)
+        || (blockedResearchClaim && (!hasFetchedPages || webEvidenceState?.searchUnavailable === true))
+    const failed = hardViolation || lowEvidenceOverclaim || blockedResearchClaim
+    const missingCaveatOnly = failed && !hardViolation && hasFetchedPages
     return {
         failed,
+        hardViolation,
+        missingCaveatOnly,
         insufficientResearchEvidence,
         lowEvidenceOverclaim,
         unsupportedWebClaim,
@@ -751,7 +844,9 @@ export function evaluateWebEvidenceReplyGuard(finalText = '', instruction = '', 
 
 export function buildWebEvidenceCorrectionHint(guard = {}) {
     const hints = []
-    if (guard.lowEvidenceOverclaim || guard.blockedResearchClaim || guard.unsupportedWebClaim) {
+    if (guard.missingCaveatOnly) {
+        hints.push('请保留你基于已抓取网页正文整理出的具体内容，只需在回答中明确注明“以上信息整理自媒体/第三方网页报道，暂未获取到官方原页，具体请以官方正式公告为准”，不要删掉已查到的具体名单或细节。')
+    } else if (guard.lowEvidenceOverclaim || guard.blockedResearchClaim || guard.unsupportedWebClaim) {
         hints.push('本轮联网证据不足或尚未完成核实：请如实说明目前无法核实或缺少完整官方原文，不得擅自替换版本范围、断言不存在/未发生/从未报道，也不得补全未核实的日期、金额、名单、违法违规、动机、因果、他人反应或后续影响。')
     }
     if (guard.terminalWebAccessBlock && !guard.explicitTerminalWebBlockResponse) {
@@ -768,4 +863,12 @@ export function buildWebEvidenceFallbackReply(guard = {}, webEvidenceState = {})
         return '当前联网搜索源暂时不可用，我没拿到可核实的网页证据，所以现在不能下结论。你可以稍后再试，或直接把相关链接发给我读取。'
     }
     return '我刚才联网查了一圈，但还没拿到足够可靠的官方或完整原文来确认这件事，所以先不下定论。你可以补充更具体的关键词，或直接把相关链接发给我核对。'
+}
+
+export function applyWebEvidenceFallback(finalText = '', guard = {}, webEvidenceState = {}) {
+    const trimmed = String(finalText || '').trim()
+    if (guard?.missingCaveatOnly && trimmed) {
+        return `${trimmed}\n\n（注：以上内容整理自本次联网抓取的第三方/媒体网页，暂未获取到官方原页，具体请以官方正式公告为准。）`
+    }
+    return buildWebEvidenceFallbackReply(guard, webEvidenceState)
 }

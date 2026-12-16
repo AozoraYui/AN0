@@ -28,7 +28,7 @@ import { hasImplicitRecentTaskReference } from './agent_reference.js'
 import { AGENT_TASK_OBSERVATION_MAX_CHARS, AGENT_TASK_STEP_MAX_CHARS, AGENT_TASK_SUMMARY_MAX_CHARS, createOrResumeAgentTask, finalizeAgentTask, recordAgentTaskStep, updateAgentTaskProgress } from './agent_task_runtime.js'
 import { extractUrlsFromText, filterToolCallsByIntent, formatToolExecutionStatusContext, hasExplicitImageSearchIntent, hasExplicitUserProfileUpdateIntent, hasNegatedDrawIntent, hasIncompleteToolExecutionOutcomes, inferAutonomousUserProfileUpdate, isContinuationToolInstruction, isSemanticValidationTool, selectToolCandidates, shouldSemanticallyValidateToolCandidates } from './tool_intent.js'
 import { MOBILE_ADMIN_DELEGATED_TOOLS } from './tool_scope.js'
-import { buildWebEvidenceCorrectionHint, buildWebEvidenceFallbackReply, buildWebResearchRequirements, classifyWebUrl, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, normalizeWebUrlKey, updateWebEvidenceState } from './web_evidence.js'
+import { applyWebEvidenceFallback, buildWebEvidenceCorrectionHint, buildWebResearchRequirements, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, selectDiverseAutoFetchCandidates, updateWebEvidenceState } from './web_evidence.js'
 import { claimPendingAction, clearPendingAction, loadPendingAction, parseStrictPendingDecision, releasePendingActionClaim } from './pending_actions.js'
 import { sanitizeTerminalOutput } from './shell_session.js'
 import { executePendingShellExec } from '../tools/shell_exec.js'
@@ -4692,7 +4692,7 @@ ${observationText}
             if (mobileAutoFetchEnabled && this.toolRegistry.get?.('web_fetch') && !signal.aborted && socket.readyState === 1) {
                 const searchObs = roundObservations.filter(obs => obs.tool === 'web_search' && obs.status === 'ok' && obs.data && !(Number(obs.args?.image_count) > 0 || Number(obs.data?.requestedImages) > 0))
                 if (searchObs.length > 0) {
-                    const candidateUrls = []
+                    const allRawCandidates = []
                     for (const obs of searchObs) {
                         const searchData = obs.data
                         const results = Array.isArray(searchData) ? searchData : (searchData.results || [])
@@ -4703,22 +4703,15 @@ ${observationText}
                                 ? t.autoFetchCandidates
                                 : (t?.autoFetchCandidate ? [t.autoFetchCandidate] : []))
                             : []
-                        const rawCandidates = [
+                        allRawCandidates.push(
                             ...(Array.isArray(searchData.autoFetchCandidates) ? searchData.autoFetchCandidates : []),
                             searchData.autoFetchCandidate,
                             ...targetCandidates,
                             ...results.filter(item => item?.directSource === true)
-                        ].filter(Boolean)
-                        for (const item of rawCandidates) {
-                            const url = String(item?.url || '').trim()
-                            if (!url || classifyWebUrl(url).autoFetchEligible !== true) continue
-                            const key = normalizeWebUrlKey(url) || url
-                            if (autoFetchedMobileWebUrls.has(key) || candidateUrls.some(c => c.key === key)) continue
-                            candidateUrls.push({ url, key })
-                            if (candidateUrls.length >= MOBILE_SEARCH_AUTO_FETCH_MAX_URLS) break
-                        }
-                        if (candidateUrls.length >= MOBILE_SEARCH_AUTO_FETCH_MAX_URLS) break
+                        )
                     }
+                    const candidateUrls = selectDiverseAutoFetchCandidates(allRawCandidates, MOBILE_SEARCH_AUTO_FETCH_MAX_URLS, autoFetchedMobileWebUrls)
+                        .map(item => ({ url: item.url, key: item._urlKey }))
                     if (candidateUrls.length > 0) {
                         for (const item of candidateUrls) autoFetchedMobileWebUrls.add(item.key)
                         const fetchStartedAt = Date.now()
@@ -5655,7 +5648,7 @@ ${imageHistorySuffix}` : userDisplayText)
                 return
             }
             const output = responseAudit.webEvidenceGuardFailure
-                ? buildWebEvidenceFallbackReply(responseAudit.webEvidenceGuard, toolResult.webEvidenceState)
+                ? applyWebEvidenceFallback(responseAudit.finalText, responseAudit.webEvidenceGuard, toolResult.webEvidenceState)
                 : responseAudit.finalText
             const hitTokenLimit = result?.finishReason === 'length' || result?.finishReason === 'max_tokens'
             const hitCharLimit = output.length > this.config.maxOutputChars

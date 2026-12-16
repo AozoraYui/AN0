@@ -37,7 +37,7 @@ import { extractMessageSendError, isContentModerationSendError, rewriteRejectedR
 import { sendTextInChunks } from '../utils/reply_delivery.js'
 import { claimMessageDedup } from '../utils/message_dedup.js'
 import { executeAgentRound, planAgentContinuation, prepareAgentRound } from '../utils/agent_orchestrator.js'
-import { buildWebEvidenceCorrectionHint, buildWebEvidenceFallbackReply, buildWebResearchRequirements, classifyWebUrl, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, normalizeWebUrlKey, updateWebEvidenceState } from '../utils/web_evidence.js'
+import { applyWebEvidenceFallback, buildWebEvidenceCorrectionHint, buildWebResearchRequirements, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, selectDiverseAutoFetchCandidates, updateWebEvidenceState } from '../utils/web_evidence.js'
 
 const replyCooldown = new Map()
 const PERSONAL_MEMORY_MAX_CHARS = 2600
@@ -1856,7 +1856,7 @@ export class FastChatHandler extends plugin {
                             && !(Number(item.call.args?.image_count) > 0 || Number(item.result.data?.requestedImages) > 0)
                         )
                         if (searchExecs.length > 0) {
-                            const candidateUrls = []
+                            const allRawCandidates = []
                             for (const execItem of searchExecs) {
                                 const searchData = execItem.result.data
                                 const results = Array.isArray(searchData) ? searchData : (searchData.results || [])
@@ -1867,22 +1867,15 @@ export class FastChatHandler extends plugin {
                                         ? t.autoFetchCandidates
                                         : (t?.autoFetchCandidate ? [t.autoFetchCandidate] : []))
                                     : []
-                                const rawCandidates = [
+                                allRawCandidates.push(
                                     ...(Array.isArray(searchData.autoFetchCandidates) ? searchData.autoFetchCandidates : []),
                                     searchData.autoFetchCandidate,
                                     ...targetCandidates,
                                     ...results.filter(entry => entry?.directSource === true)
-                                ].filter(Boolean)
-                                for (const entry of rawCandidates) {
-                                    const url = String(entry?.url || '').trim()
-                                    if (!url || classifyWebUrl(url).autoFetchEligible !== true) continue
-                                    const key = normalizeWebUrlKey(url) || url
-                                    if (autoFetchedFastWebUrls.has(key) || candidateUrls.some(c => c.key === key)) continue
-                                    candidateUrls.push({ url, key })
-                                    if (candidateUrls.length >= 2) break
-                                }
-                                if (candidateUrls.length >= 2) break
+                                )
                             }
+                            const candidateUrls = selectDiverseAutoFetchCandidates(allRawCandidates, 2, autoFetchedFastWebUrls)
+                                .map(entry => ({ url: entry.url, key: entry._urlKey }))
                             if (candidateUrls.length > 0) {
                                 const baseOffset = autoFetchedFastWebUrls.size
                                 for (const c of candidateUrls) autoFetchedFastWebUrls.add(c.key)
@@ -2447,7 +2440,7 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
             replyText = internalAnalysisOnly
                 ? '抱歉，我刚才没能生成适合发送的答复，请再试一次。'
                 : webEvidenceOnly
-                    ? buildWebEvidenceFallbackReply(webEvidenceGuard, webEvidenceState)
+                    ? applyWebEvidenceFallback(replyText, webEvidenceGuard, webEvidenceState)
                     : '这次没有拿到可验证的实际执行结果，所以我不能声称任务已经完成。你可以再问一次，我会先真正调用工具并确认结果。'
             usedSafeFallbackReply = true
         }

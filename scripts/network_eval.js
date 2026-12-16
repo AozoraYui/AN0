@@ -10,7 +10,7 @@ global.logger = {
 const { assertPublicUrl, fetchWithProxy, isAbortError, isConfiguredPrivateNetworkUrl, readResponseBodyTextLimited } = await import('../utils/common.js')
 const { fetchGitHubApi, fetchHttpWithRecovery, htmlToText, isLikelyBotWall, normalizePlainText, webFetchTool } = await import('../tools/web_fetch.js')
 const { decodeBingRedirectUrl, decodeToutiaoRedirectUrl, filterRelevantSearchResults, isSearchAntiBotPage, parseBaiduSearchResults, parseBingSearchResults, parseSo360SearchResults } = await import('../tools/search.js')
-const { assessSearchResults, buildWebEvidenceCorrectionHint, buildWebEvidenceFallbackReply, buildWebResearchRequirements, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, updateWebEvidenceState } = await import('../utils/web_evidence.js')
+const { applyWebEvidenceFallback, assessSearchResults, buildWebEvidenceCorrectionHint, buildWebEvidenceFallbackReply, buildWebResearchRequirements, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, selectDiverseAutoFetchCandidates, updateWebEvidenceState } = await import('../utils/web_evidence.js')
 const { weatherTool } = await import('../tools/weather.js')
 const { toolRegistry } = await import('../tools/registry.js')
 
@@ -279,4 +279,45 @@ async function testSharedWebEvidenceLedgerAndGuard() {
 }
 
 await testSharedWebEvidenceLedgerAndGuard()
-console.log('Network eval: 14 passed, 0 failed')
+async function testDiverseAutoFetchAndMediaCaveatPass() {
+    // 1) 同域名连续两条（如两篇 toutiao）时，自动抓取前 2 篇优先跨域名多样性
+    const selected = selectDiverseAutoFetchCandidates([
+        { url: 'https://www.toutiao.com/article/111/', title: '头条1' },
+        { url: 'https://www.toutiao.com/article/222/', title: '头条2' },
+        { url: 'https://m.163.com/dy/article/333.html', title: '网易1' }
+    ], 2)
+    assert.equal(selected.length, 2)
+    assert.equal(selected[0].url, 'https://www.toutiao.com/article/111/')
+    assert.equal(selected[1].url, 'https://m.163.com/dy/article/333.html')
+
+    // 2) 已抓到 2 篇媒体正文且回答明确注明“据媒体整理/以官方公告为准”时，直接放行不误杀
+    const instruction = '诺亚帮我查一下澎湃OS4的更新名单都有哪些设备'
+    const reqs = buildWebResearchRequirements(instruction)
+    let state = updateWebEvidenceState({}, 'web_search', { usableEvidenceCount: 5, independentDomains: ['toutiao.com', '163.com'] })
+    state = updateWebEvidenceState(state, 'web_fetch', { facts: { usableEvidence: true, evidenceKey: 't1', domain: 'toutiao.com', authoritativeDomain: false } })
+    state = updateWebEvidenceState(state, 'web_fetch', { facts: { usableEvidence: true, evidenceKey: 'n1', domain: '163.com', authoritativeDomain: false } })
+
+    const ledger = formatWebEvidenceLedgerText(state, reqs)
+    assert.match(ledger, /【联网来源透明提示】/)
+
+    const transparentAnswer = '根据目前媒体报道和第三方整理（暂未获取到小米官方原页，具体以官方正式公告为准），澎湃OS4 预计覆盖小米15系列、小米14系列、小米13系列等机型。'
+    const passGuard = evaluateWebEvidenceReplyGuard(transparentAnswer, instruction, state, reqs)
+    assert.equal(passGuard.failed, false)
+
+    // 3) 若模型忘了写免责声明但确实抓到了正文且无硬违规，兜底应保留原答复并追加注记而非清空回复
+    const rawListAnswer = '澎湃OS4 预计更新名单包括小米15系列、小米14系列和小米13系列。'
+    const caveatGuard = evaluateWebEvidenceReplyGuard(rawListAnswer, instruction, state, reqs)
+    assert.equal(caveatGuard.failed, true)
+    assert.equal(caveatGuard.missingCaveatOnly, true)
+    const preserved = applyWebEvidenceFallback(rawListAnswer, caveatGuard, state)
+    assert.match(preserved, /小米15系列/)
+    assert.match(preserved, /以官方正式公告为准/)
+
+    // 4) 未触发联网搜索时，webResearchUsed=false 不得触发 blockedResearchClaim
+    const noSearchGuard = evaluateWebEvidenceReplyGuard('好的，我知道这些机型版本信息。', instruction, {}, reqs, { webResearchUsed: false })
+    assert.equal(noSearchGuard.blockedResearchClaim, false)
+    assert.equal(noSearchGuard.failed, false)
+}
+
+await testDiverseAutoFetchAndMediaCaveatPass()
+console.log('Network eval: 15 passed, 0 failed')

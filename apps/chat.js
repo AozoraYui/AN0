@@ -45,7 +45,7 @@ const memoryExportCooldowns = new Map()
 import { executePendingShellSession } from '../tools/shell_session.js'
 import { summarizeShellResultForReply } from '../utils/shell_result_summary.js'
 import { selectWorkspaceSurveyFiles } from '../utils/workspace_survey.js'
-import { buildWebEvidenceFingerprint, buildWebResearchRequirements, classifyWebUrl, hasExplicitTerminalWebBlockResponse, hasExplicitWebUncertainty, hasInsufficientWebEvidenceForRequirements, hasOverconfidentLowEvidenceAnswer, hasUnsupportedWebResearchClaim, normalizeWebUrlKey, updateWebEvidenceState } from '../utils/web_evidence.js'
+import { applyWebEvidenceFallback, buildWebEvidenceCorrectionHint, buildWebEvidenceFingerprint, buildWebResearchRequirements, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, hasInsufficientWebEvidenceForRequirements, normalizeWebUrlKey, selectDiverseAutoFetchCandidates, updateWebEvidenceState } from '../utils/web_evidence.js'
 import { extractMessageSendError, isContentModerationSendError, rewriteRejectedReply } from '../utils/message_delivery.js'
 import { sendReplyWithForwardFallback, sendTextInChunks, shouldUseForwardReply } from '../utils/reply_delivery.js'
 import yaml from 'yaml'
@@ -3101,14 +3101,11 @@ ${visualDescription}`
                                 const fallbackCandidates = webResearchRequirements.requiresFetch
                                     ? results.filter(item => item?.directSource === true)
                                     : []
-                                const fetchCandidates = [...explicitUrlCandidates, ...structuredCandidates, ...fallbackCandidates]
-                                    .filter(item => item?.url)
-                                    .filter(item => classifyWebUrl(item.url).autoFetchEligible === true)
-                                    .filter((item, index, list) => {
-                                        const key = normalizeWebUrlKey(item.url) || item.url
-                                        return list.findIndex(candidate => (normalizeWebUrlKey(candidate.url) || candidate.url) === key) === index
-                                    })
-                                    .slice(0, webResearchRequirements.requiresFetch ? 3 : 2)
+                                const fetchCandidates = selectDiverseAutoFetchCandidates(
+                                    [...explicitUrlCandidates, ...structuredCandidates, ...fallbackCandidates],
+                                    webResearchRequirements.requiresFetch ? 3 : 2,
+                                    autoFetchedWebUrls
+                                )
                                 if (!isImageSearch && fetchCandidates.length > 0 && toolRegistry.get?.('web_fetch')) {
                                     const baseAutoFetchOffset = autoFetchedWebUrls.size
                                     const pendingFetches = []
@@ -3754,12 +3751,7 @@ ${visualDescription}`
                 userMessage += `\n\n【Agent证据账本】本轮成功工具结果=${successfulToolResultCount}，工具自身确定性验证=${verifiedToolResultCount}，任务验证状态=${agentTaskFinalStatus || 'continue'}。可以陈述工具返回的具体事实；只有任务状态为 ready 时才能声称整个任务完成。`
             }
             if (webResearchUsed) {
-                const domains = (webEvidenceState.domains || []).join('、') || '无'
-                const fetchedAuthoritativeDomains = (webEvidenceState.fetchedAuthoritativeDomains || []).join('、') || '无'
-                userMessage += `\n\n【联网证据账本】证据质量=${webEvidenceState.quality || 'low'}；可用正文抓取=${webEvidenceState.usableFetchCount || 0}；已抓取独立来源=${webEvidenceState.fetchedSourceCount || webEvidenceState.usableFetchCount || 0}；独立域名=${(webEvidenceState.domains || []).length}（${domains}）；已抓取高可信域名=${fetchedAuthoritativeDomains}；名单覆盖=${webEvidenceState.coverage || 'unknown'}；低质量/失败页面=${webEvidenceState.lowQualityCount || 0}；搜索不可用次数=${webEvidenceState.searchUnavailableCount || 0}。搜索摘要只是线索，不等于原文。必须优先比较多个独立直接来源，严格区分官方原文、媒体转述和搜索摘要；若证据质量不足或搜索链路不可用，必须明确说无法核实；不得把失败、熔断或零结果解释为目标不存在、事件未发生、从未报道或纯属虚构，也不得自行补全具体日期、金额、动机、违法性质、因果关系、他人反应和事件后续。`
-                if (hasInsufficientWebEvidenceForRequirements(webEvidenceState, webResearchRequirements)) {
-                    userMessage += '\n【联网研究硬门控】本任务仍缺少用户指定范围、时效性、官方核验或完整结果所需的可用正文。最终只能如实说明证据不足，不能擅自替换目标、断言目标不存在或把部分结果包装成完整结果。'
-                }
+                userMessage += `\n\n${formatWebEvidenceLedgerText(webEvidenceState, webResearchRequirements)}`
             }
 
             // Vision Relay：flag v 强制启用，否则按全局配置 + 模型是否需要转述
@@ -4200,17 +4192,12 @@ ${visualDescription}`
                     hasSuccessfulProfileUpdate,
                     shouldAuditProfileUpdate: hasExplicitUserProfileUpdateIntent(currentToolInstruction) || Boolean(inferAutonomousUserProfileUpdate(currentToolInstruction))
                 })
-                let lowEvidenceOverclaim = hasOverconfidentLowEvidenceAnswer(finalResponseText, currentToolInstruction, webEvidenceState)
-                let unsupportedWebClaim = hasUnsupportedWebResearchClaim(finalResponseText, currentToolInstruction, webEvidenceState)
-                const hasResearchUncertainty = hasExplicitWebUncertainty(finalResponseText)
-                let blockedResearchClaim = insufficientResearchEvidence
-                    && !hasResearchUncertainty
-                    && /(?:官方|正式|最新|当前|截至|全部|完整|所有|名单|价格|版本|政策|公告|已经|可以确认|明确|确定|属实|真实|存在|支持|不支持|发生|没有)/i.test(finalResponseText)
-                const terminalWebAccessBlock = webEvidenceState.terminalFailure === true
-                const explicitTerminalWebBlockResponse = terminalWebAccessBlock
-                    && hasExplicitTerminalWebBlockResponse(finalResponseText)
-                let webEvidenceGuardFailure = (lowEvidenceOverclaim || unsupportedWebClaim || blockedResearchClaim)
-                    || (terminalWebAccessBlock && !explicitTerminalWebBlockResponse)
+                let webEvidenceGuard = evaluateWebEvidenceReplyGuard(finalResponseText, currentToolInstruction, webEvidenceState, webResearchRequirements, { webResearchUsed })
+                let lowEvidenceOverclaim = webEvidenceGuard.lowEvidenceOverclaim
+                let unsupportedWebClaim = webEvidenceGuard.unsupportedWebClaim
+                let blockedResearchClaim = webEvidenceGuard.blockedResearchClaim
+                const terminalWebAccessBlock = webEvidenceGuard.terminalWebAccessBlock
+                let webEvidenceGuardFailure = webEvidenceGuard.failed
                 if (!finalResponseText || isPlanOnlyResponse(finalResponseText) || leakedToolCallProtocol || leakedInternalAnalysis || unsupportedToolClaim || unsupportedProfileClaim || webEvidenceGuardFailure) {
                     const claimDetailLog = (!leakedToolCallProtocol && !leakedInternalAnalysis)
                         ? formatUnsupportedToolClaimLogDetail(unsupportedToolClaimDetail)
@@ -4238,11 +4225,7 @@ ${visualDescription}`
                                         blockedResearchClaim,
                                         planOnlyResponse: isPlanOnlyResponse(finalResponseText),
                                         emptyResponse: !finalResponseText
-                                    }) + ((lowEvidenceOverclaim || blockedResearchClaim)
-                                        ? '\n本轮联网证据不足或搜索链路不可用。请重写：只列出能够由直接来源支持的内容；搜索摘要、转述和网传必须明确标注；若没有足够原始材料就直接说无法核实。不得把搜索失败、熔断或零结果解释为目标不存在、事件未发生、从未报道或纯属虚构，也不得断言具体日期、金额、违法违规、动机、因果、他人反应或后续影响。'
-                                        : '') + ((terminalWebAccessBlock && !explicitTerminalWebBlockResponse)
-                                        ? '\n网页工具已因 SSRF 安全策略阻止访问本机或内网地址。请明确说明无法访问该地址，不得声称已经读取、核实或总结了该网页；如果同一轮存在其他公网来源，只能分别说明哪些来源成功、哪些来源被阻止。'
-                                        : '')
+                                    }) + (webEvidenceGuardFailure ? `\n${buildWebEvidenceCorrectionHint(webEvidenceGuard)}` : '')
                                 }]
                             }
                         ]
@@ -4268,16 +4251,11 @@ ${visualDescription}`
                             hasSuccessfulProfileUpdate,
                             shouldAuditProfileUpdate: hasExplicitUserProfileUpdateIntent(currentToolInstruction) || Boolean(inferAutonomousUserProfileUpdate(currentToolInstruction))
                         })
-                        lowEvidenceOverclaim = hasOverconfidentLowEvidenceAnswer(finalResponseText, currentToolInstruction, webEvidenceState)
-                        unsupportedWebClaim = hasUnsupportedWebResearchClaim(finalResponseText, currentToolInstruction, webEvidenceState)
-                        const retriedResearchUncertainty = hasExplicitWebUncertainty(finalResponseText)
-                        blockedResearchClaim = insufficientResearchEvidence
-                            && !retriedResearchUncertainty
-                            && /(?:官方|正式|最新|当前|截至|全部|完整|所有|名单|价格|版本|政策|公告|已经|可以确认|明确|确定|属实|真实|存在|支持|不支持|发生|没有)/i.test(finalResponseText)
-                        const retriedExplicitTerminalWebBlockResponse = terminalWebAccessBlock
-                            && hasExplicitTerminalWebBlockResponse(finalResponseText)
-                        webEvidenceGuardFailure = (lowEvidenceOverclaim || unsupportedWebClaim || blockedResearchClaim)
-                            || (terminalWebAccessBlock && !retriedExplicitTerminalWebBlockResponse)
+                        webEvidenceGuard = evaluateWebEvidenceReplyGuard(finalResponseText, currentToolInstruction, webEvidenceState, webResearchRequirements, { webResearchUsed })
+                        lowEvidenceOverclaim = webEvidenceGuard.lowEvidenceOverclaim
+                        unsupportedWebClaim = webEvidenceGuard.unsupportedWebClaim
+                        blockedResearchClaim = webEvidenceGuard.blockedResearchClaim
+                        webEvidenceGuardFailure = webEvidenceGuard.failed
                     }
                 }
                 if (!finalResponseText || isPlanOnlyResponse(finalResponseText) || leakedToolCallProtocol || leakedInternalAnalysis || unsupportedToolClaim || unsupportedProfileClaim || webEvidenceGuardFailure) {
@@ -4293,13 +4271,22 @@ ${visualDescription}`
                         && !unsupportedWebClaim
                         && !unsupportedToolClaim
                         && !unsupportedProfileClaim
+                    const missingCaveatOnlyWeb = webEvidenceGuard.missingCaveatOnly
+                        && !leakedToolCallProtocol
+                        && !leakedInternalAnalysis
+                        && !unsupportedToolClaim
+                        && !unsupportedProfileClaim
+                        && !isPlanOnlyResponse(finalResponseText)
+                        && Boolean(finalResponseText)
                     finalResponseText = terminalOnlyWebBlock
                         ? '这个链接指向本机或内网地址，已被 SSRF 安全策略拦截，当前不能通过公开网页工具访问。请提供公网地址、截图或直接粘贴需要查看的内容；如果要开放本机访问，需要单独配置主人专用的本地访问白名单。'
-                        : (lowEvidenceOverclaim || blockedResearchClaim || unsupportedWebClaim
-                            ? '本轮联网检索没有拿到足以支撑确定性结论的直接证据，或部分来源被安全策略阻止。当前只能区分已成功读取的来源与未能访问的来源，不能把搜索摘要、转述或失败结果当作已核实事实。请提供可访问的公网链接、截图或正文，我再继续核对。'
-                            : (internalAnalysisOnly
-                                ? '抱歉，我刚才没能生成适合发送的答复，请再试一次。'
-                                : '这次没有拿到可验证的实际执行结果，所以我不能声称任务已经完成。请再试一次；我会先真正调用工具并确认结果，再向你汇报。'))
+                        : missingCaveatOnlyWeb
+                            ? applyWebEvidenceFallback(finalResponseText, webEvidenceGuard, webEvidenceState)
+                            : (lowEvidenceOverclaim || blockedResearchClaim || unsupportedWebClaim
+                                ? '本轮联网检索没有拿到足以支撑确定性结论的直接证据，或部分来源被安全策略阻止。当前只能区分已成功读取的来源与未能访问的来源，不能把搜索摘要、转述或失败结果当作已核实事实。请提供可访问的公网链接、截图或正文，我再继续核对。'
+                                : (internalAnalysisOnly
+                                    ? '抱歉，我刚才没能生成适合发送的答复，请再试一次。'
+                                    : '这次没有拿到可验证的实际执行结果，所以我不能声称任务已经完成。请再试一次；我会先真正调用工具并确认结果，再向你汇报。'))
                     usedSafeFallbackReply = true
                 }
                 if (shellCommandOutcomeUnknown) {
