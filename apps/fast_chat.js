@@ -11,7 +11,7 @@ import { formatRecentGroupContentSafetyContext, getContentSafetyBlockMessage, re
 import { buildEnvironmentHint, buildParticipantIdentityHint, expandForwardMsg, expandInlineContent, extractCardInfo, isThirdPartySubjectQuery, resolvePrivateMemorySubject } from '../utils/message_context.js'
 import { buildEventSpeakerMeta, buildSpeakerMeta } from '../utils/speaker_context.js'
 import { resolveMemoryUserId } from '../utils/qq_official_identity.js'
-import { getEventPlatformName, getEventPlatformSource, isQQOfficialBot, matchesPlatformIdList, stripQQOfficialAttachmentTags } from '../utils/platform_compat.js'
+import { getEventPlatformName, getEventPlatformSource, isQQOfficialBot, matchesPlatformIdList, QQ_OFFICIAL_NO_URL_PROMPT, sanitizeQQOfficialUrls, stripQQOfficialAttachmentTags } from '../utils/platform_compat.js'
 import { hasBoundMobileAccount, saveCrossPlatformImagesForOwner } from '../utils/history_media_store.js'
 import { describeQQFaceSegment } from '../utils/qq_face.js'
 import { buildGroupAliasMemoryText, captureGroupMemberAliases, extractMentionedUserIds } from '../utils/group_alias.js'
@@ -37,6 +37,7 @@ import { extractMessageSendError, isContentModerationSendError, rewriteRejectedR
 import { sendTextInChunks } from '../utils/reply_delivery.js'
 import { claimMessageDedup } from '../utils/message_dedup.js'
 import { executeAgentRound, planAgentContinuation, prepareAgentRound } from '../utils/agent_orchestrator.js'
+import { buildWebEvidenceCorrectionHint, buildWebEvidenceFallbackReply, buildWebResearchRequirements, classifyWebUrl, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, normalizeWebUrlKey, updateWebEvidenceState } from '../utils/web_evidence.js'
 
 const replyCooldown = new Map()
 const PERSONAL_MEMORY_MAX_CHARS = 2600
@@ -1505,6 +1506,10 @@ export class FastChatHandler extends plugin {
         let fastAgentPlanRecorded = false
         const toolRoutingText = normalized.instructionText || ''
         const autonomousProfile = inferAutonomousUserProfileUpdate(toolRoutingText)
+        const autoFetchedFastWebUrls = new Set()
+        let webResearchUsed = false
+        let webEvidenceState = {}
+        const webResearchRequirements = buildWebResearchRequirements(toolRoutingText)
         try {
             const enabledTools = await buildFastChatEnabledTools(e, this.client)
             const candidateUrls = extractUrlsFromText(toolRoutingText, 10)
@@ -1787,6 +1792,13 @@ export class FastChatHandler extends plugin {
                         if (call.name === 'user_profile_update' && executionSucceeded && protocol.ok && !execution.pending && result.data?.ok === true) {
                             hasSuccessfulProfileUpdate = true
                         }
+                        if (call.name === 'web_search' || call.name === 'web_fetch') {
+                            webResearchUsed = true
+                            const evidencePayload = result.data !== undefined
+                                ? result.data
+                                : (call.name === 'web_search' ? { searchUnavailable: true, transportFailure: true } : { usableEvidence: false })
+                            webEvidenceState = updateWebEvidenceState(webEvidenceState, call.name, evidencePayload)
+                        }
                         if (executionSucceeded && isUnfulfilledImageSearch(call, result.data)) {
                             failedImageSearchAttempts++
                         } else if (executionSucceeded && call.name === 'web_search' && Number(result.data?.requestedImages || 0) > 0 && result.data?.sentImages?.length > 0) {
@@ -1833,6 +1845,96 @@ export class FastChatHandler extends plugin {
 
                     const roundExecutions = roundExecutionResult.executions
                     const roundExecutionSummary = roundExecutionResult.summary
+
+                    // 畅聊搜索完成后自动并发抓取前 2 篇高相关公网直链正文（非主人严格禁内网白名单）
+                    if ((this.client.enableWebSearch !== false || this.client.enableWebFetch === true) && toolRegistry.get?.('web_fetch')) {
+                        const searchExecs = roundExecutions.filter(item =>
+                            item.call.name === 'web_search'
+                            && item.result?.success
+                            && item.protocol?.ok === true
+                            && item.result?.data
+                            && !(Number(item.call.args?.image_count) > 0 || Number(item.result.data?.requestedImages) > 0)
+                        )
+                        if (searchExecs.length > 0) {
+                            const candidateUrls = []
+                            for (const execItem of searchExecs) {
+                                const searchData = execItem.result.data
+                                const results = Array.isArray(searchData) ? searchData : (searchData.results || [])
+                                const hasRichProviderContent = results.slice(0, 3).some(entry => String(entry?.providerContent || '').length >= 300)
+                                if (hasRichProviderContent) continue
+                                const targetCandidates = Array.isArray(searchData.targets)
+                                    ? searchData.targets.flatMap(t => Array.isArray(t?.autoFetchCandidates)
+                                        ? t.autoFetchCandidates
+                                        : (t?.autoFetchCandidate ? [t.autoFetchCandidate] : []))
+                                    : []
+                                const rawCandidates = [
+                                    ...(Array.isArray(searchData.autoFetchCandidates) ? searchData.autoFetchCandidates : []),
+                                    searchData.autoFetchCandidate,
+                                    ...targetCandidates,
+                                    ...results.filter(entry => entry?.directSource === true)
+                                ].filter(Boolean)
+                                for (const entry of rawCandidates) {
+                                    const url = String(entry?.url || '').trim()
+                                    if (!url || classifyWebUrl(url).autoFetchEligible !== true) continue
+                                    const key = normalizeWebUrlKey(url) || url
+                                    if (autoFetchedFastWebUrls.has(key) || candidateUrls.some(c => c.key === key)) continue
+                                    candidateUrls.push({ url, key })
+                                    if (candidateUrls.length >= 2) break
+                                }
+                                if (candidateUrls.length >= 2) break
+                            }
+                            if (candidateUrls.length > 0) {
+                                const baseOffset = autoFetchedFastWebUrls.size
+                                for (const c of candidateUrls) autoFetchedFastWebUrls.add(c.key)
+                                const settledFetches = (await Promise.all(candidateUrls.map(async (candidate, idx) => {
+                                    try {
+                                        logger.info(`[AI-Plugin] [畅聊] 自动抓取搜索结果来源: ${candidate.url}`)
+                                        const fetchArgs = { url: candidate.url, max_chars: 10000 }
+                                        const fetchResult = await toolRegistry.execute('web_fetch', fetchArgs, true, {
+                                            userId: normalized.userId,
+                                            groupId: normalized.groupId,
+                                            event: e,
+                                            client: this.client,
+                                            userMessage: toolRoutingText,
+                                            originalUserMessage: toolRoutingText,
+                                            allowConfiguredPrivateNetwork: e.isMaster === true,
+                                            timeoutMs: 10000,
+                                            enforceToolScope: false
+                                        })
+                                        if (!fetchResult?.success || fetchResult.data?.usableEvidence !== true) return null
+                                        return { idx, fetchArgs, fetchResult }
+                                    } catch (err) {
+                                        logger.debug(`[AI-Plugin] [畅聊] 自动抓取跳过: ${candidate.url} - ${err.message}`)
+                                        return null
+                                    }
+                                }))).filter(Boolean)
+                                for (const fetched of settledFetches) {
+                                    const fetchProtocol = fetched.fetchResult.protocol
+                                    const fetchFormatted = formatFastChatToolInjection('web_fetch', fetched.fetchResult.data)
+                                    webResearchUsed = true
+                                    webEvidenceState = updateWebEvidenceState(webEvidenceState, 'web_fetch', fetched.fetchResult.data)
+                                    toolContextText = truncateMiddleText(`${toolContextText}${formatToolProtocol(fetchProtocol)}\n${fetchFormatted}`, FAST_CHAT_TOOL_CONTEXT_MAX_CHARS)
+                                    if (fetchProtocol?.ok) hasSuccessfulToolResult = true
+                                    fastAgentObservationHistory.push({
+                                        tool: 'web_fetch',
+                                        args: fetched.fetchArgs,
+                                        status: fetchProtocol?.ok ? 'ok' : 'tool_failed',
+                                        protocol: fetchProtocol,
+                                        data: fetched.fetchResult.data,
+                                        result: fetched.fetchResult
+                                    })
+                                    await recordAgentTaskStep(this.conversationManager.db, fastAgentTask, {
+                                        stepIndex: agentRound * 100 + 50 + baseOffset + fetched.idx + 1,
+                                        stepType: 'tool',
+                                        toolName: 'web_fetch',
+                                        toolArgs: fetched.fetchArgs,
+                                        status: fetchProtocol?.ok ? 'ok' : 'tool_failed',
+                                        content: fetchFormatted
+                                    }, { logger, logPrefix: '[AI-Plugin] [畅聊] Agent任务' })
+                                }
+                            }
+                        }
+                    }
                     logger.info(`[AI-Plugin] [畅聊] Agent 第 ${agentRound} 轮执行汇总: 调用=${roundExecutionSummary.calls}, 成功=${roundExecutionSummary.successes}, 失败=${roundExecutionSummary.failures}, 可重试失败=${roundExecutionSummary.retryableFailures}, 终止失败=${roundExecutionSummary.terminalFailures}, 已验证=${roundExecutionSummary.verified}, 待确认=${roundExecutionSummary.pending}, 部分结果=${roundExecutionSummary.partial}, 预算耗尽=${roundExecutionSummary.budgetExhausted}`)
 
                     fastAgentObservationHistory.push(...roundExecutions.map(item => ({
@@ -2071,6 +2173,9 @@ export class FastChatHandler extends plugin {
             } else if (enabledTools.length > 0) {
                 logger.debug('[AI-Plugin] [畅聊] 未检测到明确工具倾向，跳过工具路由')
             }
+            if (webResearchUsed) {
+                toolContextText = truncateMiddleText(`${toolContextText}\n\n${formatWebEvidenceLedgerText(webEvidenceState, webResearchRequirements)}`, FAST_CHAT_TOOL_CONTEXT_MAX_CHARS)
+            }
         } catch (err) {
             logger.warn(`[AI-Plugin] [畅聊] 工具路由/执行失败: ${err.message}`)
             if (fastAgentTask?.taskId) {
@@ -2124,7 +2229,7 @@ export class FastChatHandler extends plugin {
 - “语义相关记忆”来自本地向量检索，只是和当前消息相关的旧线索，不等于当前群正在发生的事；命中不足时要说明不确定。
 - 最近群聊流水每行以“昵称(平台用户 ID): 内容”标识说话人；不得把某人的发言、行为或偏好归给当前触发者或另一名成员。个人记忆和个人档案只属于标题明确标注的用户。
 - 不要编造没有出现在上下文里的事实。
-- 如果上下文不足，就坦诚说不太确定。
+- 如果上下文不足，就坦诚说不太确定。${isQQOfficialBot(e) ? `\n- ${QQ_OFFICIAL_NO_URL_PROMPT}` : ''}
 ${isPureImageTrigger ? getPureImageReplyPolicy() : ''}
 
 ${!isPureImageTrigger ? `【当前时间】
@@ -2275,7 +2380,11 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
             hasSuccessfulProfileUpdate,
             shouldAuditProfileUpdate: hasExplicitUserProfileUpdateIntent(toolRoutingText) || Boolean(autonomousProfile)
         })
-        if (!replyText || isPlanOnlyResponse(replyText) || leakedToolCallProtocol || leakedInternalAnalysis || unsupportedToolClaim || unsupportedProfileClaim) {
+        let webEvidenceGuard = webResearchUsed
+            ? evaluateWebEvidenceReplyGuard(replyText, toolRoutingText, webEvidenceState, webResearchRequirements)
+            : { failed: false }
+        let webEvidenceGuardFailure = webEvidenceGuard.failed === true
+        if (!replyText || isPlanOnlyResponse(replyText) || leakedToolCallProtocol || leakedInternalAnalysis || unsupportedToolClaim || unsupportedProfileClaim || webEvidenceGuardFailure) {
             const claimDetailLog = (!leakedToolCallProtocol && !leakedInternalAnalysis)
                 ? formatUnsupportedToolClaimLogDetail(unsupportedToolClaimDetail)
                 : ''
@@ -2299,7 +2408,7 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
                                 unsupportedProfileClaim,
                                 planOnlyResponse: isPlanOnlyResponse(replyText),
                                 emptyResponse: !replyText
-                            })
+                            }) + (webEvidenceGuardFailure ? `\n${buildWebEvidenceCorrectionHint(webEvidenceGuard)}` : '')
                         }]
                     }
                 ]
@@ -2322,21 +2431,29 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
                     hasSuccessfulProfileUpdate,
                     shouldAuditProfileUpdate: hasExplicitUserProfileUpdateIntent(toolRoutingText) || Boolean(autonomousProfile)
                 })
+                webEvidenceGuard = webResearchUsed
+                    ? evaluateWebEvidenceReplyGuard(replyText, toolRoutingText, webEvidenceState, webResearchRequirements)
+                    : { failed: false }
+                webEvidenceGuardFailure = webEvidenceGuard.failed === true
             }
         }
-        if (!replyText || isPlanOnlyResponse(replyText) || leakedToolCallProtocol || leakedInternalAnalysis || unsupportedToolClaim || unsupportedProfileClaim) {
+        if (!replyText || isPlanOnlyResponse(replyText) || leakedToolCallProtocol || leakedInternalAnalysis || unsupportedToolClaim || unsupportedProfileClaim || webEvidenceGuardFailure) {
             const finalClaimDetailLog = (!leakedToolCallProtocol && !leakedInternalAnalysis)
                 ? formatUnsupportedToolClaimLogDetail(unsupportedToolClaimDetail)
                 : ''
             logger.warn(`[AI-Plugin] [畅聊] 最终回复纠正失败，使用安全提示替代无依据的完成声明${finalClaimDetailLog ? ` (${finalClaimDetailLog})` : ''}`)
-            const internalAnalysisOnly = leakedInternalAnalysis && !leakedToolCallProtocol && !unsupportedToolClaim && !unsupportedProfileClaim && !isPlanOnlyResponse(replyText) && Boolean(replyText)
+            const internalAnalysisOnly = leakedInternalAnalysis && !leakedToolCallProtocol && !unsupportedToolClaim && !unsupportedProfileClaim && !webEvidenceGuardFailure && !isPlanOnlyResponse(replyText) && Boolean(replyText)
+            const webEvidenceOnly = webEvidenceGuardFailure && !leakedToolCallProtocol && !leakedInternalAnalysis && !unsupportedToolClaim && !unsupportedProfileClaim && !isPlanOnlyResponse(replyText) && Boolean(replyText)
             replyText = internalAnalysisOnly
                 ? '抱歉，我刚才没能生成适合发送的答复，请再试一次。'
-                : '这次没有拿到可验证的实际执行结果，所以我不能声称任务已经完成。你可以再问一次，我会先真正调用工具并确认结果。'
+                : webEvidenceOnly
+                    ? buildWebEvidenceFallbackReply(webEvidenceGuard, webEvidenceState)
+                    : '这次没有拿到可验证的实际执行结果，所以我不能声称任务已经完成。你可以再问一次，我会先真正调用工具并确认结果。'
             usedSafeFallbackReply = true
         }
         const sendFastReply = async text => {
-            const safeText = sanitizeUserFacingOutput(text)
+            const cleanedText = sanitizeUserFacingOutput(text)
+            const safeText = isQQOfficialBot(e) ? sanitizeQQOfficialUrls(cleanedText) : cleanedText
             const delivery = await sendTextInChunks({
                 text: safeText,
                 sendReply: (...args) => e.reply(...args),

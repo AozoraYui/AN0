@@ -5,7 +5,8 @@ import {
     shouldLoadRecentGroupContextForFollowup,
     shouldReadRecentForwardImagesForFollowup
 } from '../utils/group_context_images.js'
-import { normalizeReplyQuote } from '../utils/platform_compat.js'
+import { normalizeReplyQuote, sanitizeQQOfficialUrls } from '../utils/platform_compat.js'
+import { sendPreparedImages } from '../tools/search.js'
 
 const officialEvent = { group_id: 'group-1', bot: { adapter: { id: 'QQBot' }, sdk: {}, uin: 'bot' } }
 const officialPrivateEvent = { bot: { adapter: { id: 'QQBot' }, sdk: {}, uin: 'bot' } }
@@ -64,4 +65,44 @@ assert.equal(shouldReadRecentForwardImagesForFollowup('帮我查一下天气', [
 assert.equal(shouldReadRecentForwardImagesForFollowup('诺亚怎么看？', [forwardPartOne, { ...forwardPartTwo, userId: 'user-2' }], 'user-1', now), false, 'only the latest group message can be linked')
 assert.equal(getRecentForwardMessageBundle([forwardPartOne, { ...forwardPartTwo, isCommand: true }], 'user-1', now), null, 'a new unrelated command breaks implicit continuation')
 
-console.log('forward_context_eval: passed (official quote compatibility, bounded same-user follow-up context, image-read guardrails)')
+// QQ 官方 Bot 防外链脱敏与多端搜图发送兼容
+assert.equal(
+    sanitizeQQOfficialUrls('详见 [小米官网](https://www.mi.com/hk/hyperos/) 和网易新闻（https://m.163.com/dy/article/123.html）。'),
+    '详见 小米官网 和网易新闻。'
+)
+assert.equal(
+    sanitizeQQOfficialUrls('参考 https://nodejs.org/en/blog/release/v24.22.1. 以及 wss://an0.uninstall.run:8700/an0'),
+    '参考 nodejs·org. 以及 an0·uninstall·run'
+)
+assert.equal(
+    sanitizeQQOfficialUrls('访问 www.mi.com/about 或 nodejs.org/docs 查看 Node.js 24.22.1（配置文件 models_config.yaml、apps/chat.js、邮箱 user@example.com）'),
+    '访问 www·mi·com/about 或 nodejs·org/docs 查看 Node.js 24.22.1（配置文件 models_config.yaml、apps/chat.js、邮箱 user@example.com）'
+)
+
+const sampleBuf = Buffer.from([0xff, 0xd8, 0xff, 0xd9])
+let officialQuoteArg = null
+await sendPreparedImages(
+    { event: { ...officialEvent, async reply(_seg, quote) { officialQuoteArg = quote } } },
+    [{ buffer: sampleBuf, contentType: 'image/jpeg', title: '测试图' }],
+    1
+)
+assert.equal(officialQuoteArg, false, 'QQ official group image search must pass quote=false')
+
+let oneBotQuoteArg = null
+await sendPreparedImages(
+    { event: { ...oneBotEvent, async reply(_seg, quote) { oneBotQuoteArg = quote } } },
+    [{ buffer: sampleBuf, contentType: 'image/jpeg', title: '测试图' }],
+    1
+)
+assert.equal(oneBotQuoteArg, true, 'OneBot image search retains quote=true')
+
+const mobileSent = []
+const sentMeta = await sendPreparedImages(
+    { platform: 'mobile_client', async sendImage(buf, mime, caption) { mobileSent.push({ len: buf.length, mime, caption }) } },
+    [{ buffer: sampleBuf, contentType: 'image/jpeg', title: '三花猫' }],
+    2
+)
+assert.equal(sentMeta.length, 1)
+assert.deepEqual(mobileSent, [{ len: 4, mime: 'image/jpeg', caption: '三花猫' }])
+
+console.log('forward_context_eval: passed (official quote & URL sanitization, mobile sendPreparedImages, bounded same-user follow-up context, image-read guardrails)')

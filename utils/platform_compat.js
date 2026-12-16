@@ -224,3 +224,57 @@ export function stripQQOfficialAttachmentTags(text = '') {
         .replace(/\n{3,}/g, '\n\n')
         .trim()
 }
+
+export const QQ_OFFICIAL_NO_URL_PROMPT = 'QQ 官方机器人平台禁止在消息中发送网址链接；引用网页来源时只写网站/媒体名称和文章标题，绝对不要输出 http://、https:// 或任何裸域名链接。'
+
+const QQ_OFFICIAL_WEB_TLD_RE = /(?<![@\w/.-])((?:www\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.(?:com|cn|org|net|gov|edu|io|ai|dev|app|run|top|xyz|tv|me|co|info|biz|cc|hk|tw|jp|uk|de|fr|ru|gg|vip|club|site|online|tech|store|shop|wiki|news)(?:\.(?:cn|hk|tw|uk|jp))?)(?=\/|\?|#|\s|$|[，。；！？、,;:!?)）\]】"'`>])/gi
+
+function defangDomain(domain = '') {
+    return String(domain || '').replace(/\./g, '·')
+}
+
+function defangUrl(rawUrl = '') {
+    const cleaned = String(rawUrl || '').trim()
+    if (!cleaned) return ''
+    try {
+        const parsed = new URL(cleaned)
+        const host = defangDomain(parsed.hostname)
+        return host || cleaned.replace(/^(?:https?|wss?):\/\//i, '').replace(/\./g, '·')
+    } catch {
+        return cleaned.replace(/^(?:https?|wss?):\/\//i, '').replace(/\./g, '·')
+    }
+}
+
+export function sanitizeQQOfficialUrls(text = '') {
+    let value = String(text ?? '')
+    if (!value) return value
+
+    // 1. Markdown 链接 [标题](https://...) -> 保留标题；若标题本身也是链接则脱链
+    value = value.replace(/\[([^\]]+)\]\(\s*(https?:\/\/[^)\s]+)\s*\)/gi, (_, label, url) => {
+        const trimmedLabel = String(label || '').trim()
+        if (!trimmedLabel || /^https?:\/\//i.test(trimmedLabel) || /^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/.*)?$/i.test(trimmedLabel)) {
+            return defangUrl(url)
+        }
+        return trimmedLabel
+    })
+
+    // 2. 括号内仅包裹纯链接（如“网易新闻（https://...）”）-> 直接移除整组括号
+    value = value.replace(/[（(]\s*(?:https?|wss?):\/\/[^\s<>()（）\[\]"'，。；！？、]+\s*[）)]/gi, '')
+
+    // 3. 其余显式 http(s):// 或 ws(s):// 链接 -> 去掉协议头并把域名中的点替换为中点，保留末尾标点
+    value = value.replace(/(?:https?|wss?):\/\/[^\s<>()（）\[\]"'，。；！？、]+/gi, match => {
+        const trail = match.match(/[.,;:!?]+$/)?.[0] || ''
+        const core = trail ? match.slice(0, -trail.length) : match
+        return defangUrl(core) + trail
+    })
+
+    // 4. 裸域名（限定常见 Web 顶级域，不误伤 Node.js / app.js / 24.22.1 / 邮箱）
+    value = value.replace(QQ_OFFICIAL_WEB_TLD_RE, domain => defangDomain(domain))
+
+    // 5. 清理移除链接后可能遗留的空括号与行尾空格
+    value = value
+        .replace(/[（(]\s*[）)]/g, '')
+        .replace(/[ \t]+\n/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+    return value.trim()
+}

@@ -18,7 +18,7 @@ import { buildEnvironmentHint, buildParticipantIdentityHint, expandForwardMsg, e
 import { buildEventSpeakerMeta, buildSpeakerMeta, toModelHistory } from '../utils/speaker_context.js'
 import { resolveMemoryUserId } from '../utils/qq_official_identity.js'
 import { buildEventIdentityContext } from '../utils/identity_roster.js'
-import { getEventPlatformName, getEventPlatformSource, isQQOfficialBot, normalizeReplyQuote, stripQQOfficialAttachmentTags } from '../utils/platform_compat.js'
+import { getEventPlatformName, getEventPlatformSource, isQQOfficialBot, normalizeReplyQuote, QQ_OFFICIAL_NO_URL_PROMPT, sanitizeQQOfficialUrls, stripQQOfficialAttachmentTags } from '../utils/platform_compat.js'
 import { hasBoundMobileAccount, saveCrossPlatformImagesForOwner } from '../utils/history_media_store.js'
 import { collectQQFaceImageUrls, describeQQFaceSegment, formatQQFaceSegments } from '../utils/qq_face.js'
 import { detectToolIntentFamilies, extractUrlsFromText, filterToolCallsByIntent, formatToolExecutionStatusContext, hasIncompleteToolExecutionOutcomes, getPrimaryUserInstruction, hasExplicitDrawIntent, hasExplicitFileSendIntent, hasExplicitGroupChatContextIntent, hasGroupChatContextQuestion, hasStrongGroupChatContextQuestion, hasExplicitHumanizeIntent, hasExplicitLocalFileReadIntent, hasExplicitUserProfileHistoryExtractionIntent, hasExplicitUserProfileUpdateIntent, hasExplicitWebFetchIntent, hasNegatedDrawIntent, hasSemanticValidationFamily, inferAutonomousUserProfileUpdate, isContinuationToolInstruction, parseExplicitLocalFileReadRequest, parseGroupChatDigestRequest, parseGroupLeaveRequest, parseGroupSendRequest, parseMemorySearchRequest, parseNamedGroupChatContextRequest, parsePluginUpdateRequest, parseQQUserLookupRequest, parseRecentGroupChatFollowupRequest, parseWebSearchRequest, parseWorkspaceSurveyRequest, selectToolCandidates, shouldSemanticallyValidateToolCandidates } from '../utils/tool_intent.js'
@@ -3930,7 +3930,7 @@ ${visualDescription}`
             if (isQQOfficialBot(e)) {
                 contents.push({
                     role: 'user',
-                    parts: [{ text: '【当前会话来源】本轮对话来自 QQ 官方机器人。请按当前会话渠道理解用户消息；不要将其误称为普通 OneBot/手机客户端消息。' }]
+                    parts: [{ text: `【当前会话来源】本轮对话来自 QQ 官方机器人。请按当前会话渠道理解用户消息；不要将其误称为普通 OneBot/手机客户端消息。${QQ_OFFICIAL_NO_URL_PROMPT}` }]
                 })
                 contents.push({ role: 'model', parts: [{ text: '明白，我会按 QQ 官方机器人渠道处理当前对话。' }] })
             }
@@ -4338,7 +4338,8 @@ ${visualDescription}`
 
                 const sendFinalReply = async responseText => {
                     throwIfExecutionCancelled()
-                    const safeResponseText = sanitizeUserFacingOutput(responseText)
+                    const cleanedResponseText = sanitizeUserFacingOutput(responseText)
+                    const safeResponseText = isQQOfficialBot(e) ? sanitizeQQOfficialUrls(cleanedResponseText) : cleanedResponseText
                     if (!shouldUseForwardReply({ responseText: safeResponseText, footerInfo, maxChars: MAX_LENGTH, maxBytes: 3500 })) {
                         throwIfExecutionCancelled()
                         const shortDelivery = await sendTextInChunks({

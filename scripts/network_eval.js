@@ -10,7 +10,7 @@ global.logger = {
 const { assertPublicUrl, fetchWithProxy, isAbortError, isConfiguredPrivateNetworkUrl, readResponseBodyTextLimited } = await import('../utils/common.js')
 const { fetchGitHubApi, fetchHttpWithRecovery, htmlToText, isLikelyBotWall, normalizePlainText, webFetchTool } = await import('../tools/web_fetch.js')
 const { decodeBingRedirectUrl, decodeToutiaoRedirectUrl, filterRelevantSearchResults, isSearchAntiBotPage, parseBaiduSearchResults, parseBingSearchResults, parseSo360SearchResults } = await import('../tools/search.js')
-const { assessSearchResults } = await import('../utils/web_evidence.js')
+const { assessSearchResults, buildWebEvidenceCorrectionHint, buildWebEvidenceFallbackReply, buildWebResearchRequirements, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, updateWebEvidenceState } = await import('../utils/web_evidence.js')
 const { weatherTool } = await import('../tools/weather.js')
 const { toolRegistry } = await import('../tools/registry.js')
 
@@ -263,4 +263,20 @@ async function testHtmlToTextStripsHiddenPromptInjection() {
 await testSearchUrlDecodingAndParsing()
 await testSearchRelevanceDoesNotZeroOutEnglishOrSiteQueries()
 await testHtmlToTextStripsHiddenPromptInjection()
-console.log('Network eval: 13 passed, 0 failed')
+async function testSharedWebEvidenceLedgerAndGuard() {
+    const instruction = '帮我联网核实一下某事件到底是不是真的，有没有官方通报'
+    const reqs = buildWebResearchRequirements(instruction)
+    const state = updateWebEvidenceState({}, 'web_search', { searchUnavailable: true, transportFailure: true })
+    const ledger = formatWebEvidenceLedgerText(state, reqs)
+    assert.match(ledger, /【联网证据账本】/)
+    assert.match(ledger, /搜索不可用次数=1/)
+    const badGuard = evaluateWebEvidenceReplyGuard('搜索源查不到，说明这件事完全是虚构的，根本没有发生过。', instruction, state, reqs)
+    assert.equal(badGuard.failed, true)
+    assert.match(buildWebEvidenceCorrectionHint(badGuard), /证据不足|无法核实/)
+    assert.match(buildWebEvidenceFallbackReply(badGuard, state), /搜索源暂时不可用/)
+    const goodGuard = evaluateWebEvidenceReplyGuard('当前搜索链路暂时不可用，我暂时无法核实这件事是否属实。', instruction, state, reqs)
+    assert.equal(goodGuard.failed, false)
+}
+
+await testSharedWebEvidenceLedgerAndGuard()
+console.log('Network eval: 14 passed, 0 failed')

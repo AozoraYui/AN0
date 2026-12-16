@@ -714,3 +714,58 @@ export function hasOverconfidentLowEvidenceAnswer(answer = '', instruction = '',
         && /(?:正式版|稳定版|正式推送|已开始正式推送|稳定版推送)/i.test(value)
     return (sensitivePersonClaim || publicFactClaim || unavailableClaim || scopeMismatch || incompleteResearchClaim || unverifiedScopeDenial || releaseStageMismatch) && !uncertainty
 }
+
+export function formatWebEvidenceLedgerText(webEvidenceState = {}, webResearchRequirements = {}) {
+    const domains = (webEvidenceState.domains || []).join('、') || '无'
+    const fetchedAuthoritativeDomains = (webEvidenceState.fetchedAuthoritativeDomains || []).join('、') || '无'
+    let text = `【联网证据账本】证据质量=${webEvidenceState.quality || 'low'}；可用正文抓取=${webEvidenceState.usableFetchCount || 0}；已抓取独立来源=${webEvidenceState.fetchedSourceCount || webEvidenceState.usableFetchCount || 0}；独立域名=${(webEvidenceState.domains || []).length}（${domains}）；已抓取高可信域名=${fetchedAuthoritativeDomains}；名单覆盖=${webEvidenceState.coverage || 'unknown'}；低质量/失败页面=${webEvidenceState.lowQualityCount || 0}；搜索不可用次数=${webEvidenceState.searchUnavailableCount || 0}。搜索摘要只是线索，不等于原文。必须优先比较多个独立直接来源，严格区分官方原文、媒体转述和搜索摘要；若证据质量不足或搜索链路不可用，必须明确说无法核实；不得把失败、熔断或零结果解释为目标不存在、事件未发生、从未报道或纯属虚构，也不得自行补全具体日期、金额、动机、违法性质、因果关系、他人反应和事件后续。`
+    if (hasInsufficientWebEvidenceForRequirements(webEvidenceState, webResearchRequirements)) {
+        text += '\n【联网研究硬门控】本任务仍缺少用户指定范围、时效性、官方核验或完整结果所需的可用正文。最终只能如实说明证据不足，不能擅自替换目标、断言目标不存在或把部分结果包装成完整结果。'
+    }
+    return text
+}
+
+export function evaluateWebEvidenceReplyGuard(finalText = '', instruction = '', webEvidenceState = {}, webResearchRequirements = {}) {
+    const insufficientResearchEvidence = hasInsufficientWebEvidenceForRequirements(webEvidenceState, webResearchRequirements)
+    const lowEvidenceOverclaim = hasOverconfidentLowEvidenceAnswer(finalText, instruction, webEvidenceState)
+    const unsupportedWebClaim = hasUnsupportedWebResearchClaim(finalText, instruction, webEvidenceState)
+    const hasResearchUncertainty = hasExplicitWebUncertainty(finalText)
+    const blockedResearchClaim = insufficientResearchEvidence
+        && !hasResearchUncertainty
+        && /(?:官方|正式|最新|当前|截至|全部|完整|所有|名单|价格|版本|政策|公告|已经|可以确认|明确|确定|属实|真实|存在|支持|不支持|发生|没有)/i.test(String(finalText || ''))
+    const terminalWebAccessBlock = webEvidenceState?.terminalFailure === true
+    const explicitTerminalWebBlockResponse = terminalWebAccessBlock
+        && hasExplicitTerminalWebBlockResponse(finalText)
+    const failed = (lowEvidenceOverclaim || unsupportedWebClaim || blockedResearchClaim)
+        || (terminalWebAccessBlock && !explicitTerminalWebBlockResponse)
+    return {
+        failed,
+        insufficientResearchEvidence,
+        lowEvidenceOverclaim,
+        unsupportedWebClaim,
+        blockedResearchClaim,
+        terminalWebAccessBlock,
+        explicitTerminalWebBlockResponse
+    }
+}
+
+export function buildWebEvidenceCorrectionHint(guard = {}) {
+    const hints = []
+    if (guard.lowEvidenceOverclaim || guard.blockedResearchClaim || guard.unsupportedWebClaim) {
+        hints.push('本轮联网证据不足或尚未完成核实：请如实说明目前无法核实或缺少完整官方原文，不得擅自替换版本范围、断言不存在/未发生/从未报道，也不得补全未核实的日期、金额、名单、违法违规、动机、因果、他人反应或后续影响。')
+    }
+    if (guard.terminalWebAccessBlock && !guard.explicitTerminalWebBlockResponse) {
+        hints.push('网页工具已因 SSRF 安全策略阻止访问本机或内网地址。请明确说明无法访问该地址，不得声称已经读取、核实或总结了该网页；如果同一轮存在其他公网来源，只能分别说明哪些来源成功、哪些来源被阻止。')
+    }
+    return hints.join('\n')
+}
+
+export function buildWebEvidenceFallbackReply(guard = {}, webEvidenceState = {}) {
+    if (guard.terminalWebAccessBlock && Number(webEvidenceState?.usableFetchCount || 0) === 0) {
+        return '安全策略已阻止访问本机或内网地址，我无法读取该网页，也不能确认里面的内容。'
+    }
+    if (webEvidenceState?.searchUnavailable === true) {
+        return '当前联网搜索源暂时不可用，我没拿到可核实的网页证据，所以现在不能下结论。你可以稍后再试，或直接把相关链接发给我读取。'
+    }
+    return '我刚才联网查了一圈，但还没拿到足够可靠的官方或完整原文来确认这件事，所以先不下定论。你可以补充更具体的关键词，或直接把相关链接发给我核对。'
+}

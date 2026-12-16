@@ -494,6 +494,34 @@ try {
         assert.equal(searchExecution.context.userId, `mobile_${auth.account.id}`)
         assert.ok(searchExecution.context.authorizedToolNames.includes('web_search'))
         assert.match(JSON.stringify(toolFixture.ai.calls.filter(call => call.options.stage === 'mobile_chat').at(-1).payload), /fixture web_search result/)
+        // 明确要求搜图时保留 image_count 并允许通过 context.sendImage 回传
+        toolFixture.ai.toolPlan = [{ name: 'web_search', args: { query: '三花猫', image_count: 2 } }]
+        const imgSearched = await chat(phone, '帮我搜两张三花猫的照片发给我', 'mobile-image-search')
+        assert.equal(imgSearched.saved, true)
+        const imgSearchExec = toolFixture.ai.toolExecutions.at(-1)
+        assert.equal(imgSearchExec.name, 'web_search')
+        assert.equal(imgSearchExec.args.image_count, 2)
+        // 移动端联网工具执行后会注入【联网证据账本】并在搜索不可用+武断否认时触发纠偏/保守降级
+        const prevExecutor = toolFixture.ai.toolExecutor
+        const prevMakeRequest = toolFixture.ai.client.makeRequest
+        toolFixture.ai.toolPlan = [{ name: 'web_search', args: { query: '某事件官方通报' } }]
+        toolFixture.ai.toolExecutor = async name => name === 'web_search'
+            ? { success: true, data: { results: [], searchUnavailable: true, transportFailure: true, searchStatus: 'unavailable', ok: false }, protocol: { ok: false, error: '搜索源不可用' } }
+            : undefined
+        toolFixture.ai.client.makeRequest = async (type, payload, group, maxTokens, options) => {
+            if (options?.stage === 'mobile_chat' || options?.stage === 'mobile_final_answer_correction') {
+                toolFixture.ai.calls.push({ type, payload, group, maxTokens, options })
+                return { success: true, data: '搜索源查不到，说明这件事完全是虚构的，根本没有发生过。', platform: 'mock', modelId: 'mock-flash', usage: { prompt_tokens: 10, completion_tokens: 12 } }
+            }
+            return prevMakeRequest(type, payload, group, maxTokens, options)
+        }
+        const guardedDone = await chat(phone, '帮我联网核实一下某事件到底是不是真的', 'mobile-web-evidence-guard')
+        toolFixture.ai.toolExecutor = prevExecutor
+        toolFixture.ai.client.makeRequest = prevMakeRequest
+        assert.equal(guardedDone.saved, true)
+        assert.match(JSON.stringify(toolFixture.ai.calls.filter(call => call.options.stage === 'mobile_chat').at(-1).payload), /【联网证据账本】/)
+        assert.ok(toolFixture.ai.calls.some(call => call.options.stage === 'mobile_final_answer_correction'))
+        assert.match(guardedDone.text, /搜索源暂时不可用/)
         toolFixture.ai.client.enableVectorMemory = true
         Config.enable_vector_memory = true
         toolFixture.ai.toolDiscovery = { mode: 'task', tools: ['memory_search'], confidence: 0.86 }

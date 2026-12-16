@@ -16,6 +16,7 @@ import { assessSearchResults, classifyWebUrl, getOfficialSearchDomains, normaliz
 import { buildSearchAttemptKey, createSearchHealthManager, parseRetryAfterMs } from '../utils/web_search_health.js'
 import { executeSearchProvider, normalizeSearchProviderConfigs, normalizeSearchProviderMode } from '../utils/search_providers.js'
 import { isLocalBrowserAvailable, withLocalBrowserPage } from '../utils/local_browser.js'
+import { normalizeReplyQuote } from '../utils/platform_compat.js'
 
 const SEARCH_TIMEOUT_MS = 12000
 const BROWSER_SEARCH_TIMEOUT_MS = 12000
@@ -910,11 +911,47 @@ async function verifyImagesWithVision(client, query, prepared = [], signal) {
     }
 }
 
-async function sendPreparedImages(event, prepared = [], requestedCount = 1) {
+export async function sendPreparedImages(contextOrEvent, prepared = [], requestedCount = 1) {
     const selected = prepared.slice(0, Math.max(0, Math.min(MAX_IMAGE_SEND_COUNT, Number(requestedCount) || 0)))
-    if (!event || selected.length === 0) return []
+    if (!contextOrEvent || selected.length === 0) return []
+
+    const isContext = typeof contextOrEvent === 'object' && (
+        typeof contextOrEvent.sendImage === 'function'
+        || 'event' in contextOrEvent
+        || 'platform' in contextOrEvent
+    )
+    const context = isContext ? contextOrEvent : { event: contextOrEvent }
+    const signal = context.signal
+
+    if (typeof context.sendImage === 'function') {
+        const sent = []
+        for (const item of selected) {
+            throwIfAborted(signal)
+            try {
+                await context.sendImage(item.buffer, item.contentType || 'image/jpeg', item.title || '')
+                const { buffer, ...meta } = item
+                sent.push(meta)
+            } catch (err) {
+                if (isAbortError(err, signal)) throw err
+                logger.warn(`[AI-Plugin] 移动端搜图发送单张失败，跳过: ${err.message}`)
+            }
+        }
+        return sent
+    }
+
+    const event = context.event
+    if (!event || typeof event.reply !== 'function') return []
     const segments = selected.map(item => createImageSegment(item.buffer))
-    await event.reply(segments.length === 1 ? segments[0] : segments, true)
+    await event.reply(segments.length === 1 ? segments[0] : segments, normalizeReplyQuote(event, true))
+    if (typeof context.onGeneratedImage === 'function') {
+        for (const item of selected) {
+            try {
+                await context.onGeneratedImage(item.buffer, item.contentType || 'image/jpeg', item.title || '')
+            } catch (err) {
+                logger.debug(`[AI-Plugin] 搜图跨端媒体同步跳过: ${err.message}`)
+            }
+        }
+    }
     return selected.map(({ buffer, ...item }) => item)
 }
 
@@ -1627,7 +1664,7 @@ export const webSearchTool = {
                     },
                     image_count: {
                         type: 'integer',
-                        description: '需要直接发送到当前 QQ 会话的相关图片数量。只有用户明确要求图片时填写 1-3；普通资料搜索必须为 0。',
+                        description: '需要直接发送到当前会话的相关图片数量。只有用户明确要求图片时填写 1-3；普通资料搜索必须为 0。',
                         default: 0
                     }
                 }
@@ -1683,7 +1720,7 @@ export const webSearchTool = {
             imageSearchResult = filterRelevantSearchResults(query, imageSearchResult, { strictZeroAllowed: true })
             const preparedResult = await prepareImageCandidates(imageSearchResult, imageCount, context.signal)
             const visionResult = await verifyImagesWithVision(context.client, query, preparedResult.prepared, context.signal)
-            const sentImages = await sendPreparedImages(context.event, visionResult.selected, imageCount)
+            const sentImages = await sendPreparedImages(context, visionResult.selected, imageCount)
             return {
                 ...expandedWebSearch,
                 query,
