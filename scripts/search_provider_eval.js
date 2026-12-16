@@ -102,4 +102,83 @@ await assert.rejects(
     error => error.status === 429 && error.retryAfterMs === 3000
 )
 
+
+// 扩展 provider: searxng / deepseek / bocha / zhipu
+const extraConfigs = normalizeSearchProviderConfigs({
+    search_providers: [
+        { provider: 'searxng', base_url: 'http://127.0.0.1:8888/' },
+        { provider: 'deepseek', api_key: 'ds-key', max_results: 5 },
+        { provider: 'bocha', api_key: 'bocha-key' },
+        { provider: 'zhipu', api_key: 'zhipu-key', search_engine: 'search_pro' }
+    ]
+})
+assert.deepEqual(extraConfigs.map(item => item.provider), ['searxng', 'deepseek', 'bocha', 'zhipu'])
+assert.equal(extraConfigs[0].configured, true)
+
+let searxReq = null
+const searxResults = await executeSearchProvider(extraConfigs[0], '本地测试', 5, {
+    async fetchImpl(url, options) {
+        searxReq = { url, options }
+        return response({
+            results: [{ title: 'SearXNG 标题', url: 'https://example.com/sx', content: 'SearXNG 摘要', publishedDate: '2026-12-16' }]
+        })
+    }
+})
+assert.match(searxReq.url, /^http:\/\/127\.0\.0\.1:8888\/search\?q=.*&format=json$/)
+assert.equal(searxReq.options.disableProxy, true)
+assert.equal(searxResults.length, 1)
+assert.equal(searxResults[0].source, 'SearXNG')
+
+let dsReq = null
+const dsResults = await executeSearchProvider(extraConfigs[1], '澎湃OS4', 5, {
+    originalQuestion: '请帮我查一下小米13 Pro 澎湃OS4 推送计划',
+    async fetchImpl(url, options) {
+        dsReq = { url, options }
+        return response({
+            results: [{
+                title: 'IT之家报道',
+                url: 'https://www.ithome.com/1/026/898.htm',
+                snippet: '短摘要',
+                summary: '# 详细摘要内容',
+                date: '2026-11-12T16:00:00+00:00'
+            }]
+        })
+    }
+})
+assert.equal(dsReq.url, 'https://api.deepseek.com/v1/tools/search')
+assert.equal(dsReq.options.redirect, 'manual')
+assert.equal(JSON.parse(dsReq.options.body).ori_question, '请帮我查一下小米13 Pro 澎湃OS4 推送计划')
+assert.equal(dsResults[0].snippet, '# 详细摘要内容')
+assert.equal(Number.isFinite(dsResults[0].publishedAt), true)
+
+await assert.rejects(
+    () => executeSearchProvider(extraConfigs[1], 'redirect test', 5, {
+        async fetchImpl() {
+            return response({}, { ok: false, status: 302 })
+        }
+    }),
+    /拒绝重定向/
+)
+
+const bochaResults = await executeSearchProvider(extraConfigs[2], '金价', 5, {
+    async fetchImpl(url) {
+        assert.equal(url, 'https://api.bochaai.com/v1/web-search')
+        return response({
+            data: { webPages: { value: [{ name: '金投网', url: 'https://m.cngold.org/a', summary: '今日金价摘要', datePublished: '2026-12-16' }] } }
+        })
+    }
+})
+assert.equal(bochaResults[0].title, '金投网')
+
+const zhipuResults = await executeSearchProvider(extraConfigs[3], '金价', 5, {
+    async fetchImpl(url, options) {
+        assert.equal(url, 'https://open.bigmodel.cn/api/paas/v4/web_search')
+        assert.equal(JSON.parse(options.body).search_engine, 'search_pro')
+        return response({
+            search_result: [{ title: '智谱结果', link: 'https://example.com/zp', content: '智谱摘要', publish_date: '2026-12-16' }]
+        })
+    }
+})
+assert.equal(zhipuResults[0].url, 'https://example.com/zp')
+
 console.log('Search provider eval: passed')

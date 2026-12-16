@@ -3108,47 +3108,68 @@ ${visualDescription}`
                                         const key = normalizeWebUrlKey(item.url) || item.url
                                         return list.findIndex(candidate => (normalizeWebUrlKey(candidate.url) || candidate.url) === key) === index
                                     })
-                                    .slice(0, webResearchRequirements.requiresFetch ? 3 : 1)
-                                if (e.isMaster && !isImageSearch && fetchCandidates.length > 0) {
+                                    .slice(0, webResearchRequirements.requiresFetch ? 3 : 2)
+                                if (!isImageSearch && fetchCandidates.length > 0 && toolRegistry.get?.('web_fetch')) {
+                                    const baseAutoFetchOffset = autoFetchedWebUrls.size
+                                    const pendingFetches = []
                                     for (const candidate of fetchCandidates) {
                                         const topUrl = candidate.url
                                         const fetchKey = normalizeWebUrlKey(topUrl) || topUrl
                                         if (autoFetchedWebUrls.has(fetchKey)) continue
                                         autoFetchedWebUrls.add(fetchKey)
+                                        pendingFetches.push({ topUrl, fetchArgs: { url: topUrl, max_chars: 12000 } })
+                                    }
+                                    const settledFetches = await Promise.all(pendingFetches.map(async ({ topUrl, fetchArgs }, fetchIdx) => {
                                         try {
                                             logger.info(`[AI-Plugin] 自动抓取搜索结果来源: ${topUrl}`)
-                                            const fetchArgs = { url: topUrl, max_chars: 12000 }
-                                            const fetchResult = await toolRegistry.execute('web_fetch', fetchArgs, e.isMaster, { userId: e.user_id, groupId: e.group_id, event: e, userMessage: originalUserMessage, originalUserMessage, enforceToolScope: true, authorizedToolNames: [...requestToolScope] })
+                                            const fetchResult = await toolRegistry.execute('web_fetch', fetchArgs, true, {
+                                                userId: e.user_id,
+                                                groupId: e.group_id,
+                                                event: e,
+                                                userMessage: originalUserMessage,
+                                                originalUserMessage,
+                                                signal: cancellationHandle?.signal,
+                                                allowConfiguredPrivateNetwork: e.isMaster === true,
+                                                timeoutMs: 12000,
+                                                enforceToolScope: false
+                                            })
                                             if (!fetchResult.success) {
                                                 logger.warn(`[AI-Plugin] 自动抓取失败: ${fetchResult.error || '未知错误'}`)
-                                                continue
+                                                return null
                                             }
-                                            const fetchProtocol = fetchResult.protocol
-                                            const fetchFormatted = toolRegistry.formatToolResult('web_fetch', fetchResult.data)
-                                            webEvidenceState = updateWebEvidenceState(webEvidenceState, 'web_fetch', fetchResult.data)
-                                            roundObservations.push({
-                                                tool: 'web_fetch',
-                                                args: fetchArgs,
-                                                status: fetchProtocol?.ok ? 'ok' : 'tool_failed',
-                                                text: fetchFormatted,
-                                                data: fetchResult.data,
-                                                protocol: fetchProtocol
-                                            })
-                                            await recordAgentStep(this.conversationManager.db, agentTask, {
-                                                stepIndex: agentRound * 100 + 50 + autoFetchedWebUrls.size,
-                                                stepType: 'tool',
-                                                toolName: 'web_fetch',
-                                                toolArgs: fetchArgs,
-                                                status: fetchProtocol?.ok ? 'ok' : 'tool_failed',
-                                                content: fetchFormatted
-                                            })
-                                            if (fetchProtocol?.ok) successfulToolResultCount++
-                                            userMessage = userMessage + fetchFormatted
-                                            if (!fetchProtocol?.ok) {
-                                                userMessage += '\n【自动抓取判定】该页面未形成可用证据，不得把它当作原文或事实依据。'
-                                            }
+                                            return { fetchIdx, fetchArgs, fetchResult }
                                         } catch (err) {
+                                            if (isAgentCancellationError(err, cancellationHandle?.signal)) throw err
                                             logger.warn(`[AI-Plugin] 自动抓取失败: ${err.message}`)
+                                            return null
+                                        }
+                                    }))
+                                    for (const item of settledFetches) {
+                                        if (!item) continue
+                                        const { fetchIdx, fetchArgs, fetchResult } = item
+                                        const fetchProtocol = fetchResult.protocol
+                                        const fetchFormatted = toolRegistry.formatToolResult('web_fetch', fetchResult.data)
+                                        webEvidenceState = updateWebEvidenceState(webEvidenceState, 'web_fetch', fetchResult.data)
+                                        roundObservations.push({
+                                            tool: 'web_fetch',
+                                            args: fetchArgs,
+                                            status: fetchProtocol?.ok ? 'ok' : 'tool_failed',
+                                            text: fetchFormatted,
+                                            data: fetchResult.data,
+                                            protocol: fetchProtocol
+                                        })
+                                        await recordAgentStep(this.conversationManager.db, agentTask, {
+                                            stepIndex: agentRound * 100 + 50 + baseAutoFetchOffset + fetchIdx + 1,
+                                            stepType: 'tool',
+                                            toolName: 'web_fetch',
+                                            toolArgs: fetchArgs,
+                                            status: fetchProtocol?.ok ? 'ok' : 'tool_failed',
+                                            content: fetchFormatted
+                                        })
+                                        if (fetchProtocol?.ok) successfulToolResultCount++
+                                        userMessage = userMessage + fetchFormatted
+                                        if (!fetchProtocol?.ok) {
+                                            userMessage += '\n【自动抓取判定】该页面未形成可用证据，不得把它当作原文或事实依据。'
                                         }
                                     }
                                 }

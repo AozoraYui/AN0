@@ -74,6 +74,12 @@ const OFFICIAL_QUERY_DOMAIN_HINTS = [
 ]
 
 const WEAK_LANDING_PATHS = new Set(['', '/', '/home', '/index', '/index.html', '/default.html'])
+const WEAK_UTILITY_PATH_PATTERN = /^\/(?:about(?:\/index\.html)?|download(?:s)?|service\/help_center|c\/service\/help_center|help_center|search|login|signin|signup|register|contact)(?:\/|$)/i
+
+function isWeakLandingOrUtilityPath(pathname = '') {
+    const normalized = String(pathname || '').toLowerCase()
+    return WEAK_LANDING_PATHS.has(normalized) || WEAK_UTILITY_PATH_PATTERN.test(normalized)
+}
 
 function normalizeHost(hostname = '') {
     return String(hostname || '').toLowerCase().replace(/^www\./, '')
@@ -125,7 +131,7 @@ export function buildWebResearchRequirements(instruction = '') {
     const asksHighCredibility = /(?:可信|可靠|权威|原始|高质量|准确|严谨)/i.test(value)
     const hasResearchAction = /(?:联网|上网|搜索|搜一下|搜下|搜查|查一下|查下|查询|检索|核实|核查|查证|查真|确认一下|核对一下|找一下|找找)/i.test(value)
     const hasSourceRequest = /(?:官方(?:文档|说明|公告|来源|链接)|正式(?:文档|说明|公告|来源)|原始来源|权威来源|出处|链接|依据|证据)/i.test(value)
-    const hasCurrentFactTopic = /(?:限制|配额|额度|tpm|rpm|费率|价格|版本|政策|条款|公告|通报|计划|发布|升级|适配|名单|推送|数据|信息|情况|api|接口|文档|说明|配置|用法)/i.test(value)
+    const hasCurrentFactTopic = /(?:限制|配额|额度|tpm|rpm|费率|价格|版本|政策|条款|公告|通报|计划|发布|升级|适配|名单|推送|api|接口|文档|说明|配置)/i.test(value)
     const asksCurrentFact = (asksFreshness || hasSourceRequest) && hasCurrentFactTopic
     const asksResearchBackedAnalysis = asksHighCredibility
         && (hasResearchAction || asksCurrentFact || hasSourceRequest || asksFactCheck)
@@ -263,19 +269,20 @@ export function scoreWebSourceCandidate(item = {}, query = '') {
     if (snippet.length >= 80) score += 8
     else if (snippet.length >= 24) score += 3
     else reasons.push('摘要较短')
+    const weakPath = Boolean(parsed && isWeakLandingOrUtilityPath(parsed.pathname))
     if (authority.tier === 'official') {
-        score += 35
-        reasons.push('已识别为官方或公共权威域名')
+        score += weakPath ? 5 : 35
+        reasons.push(weakPath ? '官方域名但属于首页或功能页' : '已识别为官方或公共权威域名')
     } else if (authority.tier === 'claimed_official') {
-        score += 8
+        score += weakPath ? 2 : 8
         reasons.push('域名带有疑似官方标识，仍需核验')
     } else if (authority.tier === 'media') {
         reasons.push('媒体或内容平台，仅作转述线索')
     }
-    if (parsed && WEAK_LANDING_PATHS.has(parsed.pathname.toLowerCase())) {
+    if (weakPath) {
         score -= 30
-        reasons.push('站点首页或落地页')
-    } else if (parsed && /\/(?:article|news|post|detail|content|report|notice|announcement|p|a|docs?)\b/i.test(parsed.pathname)) {
+        reasons.push('站点首页或非正文功能页')
+    } else if (parsed && /\/(?:article|news|post|detail|content|report|notice|announcement|blog|release|p|a|docs?)\b/i.test(parsed.pathname)) {
         score += 6
         reasons.push('疑似正文路径')
     }
@@ -283,11 +290,11 @@ export function scoreWebSourceCandidate(item = {}, query = '') {
         score += 6
         reasons.push('标题或摘要带研究任务信号')
     }
-    const tier = authority.tier === 'official'
-        ? 'authoritative'
-        : authority.tier === 'media'
-            ? 'media'
-        : (parsed && !WEAK_LANDING_PATHS.has(parsed.pathname.toLowerCase()) ? 'direct' : 'landing')
+    const tier = weakPath
+        ? 'landing'
+        : (authority.tier === 'official'
+            ? 'authoritative'
+            : (authority.tier === 'media' ? 'media' : 'direct'))
     return { score, tier, authorityTier: authority.tier, authorityScore: authority.score, reasons }
 }
 
@@ -353,8 +360,11 @@ export function assessSearchResults(results = [], query = '') {
     const directCandidates = ranked.filter(item => item.autoFetchEligible)
     const authorityRank = { official: 3, claimed_official: 2, media: 1, unknown: 0 }
     const autoFetchCandidates = directCandidates
-        .filter(item => item.usableEvidence || isLikelyAuthoritativeWebDomain(item.domain))
+        .filter(item => item.usableEvidence || (isLikelyAuthoritativeWebDomain(item.domain) && item.sourceTier !== 'landing'))
         .sort((left, right) => {
+            const leftLanding = left.sourceTier === 'landing' ? 1 : 0
+            const rightLanding = right.sourceTier === 'landing' ? 1 : 0
+            if (leftLanding !== rightLanding) return leftLanding - rightLanding
             const authorityDifference = (authorityRank[right.authorityTier] || 0) - (authorityRank[left.authorityTier] || 0)
             if (authorityDifference !== 0) return authorityDifference
             if (right.sourceScore !== left.sourceScore) return right.sourceScore - left.sourceScore

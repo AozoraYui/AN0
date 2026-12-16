@@ -9,6 +9,7 @@ import { ensureShellSession } from '../utils/shell_session.js'
 import { toolRegistry } from '../tools/index.js'
 import { normalizeModelConfigDocuments, resolveModelReference } from '../utils/model_config.js'
 import { APPLICATION_SECURITY_INSTRUCTION } from '../utils/prompt_security.js'
+import { configureLocalBrowser } from '../utils/local_browser.js'
 
 const EMPTY_INTENT_RETRY_INSTRUCTION = '上次输出为空或不是有效 JSON。请重新判断并直接返回完整 JSON 对象；若无法确定是否安全，decision 必须为 review。'
 const RETRY_BACKOFF_BASE_MS = 150
@@ -966,6 +967,9 @@ export class AiClient {
                     }
                 }
                 this.webSearchConfig = rawConfig
+                if (rawConfig.local_browser_idle_close_ms !== undefined) {
+                    configureLocalBrowser({ idleCloseMs: rawConfig.local_browser_idle_close_ms })
+                }
                 if (this.enableWebSearch) {
                     const intentModels = this.webSearchIntentModels
                     if (intentModels.length > 0) {

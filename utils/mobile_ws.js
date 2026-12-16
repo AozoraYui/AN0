@@ -28,6 +28,7 @@ import { hasImplicitRecentTaskReference } from './agent_reference.js'
 import { AGENT_TASK_OBSERVATION_MAX_CHARS, AGENT_TASK_STEP_MAX_CHARS, AGENT_TASK_SUMMARY_MAX_CHARS, createOrResumeAgentTask, finalizeAgentTask, recordAgentTaskStep, updateAgentTaskProgress } from './agent_task_runtime.js'
 import { extractUrlsFromText, filterToolCallsByIntent, formatToolExecutionStatusContext, hasExplicitUserProfileUpdateIntent, hasNegatedDrawIntent, hasIncompleteToolExecutionOutcomes, inferAutonomousUserProfileUpdate, isContinuationToolInstruction, isSemanticValidationTool, selectToolCandidates, shouldSemanticallyValidateToolCandidates } from './tool_intent.js'
 import { MOBILE_ADMIN_DELEGATED_TOOLS } from './tool_scope.js'
+import { classifyWebUrl, normalizeWebUrlKey } from './web_evidence.js'
 import { claimPendingAction, clearPendingAction, loadPendingAction, parseStrictPendingDecision, releasePendingActionClaim } from './pending_actions.js'
 import { sanitizeTerminalOutput } from './shell_session.js'
 import { executePendingShellExec } from '../tools/shell_exec.js'
@@ -106,6 +107,9 @@ const MOBILE_TASK_CONTEXT_CONTINUATION_TOOLS = new Set([
 ])
 const MAX_MOBILE_TOOL_RESULT_CHARS = 6000
 const MAX_MOBILE_TOTAL_OBSERVATION_CHARS = 36000
+const MOBILE_SEARCH_AUTO_FETCH_MAX_URLS = 2
+const MOBILE_SEARCH_AUTO_FETCH_TIMEOUT_MS = 10000
+const MOBILE_SEARCH_AUTO_FETCH_MAX_CHARS = 8000
 const MOBILE_HISTORY_SYNC_BUCKET_SIZE = 200
 const MAX_MOBILE_SYNC_RANGE_SPAN = 1000
 const DEFAULT_MOBILE_SYNC_RANGE_LIMIT = 100
@@ -4456,6 +4460,7 @@ ${observationText}
         const observations = []
         const agentObservationHistory = []
         const seenToolCalls = new Set()
+        const autoFetchedMobileWebUrls = new Set()
         const pendingDeferred = new Map()
         const agentBudget = createAgentBudget({ maxToolCalls: maxAgentTotalCalls })
         let stagnationState = { fingerprint: '', repeatCount: 0, shouldStop: false }
@@ -4661,6 +4666,96 @@ ${observationText}
                         status: outcomeStatus,
                         content: resultText
                     }, { maxChars: AGENT_TASK_STEP_MAX_CHARS, logger, logPrefix: '[AI-Plugin] 移动端Agent任务' })
+                }
+            }
+
+            // 移动端搜索完成后，自动并发抓取前 1-2 篇高相关公网直链正文（已有长摘要 Provider 内容时跳过）
+            const mobileAutoFetchEnabled = this.client.enableWebFetch === true || this.client.enableWebSearch !== false
+            if (mobileAutoFetchEnabled && this.toolRegistry.get?.('web_fetch') && !signal.aborted && socket.readyState === 1) {
+                const searchObs = roundObservations.filter(obs => obs.tool === 'web_search' && obs.status === 'ok' && obs.data && !(Number(obs.args?.image_count) > 0 || Number(obs.data?.requestedImages) > 0))
+                if (searchObs.length > 0) {
+                    const candidateUrls = []
+                    for (const obs of searchObs) {
+                        const searchData = obs.data
+                        const results = Array.isArray(searchData) ? searchData : (searchData.results || [])
+                        const hasRichProviderContent = results.slice(0, 3).some(item => String(item?.providerContent || '').length >= 300)
+                        if (hasRichProviderContent) continue
+                        const targetCandidates = Array.isArray(searchData.targets)
+                            ? searchData.targets.flatMap(t => Array.isArray(t?.autoFetchCandidates)
+                                ? t.autoFetchCandidates
+                                : (t?.autoFetchCandidate ? [t.autoFetchCandidate] : []))
+                            : []
+                        const rawCandidates = [
+                            ...(Array.isArray(searchData.autoFetchCandidates) ? searchData.autoFetchCandidates : []),
+                            searchData.autoFetchCandidate,
+                            ...targetCandidates,
+                            ...results.filter(item => item?.directSource === true)
+                        ].filter(Boolean)
+                        for (const item of rawCandidates) {
+                            const url = String(item?.url || '').trim()
+                            if (!url || classifyWebUrl(url).autoFetchEligible !== true) continue
+                            const key = normalizeWebUrlKey(url) || url
+                            if (autoFetchedMobileWebUrls.has(key) || candidateUrls.some(c => c.key === key)) continue
+                            candidateUrls.push({ url, key })
+                            if (candidateUrls.length >= MOBILE_SEARCH_AUTO_FETCH_MAX_URLS) break
+                        }
+                        if (candidateUrls.length >= MOBILE_SEARCH_AUTO_FETCH_MAX_URLS) break
+                    }
+                    if (candidateUrls.length > 0) {
+                        for (const item of candidateUrls) autoFetchedMobileWebUrls.add(item.key)
+                        const fetchStartedAt = Date.now()
+                        const fetchTasks = candidateUrls.map(async (candidate, idx) => {
+                            try {
+                                const fetchArgs = { url: candidate.url, max_chars: MOBILE_SEARCH_AUTO_FETCH_MAX_CHARS }
+                                // 使用严格公网策略（allowConfiguredPrivateNetwork=false），避免非管理员借助搜索结果触发内网白名单抓取
+                                const fetchResult = await this.toolRegistry.execute('web_fetch', fetchArgs, true, {
+                                    ...buildToolContext(),
+                                    allowConfiguredPrivateNetwork: false,
+                                    timeoutMs: MOBILE_SEARCH_AUTO_FETCH_TIMEOUT_MS,
+                                    enforceToolScope: false
+                                })
+                                if (!fetchResult?.success || fetchResult.data?.usableEvidence !== true) return null
+                                const formatted = String(this.toolRegistry.formatToolResult('web_fetch', fetchResult.data) || '').slice(0, MAX_MOBILE_TOOL_RESULT_CHARS)
+                                if (!formatted) return null
+                                return { idx, candidate, fetchArgs, fetchResult, formatted }
+                            } catch (err) {
+                                logger.debug(`[AN0] ⚙ 移动端搜索自动抓取跳过 | ${candidate.url} · ${mobileErrorDiagnostic(err)}`)
+                                return null
+                            }
+                        })
+                        const settledFetches = (await Promise.all(fetchTasks)).filter(Boolean)
+                        if (settledFetches.length > 0 && !signal.aborted && socket.readyState === 1) {
+                            for (const fetched of settledFetches) {
+                                const formattedBlock = `工具：web_fetch（ok，自动阅读搜索正文）\n${fetched.formatted}`
+                                observations.push(formattedBlock)
+                                accumulatedObservationText = `${accumulatedObservationText}\n\n${formattedBlock}`.trim().slice(-MAX_MOBILE_TOTAL_OBSERVATION_CHARS)
+                                roundExecuted++
+                                successfulToolCount++
+                                const fetchObs = {
+                                    tool: 'web_fetch',
+                                    args: fetched.fetchArgs,
+                                    status: 'ok',
+                                    result: fetched.fetchResult,
+                                    data: fetched.fetchResult.data,
+                                    protocol: fetched.fetchResult.protocol,
+                                    text: fetched.formatted
+                                }
+                                roundObservations.push(fetchObs)
+                                agentObservationHistory.push(fetchObs)
+                                if (agentTask?.taskId) {
+                                    await recordAgentTaskStep(db, agentTask, {
+                                        stepIndex: agentRound * 100 + 50 + fetched.idx + 1,
+                                        stepType: 'tool',
+                                        toolName: 'web_fetch',
+                                        toolArgs: fetched.fetchArgs,
+                                        status: 'succeeded',
+                                        content: fetched.formatted
+                                    }, { maxChars: AGENT_TASK_STEP_MAX_CHARS, logger, logPrefix: '[AI-Plugin] 移动端Agent任务' })
+                                }
+                            }
+                            logMobileStage(traceId, `mobile_search_autofetch_r${agentRound}`, fetchStartedAt, `requested=${candidateUrls.length}, usable=${settledFetches.length}`)
+                        }
+                    }
                 }
             }
 

@@ -7,15 +7,14 @@ import { pluginLogger as logger } from '../utils/plugin_logger.js'
 import { toolRegistry } from './registry.js'
 import { assessFetchedContent, classifyWebUrl } from '../utils/web_evidence.js'
 import { assertPublicUrl, createTimeoutSignal, fetchWithProxy, getProxyCandidates, isAbortError, isConfiguredPrivateNetworkUrl, resolveProxyUrl, throwIfAborted } from '../utils/common.js'
-import fs from 'node:fs'
-import path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { withLocalBrowserPage } from '../utils/local_browser.js'
 
 const DEFAULT_MAX_CHARS = 16000
 const REQUEST_TIMEOUT_MS = 30000
 const BROWSER_TIMEOUT_MS = 45000
-const READER_TIMEOUT_MS = 20000
-const READER_FAILURE_COOLDOWN_MS = 5 * 60 * 1000
+const READER_TIMEOUT_MS = 12000
+const READER_DIRECT_TIMEOUT_MS = 6000
+const READER_FAILURE_COOLDOWN_MS = 15 * 60 * 1000
 const MAX_CLIENT_REDIRECTS = 3
 const MAX_RESPONSE_SIZE = 10 * 1024 * 1024 // 10MB
 const HTTP_PROFILE_RETRY_DELAY_MS = 650
@@ -38,9 +37,6 @@ const DEFAULT_HEADERS = {
     'Sec-Fetch-User': '?1',
 }
 
-let yunzaiPuppeteerRenderer = null
-let yunzaiPuppeteerUnavailableUntil = 0
-let directBrowserPromise = null
 let readerUnavailableUntil = 0
 
 function formatBytes(value) {
@@ -328,11 +324,12 @@ async function fetchPublicHttp(url, options = {}, maxRedirects = MAX_CLIENT_REDI
     let currentUrl = String(url || '').trim()
     let headers = { ...options.headers }
     for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount++) {
-        await assertPublicUrl(currentUrl, { allowConfiguredPrivateNetwork: true })
+        const allowPrivate = options.allowConfiguredPrivateNetwork !== false
+        await assertPublicUrl(currentUrl, { allowConfiguredPrivateNetwork: allowPrivate })
         const rawResponse = await fetchWithProxy(currentUrl, {
             ...options,
-            disableProxy: isConfiguredPrivateNetworkUrl(currentUrl) ? true : options.disableProxy,
-            allowConfiguredPrivateNetwork: true,
+            disableProxy: allowPrivate && isConfiguredPrivateNetworkUrl(currentUrl) ? true : options.disableProxy,
+            allowConfiguredPrivateNetwork: allowPrivate,
             headers,
             redirect: 'manual',
             timeout: options.timeout || REQUEST_TIMEOUT_MS,
@@ -351,7 +348,7 @@ async function fetchPublicHttp(url, options = {}, maxRedirects = MAX_CLIENT_REDI
         if (!location || response.status < 300 || response.status >= 400) return response
         if (redirectCount >= maxRedirects) throw new Error(`网页重定向超过 ${maxRedirects} 次`)
         const nextUrl = new URL(location, currentUrl)
-        await assertPublicUrl(nextUrl.toString(), { allowConfiguredPrivateNetwork: true })
+        await assertPublicUrl(nextUrl.toString(), { allowConfiguredPrivateNetwork: options.allowConfiguredPrivateNetwork !== false })
         if (nextUrl.origin !== new URL(currentUrl).origin) {
             headers = Object.fromEntries(Object.entries(headers).filter(([name]) =>
                 !/^(authorization|proxy-authorization|cookie|referer)$/i.test(name)
@@ -467,23 +464,25 @@ async function fetchWebPageWithReader(url, maxChars = DEFAULT_MAX_CHARS, reason 
         return { ok: false, error: `Reader 降级暂时不可用，${remainSeconds} 秒后再试` }
     }
 
+    const apiKey = process.env.JINA_API_KEY || process.env.JINA_READER_API_KEY
+    const hasProxy = Boolean(await resolveProxyUrl({ autoDetectProxy: true }))
+    const effectiveReaderTimeout = (!hasProxy && !apiKey) ? READER_DIRECT_TIMEOUT_MS : READER_TIMEOUT_MS
     const readerUrl = `https://r.jina.ai/${url}`
     const headers = {
         'User-Agent': 'AI-Plugin-WebFetch',
         'Accept': 'text/plain, text/markdown;q=0.9, */*;q=0.8',
         'X-Respond-With': 'markdown',
-        'X-Timeout': String(Math.ceil(READER_TIMEOUT_MS / 1000)),
+        'X-Timeout': String(Math.ceil(effectiveReaderTimeout / 1000)),
         'X-Retain-Images': 'none',
     }
-    const apiKey = process.env.JINA_API_KEY || process.env.JINA_READER_API_KEY
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`
-
     try {
         logger.info(`[AI-Plugin] WebFetch: 启用 Reader 文本降级，原因=${reason}，URL=${url}`)
         const res = await fetchPublicHttp(readerUrl, {
             method: 'GET',
             headers,
-            signal: createTimeoutSignal(READER_TIMEOUT_MS, signal),
+            timeout: effectiveReaderTimeout,
+            signal: createTimeoutSignal(effectiveReaderTimeout, signal),
         })
         if (res.status === 429) {
             readerUnavailableUntil = Date.now() + 60 * 1000
@@ -518,8 +517,8 @@ async function fetchWebPageWithReader(url, maxChars = DEFAULT_MAX_CHARS, reason 
     }
 }
 
-async function tryBrowserThenReader(url, maxChars, reason, signal) {
-    const browserResult = await fetchWebPageWithBrowser(url, maxChars, reason, signal)
+async function tryBrowserThenReader(url, maxChars, reason, signal, options = {}) {
+    const browserResult = await fetchWebPageWithBrowser(url, maxChars, reason, signal, options)
     if (browserResult.ok) return browserResult
 
     const readerResult = await fetchWebPageWithReader(url, maxChars, `${reason}；浏览器降级失败: ${browserResult.error}`, signal)
@@ -531,11 +530,16 @@ async function tryBrowserThenReader(url, maxChars, reason, signal) {
     }
 }
 
-async function tryReaderThenBrowser(url, maxChars, reason, signal) {
+async function tryReaderThenBrowser(url, maxChars, reason, signal, options = {}) {
+    const apiKey = process.env.JINA_API_KEY || process.env.JINA_READER_API_KEY
+    const hasProxy = Boolean(await resolveProxyUrl({ autoDetectProxy: true }))
+    if (!hasProxy && !apiKey) {
+        return tryBrowserThenReader(url, maxChars, reason, signal, options)
+    }
     const readerResult = await fetchWebPageWithReader(url, maxChars, reason, signal)
     if (readerResult.ok) return readerResult
 
-    const browserResult = await fetchWebPageWithBrowser(url, maxChars, `${reason}；Reader 文本降级失败: ${readerResult.error}`, signal)
+    const browserResult = await fetchWebPageWithBrowser(url, maxChars, `${reason}；Reader 文本降级失败: ${readerResult.error}`, signal, options)
     if (browserResult.ok) return browserResult
 
     return {
@@ -544,198 +548,115 @@ async function tryReaderThenBrowser(url, maxChars, reason, signal) {
     }
 }
 
-function getYunzaiPuppeteerPath() {
-    const candidates = [
-        path.join(process.cwd(), 'renderers/puppeteer/lib/puppeteer.js'),
-        path.join(process.cwd(), '../renderers/puppeteer/lib/puppeteer.js'),
-        path.join(process.cwd(), '../../renderers/puppeteer/lib/puppeteer.js'),
-    ]
-    return candidates.find(file => fs.existsSync(file))
-}
+async function fetchWebPageWithBrowser(url, maxChars = DEFAULT_MAX_CHARS, reason = 'HTTP 抓取失败', signal, options = {}) {
+    throwIfAborted(signal)
+    const navTimeoutMs = Math.max(4000, Math.min(BROWSER_TIMEOUT_MS, Number(options.browserTimeoutMs) || BROWSER_TIMEOUT_MS))
+    const allowConfiguredPrivateNetwork = options.allowConfiguredPrivateNetwork !== false
+    try {
+        const run = await withLocalBrowserPage(async (page, { provider }) => {
+            logger.info(`[AI-Plugin] WebFetch: 启用本地浏览器降级 (${provider})，原因=${reason}，URL=${url}`)
+            const res = await page.goto(url, {
+                waitUntil: 'domcontentloaded',
+                timeout: navTimeoutMs,
+            })
+            throwIfAborted(signal)
 
-async function createBrowserPage() {
-    if (Date.now() >= yunzaiPuppeteerUnavailableUntil) {
-        try {
-            const rendererPath = getYunzaiPuppeteerPath()
-            if (rendererPath) {
-                if (!yunzaiPuppeteerRenderer) {
-                    const Puppeteer = (await import(pathToFileURL(rendererPath).href)).default
-                    yunzaiPuppeteerRenderer = new Puppeteer({})
+            try {
+                if (page.waitForNetworkIdle) {
+                    await page.waitForNetworkIdle({ idleTime: 800, timeout: Math.min(6000, navTimeoutMs) })
+                } else {
+                    await new Promise(resolve => setTimeout(resolve, 1200))
                 }
-                const browser = await yunzaiPuppeteerRenderer.browserInit()
-                if (browser) {
-                    return {
-                        page: await browser.newPage(),
-                        provider: 'Yunzai puppeteer'
+            } catch {
+                // 页面可能持续轮询，能读多少读多少
+            }
+
+            try {
+                if (page.waitForFunction) {
+                    await page.waitForFunction(() => document.body && document.body.innerText.trim().length > 200, {
+                        timeout: Math.min(4500, navTimeoutMs)
+                    })
+                }
+            } catch {
+                // 不是所有页面都有长正文
+            }
+
+            throwIfAborted(signal)
+            const data = await page.evaluate(() => {
+                const pageTitle = document.title || ''
+                const root = document.body
+                if (root) {
+                    const removeSelectors = [
+                        'script', 'style', 'noscript', 'template', 'iframe', 'object', 'embed',
+                        'svg', 'canvas', 'nav', 'footer', 'header', 'aside', 'form',
+                        '[hidden]', '[aria-hidden="true"]', 'input[type="hidden"]'
+                    ]
+                    for (const selector of removeSelectors) {
+                        root.querySelectorAll(selector).forEach(el => el.remove())
+                    }
+                    // 仅清理 body 内通过 CSS display:none / visibility:hidden 隐藏的元素（防隐藏文本注入，同时保留 <head>/<title>）
+                    for (const el of [...root.querySelectorAll('*')]) {
+                        if (!el.isConnected) continue
+                        try {
+                            const style = window.getComputedStyle(el)
+                            if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')) {
+                                el.remove()
+                            }
+                        } catch {}
                     }
                 }
-            } else {
-                yunzaiPuppeteerUnavailableUntil = Date.now() + 60_000
-            }
-        } catch (err) {
-            yunzaiPuppeteerUnavailableUntil = Date.now() + 60_000
-            logger.warn(`[AI-Plugin] WebFetch 浏览器降级: 云崽 puppeteer 不可用 - ${err.message}`)
-        }
-    }
-
-    try {
-        if (!directBrowserPromise) {
-            const puppeteer = (await import('puppeteer')).default
-            const requireNoSandbox = process.env.AI_PLUGIN_PUPPETEER_NO_SANDBOX === '1' || process.getuid?.() === 0
-            directBrowserPromise = puppeteer.launch({
-                headless: 'new',
-                args: requireNoSandbox
-                    ? ['--disable-gpu', '--disable-setuid-sandbox', '--no-sandbox', '--no-zygote']
-                    : ['--disable-gpu']
-            })
-        }
-        const browser = await directBrowserPromise
-        if (browser) {
-            return {
-                page: await browser.newPage(),
-                provider: 'direct puppeteer'
-            }
-        }
-    } catch (err) {
-        directBrowserPromise = null
-        logger.warn(`[AI-Plugin] WebFetch 浏览器降级: puppeteer 包不可用 - ${err.message}`)
-    }
-
-    return null
-}
-
-async function fetchWebPageWithBrowser(url, maxChars = DEFAULT_MAX_CHARS, reason = 'HTTP 抓取失败', signal) {
-    throwIfAborted(signal)
-    const browserPage = await createBrowserPage()
-    if (!browserPage?.page) {
-        return {
-            ok: false,
-            error: `浏览器降级不可用（未找到云崽 puppeteer 或 puppeteer 包）`
-        }
-    }
-
-    const { page, provider } = browserPage
-    try {
-        logger.info(`[AI-Plugin] WebFetch: 启用浏览器降级 (${provider})，原因=${reason}，URL=${url}`)
-        if (page.setUserAgent) await page.setUserAgent(BROWSER_USER_AGENT)
-        if (page.setExtraHTTPHeaders) {
-            await page.setExtraHTTPHeaders({
-                'Accept-Language': 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
-                'Cache-Control': 'no-cache',
-                'Pragma': 'no-cache',
-            })
-        }
-        if (!page.setRequestInterception) {
-            return { ok: false, error: '浏览器无法校验子请求地址，已停止渲染降级' }
-        }
-        try {
-            await page.setRequestInterception(true)
-            page.on('request', request => {
-                const type = typeof request.resourceType === 'function' ? request.resourceType() : ''
-                if (['image', 'media', 'font'].includes(type)) {
-                    return void Promise.resolve(request.abort()).catch(() => {})
+                const mainCandidate = document.querySelector('article, main, [role="main"]')
+                const mainText = mainCandidate?.innerText?.trim() || ''
+                const bodyText = document.body?.innerText?.trim() || ''
+                const chosenText = mainText.length >= 260 && mainText.length >= bodyText.length * 0.35
+                    ? mainText
+                    : bodyText
+                return {
+                    title: pageTitle,
+                    text: chosenText,
+                    html: document.documentElement?.outerHTML || '',
+                    url: location.href,
                 }
-                void assertPublicUrl(request.url(), { allowConfiguredPrivateNetwork: true })
-                    .then(() => request.continue())
-                    .catch(() => request.abort().catch(() => {}))
             })
-        } catch (err) {
-            return { ok: false, error: `浏览器无法校验子请求地址：${err.message}` }
-        }
-        if (page.setViewport) await page.setViewport({ width: 1365, height: 900, deviceScaleFactor: 1 })
-        if (page.setDefaultNavigationTimeout) page.setDefaultNavigationTimeout(BROWSER_TIMEOUT_MS)
-        if (page.setDefaultTimeout) page.setDefaultTimeout(BROWSER_TIMEOUT_MS)
 
-        const res = await page.goto(url, {
-            waitUntil: 'domcontentloaded',
-            timeout: BROWSER_TIMEOUT_MS,
+            if (data.url && /^https?:\/\//i.test(data.url)) {
+                await assertPublicUrl(data.url, { allowConfiguredPrivateNetwork })
+            }
+
+            const text = normalizePlainText(data.text || '')
+            if (!text.trim()) {
+                return { ok: false, error: '浏览器已打开页面，但没有提取到可读正文' }
+            }
+            if (isLikelyBotWall(text, data.html)) {
+                return { ok: false, error: '目标站点仍要求人机验证/登录或返回反爬页面' }
+            }
+
+            const originalLen = text.length
+            const finalText = truncateContent(text, maxChars)
+            logger.info(`[AI-Plugin] WebFetch 本地浏览器降级成功: ${url} (${originalLen} 字符, 返回 ${finalText.length} 字符)`)
+            const status = res?.status ? `HTTP ${res.status()}` : 'HTTP 状态未知'
+            const titleLine = data.title ? `标题：${data.title}\n` : ''
+            const finalUrlLine = data.url && data.url !== url ? `最终地址：${data.url}\n` : ''
+            return {
+                ok: true,
+                content: `\n\n【网页内容「${url}」(浏览器渲染, ${status}, ${originalLen} 字符)：】\n${titleLine}${finalUrlLine}${finalText}\n【网页内容结束】\n`
+            }
+        }, {
+            userAgent: BROWSER_USER_AGENT,
+            blockResources: ['image', 'media', 'font'],
+            validateSubrequests: true,
+            allowConfiguredPrivateNetwork,
+            timeoutMs: navTimeoutMs,
+            signal
         })
-        throwIfAborted(signal)
-
-        try {
-            if (page.waitForNetworkIdle) {
-                await page.waitForNetworkIdle({ idleTime: 1000, timeout: 8000 })
-            } else if (page.waitForTimeout) {
-                await page.waitForTimeout(1500)
-            } else {
-                await new Promise(resolve => setTimeout(resolve, 1500))
-            }
-        } catch {
-            // 页面可能持续轮询，能读多少读多少
+        if (!run.available) {
+            return { ok: false, error: '本地浏览器降级不可用（未找到 puppeteer 或 Chrome/Chromium）' }
         }
-
-        try {
-            if (page.waitForFunction) {
-                await page.waitForFunction(() => document.body && document.body.innerText.trim().length > 200, {
-                    timeout: 6000
-                })
-            }
-        } catch {
-            // 不是所有页面都有长正文，失败不影响后续提取
-        }
-
-        try {
-            await page.evaluate(async () => {
-                if (!document.body) return
-                window.scrollTo(0, document.body.scrollHeight)
-                await new Promise(resolve => setTimeout(resolve, 500))
-                window.scrollTo(0, 0)
-            })
-        } catch {
-            // 某些页面禁止 evaluate/滚动，忽略即可
-        }
-
-        throwIfAborted(signal)
-        const data = await page.evaluate(() => {
-            const clean = () => {
-                for (const selector of ['script', 'style', 'noscript', 'iframe', 'svg', 'canvas', 'nav', 'footer', 'header', 'aside', 'form']) {
-                    document.querySelectorAll(selector).forEach(el => el.remove())
-                }
-            }
-            clean()
-            return {
-                title: document.title || '',
-                text: document.body?.innerText || '',
-                html: document.documentElement?.outerHTML || '',
-                url: location.href,
-            }
-        })
-
-        const text = htmlToText(data.text || '')
-        if (!text.trim()) {
-            return {
-                ok: false,
-                error: '浏览器已打开页面，但没有提取到可读正文'
-            }
-        }
-        if (isLikelyBotWall(text, data.html)) {
-            return {
-                ok: false,
-                error: '目标站点仍要求人机验证/登录或返回反爬页面'
-            }
-        }
-
-        const originalLen = text.length
-        const finalText = truncateContent(text, maxChars)
-        logger.info(`[AI-Plugin] WebFetch 浏览器降级成功: ${url} (${originalLen} 字符, 返回 ${finalText.length} 字符)`)
-        const status = res?.status ? `HTTP ${res.status()}` : 'HTTP 状态未知'
-        const titleLine = data.title ? `标题：${data.title}\n` : ''
-        const finalUrlLine = data.url && data.url !== url ? `最终地址：${data.url}\n` : ''
-        return {
-            ok: true,
-            content: `\n\n【网页内容「${url}」(浏览器渲染, ${status}, ${originalLen} 字符)：】\n${titleLine}${finalUrlLine}${finalText}\n【网页内容结束】\n`
-        }
+        return run.result || { ok: false, error: '浏览器未返回页面内容' }
     } catch (err) {
         if (isAbortError(err, signal)) throw err
-        logger.warn(`[AI-Plugin] WebFetch 浏览器降级失败: ${url} - ${err.message}`)
-        return {
-            ok: false,
-            error: err.message
-        }
-    } finally {
-        try {
-            await page.close()
-        } catch {}
+        logger.warn(`[AI-Plugin] WebFetch 本地浏览器降级失败: ${url} - ${err.message}`)
+        return { ok: false, error: err.message }
     }
 }
 
@@ -1013,17 +934,42 @@ export async function fetchGitHubApi(gh, originalUrl, maxChars, signal, requestH
  * 简单 HTML → 纯文本转换
  * 去标签、解码实体、压缩空白
  */
-function htmlToText(html) {
-    let text = html
+export function normalizePlainText(raw) {
+    let text = String(raw || '')
+    text = text.replace(/\r\n?/g, '\n')
+    text = text.replace(/[ \t]+/g, ' ')
+    text = text.split('\n').map(l => l.trim()).join('\n')
+    text = text.replace(/\n{3,}/g, '\n\n')
+    return text.replace(/^\n+/, '').replace(/\n+$/, '')
+}
+
+export function htmlToText(html) {
+    let text = String(html || '')
+
+    // 移除 HTML 注释
+    text = text.replace(/<!--[\s\S]*?-->/g, '')
 
     // 移除不可见标签及其内容
-    text = text.replace(/<(script|style|noscript|iframe|svg|head|nav|footer|header|aside|form|select|option|canvas)[\s>][\s\S]*?<\/\1>/gi, '')
-    // 自闭合标签
-    text = text.replace(/<(script|style|noscript|iframe|svg|head|nav|footer|header|aside)[\s>][^>]*\/>/gi, '')
+    text = text.replace(/<(script|style|noscript|template|iframe|object|embed|svg|head|nav|footer|header|aside|form|select|option|canvas)[\s>][\s\S]*?<\/\1>/gi, '')
+    text = text.replace(/<(script|style|noscript|template|iframe|object|embed|svg|head|nav|footer|header|aside|input)[\s>][^>]*\/?>/gi, '')
+
+    // 剥离隐藏元素（hidden / aria-hidden="true" / display:none / visibility:hidden），防范不可见文本提示词注入
+    const hiddenBlockPattern = /<([a-z][a-z0-9]*)\b[^>]*(?:\bhidden\b|aria-hidden\s*=\s*["']true["']|style\s*=\s*["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))[^"']*["'])[^>]*>[\s\S]*?<\/\1>/gi
+    for (let pass = 0; pass < 3; pass++) {
+        const next = text.replace(hiddenBlockPattern, '')
+        if (next === text) break
+        text = next
+    }
+
+    // 保留基本结构：标题与列表项
+    text = text.replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_, level, inner) => `\n${'#'.repeat(Number(level) || 2)} ${inner}\n`)
+    text = text.replace(/<li[^>]*>/gi, '\n- ')
+    text = text.replace(/<\/li>/gi, '')
+    text = text.replace(/<t[dh][^>]*>/gi, ' | ')
+    text = text.replace(/<\/tr>/gi, ' |\n')
 
     // 块级元素 → 换行
-    text = text.replace(/<\/?(div|p|br|h[1-6]|li|tr|table|section|article|blockquote|pre|hr|dl|dt|dd|figure|figcaption|main|details|summary|fieldset|legend|address)[^>]*>/gi, '\n')
-    // <br> 自闭合形式
+    text = text.replace(/<\/?(div|p|br|tr|table|section|article|blockquote|pre|hr|dl|dt|dd|figure|figcaption|main|details|summary|fieldset|legend|address)[^>]*>/gi, '\n')
     text = text.replace(/<br[^>]*>/gi, '\n')
 
     // 去除所有剩余标签
@@ -1038,15 +984,23 @@ function htmlToText(html) {
         .replace(/&#39;/g, "'")
         .replace(/&apos;/g, "'")
         .replace(/&nbsp;/g, ' ')
-        .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-        .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+        .replace(/&ensp;/g, ' ')
+        .replace(/&emsp;/g, ' ')
+        .replace(/&middot;/g, '·')
+        .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+            const code = parseInt(hex, 16)
+            return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ''
+        })
+        .replace(/&#(\d+);/g, (_, dec) => {
+            const code = parseInt(dec, 10)
+            return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ''
+        })
 
     // 压缩空白：连续换行 → 最多两个换行，空格/Tab → 单个空格
-    text = text.replace(/\n{3,}/g, '\n\n')
+    text = text.replace(/\r\n?/g, '\n')
     text = text.replace(/[ \t]+/g, ' ')
-    // 清理行首尾空白
     text = text.split('\n').map(l => l.trim()).join('\n')
-    // 去除首尾空行
+    text = text.replace(/\n{3,}/g, '\n\n')
     text = text.replace(/^\n+/, '').replace(/\n+$/, '')
 
     return text
@@ -1099,6 +1053,12 @@ function extractSameOriginClientRedirect(html, baseUrl) {
  */
 async function fetchWebPage(url, maxChars = DEFAULT_MAX_CHARS, options = {}) {
     const signal = options.signal
+    const allowConfiguredPrivateNetwork = options.allowConfiguredPrivateNetwork !== false
+    const requestTimeoutMs = Math.max(2000, Math.min(REQUEST_TIMEOUT_MS, Number(options.timeoutMs) || REQUEST_TIMEOUT_MS))
+    const browserFallbackOptions = {
+        allowConfiguredPrivateNetwork,
+        browserTimeoutMs: options.timeoutMs ? Math.max(5000, Math.min(BROWSER_TIMEOUT_MS, Number(options.timeoutMs))) : BROWSER_TIMEOUT_MS
+    }
     throwIfAborted(signal)
     if (!url || typeof url !== 'string' || !url.trim()) {
         return '\n\n【网页抓取失败】未指定 URL。\n'
@@ -1118,7 +1078,7 @@ async function fetchWebPage(url, maxChars = DEFAULT_MAX_CHARS, options = {}) {
     }
 
     try {
-        await assertPublicUrl(targetUrl, { allowConfiguredPrivateNetwork: true })
+        await assertPublicUrl(targetUrl, { allowConfiguredPrivateNetwork })
     } catch (err) {
         return `\n\n【网页抓取失败】${err.message}\n`
     }
@@ -1150,14 +1110,16 @@ async function fetchWebPage(url, maxChars = DEFAULT_MAX_CHARS, options = {}) {
     try {
         const fetched = await fetchHttpWithRecovery(resolvedUrl, {
             method: 'GET',
-            signal: createTimeoutSignal(REQUEST_TIMEOUT_MS, signal)
+            timeout: requestTimeoutMs,
+            allowConfiguredPrivateNetwork,
+            signal: createTimeoutSignal(requestTimeoutMs, signal)
         })
         res = fetched.response
         logger.info(`[AI-Plugin] WebFetch HTTP 请求完成: profile=${fetched.profile}, attempts=${fetched.attempts}, status=${res.status}`)
     } catch (err) {
         if (isAbortError(err, signal)) throw err
         logger.warn(`[AI-Plugin] WebFetch 请求失败: ${targetUrl} - ${err.message}`)
-        const fallbackResult = await tryBrowserThenReader(resolvedUrl, maxChars, `HTTP 请求异常: ${err.message}`, signal)
+        const fallbackResult = await tryBrowserThenReader(resolvedUrl, maxChars, `HTTP 请求异常: ${err.message}`, signal, browserFallbackOptions)
         if (fallbackResult.ok) return fallbackResult.content
         return `\n\n【网页抓取失败】请求出错: ${err.message}；${fallbackResult.error}。\n`
     }
@@ -1166,8 +1128,8 @@ async function fetchWebPage(url, maxChars = DEFAULT_MAX_CHARS, options = {}) {
         logger.warn(`[AI-Plugin] WebFetch 返回非200: ${targetUrl} - ${res.status}`)
         if (isBrowserFallbackStatus(res.status)) {
             const fallbackResult = isReaderFallbackStatus(res.status)
-                ? await tryReaderThenBrowser(resolvedUrl, maxChars, `HTTP ${res.status}`, signal)
-                : await tryBrowserThenReader(resolvedUrl, maxChars, `HTTP ${res.status}`, signal)
+                ? await tryReaderThenBrowser(resolvedUrl, maxChars, `HTTP ${res.status}`, signal, browserFallbackOptions)
+                : await tryBrowserThenReader(resolvedUrl, maxChars, `HTTP ${res.status}`, signal, browserFallbackOptions)
             if (fallbackResult.ok) return fallbackResult.content
             return `\n\n【网页抓取失败】HTTP ${res.status}，并且降级抓取也失败：${fallbackResult.error}。\n`
         }
@@ -1176,7 +1138,7 @@ async function fetchWebPage(url, maxChars = DEFAULT_MAX_CHARS, options = {}) {
 
     const finalUrl = res.url || resolvedUrl
     try {
-        await assertPublicUrl(finalUrl, { allowConfiguredPrivateNetwork: true })
+        await assertPublicUrl(finalUrl, { allowConfiguredPrivateNetwork })
     } catch (err) {
         return `\n\n【网页抓取失败】最终跳转地址不安全：${err.message}\n`
     }
@@ -1209,7 +1171,7 @@ async function fetchWebPage(url, maxChars = DEFAULT_MAX_CHARS, options = {}) {
     } catch (err) {
         if (isAbortError(err, signal)) throw err
         logger.warn(`[AI-Plugin] WebFetch 读取响应失败: ${targetUrl} - ${err.message}`)
-        const fallbackResult = await tryBrowserThenReader(resolvedUrl, maxChars, `读取 HTTP 响应失败: ${err.message}`, signal)
+        const fallbackResult = await tryBrowserThenReader(resolvedUrl, maxChars, `读取 HTTP 响应失败: ${err.message}`, signal, browserFallbackOptions)
         if (fallbackResult.ok) return fallbackResult.content
         return `\n\n【网页抓取失败】读取响应出错: ${err.message}；${fallbackResult.error}。\n`
     }
@@ -1220,6 +1182,8 @@ async function fetchWebPage(url, maxChars = DEFAULT_MAX_CHARS, options = {}) {
         logger.info(`[AI-Plugin] WebFetch: 跟随同源客户端跳转 ${finalUrl} -> ${clientRedirectUrl}`)
         const redirectedContent = await fetchWebPage(clientRedirectUrl, maxChars, {
             clientRedirectDepth: clientRedirectDepth + 1,
+            allowConfiguredPrivateNetwork,
+            timeoutMs: options.timeoutMs,
             signal
         })
         return `\n\n【网页客户端重定向】\n请求地址: ${targetUrl}\n跳转来源: ${finalUrl}\n跳转目标: ${clientRedirectUrl}\n${redirectedContent}`
@@ -1238,7 +1202,8 @@ async function fetchWebPage(url, maxChars = DEFAULT_MAX_CHARS, options = {}) {
             resolvedUrl,
             maxChars,
             likelyBotWall ? '页面疑似反爬/验证页' : (emptyText ? 'HTTP 提取文本为空' : '页面疑似需要浏览器渲染'),
-            signal
+            signal,
+            browserFallbackOptions
         )
         if (fallbackResult.ok) return fallbackResult.content
         if (likelyBotWall) {
@@ -1290,7 +1255,11 @@ export const webFetchTool = {
     },
 
     async execute(args, context = {}) {
-        const content = await fetchWebPage(args.url, args.max_chars, { signal: context.signal })
+        const content = await fetchWebPage(args.url, args.max_chars, {
+            signal: context.signal,
+            allowConfiguredPrivateNetwork: context.allowConfiguredPrivateNetwork !== false,
+            timeoutMs: context.timeoutMs
+        })
         return assessFetchedContent(args.url, content)
     },
 

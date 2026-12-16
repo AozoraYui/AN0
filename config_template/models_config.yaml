@@ -140,9 +140,11 @@ enable_web_search: false
 #   html_only: 只使用现有 HTML 多引擎
 #   api_only: 只使用 API provider，失败时不回退 HTML
 # search_provider_fallback_html: api_first 模式下是否允许回退 HTML，默认 true
-# search_providers: 可选 API provider 列表，按顺序故障转移；为空时保持原有行为
-#   目前支持 tavily / exa / firecrawl
-#   api_key_env 会读取环境变量；未配置 api_key 时 Tavily 可使用 keyless 模式
+# use_local_browser: 是否在纯本地搜索中启用本机无头 Chrome/Chromium 加速百度与 Bing（默认 true；空闲自动释放进程）
+# local_browser_idle_close_ms: 本地浏览器全部页面关闭后的空闲回收时间（毫秒），默认 15000；设为 0 表示每次用完立即退出进程
+# search_providers: 可选 API provider 列表，按顺序故障转移；为空时使用纯本地免费多引擎（360 HTTP + 本机浏览器百度/Bing）
+#   目前支持 searxng / deepseek / bocha / zhipu / tavily / exa / firecrawl
+#   api_key_env 会读取环境变量；searxng 需填写 base_url（如 http://127.0.0.1:8080）；未配置 api_key 时 Tavily 可使用 keyless 模式
 #   示例：
 # search_provider_mode: api_first
 # search_provider_fallback_html: true
