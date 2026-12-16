@@ -1518,11 +1518,16 @@ async function searchWeb(query, count = 5, signal, options = {}) {
             runSearchEngine('360搜索', () => searchSo360(officialVariant, Math.min(8, candidateCount), signal), signal, { queryKey: officialVariant, attemptedKeys })
         ])
         engineRuns.push(...variantRuns)
+        const filteredVariantGroups = variantRuns.map(run => (run.results || []).filter(item => {
+            const rel = scoreSearchResultRelevance(query, item)
+            const scored = scoreWebSourceCandidate(item, query)
+            return scored.tier !== 'landing' && rel.score >= 10
+        }))
         mergedCandidates = mergeSearchResults([
             ...providerGroups,
             ...mainGroups,
             ...fallbackGroups,
-            ...variantRuns.map(run => run.results)
+            ...filteredVariantGroups
         ], candidateCount)
         merged = prepareSearchResults(query, mergedCandidates, assessmentCount)
         assessment = assessSearchResults(merged, query)

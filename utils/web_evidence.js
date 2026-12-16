@@ -74,7 +74,7 @@ const OFFICIAL_QUERY_DOMAIN_HINTS = [
 ]
 
 const WEAK_LANDING_PATHS = new Set(['', '/', '/home', '/index', '/index.html', '/default.html'])
-const WEAK_UTILITY_PATH_PATTERN = /^\/(?:about(?:\/index\.html)?|download(?:s)?|service\/help_center|c\/service\/help_center|help_center|search|login|signin|signup|register|contact)(?:\/|$)/i
+const WEAK_UTILITY_PATH_PATTERN = /^\/(?:about(?:\/index\.html)?|download(?:s)?|service|c\/service|help_center|category|categories|open(?:\/index\.html)?|shop|store|mall|mihome|search|login|signin|signup|register|contact)(?:\/|$)/i
 
 function isWeakLandingOrUtilityPath(pathname = '') {
     const normalized = String(pathname || '').toLowerCase()
@@ -316,16 +316,28 @@ export function classifyWebUrl(rawUrl = '') {
     if (matchesRule(url, SEARCH_REDIRECT_RULES)) {
         return { category: 'search_redirect', domain, direct: false, autoFetchEligible: false, reason: '搜索引擎中转链接，不是原始来源' }
     }
-    if (matchesRule(url, SEARCH_PAGE_RULES)) {
+    if (matchesRule(url, SEARCH_PAGE_RULES) || (/^\/(?:s|search|so)(?:\/?)$/i.test(url.pathname) && (url.searchParams.has('q') || url.searchParams.has('wd') || url.searchParams.has('keyword') || url.searchParams.has('query')))) {
         return { category: 'search_page', domain, direct: false, autoFetchEligible: false, reason: '搜索或图片结果页，不是正文来源' }
     }
     return { category: 'direct', domain, direct: true, autoFetchEligible: true, reason: '直接网页来源' }
 }
 
+function extractSiteRoot(domain = '') {
+    const host = normalizeHost(domain)
+    if (!host) return ''
+    const parts = host.split('.').filter(Boolean)
+    if (parts.length <= 2) return host
+    const lastTwo = parts.slice(-2).join('.')
+    if (/^(?:com|net|org|gov|edu|co|ac)\.(?:cn|hk|tw|uk|jp|au|sg)$/i.test(lastTwo) && parts.length >= 3) {
+        return parts.slice(-3).join('.')
+    }
+    return lastTwo
+}
+
 function extractCandidateDomain(item = {}) {
-    if (item?.domain) return normalizeHost(item.domain)
+    if (item?.domain) return extractSiteRoot(item.domain)
     const parsed = safeUrl(item?.url || item?.pageUrl || '')
-    return parsed ? normalizeHost(parsed.hostname) : ''
+    return parsed ? extractSiteRoot(parsed.hostname) : ''
 }
 
 function orderCandidatesByDomainDiversity(candidates = []) {
@@ -396,14 +408,20 @@ export function assessSearchResults(results = [], query = '') {
         ? 'high'
         : (independentDomains.length >= 2 && evidenceKeys.length >= 2 ? 'medium' : 'low')
     const directCandidates = ranked.filter(item => item.autoFetchEligible)
-    const authorityRank = { official: 3, claimed_official: 2, media: 1, unknown: 0 }
+    const authorityRank = { official: 3, claimed_official: 2, media: 0, unknown: 0 }
+    const effectiveAuthorityRank = item => {
+        if (item.sourceTier === 'landing') return 0
+        const hasRelevanceScore = item.relevanceScore !== undefined && item.relevanceScore !== null
+        if (hasRelevanceScore && Number(item.relevanceScore) < 6) return 0
+        return authorityRank[item.authorityTier] || 0
+    }
     const sortedAutoFetchCandidates = directCandidates
         .filter(item => item.usableEvidence || (isLikelyAuthoritativeWebDomain(item.domain) && item.sourceTier !== 'landing'))
         .sort((left, right) => {
             const leftLanding = left.sourceTier === 'landing' ? 1 : 0
             const rightLanding = right.sourceTier === 'landing' ? 1 : 0
             if (leftLanding !== rightLanding) return leftLanding - rightLanding
-            const authorityDifference = (authorityRank[right.authorityTier] || 0) - (authorityRank[left.authorityTier] || 0)
+            const authorityDifference = effectiveAuthorityRank(right) - effectiveAuthorityRank(left)
             if (authorityDifference !== 0) return authorityDifference
             if (right.sourceScore !== left.sourceScore) return right.sourceScore - left.sourceScore
             return Number(right.relevanceScore || 0) - Number(left.relevanceScore || 0)

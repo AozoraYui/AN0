@@ -290,6 +290,18 @@ async function testDiverseAutoFetchAndMediaCaveatPass() {
     assert.equal(selected[0].url, 'https://www.toutiao.com/article/111/')
     assert.equal(selected[1].url, 'https://m.163.com/dy/article/333.html')
 
+    // 1b) 官方门店/商品分类页、站内 /s?q= 搜索页不会压过真正相关正文；同主站子域(mi.com 与 m.mi.com)按同一站点去重
+    const assessedJunk = assessSearchResults([
+        { title: '小米之家门店列表', url: 'https://www.mi.com/service/mihome/list', snippet: '小米之家全国门店查询服务地址列表，点击查看附近门店信息。', relevanceScore: 4 },
+        { title: '小米商城分类', url: 'https://m.mi.com/category', snippet: '小米商城全部商品分类页面，选购手机家电配件。', relevanceScore: 4 },
+        { title: '360影视搜索', url: 'https://tv.360kan.com/s?q=%E5%B0%8F%E7%B1%B3', snippet: '站内搜索视频聚合页结果列表展示信息文本。', relevanceScore: 20 },
+        { title: '澎湃OS4适配机型完整更新名单汇总', url: 'https://www.toutiao.com/article/7633583695089369650/', snippet: '小米澎湃OS4最新适配机型与更新名单整理，包含小米15/14/13等系列。', relevanceScore: 36 },
+        { title: '澎湃OS4首批支持设备名单曝光', url: 'https://www.ithome.com/0/999/111.htm', snippet: 'IT之家整理小米澎湃OS4支持设备更新名单与推送批次说明。', relevanceScore: 34 }
+    ], '小米 澎湃OS 4 适配机型 更新名单 支持设备')
+    assert.equal(assessedJunk.autoFetchCandidates[0]?.url, 'https://www.toutiao.com/article/7633583695089369650/')
+    assert.equal(assessedJunk.autoFetchCandidates[1]?.url, 'https://www.ithome.com/0/999/111.htm')
+    assert.equal(assessedJunk.autoFetchCandidates.some(c => c.url.includes('360kan.com/s?q=')), false)
+
     // 2) 已抓到 2 篇媒体正文且回答明确注明“据媒体整理/以官方公告为准”时，直接放行不误杀
     const instruction = '诺亚帮我查一下澎湃OS4的更新名单都有哪些设备'
     const reqs = buildWebResearchRequirements(instruction)
