@@ -286,6 +286,80 @@ const returnedCancelledClient = makeIntentClient({ success: false, cancelled: tr
 await assert.rejects(() => reviewContentForSubmission({ client: returnedCancelledClient, text: 'cancel' }), error => error.code === 'AGENT_CANCELLED')
 check('审核模型返回取消状态时继续抛出取消信号', true)
 
+// 可配置 content_safety_max_tokens 与截断自动放宽重试 / 切换候选模型
+const savedSafetyMaxTokens = Config.content_safety_max_tokens
+try {
+    Config.content_safety_max_tokens = 1024
+    const truncCalls = []
+    const truncRetryClient = {
+        webSearchIntentModels: [{ multimodal: true }],
+        async quickIntentRequest(payload, requestOptions) {
+            truncCalls.push(requestOptions.maxTokens)
+            if (truncCalls.length === 1) {
+                return { success: true, data: '{"decision":"all', finishReason: 'length' }
+            }
+            return { success: true, data: '{"decision":"allow","confidence":0.96,"categories":[]}', finishReason: 'stop' }
+        },
+        async makeRequest() { throw new Error('should not fallback') }
+    }
+    const truncReview = await reviewContentForSubmission({ client: truncRetryClient, text: '测试思考链截断重试' })
+    check('审核响应因长度上限截断时放宽 max_tokens 重试并通过', truncReview.allowed && truncCalls.length === 2 && truncCalls[0] === 1024 && truncCalls[1] === 2048, JSON.stringify({ truncReview, truncCalls }))
+
+    const flashTruncCalls = []
+    const flashFallbackClient = {
+        webSearchIntentModels: [],
+        async makeRequest(mode, payload, group, maxTokens) {
+            flashTruncCalls.push(maxTokens)
+            if (flashTruncCalls.length === 1) {
+                return { success: true, data: 'not json', finishReason: 'max_tokens' }
+            }
+            return { success: true, data: '{"decision":"allow","confidence":0.95,"categories":[]}', finishReason: 'stop' }
+        }
+    }
+    const flashTruncReview = await reviewContentForSubmission({ client: flashFallbackClient, text: '无专用意图模型时截断重试' })
+    check('Flash 回退路径审核截断时也放宽 max_tokens 重试', flashTruncReview.allowed && flashTruncCalls.length === 2 && flashTruncCalls[0] === 1024 && flashTruncCalls[1] === 2048, JSON.stringify({ flashTruncReview, flashTruncCalls }))
+
+    // 验证 AiClient.quickIntentRequest 在模型截断重投仍无效时自动切换下一个候选意图模型
+    const { AiClient } = await import('../client/AiClient.js')
+    const stubClient = Object.create(AiClient.prototype)
+    stubClient.modelsConfig = [
+        { id: 'p1', name: 'p1' },
+        { id: 'p2', name: 'p2' }
+    ]
+    stubClient._recordModelSuccess = () => {}
+    stubClient._recordProviderSuccess = () => {}
+    stubClient._recordModelFail = () => {}
+    stubClient._recordProviderFail = () => {}
+    stubClient.scheduleModelStatusSave = () => {}
+    Object.defineProperty(stubClient, 'webSearchIntentModels', {
+        value: [
+            { id: 'think-m1', provider_id: 'p1', model_id: 'think-m1', multimodal: true },
+            { id: 'fast-m2', provider_id: 'p2', model_id: 'fast-m2', multimodal: true }
+        ],
+        configurable: true
+    })
+    const attemptLog = []
+    stubClient.attemptRequest = async (_mode, _payload, provider, modelId, maxTokens) => {
+        attemptLog.push({ modelId, maxTokens })
+        if (modelId === 'think-m1') {
+            return { success: true, data: '{"decision":"allow"', finishReason: 'length' }
+        }
+        return { success: true, data: '{"decision":"allow","confidence":0.99,"categories":[]}', finishReason: 'stop' }
+    }
+    const switchReview = await reviewContentForSubmission({ client: stubClient, text: '首模型截断后切备用审核模型' })
+    check(
+        'quickIntentRequest 首模型截断放宽后仍无效时自动切换下一候选模型',
+        switchReview.allowed
+            && attemptLog.length === 3
+            && attemptLog[0].modelId === 'think-m1' && attemptLog[0].maxTokens === 1024
+            && attemptLog[1].modelId === 'think-m1' && attemptLog[1].maxTokens === 2048
+            && attemptLog[2].modelId === 'fast-m2' && attemptLog[2].maxTokens === 1024,
+        JSON.stringify({ switchReview, attemptLog })
+    )
+} finally {
+    Config.content_safety_max_tokens = savedSafetyMaxTokens
+}
+
 if (failures.length > 0) {
     console.error(`Content safety eval: ${passed} passed, ${failures.length} failed`)
     for (const failure of failures) console.error(`- ${failure}`)

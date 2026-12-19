@@ -7,6 +7,8 @@ const { buildUserProfilePrompt } = await import('../utils/user_profile.js')
 const originalGroupDigest = Config.GROUP_DIGEST_MAX_LOGS
 const originalProfileMaxChars = Config.USER_PROFILE_MAX_CHARS
 const originalProfileOutputTokens = Config.USER_PROFILE_OUTPUT_MAX_TOKENS
+const originalContentSafetyMaxTokens = Config.content_safety_max_tokens
+const originalIntentMaxTokens = Config.intent_max_tokens
 
 try {
     Config.GROUP_DIGEST_MAX_LOGS = undefined
@@ -74,9 +76,32 @@ try {
     assert.ok(!unlimitedPrompt.includes('[内容过长，后续已截断]'))
     assert.ok(unlimitedPrompt.includes('TAIL_MARKER_26K'))
 
-    console.log('配置评估通过：GROUP_DIGEST_MAX_LOGS、USER_PROFILE_MAX_CHARS 与 USER_PROFILE_OUTPUT_MAX_TOKENS 校验与档案提示词均正常。')
+    // content_safety_max_tokens & intent_max_tokens: default 2048, clamped to [256, 16384]
+    Config.content_safety_max_tokens = undefined
+    assert.equal(Config.content_safety_max_tokens, 2048)
+    Config.content_safety_max_tokens = 100
+    assert.equal(Config.content_safety_max_tokens, 256)
+    Config.content_safety_max_tokens = 99999
+    assert.equal(Config.content_safety_max_tokens, 16384)
+    Config.content_safety_max_tokens = 4096
+    assert.equal(Config.content_safety_max_tokens, 4096)
+    Config.content_safety_max_tokens = 'bad'
+    assert.equal(Config.content_safety_max_tokens, 2048)
+
+    Config.intent_max_tokens = undefined
+    assert.equal(Config.intent_max_tokens, 2048)
+    Config.intent_max_tokens = 128
+    assert.equal(Config.intent_max_tokens, 256)
+    Config.intent_max_tokens = 32768
+    assert.equal(Config.intent_max_tokens, 16384)
+    Config.intent_max_tokens = 3072
+    assert.equal(Config.intent_max_tokens, 3072)
+
+    console.log('配置评估通过：GROUP_DIGEST_MAX_LOGS、USER_PROFILE_*、content_safety_max_tokens 与 intent_max_tokens 校验均正常。')
 } finally {
     Config.GROUP_DIGEST_MAX_LOGS = originalGroupDigest
     Config.USER_PROFILE_MAX_CHARS = originalProfileMaxChars
     Config.USER_PROFILE_OUTPUT_MAX_TOKENS = originalProfileOutputTokens
+    Config.content_safety_max_tokens = originalContentSafetyMaxTokens
+    Config.intent_max_tokens = originalIntentMaxTokens
 }

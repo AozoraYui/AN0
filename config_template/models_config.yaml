@@ -327,6 +327,8 @@ web_fetch_allowed_private_origins: []
 # draw_review_after_generate: false
 # enable_content_safety: true
 # content_safety_admin_bypass: false
+# content_safety_max_tokens: 2048      # 内容安全审核单次输出 Token 上限（范围 256-16384；思考型模型会把思维链计入该上限，过低易触发截断）
+# intent_max_tokens: 2048              # 快捷意图/工具路由等轻量 JSON 任务的默认输出 Token 上限（范围 256-16384）
 # SHELL_EXEC_TIMEOUT_MS: 60000
 # SHELL_EXEC_MAX_TIMEOUT_MS: 240000
 # SHELL_EXEC_MAX_OUTPUT_CHARS: 24000

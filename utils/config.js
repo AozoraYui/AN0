@@ -18,6 +18,10 @@ const defaultConfig = {
     trustedGroups: [],
     enable_content_safety: true,
     content_safety_admin_bypass: false,
+    // 内容安全审核单次输出 Token 上限（思考型模型会把思维链计入 max_tokens，过低易导致 JSON 截断，默认 2048）
+    content_safety_max_tokens: 2048,
+    // 快捷意图/工具路由等轻量 JSON 任务的默认输出 Token 上限（默认 2048）
+    intent_max_tokens: 2048,
     // ========== 对话历史管理配置 ==========
     // 发送给 AI 的最大对话历史条数，防止请求体过大导致 413 错误
     // 使用场景: apps/chat.js 中限制历史长度
@@ -260,6 +264,48 @@ function copyFromTemplate(templateName, targetFile, label) {
     return false
 }
 
+const presetsChangeListeners = new Set()
+
+function notifyPresetsChanged(nextPresets) {
+    for (const listener of presetsChangeListeners) {
+        try {
+            listener(nextPresets)
+        } catch (error) {
+            logger.warn(`[AI-Plugin] 预设变更监听回调失败: ${error?.message || error}`)
+        }
+    }
+}
+
+export function onPresetsChanged(listener) {
+    if (typeof listener !== 'function') return () => {}
+    presetsChangeListeners.add(listener)
+    return () => { presetsChangeListeners.delete(listener) }
+}
+
+export function savePresetsSync(nextPresets, targetFile = PRESETS_FILE) {
+    if (!Array.isArray(nextPresets)) {
+        throw new Error('作图预设必须是数组')
+    }
+    const dir = path.dirname(targetFile)
+    if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true })
+    }
+    const tmpFile = `${targetFile}.tmp.${process.pid}.${Date.now()}`
+    try {
+        fs.writeFileSync(tmpFile, yaml.stringify(nextPresets), 'utf8')
+        fs.renameSync(tmpFile, targetFile)
+    } catch (error) {
+        try {
+            if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile)
+        } catch {}
+        throw error
+    }
+    if (path.resolve(targetFile) === path.resolve(PRESETS_FILE)) {
+        Config.presets = nextPresets
+    }
+    return nextPresets
+}
+
 function loadPresetsSync() {
     ensureDataDir()
     try {
@@ -361,7 +407,6 @@ const loadedPrompts = loadPrompts()
 
 export const Config = {
     ...defaultConfig,
-    presets,
     get Prompts() { return config.Prompts ?? loadedPrompts },
     set Prompts(val) { config.Prompts = val },
     get USE_PROXY() { return config.USE_PROXY ?? defaultConfig.USE_PROXY },
@@ -465,6 +510,38 @@ export const Config = {
     set enable_content_safety(val) { config.enable_content_safety = val === true },
     get content_safety_admin_bypass() { return config.content_safety_admin_bypass ?? defaultConfig.content_safety_admin_bypass },
     set content_safety_admin_bypass(val) { config.content_safety_admin_bypass = val === true },
+    get content_safety_max_tokens() {
+        return parseBoundedInteger(
+            config.content_safety_max_tokens ?? defaultConfig.content_safety_max_tokens,
+            defaultConfig.content_safety_max_tokens,
+            256,
+            16384
+        )
+    },
+    set content_safety_max_tokens(val) {
+        config.content_safety_max_tokens = parseBoundedInteger(
+            val,
+            defaultConfig.content_safety_max_tokens,
+            256,
+            16384
+        )
+    },
+    get intent_max_tokens() {
+        return parseBoundedInteger(
+            config.intent_max_tokens ?? defaultConfig.intent_max_tokens,
+            defaultConfig.intent_max_tokens,
+            256,
+            16384
+        )
+    },
+    set intent_max_tokens(val) {
+        config.intent_max_tokens = parseBoundedInteger(
+            val,
+            defaultConfig.intent_max_tokens,
+            256,
+            16384
+        )
+    },
     get enable_group_send() { return config.enable_group_send ?? defaultConfig.enable_group_send },
     set enable_group_send(val) { config.enable_group_send = val === true },
     get enable_group_leave() { return config.enable_group_leave ?? defaultConfig.enable_group_leave },
@@ -623,7 +700,19 @@ export const Config = {
             32768
         )
     },
-    presets,
+    get presets() {
+        return config.presets ?? presets
+    },
+    set presets(val) {
+        config.presets = Array.isArray(val) ? val : []
+        notifyPresetsChanged(config.presets)
+    },
+    onPresetsChanged(listener) {
+        return onPresetsChanged(listener)
+    },
+    savePresets(nextPresets, targetFile = PRESETS_FILE) {
+        return savePresetsSync(nextPresets, targetFile)
+    },
     reloadPresets() {
         this.presets = loadPresetsSync()
     },

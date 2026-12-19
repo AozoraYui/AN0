@@ -1853,8 +1853,8 @@ export class ChatHandler extends plugin {
             event: 'message',
             priority: -9101,
             rule: [
-                { reg: buildSingleChatRegex(chatCmd), fnc: 'handleSingleChat' },
-                { reg: buildChatRegex(chatCmd), fnc: 'handleChat' },
+                { reg: buildSingleChatRegex(chatCmd), fnc: 'handleSingleChat', key: 'singleChatCommand' },
+                { reg: buildChatRegex(chatCmd), fnc: 'handleChat', key: 'chatCommand' },
                 { reg: new RegExp(`^#导出${Config.AI_NAME}记忆$`, 'i'), fnc: 'exportMyMemory' },
                 { reg: new RegExp(`^#导出${Config.AI_NAME}记忆\\s+(\\d{4}-\\d{2}-\\d{2})$`, 'i'), fnc: 'exportMemoryByDate' },
                 { reg: new RegExp(`^#导出${Config.AI_NAME}全部记忆$`, 'i'), fnc: 'exportAllMemory', permission: 'master' },
@@ -1865,6 +1865,26 @@ export class ChatHandler extends plugin {
         })
         this.client = global.AIPluginClient
         this.conversationManager = global.AIPluginConversationManager
+        if (typeof Config.onPresetsChanged === 'function') {
+            if (typeof globalThis.__an0ChatPresetsUnsub === 'function') {
+                try { globalThis.__an0ChatPresetsUnsub() } catch {}
+            }
+            globalThis.__an0ChatPresetsUnsub = Config.onPresetsChanged(() => {
+                this.updatePresetExclusionRules()
+            })
+        }
+    }
+
+    updatePresetExclusionRules() {
+        try {
+            const chatCmd = Config.CHAT_COMMAND
+            const singleRule = this.rule?.find(r => r.key === 'singleChatCommand')
+            const chatRule = this.rule?.find(r => r.key === 'chatCommand')
+            if (singleRule) singleRule.reg = buildSingleChatRegex(chatCmd)
+            if (chatRule) chatRule.reg = buildChatRegex(chatCmd)
+        } catch (error) {
+            logger.warn('[AN0] 更新对话指令预设排除规则失败:', error?.message || error)
+        }
     }
 
     async handleSingleChat(e) {

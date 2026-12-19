@@ -177,7 +177,7 @@ async function fixture(config = {}, options = {}) {
     async function restart() {
         await server?.close()
         const persisted = yaml.parse(await fs.readFile(configFile, 'utf8')) || {}
-        server = new MobileWsServer({ client: ai.client, accountStore: store, conversationManager: manager, toolRegistry, drawPresetsProvider: options.drawPresetsProvider, configFile, picturesDir: path.join(folder, 'pictures'),
+        server = new MobileWsServer({ client: ai.client, accountStore: store, conversationManager: manager, toolRegistry, drawPresetsProvider: options.drawPresetsProvider, drawPresetsSaver: options.drawPresetsSaver, presetsFile: options.presetsFile, configFile, picturesDir: path.join(folder, 'pictures'),
             stdout: { write(text) { output.push(text); return true } }, config: { ...resolved, admin_account_ids: persisted.admin_account_ids || [] } })
         await server.start()
     }
@@ -3438,6 +3438,131 @@ try {
             assert.ok(userHistTexts.every(t => !t.includes('LONG_SECRET_')), 'history must not store raw long preset prompts')
             wire.socket.close()
         } finally { await presetFixture.cleanup() }
+
+        // Admin draw preset management: full prompt visibility, CRUD, conflict check, non-admin forbidden, online broadcast
+        const adminPresetFile = path.join(dir, 'admin_draw_presets.yaml')
+        const longPromptText = 'DETAIL_PROMPT_HEAD_' + 'A'.repeat(2500) + '_TAIL_END'
+        await fs.writeFile(adminPresetFile, yaml.stringify([
+            { command: '手办化', name: '手办化原版', aliases: ['figure'], prompt: longPromptText }
+        ]), 'utf8')
+        const adminPresetFixture = await fixture(
+            { registration_enabled: true, draw_image_enabled: true },
+            { presetsFile: adminPresetFile }
+        )
+        try {
+            const adminWire = await adminPresetFixture.connect()
+            const adminHello = await adminWire.wait('server.hello')
+            assert.equal(adminHello.features.draw_presets, true)
+            assert.equal(adminHello.features.admin_draw_presets, true)
+            const adminReg = await register(adminWire, 'preset_admin', 'ap-reg-admin')
+            adminPresetFixture.server.adminAccountIds.add(adminReg.account.id.toLowerCase())
+
+            const userWire = await adminPresetFixture.connect()
+            await userWire.wait('server.hello')
+            await register(userWire, 'preset_member', 'ap-reg-user')
+
+            // Ordinary user can read full prompt (not truncated at 2000 chars) for copying
+            const userList = await userWire.request({ type: 'draw.presets', request_id: 'ap-user-list' }, 'draw.presets')
+            assert.equal(userList.presets.length, 1)
+            assert.equal(userList.presets[0].prompt, longPromptText)
+            assert.equal(userList.presets[0].prompt_preview.length, 2000)
+
+            // Ordinary user cannot create/edit/delete presets
+            const forbiddenUpsert = await userWire.request({
+                type: 'admin.draw_preset.upsert',
+                command: '非法新增',
+                name: '越权测试',
+                prompt: 'hack',
+                request_id: 'ap-user-forbid-1'
+            }, 'error')
+            assert.equal(forbiddenUpsert.code, 'forbidden')
+            const forbiddenDelete = await userWire.request({
+                type: 'admin.draw_preset.delete',
+                command: '手办化',
+                request_id: 'ap-user-forbid-2'
+            }, 'error')
+            assert.equal(forbiddenDelete.code, 'forbidden')
+
+            // Admin creates a new preset -> persisted & broadcast to connected user
+            const created = await adminWire.request({
+                type: 'admin.draw_preset.upsert',
+                command: '#像素风',
+                name: '复古像素风',
+                aliases: ['#pixel', '8bit'],
+                prompt: 'Convert into crisp 16-bit pixel art scene',
+                request_id: 'ap-create-1'
+            }, 'admin.draw_preset.saved')
+            assert.equal(created.action, 'created')
+            assert.equal(created.preset.command, '像素风')
+            assert.deepEqual(created.preset.aliases, ['pixel', '8bit'])
+            assert.equal(created.presets.length, 2)
+
+            const pushedAfterCreate = await userWire.wait('draw.presets')
+            assert.equal(pushedAfterCreate.presets.length, 2)
+            assert.equal(pushedAfterCreate.presets[1].command, '像素风')
+            assert.equal(pushedAfterCreate.presets[1].prompt, 'Convert into crisp 16-bit pixel art scene')
+
+            // Conflict check: duplicate command or existing alias rejected
+            const conflictCmd = await adminWire.request({
+                type: 'admin.draw_preset.upsert',
+                command: 'pixel',
+                name: '冲突指令',
+                prompt: 'conflict',
+                request_id: 'ap-conflict-1'
+            }, 'error')
+            assert.equal(conflictCmd.code, 'preset_conflict')
+            const reservedCmd = await adminWire.request({
+                type: 'admin.draw_preset.upsert',
+                command: Config.CHAT_COMMAND || 'chat',
+                name: '保留字冲突',
+                prompt: 'reserved',
+                request_id: 'ap-conflict-reserved'
+            }, 'error')
+            assert.equal(reservedCmd.code, 'preset_conflict')
+
+            // Admin edits & renames existing preset
+            const edited = await adminWire.request({
+                type: 'admin.draw_preset.upsert',
+                original_command: '像素风',
+                command: '复古像素',
+                name: '复古像素 V2',
+                aliases: ['pixel2'],
+                prompt: 'Updated crisp retro pixel art prompt',
+                request_id: 'ap-edit-1'
+            }, 'admin.draw_preset.saved')
+            assert.equal(edited.action, 'updated')
+            assert.equal(edited.preset.command, '复古像素')
+            assert.equal(edited.presets.some(p => p.command === '像素风'), false)
+            assert.equal(edited.presets.some(p => p.command === '复古像素' && p.prompt === 'Updated crisp retro pixel art prompt'), true)
+
+            const pushedAfterEdit = await userWire.wait('draw.presets')
+            assert.equal(pushedAfterEdit.presets.some(p => p.command === '复古像素'), true)
+
+            // Verify persisted on disk
+            const savedYaml = yaml.parse(await fs.readFile(adminPresetFile, 'utf8'))
+            assert.equal(savedYaml.length, 2)
+            assert.equal(savedYaml[1].command, '复古像素')
+            assert.deepEqual(savedYaml[1].aliases, ['pixel2'])
+
+            // Admin deletes preset -> removed from disk & broadcast
+            const deleted = await adminWire.request({
+                type: 'admin.draw_preset.delete',
+                command: '复古像素',
+                request_id: 'ap-delete-1'
+            }, 'admin.draw_preset.deleted')
+            assert.equal(deleted.command, '复古像素')
+            assert.equal(deleted.presets.length, 1)
+
+            const pushedAfterDelete = await userWire.wait('draw.presets')
+            assert.equal(pushedAfterDelete.presets.length, 1)
+
+            const diskAfterDelete = yaml.parse(await fs.readFile(adminPresetFile, 'utf8'))
+            assert.equal(diskAfterDelete.length, 1)
+            assert.equal(diskAfterDelete[0].command, '手办化')
+
+            adminWire.socket.close()
+            userWire.socket.close()
+        } finally { await adminPresetFixture.cleanup() }
 
         // Cross-platform QQ image sync + QQ official bot attachment tag stripping
         const cpFixture = await fixture()

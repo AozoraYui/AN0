@@ -242,9 +242,27 @@ export async function reviewContentForSubmission({ client, text = '', imageParts
         ]
     }
 
+    const parseReviewPayload = rawData => {
+        const parsed = extractJson(rawData)
+        const decision = String(parsed?.decision || '').trim().toLowerCase()
+        const confidence = Number(parsed?.confidence)
+        if (!['allow', 'block', 'review'].includes(decision)
+            || typeof parsed?.confidence !== 'number'
+            || !Number.isFinite(confidence)
+            || confidence < 0
+            || confidence > 1
+            || !Array.isArray(parsed?.categories)) {
+            return null
+        }
+        const categories = [...new Set(parsed.categories.map(category => String(category || '').trim()).filter(Boolean))].slice(0, 8)
+        return { parsed, decision, confidence, categories }
+    }
+
+    const reviewMaxTokens = Math.max(256, Math.floor(Number(Config.content_safety_max_tokens) || 2048))
     const reviewStartedAt = Date.now()
     try {
         let result
+        let parsedReview = null
         const configuredIntentModels = Array.isArray(client.webSearchIntentModels) ? client.webSearchIntentModels : []
         if (configuredIntentModels.length > 0) {
             if (images.length > 0 && !configuredIntentModels.some(model => model?.multimodal !== false)) {
@@ -257,18 +275,20 @@ export async function reviewContentForSubmission({ client, text = '', imageParts
                 signal,
                 requireMultimodal: images.length > 0,
                 maxAttempts: configuredIntentModels.length,
-                maxTokens: 512,
+                maxTokens: reviewMaxTokens,
                 retryOnEmptyResponse: true,
+                retryOnTruncatedOrInvalid: true,
+                validateResponse: res => Boolean(parseReviewPayload(res?.data)),
                 suppressErrorDetails,
                 responseFormat: { type: 'json_object' }
             })
         } else {
-            result = await client.makeRequest('chat', payload, 'flash', 512, {
+            result = await client.makeRequest('chat', payload, 'flash', reviewMaxTokens, {
                 requestId,
                 stage,
                 signal,
                 maxAttempts: 1,
-                maxTokens: 512,
+                maxTokens: reviewMaxTokens,
                 retryOnEmptyResponse: true,
                 suppressErrorDetails,
                 responseFormat: { type: 'json_object' }
@@ -282,26 +302,58 @@ export async function reviewContentForSubmission({ client, text = '', imageParts
             throw error
         }
 
+        if (result?.success && result.data) {
+            parsedReview = parseReviewPayload(result.data)
+            const truncated = result.finishReason === 'length' || result.finishReason === 'max_tokens'
+            if (!parsedReview && truncated && reviewMaxTokens < 16384 && !signal?.aborted) {
+                const expandedTokens = Math.min(16384, Math.max(reviewMaxTokens * 2, 2048))
+                logger.warn(`[AN0] ↻ 内容审核重试 | 审核响应触及长度上限，放宽 max_tokens=${expandedTokens} 重试一次 [request=${requestId || 'unknown'}/${stage}]`)
+                result = configuredIntentModels.length > 0
+                    ? await client.quickIntentRequest(payload, {
+                        requestId,
+                        stage,
+                        signal,
+                        requireMultimodal: images.length > 0,
+                        maxAttempts: configuredIntentModels.length,
+                        maxTokens: expandedTokens,
+                        retryOnEmptyResponse: true,
+                        retryOnTruncatedOrInvalid: true,
+                        validateResponse: res => Boolean(parseReviewPayload(res?.data)),
+                        suppressErrorDetails,
+                        responseFormat: { type: 'json_object' }
+                    })
+                    : await client.makeRequest('chat', payload, 'flash', expandedTokens, {
+                        requestId,
+                        stage,
+                        signal,
+                        maxAttempts: 1,
+                        maxTokens: expandedTokens,
+                        retryOnEmptyResponse: true,
+                        suppressErrorDetails,
+                        responseFormat: { type: 'json_object' }
+                    })
+                if (signal?.aborted || result?.cancelled || result?.code === 'AGENT_CANCELLED') {
+                    if (signal?.aborted) throwIfContentSafetyCancelled(signal)
+                    const error = new Error('内容审核已取消')
+                    error.code = 'AGENT_CANCELLED'
+                    throw error
+                }
+                if (result?.success && result.data) {
+                    parsedReview = parseReviewPayload(result.data)
+                }
+            }
+        }
+
         if (!result?.success || !result.data) {
             logger.warn(`[AN0] ⚠ 内容审核 | 无法完成：审核模型无有效响应 [request=${requestId || 'unknown'}/${stage}]`)
             return unavailableResult('review_model_unavailable')
         }
 
-        const parsed = extractJson(result.data)
-        const decision = String(parsed?.decision || '').trim().toLowerCase()
-        const confidence = Number(parsed?.confidence)
-        const categories = Array.isArray(parsed?.categories)
-            ? [...new Set(parsed.categories.map(category => String(category || '').trim()).filter(Boolean))].slice(0, 8)
-            : []
-        if (!['allow', 'block', 'review'].includes(decision)
-            || typeof parsed?.confidence !== 'number'
-            || !Number.isFinite(confidence)
-            || confidence < 0
-            || confidence > 1
-            || !Array.isArray(parsed?.categories)) {
+        if (!parsedReview) {
             logger.warn(`[AN0] ⚠ 内容审核 | 无法完成：审核结果格式无效 [request=${requestId || 'unknown'}/${stage}]`)
             return unavailableResult('invalid_review_response')
         }
+        const { parsed, decision, confidence, categories } = parsedReview
 
         const allowed = Array.isArray(parsed?.categories)
             && parsed.categories.length === 0

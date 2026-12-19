@@ -204,6 +204,8 @@ const FIELDS = {
     'chat.history.sync_range': ['start_id', 'end_id', 'after_id', 'limit', 'scope'],
     'chat.media.get': ['media_id'],
     'draw.presets': [],
+    'admin.draw_preset.upsert': ['original_command', 'command', 'name', 'aliases', 'prompt'],
+    'admin.draw_preset.delete': ['command'],
     'models.group_status': ['category', 'group'],
     'admin.models.test': ['category', 'group', 'provider_id', 'model_key'],
     'admin.models.test.cancel': ['test_id']
@@ -1062,6 +1064,40 @@ export function selectRecentMobileHistoryImagesToReload(promptText = '', history
     return null
 }
 
+const MAX_MOBILE_DRAW_PRESETS = 100
+const MAX_MOBILE_DRAW_PRESET_COMMAND_CHARS = 32
+const MAX_MOBILE_DRAW_PRESET_NAME_CHARS = 80
+const MAX_MOBILE_DRAW_PRESET_PROMPT_CHARS = 16000
+const MAX_MOBILE_DRAW_PRESET_ALIASES = 8
+const DRAW_PRESET_TOKEN_INVALID_RE = /[\s\u0000-\u001F\u007F]/
+const DRAW_PRESET_NAME_INVALID_RE = /[\u0000-\u001F\u007F]/
+const DRAW_PRESET_PROMPT_INVALID_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/
+
+function getReservedDrawPresetTokens() {
+    const chatCmd = String(Config.CHAT_COMMAND || 'chat').trim().toLowerCase()
+    const drawCmd = String(Config.DRAW_COMMAND || 'draw').trim().toLowerCase()
+    const prefixes = ['', 'f', 'p', 'u', 'flash', 'pro', 'ultra']
+    const reserved = new Set([
+        'ai', '取消',
+        '画图预设列表', '画图预设list', '画图预设列表pro', '画图预设重载',
+        '画图预设添加', '画图预设删除', '添加预设别名', '删除预设别名'
+    ])
+    for (const prefix of prefixes) {
+        if (chatCmd) {
+            reserved.add(`${prefix}${chatCmd}`)
+            reserved.add(`${prefix}s${chatCmd}`)
+        }
+        if (drawCmd) {
+            reserved.add(`${prefix}${drawCmd}`)
+        }
+    }
+    return reserved
+}
+
+function normalizeDrawPresetCommandToken(raw) {
+    return String(raw ?? '').trim().replace(/^#+/, '').trim()
+}
+
 export function sanitizeMobileDrawPresets(rawPresets = []) {
     if (!Array.isArray(rawPresets)) return []
     const result = []
@@ -1069,22 +1105,23 @@ export function sanitizeMobileDrawPresets(rawPresets = []) {
     for (const item of rawPresets) {
         if (!item || typeof item !== 'object') continue
         const command = String(item.command || '').trim().slice(0, 64)
-        const prompt = String(item.prompt || '').trim()
+        const prompt = String(item.prompt || '').trim().slice(0, MAX_MOBILE_DRAW_PRESET_PROMPT_CHARS)
         if (!command || !prompt) continue
         const lower = command.toLowerCase()
         if (seen.has(lower)) continue
         seen.add(lower)
         const name = String(item.name || command).trim().slice(0, 120) || command
         const aliases = Array.isArray(item.aliases)
-            ? [...new Set(item.aliases.map(a => String(a || '').trim().slice(0, 64)).filter(Boolean))].slice(0, 8)
+            ? [...new Set(item.aliases.map(a => String(a || '').trim().slice(0, 64)).filter(Boolean))].slice(0, MAX_MOBILE_DRAW_PRESET_ALIASES)
             : []
         result.push({
             command,
             name,
             aliases,
+            prompt,
             prompt_preview: prompt.slice(0, 2000)
         })
-        if (result.length >= 100) break
+        if (result.length >= MAX_MOBILE_DRAW_PRESETS) break
     }
     return result
 }
@@ -1114,11 +1151,13 @@ export function resolveMobileDrawPreset(rawCommand, rawPresets = []) {
 }
 
 export class MobileWsServer {
-    constructor({ client, config = {}, configFile = MOBILE_WS_CONFIG_FILE, picturesDir, aiPicturesDir, host = BIND_HOST, accountStore, conversationManager, toolRegistry = defaultToolRegistry, drawPresetsProvider = null, stdout = process.stdout } = {}) {
+    constructor({ client, config = {}, configFile = MOBILE_WS_CONFIG_FILE, picturesDir, aiPicturesDir, host = BIND_HOST, accountStore, conversationManager, toolRegistry = defaultToolRegistry, drawPresetsProvider = null, drawPresetsSaver = null, presetsFile = PRESETS_FILE, stdout = process.stdout } = {}) {
         if (!client || typeof client.makeRequest !== 'function') throw new TypeError('MobileWsServer requires an AI client')
         if (host !== BIND_HOST) throw new Error('移动端 WebSocket 服务只允许绑定 127.0.0.1')
         this.stdout = stdout
         this.drawPresetsProvider = typeof drawPresetsProvider === 'function' ? drawPresetsProvider : null
+        this.drawPresetsSaver = typeof drawPresetsSaver === 'function' ? drawPresetsSaver : null
+        this.presetsFile = path.resolve(presetsFile || PRESETS_FILE)
         this._presetsFileMtimeMs = null
         this.rawConnections = new Set()
         this.pendingSubmissions = new Set()
@@ -1430,7 +1469,7 @@ export class MobileWsServer {
                 draw_available: this.availableDrawModelGroups
             },
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
-            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesDirectUrl || this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, admin_user_management: true, onboarding_login: true, invite_prune_expired: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, password_change: true, username_change: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, draw_presets: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, backup_session_ttl: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, admin_model_test: typeof this.client?.testModel === 'function', request_id_required: true } })
+            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesDirectUrl || this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, admin_user_management: true, onboarding_login: true, invite_prune_expired: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, password_change: true, username_change: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, draw_presets: this.drawOnlyAvailable, admin_draw_presets: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, backup_session_ttl: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, admin_model_test: typeof this.client?.testModel === 'function', request_id_required: true } })
     }
     _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
     notifyAccountBound(account, { except = null } = {}) {
@@ -1619,7 +1658,7 @@ export class MobileWsServer {
         if (message.request_id !== undefined && (typeof message.request_id !== 'string' || !/^[\w-]{1,64}$/.test(message.request_id))) { this._error(socket, {}, 'invalid_request_id'); return }
         const allowed = new Set(['type', 'request_id', ...FIELDS[message.type]])
         if (Object.keys(message).some(key => !allowed.has(key))) { this._error(socket, message, 'unsupported_fields'); return }
-        const arrayFields = new Set(['chat.send.images', 'chat.image_upload.start.images'])
+        const arrayFields = new Set(['chat.send.images', 'chat.image_upload.start.images', 'admin.draw_preset.upsert.aliases'])
         const numericFields = new Set(['account.backup_session.ttl_days', 'admin.invite.create.max_uses', 'admin.invite.create.ttl_minutes', 'admin.invite.create.ttl_seconds', 'chat.image_upload.chunk.image_index', 'chat.image_upload.chunk.offset', 'chat.history.before_id', 'chat.history.after_id', 'chat.history.limit', 'chat.history.search.before_id', 'chat.history.search.limit', 'chat.history.around.target_id', 'chat.history.around.before', 'chat.history.around.after', 'chat.history.sync_range.start_id', 'chat.history.sync_range.end_id', 'chat.history.sync_range.after_id', 'chat.history.sync_range.limit'])
         const booleanFields = new Set(['chat.send.allow_draw', 'chat.send.draw_only', 'account.backup_session.never_expires'])
         if (FIELDS[message.type].some(key => {
@@ -1764,6 +1803,8 @@ export class MobileWsServer {
                 case 'chat.history.sync_range': await this._handleHistorySyncRange(socket, state, session, message); return
                 case 'chat.media.get': await this._handleMediaGet(socket, state, session, message); return
                 case 'draw.presets': this._handleDrawPresets(socket, state, session, message); return
+                case 'admin.draw_preset.upsert': this._handleAdminDrawPresetUpsert(socket, state, session, message); return
+                case 'admin.draw_preset.delete': this._handleAdminDrawPresetDelete(socket, state, session, message); return
                 case 'models.group_status': this._handleModelsGroupStatus(socket, state, session, message); return
                 case 'admin.models.test': this._handleAdminModelsTest(socket, state, session, message); return
                 case 'admin.models.test.cancel': this._handleAdminModelsTestCancel(socket, state, session, message); return
@@ -2897,26 +2938,59 @@ export class MobileWsServer {
             const custom = this.drawPresetsProvider()
             return Array.isArray(custom) ? custom : []
         }
-        if (checkDisk) {
+        const targetFile = this.presetsFile || PRESETS_FILE
+        const isDefaultPresetsFile = path.resolve(targetFile) === path.resolve(PRESETS_FILE)
+        if (checkDisk || !isDefaultPresetsFile) {
             try {
-                if (fs.existsSync(PRESETS_FILE)) {
-                    const stat = fs.statSync(PRESETS_FILE)
+                if (fs.existsSync(targetFile)) {
+                    const stat = fs.statSync(targetFile)
+                    if (!isDefaultPresetsFile) {
+                        const parsed = yaml.parse(fs.readFileSync(targetFile, 'utf8'))
+                        return Array.isArray(parsed) ? parsed : []
+                    }
                     if (this._presetsFileMtimeMs === null) {
                         this._presetsFileMtimeMs = stat.mtimeMs
                     } else if (stat.mtimeMs !== this._presetsFileMtimeMs) {
-                        const parsed = yaml.parse(fs.readFileSync(PRESETS_FILE, 'utf8'))
+                        const parsed = yaml.parse(fs.readFileSync(targetFile, 'utf8'))
                         if (Array.isArray(parsed)) {
                             Config.presets = parsed
                             this._presetsFileMtimeMs = stat.mtimeMs
                             logger.info(`[AN0] • 作图预设已自动热更新 | 共 ${parsed.length} 个预设`)
                         }
                     }
+                } else if (!isDefaultPresetsFile) {
+                    return []
                 }
             } catch (error) {
                 logger.warn(`[AN0] 读取 draw_presets.yaml 失败，继续使用内存中的预设: ${mobileErrorDiagnostic(error)}`)
+                if (!isDefaultPresetsFile) return []
             }
         }
         return Array.isArray(Config.presets) ? Config.presets : []
+    }
+    _saveDrawPresets(nextPresets) {
+        if (this.drawPresetsSaver) {
+            this.drawPresetsSaver(nextPresets)
+            return
+        }
+        const targetFile = this.presetsFile || PRESETS_FILE
+        Config.savePresets(nextPresets, targetFile)
+        if (path.resolve(targetFile) === path.resolve(PRESETS_FILE)) {
+            try {
+                this._presetsFileMtimeMs = fs.statSync(targetFile).mtimeMs
+            } catch {}
+        }
+    }
+    _broadcastDrawPresets(presets, { except = null } = {}) {
+        const generatedAt = Date.now()
+        for (const [other, current] of this.connectionStates) {
+            if (!current.session || other === except) continue
+            send(other, {
+                type: 'draw.presets',
+                generated_at: generatedAt,
+                presets
+            })
+        }
     }
     _handleDrawPresets(socket, state, session, message) {
         if (!this._limit('draw-presets-account', session.account.id, 60)) {
@@ -2932,6 +3006,177 @@ export class MobileWsServer {
             generated_at: Date.now(),
             presets
         })
+    }
+    _handleAdminDrawPresetUpsert(socket, state, session, message) {
+        if (!this._requireAdminMessage(socket, session, message)) return
+        if (!this.drawOnlyAvailable) {
+            this._error(socket, message, 'draw_image_unavailable', '当前服务端未启用绘图预设功能'); return
+        }
+        if (!this._limit('admin-draw-preset-account', session.account.id, 30)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+
+        const originalCommandRaw = message.original_command === undefined ? '' : normalizeDrawPresetCommandToken(message.original_command)
+        const command = normalizeDrawPresetCommandToken(message.command)
+        if (!command || command.length > MAX_MOBILE_DRAW_PRESET_COMMAND_CHARS || DRAW_PRESET_TOKEN_INVALID_RE.test(command)) {
+            this._error(socket, message, 'invalid_preset_command', `预设指令不能为空、不能包含空白或控制字符，且最多 ${MAX_MOBILE_DRAW_PRESET_COMMAND_CHARS} 个字符`); return
+        }
+        const name = String(message.name ?? '').trim()
+        if (!name || name.length > MAX_MOBILE_DRAW_PRESET_NAME_CHARS || DRAW_PRESET_NAME_INVALID_RE.test(name)) {
+            this._error(socket, message, 'invalid_preset_name', `预设名称不能为空、不能包含控制字符，且最多 ${MAX_MOBILE_DRAW_PRESET_NAME_CHARS} 个字符`); return
+        }
+        const prompt = String(message.prompt ?? '').replace(/\r\n?/g, '\n').trim()
+        if (!prompt || prompt.length > MAX_MOBILE_DRAW_PRESET_PROMPT_CHARS || DRAW_PRESET_PROMPT_INVALID_RE.test(prompt)) {
+            this._error(socket, message, 'invalid_preset_prompt', `预设提示词不能为空、不能包含控制字符，且最多 ${MAX_MOBILE_DRAW_PRESET_PROMPT_CHARS} 个字符`); return
+        }
+
+        const aliases = []
+        const seenOwnTokens = new Set([command.toLowerCase()])
+        if (message.aliases !== undefined) {
+            if (!Array.isArray(message.aliases)) {
+                this._error(socket, message, 'invalid_field_type'); return
+            }
+            for (const rawAlias of message.aliases) {
+                if (typeof rawAlias !== 'string') {
+                    this._error(socket, message, 'invalid_field_type'); return
+                }
+                const alias = normalizeDrawPresetCommandToken(rawAlias)
+                if (!alias) continue
+                if (alias.length > MAX_MOBILE_DRAW_PRESET_COMMAND_CHARS || DRAW_PRESET_TOKEN_INVALID_RE.test(alias)) {
+                    this._error(socket, message, 'invalid_preset_alias', `别名不能包含空白或控制字符，且最多 ${MAX_MOBILE_DRAW_PRESET_COMMAND_CHARS} 个字符`); return
+                }
+                const lowerAlias = alias.toLowerCase()
+                if (seenOwnTokens.has(lowerAlias)) continue
+                seenOwnTokens.add(lowerAlias)
+                aliases.push(alias)
+                if (aliases.length > MAX_MOBILE_DRAW_PRESET_ALIASES) {
+                    this._error(socket, message, 'invalid_preset_alias', `单个预设最多允许 ${MAX_MOBILE_DRAW_PRESET_ALIASES} 个别名`); return
+                }
+            }
+        }
+
+        const reservedTokens = getReservedDrawPresetTokens()
+        for (const token of seenOwnTokens) {
+            if (reservedTokens.has(token)) {
+                this._error(socket, message, 'preset_conflict', `指令或别名「${token}」与系统内置对话/作图指令冲突，请换用其他名称`); return
+            }
+        }
+
+        const currentPresets = this._getDrawPresets({ checkDisk: true })
+            .filter(item => item && typeof item === 'object')
+            .map(item => {
+                const clone = { ...item }
+                if (Array.isArray(item.aliases)) clone.aliases = [...item.aliases]
+                return clone
+            })
+
+        let editIndex = -1
+        if (originalCommandRaw) {
+            const targetLower = originalCommandRaw.toLowerCase()
+            editIndex = currentPresets.findIndex(item => String(item.command || '').trim().toLowerCase() === targetLower)
+            if (editIndex === -1) {
+                this._error(socket, message, 'preset_not_found', `未找到预设 #${originalCommandRaw}`); return
+            }
+        } else if (currentPresets.length >= MAX_MOBILE_DRAW_PRESETS) {
+            this._error(socket, message, 'preset_limit_reached', `作图预设数量已达上限（${MAX_MOBILE_DRAW_PRESETS}）`); return
+        }
+
+        for (let i = 0; i < currentPresets.length; i++) {
+            if (i === editIndex) continue
+            const existing = currentPresets[i]
+            const existingCmd = String(existing.command || '').trim()
+            if (existingCmd && seenOwnTokens.has(existingCmd.toLowerCase())) {
+                this._error(socket, message, 'preset_conflict', `指令或别名与现有预设 #${existingCmd} 冲突`); return
+            }
+            const existingAliases = Array.isArray(existing.aliases) ? existing.aliases : []
+            for (const existingAlias of existingAliases) {
+                const trimmedAlias = String(existingAlias || '').trim()
+                if (trimmedAlias && seenOwnTokens.has(trimmedAlias.toLowerCase())) {
+                    this._error(socket, message, 'preset_conflict', `指令或别名与现有预设 #${existingCmd} 的别名「${trimmedAlias}」冲突`); return
+                }
+            }
+        }
+
+        const nextEntry = {
+            command,
+            name,
+            prompt,
+            ...(aliases.length > 0 ? { aliases } : {})
+        }
+        const nextPresets = [...currentPresets]
+        const action = editIndex >= 0 ? 'updated' : 'created'
+        if (editIndex >= 0) {
+            nextPresets[editIndex] = nextEntry
+        } else {
+            nextPresets.push(nextEntry)
+        }
+
+        try {
+            this._saveDrawPresets(nextPresets)
+        } catch (error) {
+            logger.error(`[AN0] 保存作图预设失败: ${mobileErrorDiagnostic(error)}`)
+            this._error(socket, message, 'preset_write_failed', '保存作图预设失败，请检查服务端配置文件权限'); return
+        }
+
+        const sanitized = sanitizeMobileDrawPresets(nextPresets)
+        const savedPreset = sanitized.find(item => item.command.toLowerCase() === command.toLowerCase()) || {
+            command,
+            name,
+            aliases,
+            prompt,
+            prompt_preview: prompt.slice(0, 2000)
+        }
+        this._audit(`admin_draw_preset_${action}`, state.peer)
+        logger.info(`[AN0] • 管理员${action === 'created' ? '新增' : '更新'}作图预设 | ${session.account.username}(${formatShortId(session.account.id)}) · #${command}（${name}）`)
+        send(socket, {
+            type: 'admin.draw_preset.saved',
+            request_id: message.request_id,
+            action,
+            preset: savedPreset,
+            generated_at: Date.now(),
+            presets: sanitized
+        })
+        this._broadcastDrawPresets(sanitized, { except: socket })
+    }
+    _handleAdminDrawPresetDelete(socket, state, session, message) {
+        if (!this._requireAdminMessage(socket, session, message)) return
+        if (!this.drawOnlyAvailable) {
+            this._error(socket, message, 'draw_image_unavailable', '当前服务端未启用绘图预设功能'); return
+        }
+        if (!this._limit('admin-draw-preset-account', session.account.id, 30)) {
+            this._error(socket, message, 'rate_limited'); return
+        }
+        const command = normalizeDrawPresetCommandToken(message.command)
+        if (!command || command.length > MAX_MOBILE_DRAW_PRESET_COMMAND_CHARS) {
+            this._error(socket, message, 'invalid_preset_command', '预设指令无效'); return
+        }
+        const currentPresets = this._getDrawPresets({ checkDisk: true })
+            .filter(item => item && typeof item === 'object')
+        const targetLower = command.toLowerCase()
+        const targetIndex = currentPresets.findIndex(item => String(item.command || '').trim().toLowerCase() === targetLower)
+        if (targetIndex === -1) {
+            this._error(socket, message, 'preset_not_found', `未找到预设 #${command}`); return
+        }
+        const removed = currentPresets[targetIndex]
+        const nextPresets = currentPresets.filter((_, index) => index !== targetIndex)
+        try {
+            this._saveDrawPresets(nextPresets)
+        } catch (error) {
+            logger.error(`[AN0] 删除作图预设失败: ${mobileErrorDiagnostic(error)}`)
+            this._error(socket, message, 'preset_write_failed', '保存作图预设失败，请检查服务端配置文件权限'); return
+        }
+
+        const sanitized = sanitizeMobileDrawPresets(nextPresets)
+        this._audit('admin_draw_preset_deleted', state.peer)
+        logger.info(`[AN0] • 管理员删除作图预设 | ${session.account.username}(${formatShortId(session.account.id)}) · #${removed.command}`)
+        send(socket, {
+            type: 'admin.draw_preset.deleted',
+            request_id: message.request_id,
+            command: String(removed.command || command),
+            generated_at: Date.now(),
+            presets: sanitized
+        })
+        this._broadcastDrawPresets(sanitized, { except: socket })
     }
     _handleModelsGroupStatus(socket, state, session, message) {
         if (!this._limit('models-group-status-account', session.account.id, 60)) {

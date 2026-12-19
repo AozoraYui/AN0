@@ -10,6 +10,7 @@ import { applyToolExecutionPolicy, formatCentralPendingToolResult } from '../uti
 import { createAgentCancellationError, createAgentExecutionContext, isAgentCancellationError, isCancelledToolResult, throwIfAgentExecutionCancelled } from '../utils/agent_context.js'
 import { checkToolAuthorizationScope, isDelegatedMobileAdminTool, normalizeAuthorizedToolNames } from '../utils/tool_scope.js'
 import { PLUGIN_RELATIVE_PATH } from '../utils/plugin_paths.js'
+import { Config } from '../utils/config.js'
 
 function getToolTraceSuffix(options = {}, defaultStage = '') {
     const requestId = String(options.requestId || '').replace(/[^\w:-]/g, '').slice(0, 100)
@@ -816,7 +817,7 @@ ${instruction}
             }
             if (!result?.success && client.makeRequest) {
                 if (result) logger.warn(`[AI-Plugin] 语义工具发现专用模型不可用，降级到 Flash 模型组${traceSuffix}`)
-                result = await client.makeRequest('chat', payload, 'flash', 768, {
+                result = await client.makeRequest('chat', payload, 'flash', Config.intent_max_tokens, {
                     requestId: options.requestId,
                     stage: discoveryFallbackStage, signal: options.signal, suppressErrorDetails: true
                 })
@@ -1341,7 +1342,7 @@ ${JSON.stringify(mainPlan, null, 2)}
             }
 
             if (!result?.success) {
-                result = await client.makeRequest('chat', payload, 'flash', 1024, {
+                result = await client.makeRequest('chat', payload, 'flash', Config.intent_max_tokens, {
                     requestId: options.requestId,
                     stage: compileFallbackStage,
                     signal: options.signal,
@@ -1555,7 +1556,7 @@ ${toolDescriptionText}
 
             // 降级：使用 Flash 模型组
             if (!result?.success) {
-                result = await client.makeRequest('chat', analysisPayload, 'flash', 1024, requestOptions)
+                result = await client.makeRequest('chat', analysisPayload, 'flash', Config.intent_max_tokens, requestOptions)
             }
 
             if (!result.success || !result.data) {

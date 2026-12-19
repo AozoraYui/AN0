@@ -111,6 +111,7 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
     "draw_image": true,
     "draw_only": true,
     "draw_presets": true,
+    "admin_draw_presets": true,
     "output_images": true,
     "admin_enrollment": true,
     "admin_tools": true,
@@ -296,7 +297,7 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
   - **关闭绘图**（默认，`allow_draw: false, draw_only: false`）：普通文字与常规工具对话，不授权 `draw_image`。
   - **对话绘图**（`allow_draw: true, draw_only: false`）：**本轮显式授权 `draw_image`**（`explicitDrawAuthorized`）。只要用户消息未包含明确否定绘图意图（如“先别画图”），主模型即可结合当前文字、附图与近期聊天上下文主动整理提示词并调用 `draw_image`，**无需用户在文字里重复写出“帮我画/调用绘图工具”**。
   - **仅绘图**（`draw_only: true`，需 `features.draw_only: true`）：零上下文隔离直通绘图链路——不读取任何历史对话、摘要、档案或 Agent 任务，不经过聊天模型，直接将本轮描述与参考图送往 `draw_model_group`；保存记录带 `draw_only: true` 仅用于移动端历史回看，绝不进入后续对话上下文、记忆总结或向量索引。
-  - **作图预设**（`features.draw_presets: true`）：已认证客户端可发送 `{"type":"draw.presets","request_id":"..."}` 获取服务端 `config/draw_presets.yaml` 中的预设列表（含 `command`、`name`、`aliases` 与 `prompt_preview`，文件修改后自动按 mtime 热更新）；发送 `chat.send` 时携带 `draw_preset`（匹配 `command` 或别名）即自动走零上下文仅绘图链路，支持纯预设文生图、附参考图或叠加补充说明，历史记录仅保存精简的 `[作图预设: <command>]` 标签。
+  - **作图预设与管理员管理**（`features.draw_presets: true` / `features.admin_draw_presets: true`）：已认证客户端可发送 `{"type":"draw.presets","request_id":"..."}` 获取服务端 `config/draw_presets.yaml` 中的预设列表（含 `command`、`name`、`aliases`、完整 `prompt` 与向后兼容的 `prompt_preview`，文件修改后自动按 mtime 热更新，所有用户均可复制完整提示词）；发送 `chat.send` 时携带 `draw_preset`（匹配 `command` 或别名）即自动走零上下文仅绘图链路，支持纯预设文生图、附参考图或叠加补充说明，历史记录仅保存精简的 `[作图预设: <command>]` 标签。管理员还可通过 `admin.draw_preset.upsert`（`original_command` 可选，`command`、`name`、`aliases`、`prompt`）与 `admin.draw_preset.delete`（`command`）实时新增、编辑或删除预设；服务端原子写回 `config/draw_presets.yaml`、热更新内存与 QQ 端动态作图指令，返回 `admin.draw_preset.saved` / `admin.draw_preset.deleted` 并向其他在线移动端广播最新 `draw.presets`。
   - 绘图结果在 `chat.done` 前通过 `chat.image.start` → `chat.image.chunk` → `chat.image.end` 分块下发。`request_timeout_seconds` 默认 600 秒，`allow_draw`、`draw_only` 与 `ultra` 组运行时自动保底至少 600 秒。
 - **回复完成与截断提示**：先返回 `chat.started`，生成并原子写入 SQLite 后返回 `chat.done`（含 `text`、`format: "markdown"`、`saved`、`date`、`created_at_ms`、实际成功的最终聊天 `model_id`、`elapsed_ms`、`usage`、持久化后的 `user_images` / `assistant_images` 引用，以及达到 `max_tokens` 默认 16384 或字符上限时的 `truncated: true`）。
 

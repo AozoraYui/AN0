@@ -287,6 +287,9 @@ export class AiClient {
         const maxAttempts = Number.isInteger(requestedMaxAttempts) && requestedMaxAttempts > 0
             ? Math.min(requestedMaxAttempts, intentModels.length)
             : intentModels.length
+        const baseMaxTokens = Math.max(256, Math.floor(Number(requestOptions.maxTokens) || Config.intent_max_tokens || 2048))
+        const validateResponse = typeof requestOptions.validateResponse === 'function' ? requestOptions.validateResponse : null
+        const retryOnTruncatedOrInvalid = requestOptions.retryOnTruncatedOrInvalid === true
         let attempts = 0
         let emptyResponseRetried = false
         for (const modelConfig of intentModels) {
@@ -298,7 +301,7 @@ export class AiClient {
             }
             attempts += 1
             const startTime = Date.now()
-            let result = await this.attemptRequest('chat', payload, provider, modelConfig.model_id, Number(requestOptions.maxTokens) || 1024, 30000, modelConfig, requestOptions)
+            let result = await this.attemptRequest('chat', payload, provider, modelConfig.model_id, baseMaxTokens, 30000, modelConfig, requestOptions)
             if (!result.success
                 && requestOptions.retryOnEmptyResponse === true
                 && !emptyResponseRetried
@@ -313,7 +316,24 @@ export class AiClient {
                         : payload.contents
                 }
                 logger.warn(`[AN0] ↻ 意图重试${traceSuffix} | ${provider.name}/${modelConfig.model_id} 返回空消息，重试一次`)
-                result = await this.attemptRequest('chat', retryPayload, provider, modelConfig.model_id, Number(requestOptions.maxTokens) || 1024, 30000, modelConfig, requestOptions)
+                result = await this.attemptRequest('chat', retryPayload, provider, modelConfig.model_id, baseMaxTokens, 30000, modelConfig, requestOptions)
+            }
+            const isResponseValid = res => {
+                if (!res?.success) return false
+                if (!validateResponse) return true
+                try { return validateResponse(res) === true } catch { return false }
+            }
+            if (result.success && !isResponseValid(result)) {
+                const truncated = result.finishReason === 'length' || result.finishReason === 'max_tokens'
+                if (retryOnTruncatedOrInvalid && truncated && baseMaxTokens < 16384 && !requestOptions.signal?.aborted) {
+                    const expandedTokens = Math.min(16384, Math.max(baseMaxTokens * 2, 2048))
+                    logger.warn(`[AN0] ↻ 意图重试${traceSuffix} | ${provider.name}/${modelConfig.model_id} 输出截断且格式无效，放宽 max_tokens=${expandedTokens} 重试一次`)
+                    result = await this.attemptRequest('chat', payload, provider, modelConfig.model_id, expandedTokens, 30000, modelConfig, requestOptions)
+                }
+                if (result.success && !isResponseValid(result)) {
+                    logger.warn(`[AN0] ↻ 意图切换${traceSuffix} | ${provider.name}/${modelConfig.model_id} 返回内容未通过格式校验${truncated ? '（疑似思考链耗尽上限）' : ''}，尝试下一个候选模型`)
+                    continue
+                }
             }
             const elapsedMs = Date.now() - startTime
             const elapsed = (elapsedMs / 1000).toFixed(2)
@@ -908,6 +928,8 @@ export class AiClient {
                 value.draw_review_after_generate !== undefined ||
                 value.enable_content_safety !== undefined ||
                 value.content_safety_admin_bypass !== undefined ||
+                value.content_safety_max_tokens !== undefined ||
+                value.intent_max_tokens !== undefined ||
                 value.weather_api_key !== undefined ||
                 value.openweathermap_api_key !== undefined
             ))
@@ -1009,6 +1031,8 @@ export class AiClient {
                 Config.draw_review_after_generate = rawConfig.draw_review_after_generate === true
                 Config.enable_content_safety = rawConfig.enable_content_safety !== false
                 Config.content_safety_admin_bypass = rawConfig.content_safety_admin_bypass === true
+                if (rawConfig.content_safety_max_tokens !== undefined) Config.content_safety_max_tokens = rawConfig.content_safety_max_tokens
+                if (rawConfig.intent_max_tokens !== undefined) Config.intent_max_tokens = rawConfig.intent_max_tokens
                 Config.enable_shell_session = rawConfig.enable_shell_session === true
                 Config.enable_group_send = rawConfig.enable_group_send === true
                 Config.enable_group_leave = rawConfig.enable_group_leave === true
@@ -1054,7 +1078,7 @@ export class AiClient {
                 if (this.enableVectorMemory) {
                     logger.info(`[AI-Plugin] 本地向量记忆已启用：模型=${Config.VECTOR_MODEL}, 端口=${Config.VECTOR_SERVER_PORT}`)
                 }
-                logger.info(`[AI-Plugin] 内容安全审核${Config.enable_content_safety ? '已启用' : '已关闭'}，管理员豁免${Config.content_safety_admin_bypass ? '已启用' : '已关闭'}`)
+                logger.info(`[AI-Plugin] 内容安全审核${Config.enable_content_safety ? '已启用' : '已关闭'}，管理员豁免${Config.content_safety_admin_bypass ? '已启用' : '已关闭'}，审核 Token 上限=${Config.content_safety_max_tokens}`)
 
                 // 提取 weather_api_key（高德地图天气查询）
                 this.weatherApiKey = rawConfig.weather_api_key || null

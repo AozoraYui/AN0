@@ -50,6 +50,14 @@ export class ImageHandler extends plugin {
         this.client = global.AIPluginClient
         this.conversationManager = global.AIPluginConversationManager
         this.updateDynamicRule()
+        if (typeof Config.onPresetsChanged === 'function') {
+            if (typeof globalThis.__an0ImagePresetsUnsub === 'function') {
+                try { globalThis.__an0ImagePresetsUnsub() } catch {}
+            }
+            globalThis.__an0ImagePresetsUnsub = Config.onPresetsChanged(() => {
+                this.updateDynamicRule()
+            })
+        }
     }
 
     generateCommandRegex(presets) {
@@ -693,8 +701,6 @@ export class ImageHandler extends plugin {
     }
 
     _savePresets(presets) {
-        const tmpFile = PRESETS_FILE + '.tmp'
-        fs.writeFileSync(tmpFile, yaml.stringify(presets), 'utf8')
-        fs.renameSync(tmpFile, PRESETS_FILE)
+        Config.savePresets(presets, PRESETS_FILE)
     }
 }
