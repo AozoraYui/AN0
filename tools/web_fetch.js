@@ -1,4 +1,4 @@
-import { pluginLogger as logger } from '../utils/plugin_logger.js'
+import { formatLogUrl, pluginLogger as logger } from '../utils/plugin_logger.js'
 /**
  * 网页抓取工具
  * 允许 AI 访问指定 URL 并提取可读文本内容
@@ -6,7 +6,8 @@ import { pluginLogger as logger } from '../utils/plugin_logger.js'
 
 import { toolRegistry } from './registry.js'
 import { assessFetchedContent, classifyWebUrl } from '../utils/web_evidence.js'
-import { assertPublicUrl, createTimeoutSignal, fetchWithProxy, getProxyCandidates, isAbortError, isConfiguredPrivateNetworkUrl, resolveProxyUrl, throwIfAborted } from '../utils/common.js'
+import { assertPublicUrl, classifyWebFetchTarget, createTimeoutSignal, fetchWithProxy, getProxyCandidates, isAbortError, isConfiguredPrivateNetworkUrl, resolveProxyUrl, throwIfAborted } from '../utils/common.js'
+import { isExplicitWebFetchUrl } from '../utils/tool_intent.js'
 import { withLocalBrowserPage } from '../utils/local_browser.js'
 
 const DEFAULT_MAX_CHARS = 16000
@@ -18,6 +19,14 @@ const READER_FAILURE_COOLDOWN_MS = 15 * 60 * 1000
 const MAX_CLIENT_REDIRECTS = 3
 const MAX_RESPONSE_SIZE = 10 * 1024 * 1024 // 10MB
 const HTTP_PROFILE_RETRY_DELAY_MS = 650
+const WEB_FETCH_CACHE_TTL_MS = 3 * 60 * 1000
+const WEB_FETCH_CACHE_MAX_ENTRIES = 32
+const WEB_FETCH_CACHE_MAX_TOTAL_CHARS = 2_000_000
+const TEXT_APPLICATION_MIME_RE = /application\/(?:json|[^;\s]+\+json|xml|[^;\s]+\+xml|javascript|ecmascript|x-javascript|yaml|x-yaml|toml|x-toml|x-sh|x-httpd-php|csv)/i
+const MAX_INLINE_LINKS_PER_PAGE = 40
+const SENSITIVE_QUERY_KEY = /(?:token|api[_-]?key|secret|password|passwd|sig(?:nature)?|authorization|credential)/i
+const pageTextCache = new Map()
+let pageTextCacheCharacters = 0
 const DIRECT_FALLBACK_STATUSES = new Set([407, 502, 504])
 const READER_FIRST_STATUSES = new Set([429, 500, 502, 503, 504])
 const BROWSER_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36'
@@ -78,6 +87,13 @@ function formatDateTime(value) {
     const n = Number(value)
     if (!Number.isFinite(n) || n <= 0) return '未知'
     return new Date(n).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })
+}
+
+function safeWebFetchDiagnostic(value = '') {
+    return String(value || '')
+        .replace(/https?:\/\/[^\s)\]}]+/gi, match => formatLogUrl(match))
+        .replace(/[\r\n\t]+/g, ' ')
+        .slice(0, 240)
 }
 
 function topEntries(obj = {}, limit = 10) {
@@ -176,7 +192,7 @@ async function fetchSparkReport(spark, originalUrl, maxChars = DEFAULT_MAX_CHARS
             signal: createTimeoutSignal(REQUEST_TIMEOUT_MS, signal),
         })
         if (!res.ok) {
-            logger.warn(`[AI-Plugin] WebFetch spark raw 返回非200: ${spark.rawUrl} - ${res.status}`)
+            logger.warn(`[AI-Plugin] WebFetch spark raw 返回非200: ${formatLogUrl(spark.rawUrl)} - ${res.status}`)
             return `\n\n【网页抓取失败】spark 报告 raw 接口 HTTP ${res.status}，可能链接已过期或数据不存在。\n`
         }
         const text = await readResponseTextLimited(res)
@@ -184,14 +200,14 @@ async function fetchSparkReport(spark, originalUrl, maxChars = DEFAULT_MAX_CHARS
         try {
             data = JSON.parse(text)
         } catch {
-            logger.warn(`[AI-Plugin] WebFetch spark raw 非 JSON: ${spark.rawUrl}`)
+            logger.warn(`[AI-Plugin] WebFetch spark raw 非 JSON: ${formatLogUrl(spark.rawUrl)}`)
             return `\n\n【网页抓取失败】spark raw 接口返回的不是 JSON，内容类型可能不兼容。\n`
         }
-        logger.info(`[AI-Plugin] WebFetch 成功(spark raw): ${originalUrl} (${text.length} 字符)`)
+        logger.info(`[AI-Plugin] WebFetch 成功(spark raw): ${formatLogUrl(originalUrl)} (${text.length} 字符)`)
         return formatSparkReport(data, originalUrl, spark.rawUrl, maxChars)
     } catch (err) {
         if (isAbortError(err, signal)) throw err
-        logger.warn(`[AI-Plugin] WebFetch spark raw 请求失败: ${spark.rawUrl} - ${err.message}`)
+        logger.warn(`[AI-Plugin] WebFetch spark raw 请求失败: ${formatLogUrl(spark.rawUrl)} - ${safeWebFetchDiagnostic(err.message)}`)
         return `\n\n【网页抓取失败】spark raw 接口请求出错: ${err.message}\n`
     }
 }
@@ -324,31 +340,21 @@ async function fetchPublicHttp(url, options = {}, maxRedirects = MAX_CLIENT_REDI
     let currentUrl = String(url || '').trim()
     let headers = { ...options.headers }
     for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount++) {
-        const allowPrivate = options.allowConfiguredPrivateNetwork !== false
-        await assertPublicUrl(currentUrl, { allowConfiguredPrivateNetwork: allowPrivate })
-        const rawResponse = await fetchWithProxy(currentUrl, {
+        // 内网授权只从入口传入；公开页面、短链、Reader 和公共 API 不继承全局内网白名单。
+        const response = await fetchWithProxy(currentUrl, {
             ...options,
-            disableProxy: allowPrivate && isConfiguredPrivateNetworkUrl(currentUrl) ? true : options.disableProxy,
-            allowConfiguredPrivateNetwork: allowPrivate,
+            allowConfiguredPrivateNetwork: false,
+            rejectUrlCredentials: true,
             headers,
             redirect: 'manual',
             timeout: options.timeout || REQUEST_TIMEOUT_MS,
-            maxRedirects: 0,
             maxResponseBytes: MAX_RESPONSE_SIZE,
             autoDetectProxy: options.autoDetectProxy !== false,
         })
-        const response = {
-            ...rawResponse,
-            headers: {
-                ...rawResponse.headers,
-                get(name) { return this[String(name || '').toLowerCase()] || null }
-            }
-        }
         const location = response.headers.get('location')
         if (!location || response.status < 300 || response.status >= 400) return response
         if (redirectCount >= maxRedirects) throw new Error(`网页重定向超过 ${maxRedirects} 次`)
         const nextUrl = new URL(location, currentUrl)
-        await assertPublicUrl(nextUrl.toString(), { allowConfiguredPrivateNetwork: options.allowConfiguredPrivateNetwork !== false })
         if (nextUrl.origin !== new URL(currentUrl).origin) {
             headers = Object.fromEntries(Object.entries(headers).filter(([name]) =>
                 !/^(authorization|proxy-authorization|cookie|referer)$/i.test(name)
@@ -388,18 +394,18 @@ export async function fetchHttpWithRecovery(url, options = {}, request = fetchPu
             logger.info(`[AI-Plugin] WebFetch HTTP ${status}，切换请求画像 ${profiles[index + 1].name}，${waitMs}ms 后重试`)
             await waitForRetry(waitMs, signal)
         } catch (err) {
-            if (isAbortError(err, signal)) throw err
+            if (isAbortError(err, signal) || err.code === 'NETWORK_POLICY_BLOCKED') throw err
             lastError = err
             const canTryNextProfile = isRetryableTransportError(err) && index < profiles.length - 1
             if (!canTryNextProfile) break
-            logger.warn(`[AI-Plugin] WebFetch HTTP 请求画像 ${profile.name} 失败，准备切换画像: ${err.message}`)
+            logger.warn(`[AI-Plugin] WebFetch HTTP 请求画像 ${profile.name} 失败，准备切换画像: ${safeWebFetchDiagnostic(err.message)}`)
             await waitForRetry(HTTP_PROFILE_RETRY_DELAY_MS, signal)
         }
     }
 
     // 本地 Mihomo/Clash 端口可能仍在监听但上游暂时不可用；保留一次安全直连兜底。
     const autoProxyOnly = getProxyCandidates({ ...options, autoDetectProxy: false }).length === 0
-    const shouldTryDirect = options.allowDirectFallback !== false && autoProxyOnly
+    const shouldTryDirect = !options.disableProxy && options.allowDirectFallback !== false && autoProxyOnly
         && (Boolean(lastError) || DIRECT_FALLBACK_STATUSES.has(Number(lastResponse?.status)))
         && Boolean(await resolveProxyUrl({ ...options, autoDetectProxy: true }))
     if (shouldTryDirect) {
@@ -412,10 +418,10 @@ export async function fetchHttpWithRecovery(url, options = {}, request = fetchPu
                 disableProxy: true,
                 autoDetectProxy: false,
             })
-            logger.info(`[AI-Plugin] WebFetch 代理路径异常，直连兜底完成: ${url} (HTTP ${response.status})`)
+            logger.info(`[AI-Plugin] WebFetch 代理路径异常，直连兜底完成: ${formatLogUrl(url)} (HTTP ${response.status})`)
             return { response, profile: `${profile.name}+direct`, attempts: attempts + 1 }
         } catch (directError) {
-            if (isAbortError(directError, signal)) throw directError
+            if (isAbortError(directError, signal) || directError.code === 'NETWORK_POLICY_BLOCKED') throw directError
             if (lastError) {
                 lastError = new Error(`代理路径失败: ${lastError.message}；直连兜底失败: ${directError.message}`)
             }
@@ -426,14 +432,243 @@ export async function fetchHttpWithRecovery(url, options = {}, request = fetchPu
     throw lastError || new Error('网页请求失败')
 }
 
+function normalizeCharsetLabel(raw = '') {
+    const label = String(raw || '').trim().toLowerCase().replace(/^["']|["']$/g, '')
+    if (!label) return ''
+    if (label === 'utf8' || label === 'utf-8') return 'utf-8'
+    if (['gbk', 'gb2312', 'gb_2312', 'gb_2312-80', 'gb18030', 'x-gbk', 'cp936', 'ms936'].includes(label)) return 'gb18030'
+    if (['big5', 'big5-hkscs', 'cp950'].includes(label)) return 'big5'
+    if (['shift_jis', 'shift-jis', 'sjis', 'cp932', 'windows-31j'].includes(label)) return 'shift_jis'
+    return label
+}
+
+function detectCharsetFromHeadersAndBytes(contentType = '', buffer = null) {
+    const headerMatch = String(contentType || '').match(/charset\s*=\s*([^;\s]+)/i)
+    const headerCharset = normalizeCharsetLabel(headerMatch?.[1] || '')
+    if (headerCharset) return headerCharset
+    if (buffer && buffer.length > 0) {
+        if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) return 'utf-8'
+        if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) return 'utf-16le'
+        if (buffer.length >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff) return 'utf-16be'
+        const headAscii = buffer.subarray(0, Math.min(buffer.length, 4096)).toString('latin1')
+        const metaMatch = headAscii.match(/<meta[^>]+charset\s*=\s*["']?([a-z0-9_-]+)/i)
+            || headAscii.match(/<meta[^>]+content\s*=\s*["'][^"']*charset\s*=\s*([a-z0-9_-]+)/i)
+            || headAscii.match(/<\?xml[^>]+encoding\s*=\s*["']([a-z0-9_-]+)/i)
+        const metaCharset = normalizeCharsetLabel(metaMatch?.[1] || '')
+        if (metaCharset) return metaCharset
+    }
+    return 'utf-8'
+}
+
+export function decodeResponseBuffer(buffer, contentType = '') {
+    const bytes = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || [])
+    if (bytes.length === 0) return ''
+    const charset = detectCharsetFromHeadersAndBytes(contentType, bytes)
+    if (charset === 'utf-8') {
+        const utf8Text = bytes.toString('utf8')
+        // Heuristic fallback: if UTF-8 produced many replacement chars and bytes look like GBK/GB18030, retry with gb18030
+        const badCount = (utf8Text.match(/\uFFFD/g) || []).length
+        if (badCount >= 4 && badCount / Math.max(1, utf8Text.length) >= 0.02) {
+            try {
+                const gbText = new TextDecoder('gb18030', { fatal: false }).decode(bytes)
+                const gbBad = (gbText.match(/\uFFFD/g) || []).length
+                if (gbBad < badCount / 2) return gbText
+            } catch {}
+        }
+        return utf8Text
+    }
+    try {
+        return new TextDecoder(charset, { fatal: false }).decode(bytes)
+    } catch {
+        return bytes.toString('utf8')
+    }
+}
+
 async function readResponseTextLimited(response, maxBytes = MAX_RESPONSE_SIZE) {
     const declaredLength = Number(response?.headers?.get?.('content-length'))
     if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
         throw new Error(`响应体超过 ${maxBytes} 字节上限`)
     }
+    const contentType = response?.headers?.get?.('content-type') || ''
+    if (typeof response?.arrayBuffer === 'function') {
+        const raw = await response.arrayBuffer()
+        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
+        if (buf.length > maxBytes) throw new Error(`响应体超过 ${maxBytes} 字节上限`)
+        return decodeResponseBuffer(buf, contentType)
+    }
     const text = await response.text()
     if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error(`响应体超过 ${maxBytes} 字节上限`)
     return text
+}
+
+function isCacheableWebUrl(url) {
+    if (url.length > 8192) return false
+    const parsed = new URL(url)
+    return !parsed.username && !parsed.password && ![...parsed.searchParams.keys()].some(key => SENSITIVE_QUERY_KEY.test(key))
+}
+
+function applyWebCachePolicy(view, response) {
+    const control = response.headers.get('cache-control') || ''
+    // Gitea 等私有页面只为同一账号保留当前阅读快照。重新打开时重新请求，no-store 不留副本。
+    if (/\b(?:private|no-cache|must-revalidate)\b/i.test(control)) view.resumeOnly = true
+    if (/\bno-store\b/i.test(control) || (view.resumeOnly && !view.readerId)) {
+        removeCachedWebFetch(view.cacheKey)
+        view.cacheKey = ''
+    }
+}
+
+function removeCachedWebFetch(key) {
+    const entry = pageTextCache.get(key)
+    if (!entry) return
+    clearTimeout(entry.timer)
+    pageTextCacheCharacters = Math.max(0, pageTextCacheCharacters - entry.fullText.length)
+    pageTextCache.delete(key)
+}
+
+function getCachedWebFetch(key) {
+    const entry = pageTextCache.get(key)
+    if (!entry) return null
+    if (Date.now() > entry.expiresAt) {
+        removeCachedWebFetch(key)
+        return null
+    }
+    // LRU touch
+    pageTextCache.delete(key)
+    pageTextCache.set(key, entry)
+    return entry
+}
+
+function setCachedWebFetch(key, entry) {
+    if (!key || !entry || typeof entry.fullText !== 'string') return
+    const chars = entry.fullText.length
+    removeCachedWebFetch(key)
+    if (!chars || chars > WEB_FETCH_CACHE_MAX_TOTAL_CHARS) return
+    while (pageTextCache.size >= WEB_FETCH_CACHE_MAX_ENTRIES || pageTextCacheCharacters + chars > WEB_FETCH_CACHE_MAX_TOTAL_CHARS) {
+        const oldestKey = pageTextCache.keys().next().value
+        if (oldestKey === undefined) break
+        removeCachedWebFetch(oldestKey)
+    }
+    const timer = setTimeout(() => removeCachedWebFetch(key), WEB_FETCH_CACHE_TTL_MS)
+    timer.unref()
+    pageTextCache.set(key, {
+        ...entry,
+        timer,
+        expiresAt: Date.now() + WEB_FETCH_CACHE_TTL_MS
+    })
+    pageTextCacheCharacters += chars
+}
+
+export function clearWebFetchCacheForTests() {
+    for (const key of pageTextCache.keys()) removeCachedWebFetch(key)
+}
+
+export function sliceOrSearchWebContent(fullText = '', options = {}) {
+    const source = String(fullText || '')
+    const totalChars = source.length
+    const maxChars = Math.max(500, Math.min(40000, Math.floor(Number(options.maxChars) || DEFAULT_MAX_CHARS)))
+    const rawOffset = Math.max(0, Math.floor(Number(options.offset) || 0))
+    const query = String(options.query || '').trim().slice(0, 240)
+
+    if (query) {
+        const tokens = [...new Set(query.toLowerCase().split(/\s+/).filter(Boolean))].slice(0, 6)
+        const lines = source.split('\n')
+        const matchedLineIndices = []
+        for (let i = 0; i < lines.length; i++) {
+            const lower = lines[i].toLowerCase()
+            if (tokens.some(token => lower.includes(token))) {
+                matchedLineIndices.push(i)
+            }
+        }
+        if (matchedLineIndices.length === 0) {
+            const previewLen = Math.min(maxChars, Math.max(1200, Math.floor(maxChars * 0.4)))
+            return {
+                text: `（页内未命中关键词「${query}」，以下展示正文前段概览）\n${truncateContent(source, previewLen)}`,
+                truncated: totalChars > previewLen,
+                offset: 0,
+                nextOffset: totalChars > previewLen ? previewLen : null,
+                matchedCount: 0
+            }
+        }
+        // Merge context windows around matched lines
+        const windows = []
+        const contextLines = 3
+        for (const idx of matchedLineIndices) {
+            const start = Math.max(0, idx - contextLines)
+            const end = Math.min(lines.length - 1, idx + contextLines)
+            const prev = windows[windows.length - 1]
+            if (prev && start <= prev.end + 1) {
+                prev.end = Math.max(prev.end, end)
+            } else {
+                windows.push({ start, end, firstMatch: idx })
+            }
+        }
+        const chunks = []
+        let used = 0
+        let truncated = false
+        // 页首概览独立于匹配窗口，避免短正文重复。
+        const headSummary = lines.slice(0, 4).join('\n').trim()
+        if (headSummary && windows[0]?.start >= 4 && headSummary.length <= Math.floor(maxChars * 0.25)) {
+            chunks.push(headSummary)
+            used += headSummary.length + 8
+        }
+        for (const win of windows) {
+            const block = lines.slice(win.start, win.end + 1).join('\n')
+            if (!block) continue
+            const piece = `[行 ${win.start + 1}-${win.end + 1}]\n${block}`
+            const remaining = Math.max(0, maxChars - used)
+            if (remaining <= 0) {
+                truncated = true
+                break
+            }
+            if (piece.length > remaining) {
+                // 代码、压缩 JSON 等可能只有一行：截取命中点附近，不能只返回行首。
+                const matchLine = lines[win.firstMatch].toLowerCase()
+                const matchColumn = Math.min(...tokens.map(token => matchLine.indexOf(token)).filter(pos => pos >= 0))
+                const matchPos = lines.slice(win.start, win.firstMatch).reduce((sum, line) => sum + line.length + 1, 0) + matchColumn
+                const label = `[行 ${win.firstMatch + 1} 附近]\n`
+                const size = remaining - label.length
+                if (size >= Math.min(240, block.length)) {
+                    const start = Math.max(0, Math.min(matchPos - Math.floor(size / 3), block.length - size))
+                    chunks.push(label + block.slice(start, start + size))
+                }
+                truncated = true
+                break
+            }
+            chunks.push(piece)
+            used += piece.length + 6
+        }
+        return {
+            text: `（页内关键词「${query}」共命中 ${matchedLineIndices.length} 行，返回 ${chunks.length} 段上下文）\n\n${chunks.join('\n\n---\n\n')}${truncated ? '\n...(更多命中已截断，可收窄 query 或使用 offset 分段读取)' : ''}`,
+            truncated,
+            offset: 0,
+            nextOffset: null,
+            matchedCount: matchedLineIndices.length
+        }
+    }
+
+    if (rawOffset >= totalChars && totalChars > 0) {
+        return {
+            text: `（offset=${rawOffset} 已超出正文总长度 ${totalChars} 字符，无更多内容）`,
+            truncated: false,
+            offset: rawOffset,
+            nextOffset: null,
+            matchedCount: null
+        }
+    }
+
+    const slice = source.slice(rawOffset, rawOffset + maxChars)
+    const endPos = rawOffset + slice.length
+    const hasMore = endPos < totalChars
+    const footer = hasMore
+        ? `\n...(已截断：当前展示第 ${rawOffset + 1}-${endPos} / 共 ${totalChars} 字符；如需继续阅读后半段，请带 offset=${endPos} 或 query 关键词再次调用 web_fetch)`
+        : (rawOffset > 0 ? `\n...(已到达正文末尾：第 ${rawOffset + 1}-${endPos} / 共 ${totalChars} 字符)` : '')
+    return {
+        text: slice + footer,
+        truncated: hasMore,
+        offset: rawOffset,
+        nextOffset: hasMore ? endPos : null,
+        matchedCount: null
+    }
 }
 
 export async function canUseReaderFallback(rawUrl, options = {}) {
@@ -442,8 +677,7 @@ export async function canUseReaderFallback(rawUrl, options = {}) {
         if (!/^https?:$/i.test(u.protocol)) return false
         if (u.username || u.password) return false
         if (u.hostname === 'r.jina.ai' || u.hostname.endsWith('.jina.ai')) return false
-        const sensitiveKeys = /(token|access[_-]?token|api[_-]?key|secret|password|passwd|sig(?:nature)?|authorization|credential)/i
-        if ([...u.searchParams.keys()].some(key => sensitiveKeys.test(key))) return false
+        if ([...u.searchParams.keys()].some(key => SENSITIVE_QUERY_KEY.test(key))) return false
         await assertPublicUrl(rawUrl, {
             allowPrivateNetwork: false,
             allowConfiguredPrivateNetwork: false,
@@ -455,7 +689,7 @@ export async function canUseReaderFallback(rawUrl, options = {}) {
     }
 }
 
-async function fetchWebPageWithReader(url, maxChars = DEFAULT_MAX_CHARS, reason = '常规抓取失败', signal) {
+async function fetchWebPageWithReader(url, reason = '常规抓取失败', signal) {
     if (!await canUseReaderFallback(url)) {
         return { ok: false, error: 'Reader 降级已跳过：目标是本地/内网地址或不适合交给外部文本化服务' }
     }
@@ -477,7 +711,7 @@ async function fetchWebPageWithReader(url, maxChars = DEFAULT_MAX_CHARS, reason 
     }
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`
     try {
-        logger.info(`[AI-Plugin] WebFetch: 启用 Reader 文本降级，原因=${reason}，URL=${url}`)
+        logger.info(`[AI-Plugin] WebFetch: 启用 Reader 文本降级，原因=${safeWebFetchDiagnostic(reason)}，URL=${formatLogUrl(url)}`)
         const res = await fetchPublicHttp(readerUrl, {
             method: 'GET',
             headers,
@@ -491,8 +725,7 @@ async function fetchWebPageWithReader(url, maxChars = DEFAULT_MAX_CHARS, reason 
         if (!res.ok) {
             return { ok: false, error: `Reader 服务 HTTP ${res.status}` }
         }
-        let text = await readResponseTextLimited(res)
-        text = htmlToText(text)
+        const text = (await readResponseTextLimited(res)).trim()
         if (!text.trim()) {
             return { ok: false, error: 'Reader 服务未返回可读文本' }
         }
@@ -500,28 +733,22 @@ async function fetchWebPageWithReader(url, maxChars = DEFAULT_MAX_CHARS, reason 
             return { ok: false, error: 'Reader 服务返回的仍像验证页/反爬页' }
         }
         readerUnavailableUntil = 0
-        const originalLen = text.length
-        text = truncateContent(text, maxChars)
-        logger.info(`[AI-Plugin] WebFetch Reader 降级成功: ${url} (${originalLen} 字符, 返回 ${text.length} 字符)`)
-        return {
-            ok: true,
-            content: `\n\n【网页内容「${url}」(Reader 文本降级, ${originalLen} 字符)：】\n${text}\n【网页内容结束】\n`
-        }
+        return { ok: true, fullText: text, label: 'Reader 文本降级', finalUrl: url }
     } catch (err) {
         if (isAbortError(err, signal)) throw err
         if (isRetryableTransportError(err)) {
             readerUnavailableUntil = Date.now() + READER_FAILURE_COOLDOWN_MS
         }
-        logger.warn(`[AI-Plugin] WebFetch Reader 降级失败: ${url} - ${err.message}`)
+        logger.warn(`[AI-Plugin] WebFetch Reader 降级失败: ${formatLogUrl(url)} - ${safeWebFetchDiagnostic(err.message)}`)
         return { ok: false, error: err.message }
     }
 }
 
-async function tryBrowserThenReader(url, maxChars, reason, signal, options = {}) {
-    const browserResult = await fetchWebPageWithBrowser(url, maxChars, reason, signal, options)
+async function tryBrowserThenReader(url, reason, signal, options = {}) {
+    const browserResult = await fetchWebPageWithBrowser(url, reason, signal, options)
     if (browserResult.ok) return browserResult
 
-    const readerResult = await fetchWebPageWithReader(url, maxChars, `${reason}；浏览器降级失败: ${browserResult.error}`, signal)
+    const readerResult = await fetchWebPageWithReader(url, `${reason}；浏览器降级失败: ${browserResult.error}`, signal)
     if (readerResult.ok) return readerResult
 
     return {
@@ -530,16 +757,16 @@ async function tryBrowserThenReader(url, maxChars, reason, signal, options = {})
     }
 }
 
-async function tryReaderThenBrowser(url, maxChars, reason, signal, options = {}) {
+async function tryReaderThenBrowser(url, reason, signal, options = {}) {
     const apiKey = process.env.JINA_API_KEY || process.env.JINA_READER_API_KEY
     const hasProxy = Boolean(await resolveProxyUrl({ autoDetectProxy: true }))
     if (!hasProxy && !apiKey) {
-        return tryBrowserThenReader(url, maxChars, reason, signal, options)
+        return tryBrowserThenReader(url, reason, signal, options)
     }
-    const readerResult = await fetchWebPageWithReader(url, maxChars, reason, signal)
+    const readerResult = await fetchWebPageWithReader(url, reason, signal)
     if (readerResult.ok) return readerResult
 
-    const browserResult = await fetchWebPageWithBrowser(url, maxChars, `${reason}；Reader 文本降级失败: ${readerResult.error}`, signal, options)
+    const browserResult = await fetchWebPageWithBrowser(url, `${reason}；Reader 文本降级失败: ${readerResult.error}`, signal, options)
     if (browserResult.ok) return browserResult
 
     return {
@@ -548,13 +775,13 @@ async function tryReaderThenBrowser(url, maxChars, reason, signal, options = {})
     }
 }
 
-async function fetchWebPageWithBrowser(url, maxChars = DEFAULT_MAX_CHARS, reason = 'HTTP 抓取失败', signal, options = {}) {
+async function fetchWebPageWithBrowser(url, reason = 'HTTP 抓取失败', signal, options = {}) {
     throwIfAborted(signal)
     const navTimeoutMs = Math.max(4000, Math.min(BROWSER_TIMEOUT_MS, Number(options.browserTimeoutMs) || BROWSER_TIMEOUT_MS))
-    const allowConfiguredPrivateNetwork = options.allowConfiguredPrivateNetwork !== false
+    const approvedPrivateOrigins = options.approvedPrivateOrigins
     try {
         const run = await withLocalBrowserPage(async (page, { provider }) => {
-            logger.info(`[AI-Plugin] WebFetch: 启用本地浏览器降级 (${provider})，原因=${reason}，URL=${url}`)
+            logger.info(`[AI-Plugin] WebFetch: 启用本地浏览器降级 (${provider})，原因=${safeWebFetchDiagnostic(reason)}，URL=${formatLogUrl(url)}`)
             const res = await page.goto(url, {
                 waitUntil: 'domcontentloaded',
                 timeout: navTimeoutMs,
@@ -620,7 +847,7 @@ async function fetchWebPageWithBrowser(url, maxChars = DEFAULT_MAX_CHARS, reason
             })
 
             if (data.url && /^https?:\/\//i.test(data.url)) {
-                await assertPublicUrl(data.url, { allowConfiguredPrivateNetwork })
+                await assertPublicUrl(data.url, { approvedPrivateOrigins, rejectUrlCredentials: true })
             }
 
             const text = normalizePlainText(data.text || '')
@@ -631,21 +858,18 @@ async function fetchWebPageWithBrowser(url, maxChars = DEFAULT_MAX_CHARS, reason
                 return { ok: false, error: '目标站点仍要求人机验证/登录或返回反爬页面' }
             }
 
-            const originalLen = text.length
-            const finalText = truncateContent(text, maxChars)
-            logger.info(`[AI-Plugin] WebFetch 本地浏览器降级成功: ${url} (${originalLen} 字符, 返回 ${finalText.length} 字符)`)
             const status = res?.status ? `HTTP ${res.status()}` : 'HTTP 状态未知'
-            const titleLine = data.title ? `标题：${data.title}\n` : ''
-            const finalUrlLine = data.url && data.url !== url ? `最终地址：${data.url}\n` : ''
             return {
                 ok: true,
-                content: `\n\n【网页内容「${url}」(浏览器渲染, ${status}, ${originalLen} 字符)：】\n${titleLine}${finalUrlLine}${finalText}\n【网页内容结束】\n`
+                fullText: data.title ? `标题：${data.title}\n${text}` : text,
+                finalUrl: data.url || url,
+                label: `浏览器渲染, ${status}`
             }
         }, {
             userAgent: BROWSER_USER_AGENT,
             blockResources: ['image', 'media', 'font'],
             validateSubrequests: true,
-            allowConfiguredPrivateNetwork,
+            approvedPrivateOrigins,
             timeoutMs: navTimeoutMs,
             signal
         })
@@ -655,7 +879,7 @@ async function fetchWebPageWithBrowser(url, maxChars = DEFAULT_MAX_CHARS, reason
         return run.result || { ok: false, error: '浏览器未返回页面内容' }
     } catch (err) {
         if (isAbortError(err, signal)) throw err
-        logger.warn(`[AI-Plugin] WebFetch 本地浏览器降级失败: ${url} - ${err.message}`)
+        logger.warn(`[AI-Plugin] WebFetch 本地浏览器降级失败: ${formatLogUrl(url)} - ${safeWebFetchDiagnostic(err.message)}`)
         return { ok: false, error: err.message }
     }
 }
@@ -687,7 +911,7 @@ async function resolveBiliShortLink(rawUrl, signal) {
         try {
             const fu = new URL(finalUrl)
             // 仅保留路径，剥离 spm_id_from 等跟踪 query
-            if (fu.hostname.includes('bilibili.com')) {
+            if (fu.hostname === 'bilibili.com' || fu.hostname.endsWith('.bilibili.com')) {
                 return `${fu.origin}${fu.pathname}`
             }
             return finalUrl
@@ -696,7 +920,7 @@ async function resolveBiliShortLink(rawUrl, signal) {
         }
     } catch (err) {
         if (isAbortError(err, signal)) throw err
-        logger.warn(`[AI-Plugin] B站短链还原失败: ${rawUrl} - ${err.message}`)
+        logger.warn(`[AI-Plugin] B站短链还原失败: ${formatLogUrl(rawUrl)} - ${safeWebFetchDiagnostic(err.message)}`)
         return rawUrl
     }
 }
@@ -791,7 +1015,7 @@ function formatGitHubJson(kind, json) {
  * 通过 GitHub API/raw 抓取，带 429 退避重试与可选 token
  * 列表类资源（commits/issues/pulls/releases）自动跟随 Link 头翻页，拉取全部数据
  */
-export async function fetchGitHubApi(gh, originalUrl, maxChars, signal, requestHttp = fetchPublicHttp) {
+export async function fetchGitHubApi(gh, originalUrl, maxChars, signal, requestHttp = fetchPublicHttp, viewOptions = {}) {
     const isRaw = gh.kind === 'raw'
     const headers = {
         'User-Agent': 'AI-Plugin-WebFetch',
@@ -799,7 +1023,7 @@ export async function fetchGitHubApi(gh, originalUrl, maxChars, signal, requestH
     }
     if (!isRaw) headers['X-GitHub-Api-Version'] = '2022-11-28'
     // 可选：配置 GITHUB_TOKEN 环境变量可大幅提高速率上限（匿名 60 次/小时 → 5000 次/小时）
-    const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN
+    const token = viewOptions.allowGitHubToken === true ? (process.env.GITHUB_TOKEN || process.env.GH_TOKEN) : ''
     if (token && !isRaw) headers['Authorization'] = `Bearer ${token}`
 
     // 单次请求（含限流退避重试）。成功返回 {body, res}；失败返回 {error}
@@ -815,7 +1039,7 @@ export async function fetchGitHubApi(gh, originalUrl, maxChars, signal, requestH
                 })
             } catch (err) {
                 if (isAbortError(err, signal)) throw err
-                logger.warn(`[AI-Plugin] WebFetch GitHub API 请求失败: ${url} - ${err.message}`)
+                logger.warn(`[AI-Plugin] WebFetch GitHub API 请求失败: ${formatLogUrl(url)} - ${safeWebFetchDiagnostic(err.message)}`)
                 return { error: `\n\n【网页抓取失败】GitHub 请求出错: ${err.message}\n` }
             }
 
@@ -827,7 +1051,7 @@ export async function fetchGitHubApi(gh, originalUrl, maxChars, signal, requestH
                 if (!quotaExhausted && attempt < maxRetries) {
                     const waitMs = retryAfter > 0 ? Math.min(retryAfter * 1000, 8000) : (attempt + 1) * 2000
                     logger.warn(`[AI-Plugin] WebFetch GitHub API ${res.status}（剩余配额 ${remaining}），${waitMs}ms 后重试 (${attempt + 1}/${maxRetries})`)
-                    await new Promise(r => setTimeout(r, waitMs))
+                    await waitForRetry(waitMs, signal)
                     continue
                 }
                 let resetHint = ''
@@ -835,12 +1059,12 @@ export async function fetchGitHubApi(gh, originalUrl, maxChars, signal, requestH
                     const mins = Math.max(Math.ceil((reset * 1000 - Date.now()) / 60000), 1)
                     resetHint = `约 ${mins} 分钟后恢复。`
                 }
-                logger.warn(`[AI-Plugin] WebFetch GitHub API ${res.status}（剩余配额 ${remaining}）: ${url}`)
+                logger.warn(`[AI-Plugin] WebFetch GitHub API ${res.status}（剩余配额 ${remaining}）: ${formatLogUrl(url)}`)
                 return { error: `\n\n【网页抓取失败】GitHub 触发频率限制（HTTP ${res.status}，剩余配额 ${remaining ?? '未知'}）。匿名访问每小时仅 60 次，${resetHint}如需更高配额（5000 次/小时），可在服务器配置 GITHUB_TOKEN 环境变量。\n` }
             }
 
             if (!res.ok) {
-                logger.warn(`[AI-Plugin] WebFetch GitHub API 返回非200: ${url} - ${res.status}`)
+                logger.warn(`[AI-Plugin] WebFetch GitHub API 返回非200: ${formatLogUrl(url)} - ${res.status}`)
                 return { error: `\n\n【网页抓取失败】GitHub API HTTP ${res.status}\n` }
             }
 
@@ -884,16 +1108,18 @@ export async function fetchGitHubApi(gh, originalUrl, maxChars, signal, requestH
             const link = r.res.headers.get('link') || ''
             const m = link.match(/<([^>]+)>;\s*rel="next"/)
             url = m ? m[1] : null
-            if (!url && pages >= MAX_PAGES) truncatedByLimit = true
+            if (url && !url.startsWith('https://api.github.com/')) {
+                truncatedByLimit = true
+                break
+            }
         }
         if (url && pages >= MAX_PAGES) truncatedByLimit = true
 
         const text = formatGitHubJson(gh.kind, JSON.stringify(all))
-        const originalLen = text.length
-        let finalText = text.length > maxChars ? text.slice(0, maxChars) + '\n...(内容过长已截断)' : text
-        const note = truncatedByLimit ? `（注意：数据量较大，已达抓取上限，可能未覆盖最早的记录）` : ''
-        logger.info(`[AI-Plugin] WebFetch 成功(GitHub ${gh.kind}): ${originalUrl} 共 ${all.length} 条，${pages} 页 (${originalLen} 字符)`)
-        return `\n\n【GitHub 内容「${originalUrl}」(${gh.kind}, 共 ${all.length} 条${note}, ${originalLen} 字符)】：\n${finalText}\n【GitHub 内容结束】\n`
+        const note = truncatedByLimit ? '，已截断，未覆盖所有记录' : ''
+        return renderWebDocument(originalUrl, {
+            fullText: text, label: `GitHub ${gh.kind}, 共 ${all.length} 条${note}`
+        }, { ...viewOptions, maxChars })
     }
 
     // 非列表资源（repo/commit/raw）：单次请求
@@ -905,7 +1131,7 @@ export async function fetchGitHubApi(gh, originalUrl, maxChars, signal, requestH
         try { repoData = JSON.parse(r.body) } catch {}
         const owner = repoData?.owner?.login || repoData?.full_name?.split('/')[0]
         const repo = repoData?.name || repoData?.full_name?.split('/')[1]
-        if (owner && repo && maxChars > 1500) {
+        if (owner && repo && (maxChars > 1500 || viewOptions.query || viewOptions.offset)) {
             const readme = await requestOnce(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/readme`)
             if (!readme.error) {
                 try {
@@ -916,24 +1142,20 @@ export async function fetchGitHubApi(gh, originalUrl, maxChars, signal, requestH
                     if (readmeText.trim()) text += '\nREADME:\n' + readmeText
                     else text += '\nREADME: GitHub API 未返回可读取正文。'
                 } catch {
-                    logger.debug(`[AI-Plugin] WebFetch GitHub README 解析失败: ${originalUrl}`)
+                    logger.debug(`[AI-Plugin] WebFetch GitHub README 解析失败: ${formatLogUrl(originalUrl)}`)
                 }
             } else {
-                logger.debug(`[AI-Plugin] WebFetch GitHub README 不可用，仅返回仓库元信息: ${originalUrl}`)
+                logger.debug(`[AI-Plugin] WebFetch GitHub README 不可用，仅返回仓库元信息: ${formatLogUrl(originalUrl)}`)
                 text += '\nREADME: 当前不可用，本次只返回仓库元信息。'
             }
         }
     }
-    const originalLen = text.length
-    const finalText = text.length > maxChars ? text.slice(0, maxChars) + '\n...(已截断)' : text
-    logger.info(`[AI-Plugin] WebFetch 成功(GitHub ${gh.kind}): ${originalUrl} (${originalLen} 字符)`)
-    return `\n\n【GitHub 内容「${originalUrl}」(${gh.kind}, ${originalLen} 字符)】：\n${finalText}\n【GitHub 内容结束】\n`
+    const cacheKey = gh.kind === 'repo' && maxChars <= 1500 && !viewOptions.query && !viewOptions.offset
+        ? '' : viewOptions.cacheKey
+    return renderWebDocument(originalUrl, { fullText: text, label: `GitHub ${gh.kind}` }, { ...viewOptions, maxChars, cacheKey })
 }
 
-/**
- * 简单 HTML → 纯文本转换
- * 去标签、解码实体、压缩空白
- */
+// 已经是可见文本时仅整理空白，不能再按 HTML 剥除泛型等尖括号内容。
 export function normalizePlainText(raw) {
     let text = String(raw || '')
     text = text.replace(/\r\n?/g, '\n')
@@ -943,40 +1165,8 @@ export function normalizePlainText(raw) {
     return text.replace(/^\n+/, '').replace(/\n+$/, '')
 }
 
-export function htmlToText(html) {
-    let text = String(html || '')
-
-    // 移除 HTML 注释
-    text = text.replace(/<!--[\s\S]*?-->/g, '')
-
-    // 移除不可见标签及其内容
-    text = text.replace(/<(script|style|noscript|template|iframe|object|embed|svg|head|nav|footer|header|aside|form|select|option|canvas)[\s>][\s\S]*?<\/\1>/gi, '')
-    text = text.replace(/<(script|style|noscript|template|iframe|object|embed|svg|head|nav|footer|header|aside|input)[\s>][^>]*\/?>/gi, '')
-
-    // 剥离隐藏元素（hidden / aria-hidden="true" / display:none / visibility:hidden），防范不可见文本提示词注入
-    const hiddenBlockPattern = /<([a-z][a-z0-9]*)\b[^>]*(?:\bhidden\b|aria-hidden\s*=\s*["']true["']|style\s*=\s*["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))[^"']*["'])[^>]*>[\s\S]*?<\/\1>/gi
-    for (let pass = 0; pass < 3; pass++) {
-        const next = text.replace(hiddenBlockPattern, '')
-        if (next === text) break
-        text = next
-    }
-
-    // 保留基本结构：标题与列表项
-    text = text.replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_, level, inner) => `\n${'#'.repeat(Number(level) || 2)} ${inner}\n`)
-    text = text.replace(/<li[^>]*>/gi, '\n- ')
-    text = text.replace(/<\/li>/gi, '')
-    text = text.replace(/<t[dh][^>]*>/gi, ' | ')
-    text = text.replace(/<\/tr>/gi, ' |\n')
-
-    // 块级元素 → 换行
-    text = text.replace(/<\/?(div|p|br|tr|table|section|article|blockquote|pre|hr|dl|dt|dd|figure|figcaption|main|details|summary|fieldset|legend|address)[^>]*>/gi, '\n')
-    text = text.replace(/<br[^>]*>/gi, '\n')
-
-    // 去除所有剩余标签
-    text = text.replace(/<[^>]*>/g, '')
-
-    // 解码 HTML 实体
-    text = text
+function decodeHtmlEntities(input = '') {
+    return String(input || '')
         .replace(/&amp;/g, '&')
         .replace(/&lt;/g, '<')
         .replace(/&gt;/g, '>')
@@ -987,6 +1177,9 @@ export function htmlToText(html) {
         .replace(/&ensp;/g, ' ')
         .replace(/&emsp;/g, ' ')
         .replace(/&middot;/g, '·')
+        .replace(/&mdash;/g, '—')
+        .replace(/&ndash;/g, '–')
+        .replace(/&hellip;/g, '…')
         .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
             const code = parseInt(hex, 16)
             return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ''
@@ -995,6 +1188,128 @@ export function htmlToText(html) {
             const code = parseInt(dec, 10)
             return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ''
         })
+}
+
+function extractHtmlHeadMetadata(rawHtml = '') {
+    const source = String(rawHtml || '')
+    const titleMatch = source.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)
+    const title = titleMatch ? normalizePlainText(decodeHtmlEntities(titleMatch[1].replace(/<[^>]*>/g, ''))) : ''
+    let description = ''
+    for (const tag of source.match(/<meta\b[^>]*>/gi) || []) {
+        if (!/(?:name|property)\s*=\s*["'](?:description|og:description|twitter:description)["']/i.test(tag)) continue
+        const content = tag.match(/content\s*=\s*["']([^"']+)["']/i)?.[1]
+            || tag.match(/content\s*=\s*([^\s>]+)/i)?.[1]
+            || ''
+        const cleaned = normalizePlainText(decodeHtmlEntities(content))
+        if (cleaned.length > description.length) description = cleaned
+    }
+    return { title, description }
+}
+
+function extractPreferredMainHtml(cleanedHtml = '') {
+    const candidates = []
+    for (const tag of ['article', 'main']) {
+        const re = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\/${tag}>`, 'gi')
+        for (const match of cleanedHtml.matchAll(re)) {
+            if (match[1]) candidates.push(match[1])
+        }
+    }
+    if (candidates.length === 0) return cleanedHtml
+    const best = candidates.sort((a, b) => b.length - a.length)[0]
+    const bestPlainLen = best.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().length
+    const wholePlainLen = cleanedHtml.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().length
+    if (bestPlainLen >= 220 && bestPlainLen >= wholePlainLen * 0.35) {
+        return best
+    }
+    return cleanedHtml
+}
+
+export function htmlToText(html, options = {}) {
+    const rawHtml = String(html || '')
+    const baseUrl = typeof options === 'string' ? options : String(options?.baseUrl || '')
+    const includeMetadata = options?.includeMetadata === true
+    const preserveLinks = options?.preserveLinks !== false && Boolean(baseUrl)
+    const meta = includeMetadata ? extractHtmlHeadMetadata(rawHtml) : { title: '', description: '' }
+
+    let text = rawHtml
+
+    // 移除 HTML 注释
+    text = text.replace(/<!--[\s\S]*?-->/g, '')
+
+    // 移除不可见标签及其内容
+    text = text.replace(/<(script|style|noscript|template|iframe|object|embed|svg|head|nav|footer|header|aside|form|select|option|canvas|dialog)[\s>][\s\S]*?<\/\1>/gi, '')
+    text = text.replace(/<(script|style|noscript|template|iframe|object|embed|svg|head|nav|footer|header|aside|input)[\s>][^>]*\/?>/gi, '')
+
+    // 剥离隐藏元素（hidden / aria-hidden="true" / display:none / visibility:hidden / modal dialog），防范不可见文本提示词注入与弹窗噪音
+    const hiddenBlockPattern = /<([a-z][a-z0-9]*)\b[^>]*(?:\bhidden\b|aria-hidden\s*=\s*["']true["']|role\s*=\s*["']dialog["']|style\s*=\s*["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))[^"']*["'])[^>]*>[\s\S]*?<\/\1>/gi
+    for (let pass = 0; pass < 3; pass++) {
+        const next = text.replace(hiddenBlockPattern, '')
+        if (next === text) break
+        text = next
+    }
+
+    // 优先抽取主阅读区（article / main），剥离侧边栏与杂项外壳
+    text = extractPreferredMainHtml(text)
+
+    // 保护 <pre> 代码块，保留缩进与换行
+    const codePlaceholders = []
+    text = text.replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, (_, inner) => {
+        const langMatch = inner.match(/<code\b[^>]*class\s*=\s*["'][^"']*(?:language-|lang-)([a-z0-9_+#.-]+)/i)
+        const lang = langMatch?.[1] || ''
+        const codeText = decodeHtmlEntities(inner.replace(/<[^>]*>/g, '')).replace(/\r\n?/g, '\n').trim()
+        if (!codeText) return '\n'
+        const idx = codePlaceholders.length
+        codePlaceholders.push(`\n\`\`\`${lang}\n${codeText}\n\`\`\`\n`)
+        return `\n__AN0_CODE_BLOCK_${idx}__\n`
+    })
+
+    // 内联 <a> 链接按需保留为 Markdown 链接（仅 http/https，去重限数，方便 AI 继续跟进下一跳页面）
+    if (preserveLinks) {
+        let linkCount = 0
+        const seenLinkTargets = new Set()
+        text = text.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (full, attrs, inner) => {
+            const label = normalizePlainText(decodeHtmlEntities(inner.replace(/<[^>]*>/g, ' ')))
+            if (!label) return ''
+            const href = attrs.match(/href\s*=\s*["']([^"']+)["']/i)?.[1]
+                || attrs.match(/href\s*=\s*([^\s>]+)/i)?.[1]
+                || ''
+            if (!href || /^(?:#|javascript:|mailto:|tel:|data:)/i.test(href.trim())) return label
+            let resolved = ''
+            try {
+                const parsed = new URL(decodeHtmlEntities(href.trim()), baseUrl)
+                if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return label
+                if ([...parsed.searchParams.keys()].some(key => SENSITIVE_QUERY_KEY.test(key))) return label
+                parsed.hash = ''
+                resolved = parsed.toString()
+            } catch {
+                return label
+            }
+            if (resolved === baseUrl || label === resolved || label.length > 90 || linkCount >= MAX_INLINE_LINKS_PER_PAGE) {
+                return label
+            }
+            if (seenLinkTargets.has(resolved)) return label
+            seenLinkTargets.add(resolved)
+            linkCount++
+            return `[${label}](${resolved})`
+        })
+    }
+
+    // 保留基本结构：标题、列表项、表格单元格
+    text = text.replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi, (_, level, inner) => `\n${'#'.repeat(Number(level) || 2)} ${inner}\n`)
+    text = text.replace(/<li[^>]*>/gi, '\n- ')
+    text = text.replace(/<\/li>/gi, '')
+    text = text.replace(/<t[dh][^>]*>/gi, ' | ')
+    text = text.replace(/<\/tr>/gi, ' |\n')
+
+    // 块级元素 → 换行
+    text = text.replace(/<\/?(div|p|br|tr|table|section|article|blockquote|hr|dl|dt|dd|figure|figcaption|main|details|summary|fieldset|legend|address)[^>]*>/gi, '\n')
+    text = text.replace(/<br[^>]*>/gi, '\n')
+
+    // 去除所有剩余标签
+    text = text.replace(/<[^>]*>/g, '')
+
+    // 解码 HTML 实体
+    text = decodeHtmlEntities(text)
 
     // 压缩空白：连续换行 → 最多两个换行，空格/Tab → 单个空格
     text = text.replace(/\r\n?/g, '\n')
@@ -1002,6 +1317,21 @@ export function htmlToText(html) {
     text = text.split('\n').map(l => l.trim()).join('\n')
     text = text.replace(/\n{3,}/g, '\n\n')
     text = text.replace(/^\n+/, '').replace(/\n+$/, '')
+
+    // 还原受保护的代码块
+    if (codePlaceholders.length > 0) {
+        text = text.replace(/__AN0_CODE_BLOCK_(\d+)__/g, (_, i) => codePlaceholders[Number(i)] || '')
+        text = text.replace(/\n{3,}/g, '\n\n').trim()
+    }
+
+    if (includeMetadata) {
+        const headerLines = []
+        if (meta.title && !text.startsWith(meta.title)) headerLines.push(`标题: ${meta.title}`)
+        if (meta.description && !text.includes(meta.description.slice(0, 40))) headerLines.push(`简介: ${meta.description}`)
+        if (headerLines.length > 0) {
+            text = `${headerLines.join('\n')}\n\n${text}`.trim()
+        }
+    }
 
     return text
 }
@@ -1035,7 +1365,7 @@ function extractSameOriginClientRedirect(html, baseUrl) {
         for (const candidate of candidates) {
             const target = new URL(candidate, base)
             if (!['http:', 'https:'].includes(target.protocol)) continue
-            if (target.origin !== base.origin) continue
+            if (target.origin !== base.origin || target.username || target.password) continue
             if (target.toString() === base.toString()) continue
             return target.toString()
         }
@@ -1045,198 +1375,348 @@ function extractSameOriginClientRedirect(html, baseUrl) {
     return ''
 }
 
-/**
- * 抓取网页并提取文本
- * @param {string} url - 目标 URL
- * @param {number} maxChars - 最大返回字符数
- * @returns {Promise<string>}
- */
-async function fetchWebPage(url, maxChars = DEFAULT_MAX_CHARS, options = {}) {
-    const signal = options.signal
-    const allowConfiguredPrivateNetwork = options.allowConfiguredPrivateNetwork !== false
-    const requestTimeoutMs = Math.max(2000, Math.min(REQUEST_TIMEOUT_MS, Number(options.timeoutMs) || REQUEST_TIMEOUT_MS))
-    const browserFallbackOptions = {
-        allowConfiguredPrivateNetwork,
-        browserTimeoutMs: options.timeoutMs ? Math.max(5000, Math.min(BROWSER_TIMEOUT_MS, Number(options.timeoutMs))) : BROWSER_TIMEOUT_MS
-    }
-    throwIfAborted(signal)
-    if (!url || typeof url !== 'string' || !url.trim()) {
-        return '\n\n【网页抓取失败】未指定 URL。\n'
-    }
+function detectGiteaHtml(html = '') {
+    const head = String(html || '').slice(0, 6000)
+    return /<meta\b(?=[^>]*\bname=["']generator["'])(?=[^>]*\bcontent=["'](?:Gitea|Forgejo)\b)/i.test(head)
+        || /<meta[^>]+property\s*=\s*["']og:site_name["'][^>]+content\s*=\s*["'](?:Gitea|Forgejo)["']/i.test(head)
+        || /id\s*=\s*["']global-window-config["']/i.test(head)
+        || /content\s*=\s*["']Gitea\s*-\s*Git with a cup of tea["']/i.test(head)
+}
 
-    const targetUrl = url.trim()
-
-    // 仅允许 http/https
-    if (!/^https?:\/\//i.test(targetUrl)) {
-        return `\n\n【网页抓取失败】不支持的协议，仅允许 http/https: ${targetUrl}\n`
+export function resolveGiteaApiPlan(rawUrl = '') {
+    let u
+    try {
+        u = new URL(rawUrl)
+    } catch {
+        return null
     }
+    if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) return null
+    const origin = u.origin
+    const parts = u.pathname.split('/').filter(Boolean).map(p => {
+        try { return decodeURIComponent(p) } catch { return p }
+    })
+    if (parts.length === 0) return null
+    const reservedRoots = new Set(['explore', 'user', 'users', 'org', 'admin', 'api', 'assets', 'avatars', 'attachments', 'milestones', 'issues', 'pulls', 'notifications', 'repo', 'swagger'])
+    if (reservedRoots.has(parts[0].toLowerCase())) return null
 
-    const targetUrlInfo = classifyWebUrl(targetUrl)
-    if (!targetUrlInfo.direct) {
-        logger.warn(`[AI-Plugin] WebFetch 拒绝非直接来源: ${targetUrl} (${targetUrlInfo.reason})`)
-        return `\n\n【网页抓取失败】${targetUrlInfo.reason}。请先从搜索结果中恢复真实原始 URL，再重新抓取。\n`
+    const owner = parts[0]
+    if (parts.length === 1) {
+        return {
+            kind: 'user',
+            origin,
+            owner,
+            userApiUrl: `${origin}/api/v1/users/${encodeURIComponent(owner)}`,
+            reposApiUrl: `${origin}/api/v1/users/${encodeURIComponent(owner)}/repos?limit=50`
+        }
+    }
+    const repo = parts[1]
+    const section = (parts[2] || '').toLowerCase()
+    const rest = parts.slice(3)
+    // 明确指定单个发布、议题或合并请求时保留原页面，不能改成整个列表。
+    if (['releases', 'issues', 'pulls'].includes(section) && rest.length) return null
+    const repoBase = `${origin}/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
+
+    if (!section) {
+        return { kind: 'repo', origin, owner, repo, apiUrl: repoBase, readmeApiUrl: `${repoBase}/contents/README.md`, contentsApiUrl: `${repoBase}/contents` }
+    }
+    if (section === 'releases') {
+        return { kind: 'releases', origin, owner, repo, apiUrl: `${repoBase}/releases?limit=20` }
+    }
+    if (section === 'issues' || section === 'pulls') {
+        return { kind: section, origin, owner, repo, apiUrl: `${repoBase}/${section}?state=all&limit=30` }
+    }
+    if (section === 'commits') {
+        const branch = rest[0] === 'branch' && rest[1] ? rest[1] : ''
+        const q = branch ? `?sha=${encodeURIComponent(branch)}&limit=30` : '?limit=30'
+        return { kind: 'commits', origin, owner, repo, apiUrl: `${repoBase}/commits${q}` }
+    }
+    if (section === 'src' && rest.length >= 3 && (rest[0] === 'branch' || rest[0] === 'commit' || rest[0] === 'tag')) {
+        const ref = rest[1]
+        const filePath = rest.slice(2).map(encodeURIComponent).join('/')
+        return { kind: 'raw', origin, owner, repo, ref, filePath: rest.slice(2).join('/'), apiUrl: `${origin}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/raw/${rest[0]}/${encodeURIComponent(ref)}/${filePath}` }
+    }
+    return null
+}
+
+async function tryFetchGiteaStructured(finalUrl, options = {}) {
+    const plan = resolveGiteaApiPlan(finalUrl)
+    if (!plan) return null
+    const fetchJson = async (apiUrl) => {
+        const res = await fetchPublicHttp(apiUrl, {
+            method: 'GET',
+            headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'application/json' },
+            timeout: Math.min(12000, Number(options.timeoutMs) || 12000),
+            disableProxy: options.disableProxy,
+            approvedPrivateOrigins: options.approvedPrivateOrigins,
+            signal: createTimeoutSignal(Math.min(12000, Number(options.timeoutMs) || 12000), options.signal)
+        })
+        if (!res.ok) return null
+        applyWebCachePolicy(options.view, res)
+        const body = await readResponseTextLimited(res)
+        return JSON.parse(body)
     }
 
     try {
-        await assertPublicUrl(targetUrl, { allowConfiguredPrivateNetwork })
+        if (plan.kind === 'user') {
+            const [user, repos] = await Promise.all([
+                fetchJson(plan.userApiUrl).catch(() => null),
+                fetchJson(plan.reposApiUrl).catch(() => null)
+            ])
+            throwIfAborted(options.signal)
+            if (!user && !Array.isArray(repos)) return null
+            const lines = []
+            if (user) {
+                lines.push(`Gitea 用户: ${user.login || plan.owner}${user.full_name ? `（${user.full_name}）` : ''}`)
+                if (user.description) lines.push(`简介: ${user.description}`)
+                if (user.website) lines.push(`主页: ${user.website}`)
+                if (user.location) lines.push(`位置: ${user.location}`)
+                if (user.created) lines.push(`加入时间: ${user.created}`)
+                lines.push(`关注者: ${user.followers_count ?? 0} | 正在关注: ${user.following_count ?? 0}`)
+            }
+            if (Array.isArray(repos)) {
+                const sorted = [...repos].sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')))
+                lines.push(`\n公开仓库（本页 ${sorted.length} 个）：`)
+                for (const r of sorted) {
+                    const lang = r.language ? ` [${r.language}]` : ''
+                    const desc = r.description ? ` — ${r.description}` : ''
+                    const updated = r.updated_at ? ` (更新于 ${r.updated_at})` : ''
+                    const repoLink = r.html_url || `${plan.origin}/${r.full_name}`
+                    lines.push(`- [${r.full_name}](${repoLink})${lang}${desc}${updated}`)
+                }
+            }
+            return { kind: 'user', fullText: lines.join('\n') }
+        }
+        if (plan.kind === 'repo') {
+            const [repo, contents, readme] = await Promise.all([
+                fetchJson(plan.apiUrl).catch(() => null),
+                fetchJson(plan.contentsApiUrl).catch(() => null),
+                fetchJson(plan.readmeApiUrl).catch(() => null)
+            ])
+            throwIfAborted(options.signal)
+            if (!repo) return null
+            const lines = [
+                `Gitea 仓库: ${repo.full_name || `${plan.owner}/${plan.repo}`}`,
+                `地址: ${repo.html_url || finalUrl}`,
+                `描述: ${repo.description || '无'}`,
+                `语言: ${repo.language || '未知'} | 默认分支: ${repo.default_branch || 'main'}`,
+                `Star: ${repo.stars_count ?? 0} | Fork: ${repo.forks_count ?? 0} | Open Issues: ${repo.open_issues_count ?? 0}`,
+                `最近更新: ${repo.updated_at || '未知'}`
+            ]
+            if (repo.website) lines.push(`主页: ${repo.website}`)
+            if (Array.isArray(contents) && contents.length > 0) {
+                const sorted = [...contents].sort((a, b) => (a.type === b.type ? String(a.name).localeCompare(String(b.name)) : (a.type === 'dir' ? -1 : 1)))
+                lines.push('\n根目录结构：')
+                for (const entry of sorted.slice(0, 60)) {
+                    const prefix = entry.type === 'dir' ? '[目录]' : '[文件]'
+                    const link = entry.html_url ? ` (${entry.html_url})` : ''
+                    lines.push(`- ${prefix} ${entry.name}${link}`)
+                }
+            }
+            if (readme?.content) {
+                const readmeText = readme.encoding === 'base64'
+                    ? Buffer.from(String(readme.content).replace(/\s+/g, ''), 'base64').toString('utf8')
+                    : String(readme.content)
+                if (readmeText.trim()) {
+                    lines.push('\nREADME:\n' + readmeText.trim())
+                }
+            }
+            return { kind: 'repo', fullText: lines.join('\n') }
+        }
+        if (plan.kind === 'releases') {
+            const releases = await fetchJson(plan.apiUrl)
+            if (!Array.isArray(releases)) return null
+            const lines = [`Gitea Releases（${plan.owner}/${plan.repo}，本页 ${releases.length} 条）：`]
+            for (const rel of releases) {
+                const assets = Array.isArray(rel.assets) && rel.assets.length > 0
+                    ? `\n  附件: ${rel.assets.map(a => `${a.name} (${formatBytes(a.size)})`).join(', ')}`
+                    : ''
+                lines.push(`\n## ${rel.tag_name} ${rel.name || ''} (${rel.published_at || rel.created_at || ''})${assets}\n${String(rel.body || '').trim()}`)
+            }
+            return { kind: 'releases', fullText: lines.join('\n') }
+        }
+        if (plan.kind === 'commits') {
+            const commits = await fetchJson(plan.apiUrl)
+            if (!Array.isArray(commits)) return null
+            const lines = [`Gitea 最近提交（${plan.owner}/${plan.repo}，${commits.length} 条）：`]
+            for (const c of commits) {
+                const sha = String(c.sha || '').slice(0, 7)
+                const msg = String(c.commit?.message || '').split('\n')[0]
+                const author = c.commit?.author?.name || c.author?.login || '未知'
+                const date = c.commit?.author?.date || c.created || ''
+                lines.push(`- [${sha}] ${date} ${author}: ${msg}`)
+            }
+            return { kind: 'commits', fullText: lines.join('\n') }
+        }
+        if (plan.kind === 'issues' || plan.kind === 'pulls') {
+            const items = await fetchJson(plan.apiUrl)
+            if (!Array.isArray(items)) return null
+            const lines = [`Gitea ${plan.kind === 'pulls' ? 'Pull Requests' : 'Issues'}（${plan.owner}/${plan.repo}，${items.length} 条）：`]
+            for (const item of items) {
+                lines.push(`- #${item.number} [${item.state}] ${item.title} (by ${item.user?.login || '?'}, ${item.updated_at || item.created_at || ''})`)
+            }
+            return { kind: plan.kind, fullText: lines.join('\n') }
+        }
+        if (plan.kind === 'raw') {
+            const res = await fetchPublicHttp(plan.apiUrl, {
+                method: 'GET',
+                headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'text/plain,*/*' },
+                timeout: Math.min(12000, Number(options.timeoutMs) || 12000),
+                disableProxy: options.disableProxy,
+                approvedPrivateOrigins: options.approvedPrivateOrigins,
+                signal: createTimeoutSignal(Math.min(12000, Number(options.timeoutMs) || 12000), options.signal)
+            })
+            if (!res.ok) return null
+            applyWebCachePolicy(options.view, res)
+            const rawText = await readResponseTextLimited(res)
+            if (rawText.includes('\0')) return null
+            return { kind: 'raw', fullText: `文件: ${plan.owner}/${plan.repo}/${plan.filePath} (${plan.ref})\n\n${rawText}` }
+        }
+    } catch (err) {
+        if (isAbortError(err, options.signal)) throw err
+        logger.debug(`[AI-Plugin] WebFetch Gitea API 探测回退普通 HTML: ${formatLogUrl(finalUrl)} - ${safeWebFetchDiagnostic(err.message)}`)
+    }
+    return null
+}
+
+// 所有正文来源共用同一套切片和缓存，不能先按首屏长度截断再续读。
+function renderWebDocument(url, document, options, fromCache = false) {
+    const { fullText, label, finalUrl = url } = document
+    if (!fromCache && options.cacheKey && isCacheableWebUrl(finalUrl)) {
+        setCachedWebFetch(options.cacheKey, { fullText, label, finalUrl, resumeOnly: options.resumeOnly })
+    }
+    const view = sliceOrSearchWebContent(fullText, options)
+    const redirectNote = finalUrl === url ? '' : `\n请求地址: ${url}\n最终地址: ${finalUrl}\n重定向: 是`
+    logger.info(`[AN0] WebFetch ${fromCache ? '命中缓存' : '成功'}(${label}): ${formatLogUrl(url)} (${fullText.length} 字符, 返回 ${view.text.length} 字符${options.offset ? `, offset=${options.offset}` : ''}${options.query ? `, query_chars=${options.query.length}` : ''})`)
+    return `\n\n【网页内容「${url}」(${label}, ${fullText.length} 字符)】${redirectNote}\n${view.text}\n【网页内容结束】\n`
+}
+
+async function fetchWebPage(url, maxChars = DEFAULT_MAX_CHARS, options = {}) {
+    const { signal } = options
+    throwIfAborted(signal)
+    const targetUrl = typeof url === 'string' ? url.trim() : ''
+    if (!targetUrl) return '\n\n【网页抓取失败】未指定 URL。\n'
+    if (!/^https?:\/\//i.test(targetUrl)) return '\n\n【网页抓取失败】不支持的协议，仅允许 http/https。\n'
+    const target = classifyWebFetchTarget(targetUrl)
+    if (!target.valid) return '\n\n【网页抓取失败】URL 格式无效。\n'
+    if (target.hasCredentials) return '\n\n【网页抓取失败】不接受包含用户名或密码的 URL。\n'
+    const urlInfo = classifyWebUrl(targetUrl)
+    if (!urlInfo.direct) {
+        logger.warn(`[AN0] WebFetch 拒绝非直接来源: ${formatLogUrl(targetUrl)} (${urlInfo.reason})`)
+        return `\n\n【网页抓取失败】${urlInfo.reason}。请先从搜索结果中恢复真实原始 URL，再重新抓取。\n`
+    }
+
+    // 先重新检查这次的权限，再查缓存。授权只给起始 origin，不给网页挑选的其他内网服务。
+    const configured = options.allowConfiguredPrivateNetwork === true && target.isConfiguredAllowed
+    const approved = Array.isArray(options.approvedPrivateOrigins) && isConfiguredPrivateNetworkUrl(targetUrl, options.approvedPrivateOrigins)
+    const approvedPrivateOrigins = configured || approved ? [target.origin] : []
+    const network = { approvedPrivateOrigins, disableProxy: target.isPrivate }
+    try {
+        await assertPublicUrl(targetUrl, network)
     } catch (err) {
         return `\n\n【网页抓取失败】${err.message}\n`
     }
-
-    // B站短链先还原为完整链接，便于后续抓取/识别
-    let resolvedUrl = await resolveBiliShortLink(targetUrl, signal)
-    if (resolvedUrl !== targetUrl) {
-        logger.info(`[AI-Plugin] WebFetch: B站短链还原 ${targetUrl} -> ${resolvedUrl}`)
+    throwIfAborted(signal)
+    const scope = configured ? 'configured' : approved ? (options.requestId && `approved:${options.requestId}`) : 'public'
+    const readerId = options.readerId || ''
+    const view = {
+        readerId,
+        maxChars: Math.max(500, Math.min(40000, Math.floor(Number(maxChars) || DEFAULT_MAX_CHARS))),
+        offset: Math.max(0, Math.floor(Number(options.offset) || 0)),
+        query: String(options.query || '').trim().slice(0, 240),
+        cacheKey: scope && isCacheableWebUrl(targetUrl) ? JSON.stringify([scope, readerId, targetUrl]) : ''
     }
+    const cached = getCachedWebFetch(view.cacheKey)
+    if (cached && (!cached.resumeOnly || view.offset || view.query)) return renderWebDocument(targetUrl, cached, view, true)
 
-    // GitHub 网页易触发 secondary rate limit（429），自动改走 GitHub API/raw，更稳定且返回干净数据
+    const resolvedUrl = await resolveBiliShortLink(targetUrl, signal)
     const gh = resolveGitHubApi(resolvedUrl)
     if (gh) {
-        logger.info(`[AI-Plugin] WebFetch: GitHub 链接改走 API (${gh.kind}) -> ${gh.apiUrl}`)
-        return await fetchGitHubApi(gh, resolvedUrl, maxChars, signal)
+        const allowGitHubToken = options.allowGitHubToken && gh.kind !== 'raw'
+        if (allowGitHubToken && (process.env.GITHUB_TOKEN || process.env.GH_TOKEN)) view.cacheKey = ''
+        return fetchGitHubApi(gh, resolvedUrl, view.maxChars, signal, fetchPublicHttp, { ...view, allowGitHubToken })
     }
-
-    // spark viewer 是 React 单页应用；页面正文可能只显示错误提示。
-    // 官方 raw JSON 接口更适合给 AI 分析 TPS/MSPT/GC/实体统计等数据。
     const spark = resolveSparkReport(resolvedUrl)
-    if (spark) {
-        logger.info(`[AI-Plugin] WebFetch: spark 链接改走 raw JSON -> ${spark.rawUrl}`)
-        return await fetchSparkReport(spark, resolvedUrl, maxChars, signal)
+    if (spark) return fetchSparkReport(spark, resolvedUrl, view.maxChars, signal)
+
+    const requestTimeoutMs = Math.max(2000, Math.min(REQUEST_TIMEOUT_MS, Number(options.timeoutMs) || REQUEST_TIMEOUT_MS))
+    const fallback = async (reason, readerFirst = false) => {
+        const browser = { ...network, browserTimeoutMs: options.timeoutMs || BROWSER_TIMEOUT_MS }
+        const result = target.isPrivate
+            ? await fetchWebPageWithBrowser(resolvedUrl, reason, signal, browser)
+            : await (readerFirst ? tryReaderThenBrowser : tryBrowserThenReader)(resolvedUrl, reason, signal, browser)
+        if (result.ok) return renderWebDocument(targetUrl, result, view)
+        return `\n\n【网页抓取失败】${reason}；降级抓取失败：${result.error}。\n`
     }
-
-    logger.info(`[AI-Plugin] WebFetch: 开始抓取 ${resolvedUrl}`)
-
+    logger.info(`[AN0] WebFetch: 开始抓取 ${formatLogUrl(resolvedUrl)}`)
     let res
     try {
         const fetched = await fetchHttpWithRecovery(resolvedUrl, {
+            ...network,
             method: 'GET',
             timeout: requestTimeoutMs,
-            allowConfiguredPrivateNetwork,
             signal: createTimeoutSignal(requestTimeoutMs, signal)
         })
         res = fetched.response
-        logger.info(`[AI-Plugin] WebFetch HTTP 请求完成: profile=${fetched.profile}, attempts=${fetched.attempts}, status=${res.status}`)
+        logger.info(`[AN0] WebFetch HTTP 请求完成: profile=${fetched.profile}, attempts=${fetched.attempts}, status=${res.status}`)
     } catch (err) {
         if (isAbortError(err, signal)) throw err
-        logger.warn(`[AI-Plugin] WebFetch 请求失败: ${targetUrl} - ${err.message}`)
-        const fallbackResult = await tryBrowserThenReader(resolvedUrl, maxChars, `HTTP 请求异常: ${err.message}`, signal, browserFallbackOptions)
-        if (fallbackResult.ok) return fallbackResult.content
-        return `\n\n【网页抓取失败】请求出错: ${err.message}；${fallbackResult.error}。\n`
+        const reason = safeWebFetchDiagnostic(err.message)
+        logger.warn(`[AN0] WebFetch 请求失败: ${formatLogUrl(targetUrl)} - ${reason}`)
+        if (err.code === 'NETWORK_POLICY_BLOCKED' || /响应体超过/.test(reason)) return `\n\n【网页抓取失败】${reason}\n`
+        return fallback(`HTTP 请求异常: ${reason}`)
     }
-
     if (!res.ok) {
-        logger.warn(`[AI-Plugin] WebFetch 返回非200: ${targetUrl} - ${res.status}`)
-        if (isBrowserFallbackStatus(res.status)) {
-            const fallbackResult = isReaderFallbackStatus(res.status)
-                ? await tryReaderThenBrowser(resolvedUrl, maxChars, `HTTP ${res.status}`, signal, browserFallbackOptions)
-                : await tryBrowserThenReader(resolvedUrl, maxChars, `HTTP ${res.status}`, signal, browserFallbackOptions)
-            if (fallbackResult.ok) return fallbackResult.content
-            return `\n\n【网页抓取失败】HTTP ${res.status}，并且降级抓取也失败：${fallbackResult.error}。\n`
-        }
+        if (isBrowserFallbackStatus(res.status)) return fallback(`HTTP ${res.status}`, isReaderFallbackStatus(res.status))
         return `\n\n【网页抓取失败】HTTP ${res.status}\n`
     }
 
     const finalUrl = res.url || resolvedUrl
-    try {
-        await assertPublicUrl(finalUrl, { allowConfiguredPrivateNetwork })
-    } catch (err) {
-        return `\n\n【网页抓取失败】最终跳转地址不安全：${err.message}\n`
+    applyWebCachePolicy(view, res)
+    const contentType = String(res.headers.get('content-type') || '').toLowerCase()
+    const isHtml = !contentType || contentType.includes('text/html') || contentType.includes('application/xhtml')
+    if (!isHtml && !contentType.startsWith('text/') && !TEXT_APPLICATION_MIME_RE.test(contentType)) {
+        return `\n\n【网页抓取失败】不支持的内容类型: ${contentType}（仅支持 HTML/纯文本/JSON/XML/YAML/代码文本）\n`
     }
-    const redirectNote = finalUrl !== resolvedUrl
-        ? `\n请求地址: ${targetUrl}\n最终地址: ${finalUrl}\n重定向: 是`
-        : `\n最终地址: ${finalUrl}\n重定向: 否`
-
-    // 检查 Content-Type，跳过非 HTML 响应
-    const contentType = res.headers.get('content-type') || ''
-    if (contentType.includes('application/') && !contentType.includes('html') && !contentType.includes('xml')) {
-        // 如果是 JSON，尝试返回
-        if (contentType.includes('json')) {
-            try {
-                const json = await readResponseTextLimited(res)
-                const truncated = truncateContent(json, maxChars)
-                logger.info(`[AI-Plugin] WebFetch 成功(JSON): ${targetUrl} -> ${finalUrl} (${truncated.length} 字符)`)
-                return `\n\n【网页内容「${targetUrl}」(JSON, ${json.length} 字符)】${redirectNote}\n${truncated}\n`
-            } catch (err) {
-                if (isAbortError(err, signal)) throw err
-                return `\n\n【网页抓取失败】无法解析 JSON 响应\n`
-            }
-        }
-        return `\n\n【网页抓取失败】不支持的内容类型: ${contentType}（仅支持 HTML/JSON）\n`
-    }
-
-    // 读取响应体（限制大小）
-    let html
+    let body
     try {
-        html = await readResponseTextLimited(res)
+        body = await readResponseTextLimited(res)
     } catch (err) {
         if (isAbortError(err, signal)) throw err
-        logger.warn(`[AI-Plugin] WebFetch 读取响应失败: ${targetUrl} - ${err.message}`)
-        const fallbackResult = await tryBrowserThenReader(resolvedUrl, maxChars, `读取 HTTP 响应失败: ${err.message}`, signal, browserFallbackOptions)
-        if (fallbackResult.ok) return fallbackResult.content
-        return `\n\n【网页抓取失败】读取响应出错: ${err.message}；${fallbackResult.error}。\n`
+        return `\n\n【网页抓取失败】读取响应出错: ${safeWebFetchDiagnostic(err.message)}。\n`
+    }
+    if (!isHtml) {
+        const label = contentType.includes('json') ? 'JSON' : (contentType.includes('yaml') ? 'YAML' : 'TEXT')
+        return renderWebDocument(targetUrl, { fullText: body, label, finalUrl }, view)
     }
 
-    const clientRedirectDepth = Math.max(0, Number(options.clientRedirectDepth) || 0)
-    const clientRedirectUrl = extractSameOriginClientRedirect(html, finalUrl)
-    if (clientRedirectUrl && clientRedirectDepth < MAX_CLIENT_REDIRECTS) {
-        logger.info(`[AI-Plugin] WebFetch: 跟随同源客户端跳转 ${finalUrl} -> ${clientRedirectUrl}`)
-        const redirectedContent = await fetchWebPage(clientRedirectUrl, maxChars, {
-            clientRedirectDepth: clientRedirectDepth + 1,
-            allowConfiguredPrivateNetwork,
-            timeoutMs: options.timeoutMs,
-            signal
-        })
-        return `\n\n【网页客户端重定向】\n请求地址: ${targetUrl}\n跳转来源: ${finalUrl}\n跳转目标: ${clientRedirectUrl}\n${redirectedContent}`
+    const depth = options.clientRedirectDepth || 0
+    const nextUrl = extractSameOriginClientRedirect(body, finalUrl)
+    if (nextUrl && depth < MAX_CLIENT_REDIRECTS) {
+        logger.info(`[AN0] WebFetch: 跟随同源客户端跳转 ${formatLogUrl(finalUrl)} -> ${formatLogUrl(nextUrl)}`)
+        const content = await fetchWebPage(nextUrl, view.maxChars, { ...options, clientRedirectDepth: depth + 1 })
+        return `\n\n【网页客户端重定向】\n请求地址: ${targetUrl}\n跳转来源: ${finalUrl}\n跳转目标: ${nextUrl}\n${content}`
     }
-    if (clientRedirectUrl) {
-        logger.warn(`[AI-Plugin] WebFetch: 客户端跳转超过上限 ${MAX_CLIENT_REDIRECTS}，停止跟随: ${clientRedirectUrl}`)
+    if (detectGiteaHtml(body)) {
+        const result = await tryFetchGiteaStructured(finalUrl, { ...network, timeoutMs: requestTimeoutMs, signal, view })
+        if (result?.fullText) return renderWebDocument(targetUrl, { ...result, label: `Gitea ${result.kind}`, finalUrl }, view)
     }
-
-    // 提取文本
-    let text = htmlToText(html)
-    const likelyBotWall = isLikelyBotWall(text, html)
-    const likelyShellHtml = isLikelyShellHtml(text, html)
-    const emptyText = !text.trim()
-    if (likelyBotWall || likelyShellHtml || emptyText) {
-        const fallbackResult = await tryBrowserThenReader(
-            resolvedUrl,
-            maxChars,
-            likelyBotWall ? '页面疑似反爬/验证页' : (emptyText ? 'HTTP 提取文本为空' : '页面疑似需要浏览器渲染'),
-            signal,
-            browserFallbackOptions
-        )
-        if (fallbackResult.ok) return fallbackResult.content
-        if (likelyBotWall) {
-            return `\n\n【网页抓取失败】目标站点疑似返回反爬/验证页面，降级抓取也失败：${fallbackResult.error}。\n`
-        }
-        if (emptyText) {
-            return `\n\n【网页抓取失败】页面没有提取到可读正文，降级抓取也失败：${fallbackResult.error}。\n`
-        }
-        if (likelyShellHtml) {
-            return `\n\n【网页抓取失败】页面疑似只返回前端应用壳，浏览器/Reader 降级也未提取到正文：${fallbackResult.error}。\n`
-        }
-        logger.warn(`[AI-Plugin] WebFetch 降级未成功，继续使用 HTTP 提取文本: ${fallbackResult.error}`)
-    }
-
-    // 截断
-    const originalLen = text.length
-    text = truncateContent(text, maxChars)
-
-    logger.info(`[AI-Plugin] WebFetch 成功: ${targetUrl} -> ${finalUrl} (${originalLen} 字符, 返回 ${text.length} 字符)`)
-
-    return `\n\n【网页内容「${targetUrl}」(${originalLen} 字符)】${redirectNote}\n${text}\n【网页内容结束】\n`
+    const fullText = htmlToText(body, { baseUrl: finalUrl, includeMetadata: true })
+    if (isLikelyBotWall(fullText, body)) return fallback('页面疑似反爬/验证页')
+    if (!fullText.trim()) return fallback('HTTP 提取文本为空')
+    if (isLikelyShellHtml(fullText, body)) return fallback('页面疑似需要浏览器渲染')
+    return renderWebDocument(targetUrl, { fullText, label: 'HTML', finalUrl }, view)
 }
 
 export const webFetchTool = {
     name: 'web_fetch',
     permission: 'master',
-    description: '抓取指定网页的文本内容，用于获取网页详细信息；必要时会按 HTTP、浏览器渲染、公开 Reader 文本化的顺序降级。主人可通过精确 origin 白名单放行指定内网网页。',
+    description: '抓取指定网页的文本内容，用于获取网页详细信息；支持自动编码识别、Gitea/GitHub 结构化提取、短时缓存翻页（offset）与页内关键词定位（query）；必要时会按 HTTP、浏览器渲染、公开 Reader 文本化的顺序降级。',
 
     functionSchema: {
         type: 'function',
         function: {
             name: 'web_fetch',
-            description: '访问指定网页 URL，提取并返回页面中的可读文本内容。适合在搜索后进一步查看具体网页的详细信息；HTTP 抓取失败或页面需要 JS 渲染时会自动尝试浏览器渲染，公开网页仍失败时会尝试 Reader 文本化降级；未配置精确白名单的本地/内网地址仍会被阻止，内网地址不会交给第三方 Reader，也无法绕过登录/验证码。',
+            description: '访问指定网页 URL，提取并返回页面中的可读文本内容（保留标题、代码块与关键链接）。适合读取用户提供的链接或在搜索后查看网页详情；超长页面可携带 offset 续读后半段，或携带 query 关键词直接定位相关段落（优先复用短时缓存）；HTTP 失败或 JS 渲染页会自动尝试本地浏览器降级，公开网页仍失败时尝试 Reader 降级。内网地址仅允许配置白名单或经管理员交互审批放行，云元数据地址永久禁止，内网地址绝不交给第三方 Reader。',
             parameters: {
                 type: 'object',
                 properties: {
@@ -1246,7 +1726,15 @@ export const webFetchTool = {
                     },
                     max_chars: {
                         type: 'integer',
-                        description: '最大返回字符数，默认 8000。网页较长时会自动截断。'
+                        description: '单次正文字数，默认 16000（最大 40000，移动端受单次工具结果预算限制）。续读请使用实际返回的 offset。'
+                    },
+                    offset: {
+                        type: 'integer',
+                        description: '可选：起始字符偏移（从 0 开始），用于分段续读超长网页的后半部分内容。'
+                    },
+                    query: {
+                        type: 'string',
+                        description: '可选：页内搜索关键词（最多 240 个字符，空格分词取前 6 个，提供时优先于 offset），在超长页面中直接定位命中段落及上下文。'
                     }
                 },
                 required: ['url']
@@ -1255,12 +1743,22 @@ export const webFetchTool = {
     },
 
     async execute(args, context = {}) {
-        const content = await fetchWebPage(args.url, args.max_chars, {
+        const explicitUserUrl = isExplicitWebFetchUrl(args.url, context.originalUserMessage || context.userMessage || '')
+        const reader = context.accountId || context.userId
+        const maxChars = Math.min(Number(args.max_chars) || DEFAULT_MAX_CHARS, context.webFetchBodyLimit || 40000)
+        const content = await fetchWebPage(args.url, maxChars, {
+            readerId: reader ? `${context.platform || 'qq'}:${reader}` : '',
             signal: context.signal,
-            allowConfiguredPrivateNetwork: context.allowConfiguredPrivateNetwork !== false,
-            timeoutMs: context.timeoutMs
+            allowConfiguredPrivateNetwork: context.allowConfiguredPrivateNetwork !== false
+                && (context.isMaster === true || context.delegatedMobileAdmin === true),
+            allowGitHubToken: context.enforceToolScope !== false && (context.isMaster === true || context.delegatedMobileAdmin === true),
+            requestId: context.requestId,
+            approvedPrivateOrigins: explicitUserUrl && context.delegatedMobileAdmin === true ? context.approvedPrivateOrigins : undefined,
+            timeoutMs: context.timeoutMs,
+            offset: args.offset,
+            query: args.query
         })
-        return assessFetchedContent(args.url, content)
+        return assessFetchedContent(args.url, content, { explicitUserUrl })
     },
 
     formatResult(data) {

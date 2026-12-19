@@ -162,16 +162,20 @@ enable_web_search: false
 # ================================================
 # 网页抓取配置
 # enable_web_fetch: 是否启用网页抓取（默认 false，使用 #cw 临时启用）
-#   启用后，所有包含 URL 的对话会自动抓取网页内容
-#   抓取顺序：普通 HTTP → 浏览器渲染降级 → 公开网页 Reader 文本化降级
-#   Reader 降级不会用于 localhost、内网 IP、.local 等私有地址；登录/验证码仍无法绕过
+#   启用后，QQ 主人和移动端管理员可按需抓取指定 URL；搜索结果自动补读只允许公网地址
+#   优先普通 HTTP，必要时使用本地浏览器渲染或公开网页 Reader 文本化降级
+#   Reader 降级只用于公开网页；内网、本机地址不会交给第三方 Reader；登录/验证码仍无法绕过
+#   云元数据与链路本地地址（包括 169.254.0.0/16、fe80::/10）无论审批或白名单都永久阻止
 #   可选：设置环境变量 JINA_API_KEY 或 JINA_READER_API_KEY，可提高 Reader 服务稳定性/配额
-# web_fetch_allowed_private_origins: 精确允许 web_fetch 访问的内网 origin 列表，默认空列表
-#   仅支持完整的 http(s) origin，不支持通配符、路径、查询参数；例如：
+# web_fetch_allowed_private_origins: 精确允许 web_fetch 访问的本机/内网 origin 列表，默认空列表
+#   仅支持完整的 http(s) origin，不支持通配符、路径、查询参数；协议、主机和端口必须完全匹配。例如：
 #   web_fetch_allowed_private_origins:
+#     - "http://127.0.0.1:3001"
 #     - "http://192.168.2.194:3001"
-#   该白名单只对主人专用 web_fetch 生效，Reader 仍不会转发内网地址。
-#   注意：与 enable_web_search 平级（不要缩进！）
+#   白名单仅供 QQ 主人和移动端管理员直连，免审批；会放行该服务的所有路径，适合自建 Gitea。
+#   仅当移动端管理员在本条消息明确给出其他内网链接时，ask/auto 可通过弹窗确认，full_access 本次自动放行。
+#   每次授权只针对起始 origin，跳到其他内网 origin 会被阻止；QQ 主人和旧客户端只使用白名单。
+#   注意：此项与 enable_web_fetch 平级（不要缩进！）
 # ================================================
 enable_web_fetch: false
 web_fetch_allowed_private_origins: []

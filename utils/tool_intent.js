@@ -1247,6 +1247,11 @@ function normalizeComparableUrl(value = '') {
     }
 }
 
+export function isExplicitWebFetchUrl(targetUrl, userMessage) {
+    const target = normalizeComparableUrl(targetUrl)
+    return Boolean(target) && extractUrlsFromText(userMessage).some(url => normalizeComparableUrl(url) === target)
+}
+
 function hasModelPlannedLowRiskEvidence(call = {}, instruction = '', options = {}) {
     if (options.allowModelPlannedLowRisk !== true) return false
     if (!MODEL_PLANNED_READ_ONLY_TOOLS.has(call.name)) return false

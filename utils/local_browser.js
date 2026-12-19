@@ -3,7 +3,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { pluginLogger as logger } from './plugin_logger.js'
-import { assertPublicUrl, isAbortError, throwIfAborted } from './common.js'
+import { assertPublicUrl, isAbortError, resolveProxyUrl, throwIfAborted } from './common.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = path.resolve(__dirname, '..')
@@ -81,11 +81,25 @@ export async function loadPuppeteerModule() {
     return null
 }
 
-function defaultLaunchArgs() {
+function defaultLaunchArgs(proxyUrl = '') {
     const requireNoSandbox = process.env.AI_PLUGIN_PUPPETEER_NO_SANDBOX === '1'
         || (typeof process.getuid === 'function' && process.getuid() === 0)
+    const proxyArgs = []
+    if (proxyUrl) {
+        try {
+            const parsed = new URL(proxyUrl)
+            // Never pass proxy credentials via command-line flags; only pass clean host:port proxies.
+            if (['http:', 'https:'].includes(parsed.protocol) && !parsed.username && !parsed.password) {
+                proxyArgs.push(
+                    `--proxy-server=${parsed.origin}`,
+                    '--proxy-bypass-list=localhost;*.localhost;*.local;127.0.0.0/8;10.0.0.0/8;100.64.0.0/10;169.254.0.0/16;172.16.0.0/12;192.168.0.0/16;198.18.0.0/15;[::1];[fc00::]/7;[fe80::]/10'
+                )
+            }
+        } catch { /* ignore invalid proxy url */ }
+    }
     return [
         ...(requireNoSandbox ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
+        ...proxyArgs,
         '--disable-dev-shm-usage',
         '--disable-gpu',
         '--disable-blink-features=AutomationControlled',
@@ -103,12 +117,16 @@ async function defaultBrowserLauncher() {
     const puppeteer = await loadPuppeteerModule()
     if (!puppeteer) return null
     const executablePath = resolveChromeExecutablePath()
+    let proxyUrl = ''
+    try {
+        proxyUrl = await resolveProxyUrl({ autoDetectProxy: true })
+    } catch { proxyUrl = '' }
     const launchOptions = {
         headless: 'new',
         handleSIGINT: false,
         handleSIGTERM: false,
         handleSIGHUP: false,
-        args: defaultLaunchArgs(),
+        args: defaultLaunchArgs(proxyUrl),
         ...(executablePath ? { executablePath } : {})
     }
     const browser = await puppeteer.launch(launchOptions)
@@ -419,6 +437,9 @@ export function createLocalBrowserManager(options = {}) {
 
             const blockedTypes = new Set(Array.isArray(pageOptions.blockResources) ? pageOptions.blockResources : [])
             const validateSubrequests = pageOptions.validateSubrequests === true
+            if (validateSubrequests && typeof page.setRequestInterception !== 'function') {
+                throw new Error('当前浏览器不支持请求校验，已停止网页加载')
+            }
             if ((blockedTypes.size > 0 || validateSubrequests) && typeof page.setRequestInterception === 'function') {
                 await page.setRequestInterception(true)
                 page.on('request', request => {
@@ -432,7 +453,9 @@ export function createLocalBrowserManager(options = {}) {
                             return void Promise.resolve(request.continue()).catch(() => {})
                         }
                         return void assertPublicUrl(reqUrl, {
-                            allowConfiguredPrivateNetwork: pageOptions.allowConfiguredPrivateNetwork === true
+                            allowConfiguredPrivateNetwork: pageOptions.allowConfiguredPrivateNetwork === true,
+                            approvedPrivateOrigins: pageOptions.approvedPrivateOrigins,
+                            rejectUrlCredentials: true
                         })
                             .then(() => request.continue())
                             .catch(() => request.abort().catch(() => {}))

@@ -8,11 +8,11 @@ import { Config, MOBILE_WS_CONFIG_FILE, MOBILE_WS_TEMPLATE_FILE, PRESETS_FILE } 
 import { PLUGIN_MOBILE_CLIENT_DIR } from './plugin_paths.js'
 import { HISTORY_IMAGE_MIME_TO_EXT, HISTORY_MEDIA_ID_PATTERN, ownerPictureDir, readPictureForOwner, savePictureForOwner } from './history_media_store.js'
 import { stripQQOfficialAttachmentTags } from './platform_compat.js'
-import { formatLogPreview, formatShortId, pluginLogger as logger, runWithPluginLogContext, sanitizeLogText } from './plugin_logger.js'
+import { formatLogPreview, formatLogUrl, formatShortId, pluginLogger as logger, runWithPluginLogContext, sanitizeLogText } from './plugin_logger.js'
 import { DEFAULT_INVITE_TTL_MS, MIN_INVITE_TTL_MS, MAX_INVITE_TTL_MS, getMobileAccountStore, mobileMemoryUserId, MobileAccountError } from './mobile_account_store.js'
 import { loadUserMemoryContext, compactConversationHistory, buildAutoSemanticMemoryContext } from './memory_context.js'
 import { buildSpeakerMeta, formatTurnTimestampForModel, getTurnText, stripLeadingHistorySourceMarker, toModelHistoryTurn } from './speaker_context.js'
-import { getBeijingTimeStr, getTodayDateStr, getImageMimeType, urlToBuffer } from './common.js'
+import { classifyWebFetchTarget, getBeijingTimeStr, getTodayDateStr, getImageMimeType, urlToBuffer } from './common.js'
 import { isAnimatedImageRequested, processImageBufferForAI } from './image.js'
 import { getContentSafetyBlockMessage, reviewContentForSubmission } from './content_safety.js'
 import { buildMobileIdentityContext } from './identity_roster.js'
@@ -26,7 +26,7 @@ import { findPendingWorkspaceVerification, normalizeAgentCompletionStatus } from
 import { buildAgentTaskPlan, updateAgentTaskPlanFromObservations } from './agent_plan.js'
 import { hasImplicitRecentTaskReference } from './agent_reference.js'
 import { AGENT_TASK_OBSERVATION_MAX_CHARS, AGENT_TASK_STEP_MAX_CHARS, AGENT_TASK_SUMMARY_MAX_CHARS, createOrResumeAgentTask, finalizeAgentTask, recordAgentTaskStep, updateAgentTaskProgress } from './agent_task_runtime.js'
-import { extractUrlsFromText, filterToolCallsByIntent, formatToolExecutionStatusContext, hasExplicitImageSearchIntent, hasExplicitUserProfileUpdateIntent, hasNegatedDrawIntent, hasIncompleteToolExecutionOutcomes, inferAutonomousUserProfileUpdate, isContinuationToolInstruction, isSemanticValidationTool, selectToolCandidates, shouldSemanticallyValidateToolCandidates } from './tool_intent.js'
+import { extractUrlsFromText, filterToolCallsByIntent, formatToolExecutionStatusContext, hasExplicitImageSearchIntent, hasExplicitUserProfileUpdateIntent, hasNegatedDrawIntent, hasIncompleteToolExecutionOutcomes, inferAutonomousUserProfileUpdate, isContinuationToolInstruction, isExplicitWebFetchUrl, isSemanticValidationTool, selectToolCandidates, shouldSemanticallyValidateToolCandidates } from './tool_intent.js'
 import { MOBILE_ADMIN_DELEGATED_TOOLS } from './tool_scope.js'
 import { applyWebEvidenceFallback, buildWebEvidenceCorrectionHint, buildWebResearchRequirements, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, selectDiverseAutoFetchCandidates, updateWebEvidenceState } from './web_evidence.js'
 import { claimPendingAction, clearPendingAction, loadPendingAction, parseStrictPendingDecision, releasePendingActionClaim } from './pending_actions.js'
@@ -109,7 +109,8 @@ const MAX_MOBILE_TOOL_RESULT_CHARS = 6000
 const MAX_MOBILE_TOTAL_OBSERVATION_CHARS = 36000
 const MOBILE_SEARCH_AUTO_FETCH_MAX_URLS = 2
 const MOBILE_SEARCH_AUTO_FETCH_TIMEOUT_MS = 10000
-const MOBILE_SEARCH_AUTO_FETCH_MAX_CHARS = 8000
+// 预留来源、续读偏移和证据说明，避免二次截断丢掉分页提示。
+const MOBILE_WEB_FETCH_BODY_CHARS = MAX_MOBILE_TOOL_RESULT_CHARS - 1000
 const MOBILE_HISTORY_SYNC_BUCKET_SIZE = 200
 const MAX_MOBILE_SYNC_RANGE_SPAN = 1000
 const DEFAULT_MOBILE_SYNC_RANGE_LIMIT = 100
@@ -848,11 +849,26 @@ function buildHistorySearchSnippet(formatted, tokens, maxChars = MAX_MOBILE_HIST
     if (captions.length > 0) return `[图片] ${buildSnippetAroundMatch(captions[0], tokens, Math.max(40, maxChars - 5))}`
     return formatted?.images?.length ? `[图片 ×${formatted.images.length}]` : ''
 }
-function evaluateMobileToolApproval(toolName, args = {}, approvalMode = 'auto') {
+function evaluateMobileToolApproval(toolName, args = {}, approvalMode = 'auto', userMessage = '') {
     const risk = classifyToolCallRisk({ name: toolName, args })
-    if (approvalMode === 'full_access') {
-        return { needsApproval: false, risk, reason: '' }
+    if (toolName === 'web_fetch') {
+        const target = classifyWebFetchTarget(args.url)
+        // 已配置的内网服务免审批。无效、带凭据或禁止的地址交给网络层直接拒绝，不弹可批准的窗口。
+        if (!target.valid || target.hasCredentials || target.isCloudMetadata || target.isConfiguredAllowed) {
+            return { needsApproval: false, risk, reason: '' }
+        }
+        if (target.isPrivate) {
+            // 仅管理员当前原话中明确给出的地址可临时授权，网页和工具输出不能代替用户决定。
+            if (!isExplicitWebFetchUrl(args.url, userMessage)) return { needsApproval: false, risk: 'high', reason: '' }
+            return {
+                needsApproval: approvalMode !== 'full_access',
+                risk: 'high',
+                reason: `即将访问未在白名单中的本机/内网地址（${target.origin}），需要管理员确认放行`,
+                approvedPrivateOrigin: target.origin
+            }
+        }
     }
+    if (approvalMode === 'full_access') return { needsApproval: false, risk, reason: '' }
     const isConfigWrite = toolName === 'config_manage'
         && ['update', 'set', 'delete', 'patch', 'merge', 'write'].includes(String(args?.action || '').trim().toLowerCase())
     if (approvalMode === 'ask') {
@@ -921,7 +937,15 @@ function buildMobileApprovalPreview(toolName, args = {}, userMessage = '') {
             val ? `目标值: ${val.slice(0, 300)}` : ''
         ].filter(Boolean).join('\n')
     } else if (toolName === 'web_fetch') {
-        preview = String(args?.url || '').trim()
+        const rawUrl = String(args?.url || '').trim()
+        const target = classifyWebFetchTarget(rawUrl)
+        const lines = [rawUrl]
+        if (target.valid && target.isPrivate && !target.isConfiguredAllowed && !target.isCloudMetadata) {
+            lines.push(`[本机/内网地址] origin=${target.origin}（不在白名单中；批准仅对本次生效，不会转发第三方 Reader）`)
+        }
+        if (args?.query) lines.push(`页内搜索: ${String(args.query).trim().slice(0, 120)}`)
+        if (Number(args?.offset) > 0) lines.push(`续读偏移: offset=${Math.floor(Number(args.offset))}`)
+        preview = lines.filter(Boolean).join('\n')
     } else if (toolName === 'web_search') {
         const queries = Array.isArray(args?.queries) ? args.queries.filter(Boolean) : (args?.query ? [String(args.query)] : [])
         preview = queries.join('\n')
@@ -4784,6 +4808,7 @@ ${observationText}
             signal,
             userMessage: text,
             originalUserMessage: text,
+            webFetchBodyLimit: MOBILE_WEB_FETCH_BODY_CHARS,
             platform: 'mobile_client',
             mobileAdmin: isAdmin,
             contentSafetyAdmin: isAdmin,
@@ -4833,13 +4858,25 @@ ${observationText}
                 isMaster: false,
                 budget: agentBudget,
                 context: buildToolContext(),
-                beforeExecute: interactiveApproval && !mobileFullAccess
+                beforeExecute: (interactiveApproval || mobileFullAccess)
                     ? async (call) => {
-                        const evalResult = evaluateMobileToolApproval(call.name, call.args || {}, approvalMode)
-                        if (!evalResult.needsApproval) return { approved: true }
-                        return await this._requestInteractiveApproval(
+                        const evalResult = evaluateMobileToolApproval(call.name, call.args || {}, approvalMode, text)
+                        const privateOriginPatch = evalResult.approvedPrivateOrigin
+                            ? { approvedPrivateOrigins: [evalResult.approvedPrivateOrigin] }
+                            : null
+                        if (!evalResult.needsApproval) {
+                            return privateOriginPatch ? { approved: true, contextPatch: privateOriginPatch } : { approved: true }
+                        }
+                        if (!interactiveApproval) {
+                            return { approved: false, decision: 'reject', error: '当前连接不支持交互审批，已阻止执行该高风险操作' }
+                        }
+                        const outcome = await this._requestInteractiveApproval(
                             socket, socketState, session, activeTask, requestId, traceId, call, evalResult, text, signal
                         )
+                        if (outcome?.approved && privateOriginPatch) {
+                            return { ...outcome, contextPatch: { ...(outcome.contextPatch || {}), ...privateOriginPatch } }
+                        }
+                        return outcome
                     }
                     : undefined,
                 onExecution: execution => {
@@ -4875,7 +4912,10 @@ ${observationText}
                 for (const [deferredKey, deferredCall] of pendingDeferred.entries()) {
                     if (deferredCall.name === item.call.name) pendingDeferred.delete(deferredKey)
                 }
-                const resultText = String(item.formattedResult || item.result?.error || '工具没有返回可展示内容').slice(0, MAX_MOBILE_TOOL_RESULT_CHARS)
+                const formattedText = String(item.formattedResult || item.result?.error || '工具没有返回可展示内容')
+                const resultText = item.call.name === 'web_fetch'
+                    ? truncateMobilePromptText(formattedText, MAX_MOBILE_TOOL_RESULT_CHARS)
+                    : formattedText.slice(0, MAX_MOBILE_TOOL_RESULT_CHARS)
                 const formattedBlock = `工具：${item.call.name}（${item.status}）\n${resultText}`
                 observations.push(formattedBlock)
                 accumulatedObservationText = `${accumulatedObservationText}\n\n${formattedBlock}`.trim().slice(-MAX_MOBILE_TOTAL_OBSERVATION_CHARS)
@@ -4962,7 +5002,7 @@ ${observationText}
                         const fetchStartedAt = Date.now()
                         const fetchTasks = candidateUrls.map(async (candidate, idx) => {
                             try {
-                                const fetchArgs = { url: candidate.url, max_chars: MOBILE_SEARCH_AUTO_FETCH_MAX_CHARS }
+                                const fetchArgs = { url: candidate.url, max_chars: MOBILE_WEB_FETCH_BODY_CHARS }
                                 // 使用严格公网策略（allowConfiguredPrivateNetwork=false），避免非管理员借助搜索结果触发内网白名单抓取
                                 const fetchResult = await this.toolRegistry.execute('web_fetch', fetchArgs, true, {
                                     ...buildToolContext(),
@@ -4971,11 +5011,11 @@ ${observationText}
                                     enforceToolScope: false
                                 })
                                 if (!fetchResult?.success || fetchResult.data?.usableEvidence !== true) return null
-                                const formatted = String(this.toolRegistry.formatToolResult('web_fetch', fetchResult.data) || '').slice(0, MAX_MOBILE_TOOL_RESULT_CHARS)
+                                const formatted = truncateMobilePromptText(this.toolRegistry.formatToolResult('web_fetch', fetchResult.data), MAX_MOBILE_TOOL_RESULT_CHARS)
                                 if (!formatted) return null
                                 return { idx, candidate, fetchArgs, fetchResult, formatted }
                             } catch (err) {
-                                logger.debug(`[AN0] ⚙ 移动端搜索自动抓取跳过 | ${candidate.url} · ${mobileErrorDiagnostic(err)}`)
+                                logger.debug(`[AN0] ⚙ 移动端搜索自动抓取跳过 | ${formatLogUrl(candidate.url)} · ${mobileErrorDiagnostic(err)}`)
                                 return null
                             }
                         })

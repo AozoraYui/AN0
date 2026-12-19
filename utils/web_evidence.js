@@ -464,30 +464,50 @@ function detectReleaseStage(text = '') {
     return 'unknown'
 }
 
-export function assessFetchedContent(requestedUrl = '', content = '') {
+export function assessFetchedContent(requestedUrl = '', content = '', options = {}) {
     const raw = String(content || '')
-    const finalUrlMatches = [...raw.matchAll(/(?:最终地址|跳转目标)[：:]\s*(https?:\/\/[^\s]+)/gi)]
-    const effectiveUrl = finalUrlMatches.length > 0
-        ? finalUrlMatches[finalUrlMatches.length - 1][1].replace(/[）)】\],，。；;]+$/, '')
-        : requestedUrl
-    const requestedUrlInfo = classifyWebUrl(requestedUrl)
-    const effectiveUrlInfo = classifyWebUrl(effectiveUrl)
-    const urlInfo = effectiveUrl !== requestedUrl && effectiveUrlInfo.direct ? effectiveUrlInfo : requestedUrlInfo
-    const text = compactText(raw)
-    const explicitFailure = /^【[^】]+失败】/.test(text) || /【网页抓取失败】/.test(raw)
-    const securityBlocked = explicitFailure && TERMINAL_WEB_BLOCK_PATTERNS.some(pattern => pattern.test(raw))
+    // 只从工具生成的前缀读取来源；正文、URL 长度和翻页提示不计入证据字数。
+    const prefix = raw.match(/^(?:\s*【网页客户端重定向】\s*\n请求地址: [^\n]+\n跳转来源: [^\n]+\n跳转目标: [^\n]+\n)*(?:\s*【网页内容[^】]*】(?:\n请求地址: [^\n]+\n最终地址: [^\n]+\n重定向: [是否])?)?/u)?.[0] || ''
+    const finalUrlMatches = [...prefix.matchAll(/(?:最终地址|跳转目标)[：:]\s*(https?:\/\/[^\s]+)/gi)]
+    const effectiveUrl = finalUrlMatches.at(-1)?.[1] || requestedUrl
+    const urlInfo = classifyWebUrl(effectiveUrl)
+    const body = raw.slice(prefix.length).trim()
+    const text = compactText(body
+        .replace(/^（(?:页内(?:未命中)?关键词|offset=)[^\n]*）/, '')
+        .replace(/\n\.\.\.\((?:已截断|已到达正文末尾|更多命中已截断)[^\n]*\)/g, ''))
+    const explicitFailure = /^【[^】]+失败】/.test(body)
+    const securityBlocked = explicitFailure && TERMINAL_WEB_BLOCK_PATTERNS.some(pattern => pattern.test(body))
+    const isStructured = /\((?:JSON|YAML|Gitea|GitHub)\b/i.test(prefix)
+    const isDirectUserUrl = options.explicitUserUrl === true
     const errorContent = ERROR_CONTENT_PATTERNS.some(pattern => pattern.test(text))
-    const isJson = /\(JSON,\s*\d+\s*字符\)/i.test(raw)
+        && !(/\((?:Gitea|GitHub)\b/i.test(prefix) && text.length >= 600)
+    const minUsableChars = isStructured ? 30 : (isDirectUserUrl ? 40 : 180)
     let usableEvidence = true
     let quality = 'high'
     let reason = '已提取直接网页正文'
 
+    let reasonCode = ''
     if (explicitFailure) {
         usableEvidence = false
         quality = 'none'
-        reason = securityBlocked
-            ? '目标地址属于本机或内网地址，已被 SSRF 安全策略阻止'
-            : '网页抓取明确失败'
+        const httpStatus = body.match(/\bHTTP (\d{3})\b/)?.[1]
+        if (securityBlocked) {
+            const metadata = /云元数据|链路本地/.test(body)
+            reasonCode = metadata ? 'metadata_blocked' : 'ssrf_private_blocked'
+            reason = metadata ? '云元数据或链路本地地址禁止访问' : '本机或内网地址未经授权，已被 SSRF 策略阻止'
+        } else if (httpStatus) {
+            reasonCode = `http_${httpStatus}`
+            reason = `目标网页返回 HTTP ${httpStatus}`
+        } else if (/反爬|人机验证|验证页/.test(body)) {
+            reasonCode = 'bot_wall'
+            reason = '目标网页要求验证，未提取到正文'
+        } else if (/超时|timed? ?out/i.test(body)) {
+            reasonCode = 'timeout'
+            reason = '请求目标网页超时'
+        } else {
+            reasonCode = 'fetch_failed'
+            reason = '网页抓取明确失败'
+        }
     } else if (!urlInfo.direct) {
         usableEvidence = false
         quality = 'none'
@@ -495,14 +515,18 @@ export function assessFetchedContent(requestedUrl = '', content = '') {
     } else if (errorContent) {
         usableEvidence = false
         quality = 'none'
+        reasonCode = 'error_page'
         reason = '页面正文疑似错误、验证或升级提示'
-    } else if (text.length < (isJson ? 40 : 180)) {
+    } else if (text.length < minUsableChars) {
         usableEvidence = false
         quality = 'low'
+        reasonCode = 'short_content'
         reason = `正文过短（${text.length} 字），不足以作为可靠证据`
     } else if (text.length < 600) {
         quality = 'medium'
-        reason = `正文较短（${text.length} 字），只能作为有限证据`
+        reason = isDirectUserUrl
+            ? `已提取目标页面正文（${text.length} 字）`
+            : `正文较短（${text.length} 字），只能作为有限证据`
     }
 
     const evidenceKey = usableEvidence ? stableUrlKey(effectiveUrl) : ''
@@ -511,7 +535,8 @@ export function assessFetchedContent(requestedUrl = '', content = '') {
     const hasPartialListLanguage = /(?:首批|部分|其中|例如|代表|陆续|后续|第一批|第二批|部分机型|仅列出|不完整)/i.test(text)
     const negatesCompleteLanguage = /(?:并非|不是|不等于|不能视为|仅为|仅包含).{0,10}(?:完整|全部)/i.test(text)
     const embeddedListOnly = /(?:详见(?:下图|配图|图片|表格)|如下图|见图|图中|图片显示|表格如下)/i.test(text)
-    const coverage = truncated || negatesCompleteLanguage || embeddedListOnly
+    const partialView = /^（页内(?:未命中)?关键词/.test(body) || body.includes('...(已到达正文末尾：')
+    const coverage = partialView || truncated || negatesCompleteLanguage || embeddedListOnly
         ? 'partial'
         : (hasCompleteListLanguage && !hasPartialListLanguage ? 'complete' : (hasPartialListLanguage ? 'partial' : 'unknown'))
     const authority = getWebSourceAuthority(urlInfo.domain)
@@ -540,6 +565,7 @@ export function assessFetchedContent(requestedUrl = '', content = '') {
         authorityScore: authority.score,
         usableEvidence,
         reason,
+        reasonCode,
         requestedUrl,
         effectiveUrl,
         domain: urlInfo.domain,

@@ -1,5 +1,5 @@
 import { isMobileQqBindControlMessage } from '../utils/mobile_account_admin.js'
-import { formatLogPreview, formatLogValueSummary, formatShortId, pluginLogger as logger, runWithPluginLogContext } from '../utils/plugin_logger.js'
+import { formatLogPreview, formatLogUrl, formatLogValueSummary, formatShortId, pluginLogger as logger, runWithPluginLogContext } from '../utils/plugin_logger.js'
 import crypto from 'node:crypto'
 import plugin from '../../../lib/plugins/plugin.js'
 import { Config } from '../utils/config.js'
@@ -1881,7 +1881,7 @@ export class FastChatHandler extends plugin {
                                 for (const c of candidateUrls) autoFetchedFastWebUrls.add(c.key)
                                 const settledFetches = (await Promise.all(candidateUrls.map(async (candidate, idx) => {
                                     try {
-                                        logger.info(`[AI-Plugin] [畅聊] 自动抓取搜索结果来源: ${candidate.url}`)
+                                        logger.info(`[AI-Plugin] [畅聊] 自动抓取搜索结果来源: ${formatLogUrl(candidate.url)}`)
                                         const fetchArgs = { url: candidate.url, max_chars: 10000 }
                                         const fetchResult = await toolRegistry.execute('web_fetch', fetchArgs, true, {
                                             userId: normalized.userId,
@@ -1890,14 +1890,14 @@ export class FastChatHandler extends plugin {
                                             client: this.client,
                                             userMessage: toolRoutingText,
                                             originalUserMessage: toolRoutingText,
-                                            allowConfiguredPrivateNetwork: e.isMaster === true,
+                                            allowConfiguredPrivateNetwork: false, // 搜索引擎返回的链接只能读取公网正文
                                             timeoutMs: 10000,
                                             enforceToolScope: false
                                         })
                                         if (!fetchResult?.success || fetchResult.data?.usableEvidence !== true) return null
                                         return { idx, fetchArgs, fetchResult }
                                     } catch (err) {
-                                        logger.debug(`[AI-Plugin] [畅聊] 自动抓取跳过: ${candidate.url} - ${err.message}`)
+                                        logger.debug(`[AI-Plugin] [畅聊] 自动抓取跳过: ${formatLogUrl(candidate.url)} - ${err.message}`)
                                         return null
                                     }
                                 }))).filter(Boolean)

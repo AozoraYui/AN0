@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import http from 'node:http'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
@@ -1730,7 +1731,7 @@ try {
 
 
     // 8. Real ToolRegistry end-to-end: structured planning, semantic validation & adjudication, observer loop, fallback, isolated agent_tasks, draw_only isolation
-    const realRegFixture = await fixture({ draw_image_enabled: true }, { toolRegistry: realToolRegistry })
+    const realRegFixture = await fixture({ draw_image_enabled: true, max_requests_per_minute: 60 }, { toolRegistry: realToolRegistry })
     try {
         realRegFixture.ai.client.enableShellExec = true
         realRegFixture.ai.client.enableWebSearch = true
@@ -2064,6 +2065,85 @@ try {
             (await phone.request({ type: 'chat.send', text: 'hello', approval_mode: 'godmode', request_id: 'bad-mode' }, 'chat.error')).code,
             'invalid_chat_options'
         )
+
+        // Private web_fetch origins require a per-turn admin approval; full_access passes the exact-origin grant to the fetcher.
+        const previousPrivateOrigins = Config.WEB_FETCH_ALLOWED_PRIVATE_ORIGINS
+        Config.WEB_FETCH_ALLOWED_PRIVATE_ORIGINS = []
+        let localFetchCount = 0
+        const localWebServer = http.createServer((req, res) => {
+            localFetchCount++
+            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+            res.end(`<html><head><title>Private test</title></head><body><main><p>PRIVATE_ORIGIN_APPROVAL_TEST_OK. ${'这是一篇长文。'.repeat(1200)}</p></main></body></html>`)
+        })
+        try {
+            await new Promise(resolve => localWebServer.listen(0, '127.0.0.1', resolve))
+            const localUrl = `http://127.0.0.1:${localWebServer.address().port}/private-page`
+            const setPrivateFetchPlan = url => {
+                realRegFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+                    if (options.stage === 'mobile_tool_discovery_fallback' || options.stage === 'mobile_tool_discovery') {
+                        return { success: true, platform: 'fixture/disc', usage, data: JSON.stringify({ mode: 'task', tools: ['web_fetch'], confidence: 0.96, reason: '读取指定网页' }) }
+                    }
+                    if (options.stage === 'mobile_tool_plan') {
+                        return {
+                            success: true, platform: 'fixture/plan', usage,
+                            data: JSON.stringify({
+                                need_tools: true, reason: '读取管理员指定的本机页面', resolved_request: '读取本机页面', task_kind: 'single_step',
+                                requires_followup_check: false, success_criteria: ['读取页面正文'],
+                                tool_plan: [{ tool: 'web_fetch', purpose: '读取指定网页', params: { url } }]
+                            })
+                        }
+                    }
+                    if (options.stage === 'mobile_chat') {
+                        return { success: true, usage, modelId: 'vendor/flash-model', data: '本机页面读取完成。' }
+                    }
+                    return undefined
+                }
+            }
+
+            setPrivateFetchPlan(localUrl)
+            phone.send({ type: 'chat.send', request_id: 'private-fetch-auto-approval', text: `请读取这个页面 ${localUrl}`, approval_mode: 'auto' })
+            await phone.wait('chat.started', 'private-fetch-auto-approval')
+            const privateApproval = await phone.wait('chat.approval.required', 'private-fetch-auto-approval')
+            assert.equal(privateApproval.tool, 'web_fetch')
+            assert.equal(privateApproval.risk, 'high')
+            assert.match(privateApproval.preview, /不在白名单中/)
+            await phone.request({ type: 'chat.approval.decision', approval_id: privateApproval.approval_id, decision: 'approve', request_id: 'private-fetch-approve' }, 'chat.approval.resolved')
+            await phone.wait('chat.done', 'private-fetch-auto-approval')
+            assert.equal(localFetchCount, 1, '经管理员批准后应访问本机页面一次')
+            const mobilePayload = realRegFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1).payload
+            assert.match(JSON.stringify(mobilePayload), /offset=5000/, '移动端实际发给模型的工具结果应保留续读偏移')
+
+            const fullAccessUrl = `${localUrl}?mode=full-access`
+            setPrivateFetchPlan(fullAccessUrl)
+            phone.send({ type: 'chat.send', request_id: 'private-fetch-full-access', text: `在完全访问模式读取 ${fullAccessUrl}`, approval_mode: 'full_access' })
+            await phone.wait('chat.started', 'private-fetch-full-access')
+            await phone.wait('chat.done', 'private-fetch-full-access')
+            assert.equal(localFetchCount, 2, 'full_access 应在本轮允许精确内网 origin 访问')
+            assert.equal(phone.messages.some(message => message.type === 'chat.approval.required' && message.request_id === 'private-fetch-full-access'), false)
+
+            setPrivateFetchPlan(localUrl)
+            phone.send({ type: 'chat.send', request_id: 'private-fetch-ask-reject', text: `请读取这个页面 ${localUrl}`, approval_mode: 'ask' })
+            const askApproval = await phone.wait('chat.approval.required', 'private-fetch-ask-reject')
+            assert.equal(askApproval.risk, 'high')
+            await phone.request({ type: 'chat.approval.decision', approval_id: askApproval.approval_id, decision: 'reject', request_id: 'private-fetch-deny' }, 'chat.approval.resolved')
+            await phone.wait('chat.done', 'private-fetch-ask-reject')
+            assert.equal(localFetchCount, 2, '拒绝后不能访问内网，上一轮审批不得沿用')
+
+            Config.WEB_FETCH_ALLOWED_PRIVATE_ORIGINS = [new URL(localUrl).origin]
+            await chat(phone, `帮我读取 ${localUrl}`, 'private-fetch-configured', undefined, { approval_mode: 'ask' })
+            assert.equal(localFetchCount, 3, '白名单地址应直连，无需重复确认')
+            assert.equal(phone.messages.some(message => message.type === 'chat.approval.required' && message.request_id === 'private-fetch-configured'), false)
+            Config.WEB_FETCH_ALLOWED_PRIVATE_ORIGINS = []
+
+            setPrivateFetchPlan('http://169.254.169.254/latest/meta-data/')
+            phone.send({ type: 'chat.send', request_id: 'private-fetch-metadata-block', text: '完全访问模式下读取 http://169.254.169.254/latest/meta-data/', approval_mode: 'full_access' })
+            await phone.wait('chat.started', 'private-fetch-metadata-block')
+            await phone.wait('chat.done', 'private-fetch-metadata-block')
+            assert.equal(localFetchCount, 3, '云元数据地址必须在 full_access 下仍然硬拦截')
+        } finally {
+            await new Promise(resolve => localWebServer.close(resolve))
+            Config.WEB_FETCH_ALLOWED_PRIVATE_ORIGINS = previousPrivateOrigins
+        }
 
         // 8H-1: Admin in auto mode with high-risk shell_exec -> chat.approval.required -> approve -> executes in SAME turn
         realRegFixture.ai.makeRequestHandler = async ({ options, usage }) => {

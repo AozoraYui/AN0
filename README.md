@@ -176,6 +176,7 @@ enable_web_search: false
 #   - provider: firecrawl
 #     api_key_env: FIRECRAWL_API_KEY
 enable_web_fetch: false
+web_fetch_allowed_private_origins: []  # 默认不放行本机或内网；精确填写协议、主机和端口
 # MODEL_CHAT_REQUEST_TIMEOUT_MS: 90000  # 普通对话/工具规划/最终回复的单模型超时
 # MODEL_IMAGE_REQUEST_TIMEOUT_MS: 180000 # 绘图请求的单模型超时
 # MODEL_LONG_REQUEST_TIMEOUT_MS: 240000  # 长摘要/大输出请求的单模型超时
@@ -383,7 +384,7 @@ AI 在 `#chat` 对话中会自动识别意图并调用以下工具，**无需单
 | QQ 用户共同群与交互反查 | 主人明确提供 QQ 号并询问“这个人哪来的/在哪些群/有哪些交互记录”时调用 | 实时查询机器人与目标 QQ 的共同群，并汇总本地已采集群聊、私聊与对话历史来源（仅主人可用） |
 | 天气查询 | 配置 `weather_api_key`（及可选 `openweathermap_api_key`）后询问天气/气温/降雨时调用 | 优先通过高德查询国内城市实时与预报天气，未命中时自动降级 OpenWeatherMap 查询国际城市 |
 | 联网搜索 | 使用 `#cn` 临时启用（或 `enable_web_search: true` 全局开启），AI 按需自动搜索 | 支持多目标批量查询与 Tavily/Exa/Firecrawl API 或多引擎 HTML 搜索，注入结果辅助回答 |
-| 网页抓取 | 使用 `#cw` 临时启用（或 `enable_web_fetch: true` 全局开启），提取 URL 抓取正文 | 提取可读文本，支持 HTML/JSON；GitHub 链接自动改走 API，B站短链自动还原；失败按 HTTP → 浏览器渲染 → 公开 Reader 顺序降级 |
+| 网页抓取 | QQ 主人用 `#cw` 临时启用，或全局开启 `enable_web_fetch` 后按需使用 | 提取正文、代码与链接，支持 Gitea/Forgejo、GitHub、B 站短链、关键词定位及长文续读 |
 
 > 不再使用独立的静态路径白名单配置；文件收发和本地图片输入仅限主人，并保留真实路径、文件类型、大小和适配器可见性校验。
 > Shell 执行默认关闭，独立开关 `enable_shell_exec: true`，并且仅主人可用。开启后 AI 可执行完整服务器命令，请谨慎使用。
@@ -397,11 +398,28 @@ AI 在 `#chat` 对话中会自动识别意图并调用以下工具，**无需单
 > 遥控退群默认关闭，独立开关 `enable_group_leave: true`，仅主人可用；也可用 `#ai开启退群` / `#ai关闭退群` 运行时切换。支持最多 5 个明确目标群，开放式“所有群/全部群/不友好那些群”不会执行；所有退群都需要待确认。
 > AI 画图默认关闭，独立开关 `enable_ai_draw: true`，开启后所有人可在对话中用自然语言让 AI 画图（等同 `#draw`），支持参考图与预设风格名。
 > 联网搜索默认关闭，可使用 `#cn` 临时启用，或在 `models_config.yaml` 中设置 `enable_web_search: true` 全局开启。推荐配置专用意图分析模型以加速。可选用 Tavily、Exa、Firecrawl API provider；未配置时自动使用原有 Bing/百度/360/搜狗多引擎，API 失败时默认回退 HTML 搜索。
-> 网页抓取默认关闭，可使用 `#cw` 临时启用，或在 `models_config.yaml` 中设置 `enable_web_fetch: true` 全局开启。消息中包含 URL 时自动抓取网页内容。
-> 网页抓取会自动尝试浏览器渲染和公开网页 Reader 文本化降级；Reader 不会用于 localhost、内网 IP、`.local` 等私有地址，也无法绕过登录/验证码。可选配置 `JINA_API_KEY` 或 `JINA_READER_API_KEY` 环境变量提升 Reader 稳定性。
-> 抓取 GitHub 链接（commits/commit/releases/issues/pulls/blob/仓库主页）时会自动改走 GitHub API/raw，返回精简数据并规避网页防爬。匿名访问限 60 次/小时，可在服务器配置 `GITHUB_TOKEN` 环境变量提升到 5000 次/小时。
 > 本地向量记忆默认关闭，需 `enable_vector_memory: true` 并安装 `scripts/requirements.txt` 里的 Python 依赖。服务只监听 `127.0.0.1`，向量库默认写入 `data/chroma_db`，不会上传到云端。
 > 畅聊模式会复用同一套工具系统与鉴权规则。工具路由只使用当前触发消息文本，引用消息/群上下文不会被当作工具指令执行。
+
+### 网页抓取与自建 Gitea
+
+直接读取链接的 `web_fetch` 默认关闭，仅限 QQ 主人或移动端管理员。启用后可直接说「帮我看看这个仓库的 README」并附上链接。普通用户仍可在开启联网搜索时使用 `web_search`，搜索结果自动补读仅限公网，不继承管理员的内网授权。
+
+在 `config/models_config.yaml` 的 `enable_web_fetch` 同一文档、同一缩进下设置白名单。下面只是示例，**只填你实际使用的服务**，不要重复添加配置键：
+
+```yaml
+enable_web_fetch: true
+web_fetch_allowed_private_origins:
+  - "http://127.0.0.1:3001"
+  - "http://192.168.2.194:3001"
+```
+
+- `127.0.0.1` 指运行 AN0 的服务器，不是手机。只接受精确的 HTTP(S) 来源（协议、主机、端口），不能写通配符、仓库路径、查询参数或账号密码。放行一个来源会覆盖该服务的全部路径，不会自动登录私有仓库。
+- 白名单内的服务可直连，移动端无需重复确认。未列入白名单时，只有移动管理员在本条消息明确给出的内网链接可临时放行：`auto`、`ask` 需点批准，`full_access` 本次免确认。QQ 主人和未启用交互审批的旧客户端只使用白名单。跳转或加载子资源不能自动取得其他内网来源的权限。云元数据与链路本地地址始终禁止。
+- 先用 HTTP 提取正文、标题、简介、代码块和关键链接，支持 UTF-8、GBK/GB18030、JSON、XML、YAML 和常见脚本文本。自建 Gitea/Forgejo 优先读取用户的公开仓库、仓库目录和 README、发布记录、提交与源码；接口不可用时回到网页正文。GitHub 支持 API/raw，直读时可选用服务端的 `GITHUB_TOKEN`。
+- 需要脚本渲染时可使用本地浏览器；公开网页还可回退到 Reader（可选 `JINA_API_KEY` 或 `JINA_READER_API_KEY`）。本机、内网和带敏感查询参数的链接不会送交 Reader。不要把必须登录或验证才能查看的页面当成可公开读取的正文。
+- 工具正文默认 16000 字符，最多 40000；移动端单次正文上限 5000，为来源和续读提示保留空间。长文按工具返回的 `offset` 续读；`query` 用空格分隔，最多取 6 个词，任一词匹配即返回附近内容，优先于 `offset`。无需在聊天时手动填写这些参数。
+- 正文只在内存中缓存 3 分钟，最多 32 页、合计 200 万字符。按账号和权限隔离，临时授权只在本轮复用；私有快照仅供同一账号续读或定位，带敏感参数或声明 `no-store` 的页面不缓存。命中缓存前仍检查当前权限。
 
 ### 管理功能（管理员）
 | 指令 | 说明 |
@@ -499,7 +517,7 @@ plugins/AN0/                 # AN0 服务端插件根目录（兼容旧目录名
 │   ├── user_profile_update.js # 个人长期档案更新
 │   ├── search.js           # 联网搜索（支持批量多查询与 API/HTML 多源降级）
 │   ├── weather.js          # 天气查询（高德 + OpenWeatherMap 降级）
-│   ├── web_fetch.js        # 网页抓取（HTTP / 浏览器渲染 / Reader / GitHub API）
+│   ├── web_fetch.js        # 网页抓取（正文提取、续读、Gitea/GitHub、浏览器与 Reader）
 │   └── vision_relay.js     # 图文转述
 ├── utils/                   # 核心运行时与工具函数
 │   ├── plugin_paths.js     # 动态插件根目录与配置/数据/数据库路径解析

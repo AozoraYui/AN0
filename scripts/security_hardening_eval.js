@@ -248,6 +248,18 @@ try {
             assert.equal(receivedHeaders.cookie, undefined)
             assert.equal(receivedHeaders.referer, undefined)
             assert.equal(receivedHeaders['x-safe-header'], 'keep-me')
+
+            // Approval of the redirecting origin must not grant a different private origin.
+            receivedHeaders = null
+            await assert.rejects(
+                () => fetchWithProxy(`http://127.0.0.1:${redirectPort}/start`, {
+                    allowConfiguredPrivateNetwork: false,
+                    approvedPrivateOrigins: [`http://127.0.0.1:${redirectPort}`],
+                    disableProxy: true
+                }),
+                /本机或内网地址/
+            )
+            assert.equal(receivedHeaders, null, '未批准的重定向 origin 不应收到请求')
         } finally {
             await new Promise(resolve => redirectServer.close(resolve))
             await new Promise(resolve => targetServer.close(resolve))

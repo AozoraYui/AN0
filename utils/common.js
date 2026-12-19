@@ -163,31 +163,24 @@ function parseIpv6Groups(value) {
     return groups.some(Number.isNaN) ? null : groups
 }
 
+// 内嵌 IPv4 的 IPv6 表示应交给同一套 IPv4 规则，不让两类地址判定分叉。
+function embeddedIpv4(g) {
+    if (g.slice(0, 5).every(v => v === 0) && (g[5] === 0xffff || g[5] === 0)) return ipv4FromTwoGroups(g[6], g[7])
+    if (g.slice(0, 4).every(v => v === 0) && g[4] === 0xffff && g[5] === 0) return ipv4FromTwoGroups(g[6], g[7])
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g.slice(2, 6).every(v => v === 0)) return ipv4FromTwoGroups(g[6], g[7])
+    if (g[0] === 0x2002) return ipv4FromTwoGroups(g[1], g[2]) // 6to4
+    if (g[0] === 0x2001 && g[1] === 0) return ipv4FromTwoGroups(g[6] ^ 0xffff, g[7] ^ 0xffff) // Teredo
+    return ''
+}
+
 export function isPrivateIp(value) {
     const ip = String(value || '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0]
     if (net.isIPv4(ip)) return isPrivateIpv4(ip)
     const g = parseIpv6Groups(ip)
     if (!g) return false
-    const allZeroPrefix5 = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0
-    // :: and ::1
-    if (allZeroPrefix5 && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true
-    // IPv4-mapped ::ffff:0:0/96 (covers both dotted and canonical hex forms like ::ffff:7f00:1)
-    if (allZeroPrefix5 && g[5] === 0xffff) return isPrivateIpv4(ipv4FromTwoGroups(g[6], g[7]))
-    // IPv4-compatible ::/96
-    if (allZeroPrefix5 && g[5] === 0) return isPrivateIpv4(ipv4FromTwoGroups(g[6], g[7]))
-    // IPv4-translated ::ffff:0:0:0/96
-    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
-        return isPrivateIpv4(ipv4FromTwoGroups(g[6], g[7]))
-    }
-    // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
-    if (g[0] === 0x0064 && g[1] === 0xff9b) {
-        if (g[2] === 0x0001) return true
-        if (g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) return isPrivateIpv4(ipv4FromTwoGroups(g[6], g[7]))
-    }
-    // 6to4 2002::/16 embeds IPv4 in groups 1 and 2
-    if (g[0] === 0x2002) return isPrivateIpv4(ipv4FromTwoGroups(g[1], g[2]))
-    // Teredo 2001::/32 embeds obfuscated IPv4 in groups 6 and 7
-    if (g[0] === 0x2001 && g[1] === 0x0000) return isPrivateIpv4(ipv4FromTwoGroups(g[6] ^ 0xffff, g[7] ^ 0xffff))
+    const ipv4 = embeddedIpv4(g)
+    if (ipv4) return isPrivateIpv4(ipv4)
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 1) return true
     // Unique local fc00::/7, link-local fe80::/10, site-local fec0::/10, multicast ff00::/8
     if ((g[0] & 0xfe00) === 0xfc00) return true
     if ((g[0] & 0xffc0) === 0xfe80) return true
@@ -199,10 +192,44 @@ export function isPrivateIp(value) {
     return false
 }
 
+function isCloudMetadataIpv4(ip) {
+    return ip.startsWith('169.254.') || ip === '100.100.100.200'
+}
+
+export function isCloudMetadataIp(value) {
+    const ip = String(value || '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0]
+    if (net.isIPv4(ip)) return isCloudMetadataIpv4(ip)
+    const g = parseIpv6Groups(ip)
+    if (!g) return false
+    const ipv4 = embeddedIpv4(g)
+    if (ipv4) return isCloudMetadataIpv4(ipv4)
+    // 本地 NAT64 前缀的 IPv4 嵌入布局不固定，禁止整段。
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 1) return true
+    // IPv6 link-local fe80::/10
+    if ((g[0] & 0xffc0) === 0xfe80) return true
+    // AWS IPv6 IMDS fd00:ec2::254
+    if (g[0] === 0xfd00 && g[1] === 0x0ec2 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x0254) return true
+    return false
+}
+
+export function isCloudMetadataHostname(hostname) {
+    const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
+    if (!host) return false
+    if (host === 'metadata'
+        || host === 'metadata.google.internal'
+        || host === 'metadata.goog'
+        || host === 'instance-data.ec2.internal'
+        || host === 'metadata.azure.internal'
+        || host.endsWith('.metadata.google.internal')) {
+        return true
+    }
+    return isCloudMetadataIp(host)
+}
+
 function isPrivateHostname(hostname) {
     const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
     return host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')
-        || host === 'metadata.google.internal' || host === 'instance-data.ec2.internal'
+        || isCloudMetadataHostname(host)
         || isPrivateIp(host)
 }
 
@@ -210,7 +237,7 @@ function normalizeConfiguredPrivateOrigin(value) {
     try {
         const parsed = new URL(String(value || '').trim())
         if (!['http:', 'https:'].includes(parsed.protocol)) return ''
-        if (!isPrivateHostname(parsed.hostname)) return ''
+        if (parsed.hostname.includes('*') || !isPrivateHostname(parsed.hostname) || isCloudMetadataHostname(parsed.hostname)) return ''
         if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) return ''
         return parsed.origin.toLowerCase()
     } catch {
@@ -227,10 +254,36 @@ export function isConfiguredPrivateNetworkUrl(targetUrl, origins = Config.WEB_FE
     try {
         const parsed = new URL(targetUrl)
         if (parsed.username || parsed.password) return false
+        if (isCloudMetadataHostname(parsed.hostname)) return false
         if (!isPrivateHostname(parsed.hostname)) return false
         return getConfiguredPrivateNetworkOrigins(origins).includes(parsed.origin.toLowerCase())
     } catch {
         return false
+    }
+}
+
+export function classifyWebFetchTarget(targetUrl, options = {}) {
+    try {
+        const parsed = new URL(String(targetUrl || '').trim())
+        if (!['http:', 'https:'].includes(parsed.protocol)) {
+            return { valid: false, origin: '', isPrivate: false, isCloudMetadata: false, isConfiguredAllowed: false, hasCredentials: false }
+        }
+        const hasCredentials = Boolean(parsed.username || parsed.password)
+        const isCloudMetadata = isCloudMetadataHostname(parsed.hostname)
+        const isPrivate = isPrivateHostname(parsed.hostname)
+        const isConfiguredAllowed = !hasCredentials && !isCloudMetadata && isPrivate
+            && isConfiguredPrivateNetworkUrl(parsed, options.privateNetworkOrigins)
+        return {
+            valid: true,
+            origin: parsed.origin.toLowerCase(),
+            hostname: parsed.hostname.toLowerCase(),
+            isPrivate,
+            isCloudMetadata,
+            isConfiguredAllowed,
+            hasCredentials
+        }
+    } catch {
+        return { valid: false, origin: '', isPrivate: false, isCloudMetadata: false, isConfiguredAllowed: false, hasCredentials: false }
     }
 }
 
@@ -249,22 +302,30 @@ function normalizeResolvedAddresses(records = []) {
         .filter(Boolean)
 }
 
+function blockedNetworkTarget(message) {
+    return Object.assign(new Error(message), { code: 'NETWORK_POLICY_BLOCKED' })
+}
+
 export async function resolvePublicUrl(targetUrl, options = {}) {
     const parsed = new URL(targetUrl)
-    if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error(`不支持的网络协议: ${parsed.protocol}`)
-    if (options.allowPrivateNetwork === true) return { url: parsed, addresses: null }
-    if (options.allowConfiguredPrivateNetwork === true && isConfiguredPrivateNetworkUrl(parsed, options.privateNetworkOrigins)) {
-        return { url: parsed, addresses: null }
+    if (!['http:', 'https:'].includes(parsed.protocol)) throw blockedNetworkTarget(`不支持的网络协议: ${parsed.protocol}`)
+    if (options.rejectUrlCredentials && (parsed.username || parsed.password)) {
+        throw blockedNetworkTarget('不接受包含用户名或密码的 URL')
     }
-    if (isPrivateHostname(parsed.hostname)) throw new Error('为避免 SSRF，已阻止访问本机或内网地址')
-
+    if (isCloudMetadataHostname(parsed.hostname)) {
+        throw blockedNetworkTarget('为避免 SSRF，已阻止访问云元数据或链路本地地址')
+    }
+    const allowPrivate = options.allowPrivateNetwork === true
+        || (options.allowConfiguredPrivateNetwork === true && isConfiguredPrivateNetworkUrl(parsed, options.privateNetworkOrigins))
+        || (Array.isArray(options.approvedPrivateOrigins) && isConfiguredPrivateNetworkUrl(parsed, options.approvedPrivateOrigins))
+    if (!allowPrivate && isPrivateHostname(parsed.hostname)) {
+        throw blockedNetworkTarget('为避免 SSRF，已阻止访问本机或内网地址（如需长期放行，可在 models_config.yaml 的 web_fetch_allowed_private_origins 中添加精确 origin）')
+    }
     const bareHost = parsed.hostname.replace(/^\[|\]$/g, '')
     const literalFamily = net.isIP(bareHost)
-    if (literalFamily) {
-        if (isPrivateIp(bareHost)) throw new Error('为避免 SSRF，已阻止访问本机或内网地址')
-        return { url: parsed, addresses: [{ address: bareHost, family: literalFamily }] }
-    }
+    if (literalFamily) return { url: parsed, addresses: [{ address: bareHost, family: literalFamily }] }
 
+    // 精确授权也要检查 DNS 结果。直连时复用已校验的地址，不再做第二次解析。
     const lookupFn = typeof options.dnsLookup === 'function' ? options.dnsLookup : dns.lookup
     let records
     try {
@@ -273,7 +334,8 @@ export async function resolvePublicUrl(targetUrl, options = {}) {
         throw new Error('无法解析目标域名，已阻止网络请求')
     }
     if (records.length === 0) throw new Error('无法解析目标域名，已阻止网络请求')
-    if (records.some(item => isPrivateIp(item.address))) throw new Error('为避免 SSRF，目标域名解析到了本机或内网地址')
+    if (records.some(item => isCloudMetadataIp(item.address))) throw blockedNetworkTarget('为避免 SSRF，已阻止访问解析到云元数据或链路本地地址的域名')
+    if (!allowPrivate && records.some(item => isPrivateIp(item.address))) throw blockedNetworkTarget('为避免 SSRF，已阻止访问解析到本机或内网地址的域名')
     return { url: parsed, addresses: records }
 }
 
@@ -439,15 +501,16 @@ export async function fetchWithProxy(url, options = {}) {
         }
         const httpModule = urlObj.protocol === 'https:' ? https : http
         const forcedFamily = options.family === 4 || options.family === 6 ? options.family : undefined
+        const effectiveAgent = isPrivateHostname(urlObj.hostname) || addresses.some(item => isPrivateIp(item.address)) ? null : agent
         const requestOptions = {
-            hostname: urlObj.hostname,
+            hostname: urlObj.hostname.replace(/^\[|\]$/g, ''),
             port: urlObj.port || (urlObj.protocol === 'https:' ? 443 : 80),
             path: urlObj.pathname + urlObj.search,
             method: currentMethod,
             headers: currentHeaders,
-            agent: agent,
+            agent: effectiveAgent,
             family: forcedFamily,
-            lookup: (!agent && Array.isArray(addresses) && addresses.length > 0)
+            lookup: (!effectiveAgent && Array.isArray(addresses) && addresses.length > 0)
                 ? createPinnedLookup(addresses, forcedFamily)
                 : undefined,
             timeout: requestTimeout
@@ -527,7 +590,7 @@ export async function fetchWithProxy(url, options = {}) {
         }).catch(reject)
     })
     if (proxyUrl && options.autoDetectProxy === true && (lastAutoProxyLog.url !== proxyUrl || Date.now() - lastAutoProxyLog.at > 60_000)) {
-        logger.info(`[AI-Plugin] 网络请求自动使用本地代理: ${proxyUrl}`)
+        logger.info(`[AI-Plugin] 网络请求自动使用本地代理: ${new URL(proxyUrl).origin}`)
         lastAutoProxyLog = { url: proxyUrl, at: Date.now() }
     }
     return request(url)

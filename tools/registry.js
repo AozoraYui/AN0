@@ -23,11 +23,18 @@ function safeErrorType(error) {
     return String(error?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'Error'
 }
 
-function safeToolResultSummary(value) {
+function safeToolResultSummary(value, toolName) {
     if (typeof value === 'string') return `result_chars=${value.length}`
     if (value && typeof value === 'object') {
-        try { return `result_fields=${Object.keys(value).slice(0, 12).join(',') || 'none'}` }
-        catch { return 'result=unavailable' }
+        try {
+            if (toolName === 'web_fetch') {
+                // 只记录服务端分类和域名，不使用网页原文、请求参数或上游错误文本。
+                const reason = /^[a-z0-9_]{1,40}$/.test(value.reasonCode || '') ? value.reasonCode : 'fetch_failed'
+                const domain = String(value.domain || '').replace(/[^a-z0-9.:\[\]-]/gi, '').slice(0, 100)
+                return `reason=${reason}${domain ? ` · domain=${domain}` : ''}`
+            }
+            return `result_fields=${Object.keys(value).slice(0, 12).join(',') || 'none'}`
+        } catch { return 'result=unavailable' }
     }
     return `result_type=${typeof value}`
 }
@@ -573,7 +580,9 @@ const TOOL_USAGE_GUIDES = {
             '访问指定 URL，提取网页可读文本，用于详细阅读网页内容。',
             '普通 HTTP 抓取失败、页面疑似反爬或需要 JS 渲染时，会自动切换请求画像，并按场景尝试浏览器渲染降级读取正文。',
             '网络错误、代理网关异常和部分 5xx 会有限重试；本地 Mihomo/Clash 代理不可用时保留一次安全直连兜底，429/服务端限流会优先走 Reader。',
-            '公开网页在 HTTP/浏览器都失败时，会尝试 Reader 文本化降级；未配置精确白名单的本地/内网地址会被阻止，内网地址以及疑似包含 token、密钥或签名参数的链接不会交给第三方 Reader。'
+            '公开网页在 HTTP/浏览器都失败时，会尝试 Reader 文本化降级；本机或内网地址仅允许精确 origin 白名单，或由管理员通过 ask/auto 模式临时审批；full_access 仅豁免审批，不豁免云元数据与链路本地硬拦截。',
+            'HTML 会优先提取 article/main，保留标题、简介、代码块和有限的绝对链接；自动识别常见中文编码，并对 Gitea/Forgejo 与 GitHub 使用结构化内容。',
+            '抓取正文有 3 分钟短时缓存，可用 offset 分段续读、query 定位关键词及其上下文；缓存按公共、配置白名单和本轮审批范围隔离。'
         ],
         useWhen: [
             '主人明确要求打开、fetch、抓取、总结、分析、解释某个链接，或搜索后需要进一步看网页详情时使用。'
@@ -581,8 +590,13 @@ const TOOL_USAGE_GUIDES = {
         avoid: [
             '只是出现链接但用户没有阅读需求时不要抓取。',
             '搜索未知网页用 web_search；下载文件/媒体不用 web_fetch。',
-            '登录后内容、人机验证、验证码页面通常无法读取；工具会记录 HTTP、浏览器、Reader 各阶段失败原因，返回此类失败时不要编造网页内容。',
-            'Reader 降级只能用于公开网页；即使 web_fetch 通过精确 origin 白名单访问了服务器内网地址，也不会把该地址交给 Reader。'
+            '登录后内容、人机验证、验证码页面通常无法读取；返回此类失败时不要编造网页内容。',
+            '云元数据与链路本地地址永久禁止；Reader 只能读取公开网页，不能接收内网地址。'
+        ],
+        rules: [
+            '完整页面首次读取用 offset=0 或省略 offset；工具提示下一段偏移后，把返回的 offset 数值原样用于下一次调用。',
+            '只需要页面中特定信息时，用 query 填一到六个关键词，返回命中行及上下文；多个词按任一词命中。',
+            '内网地址只按精确 origin（协议、主机、端口）授权；同源重定向仍受限于该 origin，跳到另一个内网 origin 必须重新授权。'
         ]
     },
     weather: {
@@ -1003,7 +1017,7 @@ ${instruction}
 
         if (!args || typeof args !== 'object' || Array.isArray(args) || !this._validateArgsAgainstSchema(name, args)) {
             const error = `工具 ${name} 的参数未通过 Schema 校验`
-            const argsSummary = isMobile ? `参数字段=${Object.keys(args || {}).join(',') || 'none'}` : `参数=${JSON.stringify(args)}`
+            const argsSummary = isMobile || name === 'web_fetch' ? `参数字段=${Object.keys(args || {}).join(',') || 'none'}` : `参数=${JSON.stringify(args)}`
             logger.warn(`[AI-Plugin] ${error}${traceSuffix}: ${argsSummary}`)
             return {
                 success: false,
@@ -1038,7 +1052,7 @@ ${instruction}
             }
         }
 
-        const argsSummary = isMobile ? `参数字段=${Object.keys(args).join(',') || 'none'}` : `参数=${formatLogPreview(JSON.stringify(args), 240)}`
+        const argsSummary = isMobile || name === 'web_fetch' ? `参数字段=${Object.keys(args).join(',') || 'none'}` : `参数=${formatLogPreview(JSON.stringify(args), 240)}`
         logger.info(`[AN0] ⚙ 工具调用${traceSuffix} | ${name} · ${argsSummary}`)
         const startedAt = Date.now()
         try {
@@ -1051,8 +1065,8 @@ ${instruction}
             const businessFailed = (result && typeof result === 'object' && result.ok === false)
                 || (typeof result === 'string' && /^【[^】]+失败】/.test(result))
             if (businessFailed) {
-                const failureSummary = isMobile
-                    ? safeToolResultSummary(result)
+                const failureSummary = isMobile || name === 'web_fetch'
+                    ? safeToolResultSummary(result, name)
                     : (typeof result === 'string' ? result : JSON.stringify(result).slice(0, 300))
                 logger.warn(`[AN0] ✖ 工具失败${traceSuffix} | ${name} (${((Date.now() - startedAt) / 1000).toFixed(2)}s) · ${failureSummary}`)
             } else {
@@ -1061,7 +1075,7 @@ ${instruction}
             return { success: true, data: result, protocol }
         } catch (err) {
             if (isAgentCancellationError(err, executionContext.signal)) throw err
-            if (isMobile) logger.error(`[AN0] ✖ 工具异常${traceSuffix} | ${name} (${((Date.now() - startedAt) / 1000).toFixed(2)}s) · error_type=${safeErrorType(err)}`)
+            if (isMobile || name === 'web_fetch') logger.error(`[AN0] ✖ 工具异常${traceSuffix} | ${name} (${((Date.now() - startedAt) / 1000).toFixed(2)}s) · error_type=${safeErrorType(err)}`)
             else logger.error(`[AN0] ✖ 工具异常 | ${name}:`, err)
             return {
                 success: false,

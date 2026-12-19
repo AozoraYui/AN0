@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import http from 'node:http'
 
 global.logger = {
     info() {},
@@ -7,10 +8,11 @@ global.logger = {
     error() {}
 }
 
-const { assertPublicUrl, fetchWithProxy, isAbortError, isConfiguredPrivateNetworkUrl, readResponseBodyTextLimited } = await import('../utils/common.js')
-const { fetchGitHubApi, fetchHttpWithRecovery, htmlToText, isLikelyBotWall, normalizePlainText, webFetchTool } = await import('../tools/web_fetch.js')
+const { assertPublicUrl, classifyWebFetchTarget, fetchWithProxy, getConfiguredPrivateNetworkOrigins, isAbortError, isCloudMetadataHostname, isCloudMetadataIp, isConfiguredPrivateNetworkUrl, readResponseBodyTextLimited, resolvePublicUrl } = await import('../utils/common.js')
+const { Config } = await import('../utils/config.js')
+const { clearWebFetchCacheForTests, decodeResponseBuffer, fetchGitHubApi, fetchHttpWithRecovery, htmlToText, isLikelyBotWall, normalizePlainText, resolveGiteaApiPlan, sliceOrSearchWebContent, webFetchTool } = await import('../tools/web_fetch.js')
 const { decodeBingRedirectUrl, decodeToutiaoRedirectUrl, filterRelevantSearchResults, isSearchAntiBotPage, parseBaiduSearchResults, parseBingSearchResults, parseSo360SearchResults } = await import('../tools/search.js')
-const { applyWebEvidenceFallback, assessSearchResults, buildWebEvidenceCorrectionHint, buildWebEvidenceFallbackReply, buildWebResearchRequirements, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, selectDiverseAutoFetchCandidates, updateWebEvidenceState } = await import('../utils/web_evidence.js')
+const { applyWebEvidenceFallback, assessFetchedContent, assessSearchResults, buildWebEvidenceCorrectionHint, buildWebEvidenceFallbackReply, buildWebResearchRequirements, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, selectDiverseAutoFetchCandidates, updateWebEvidenceState } = await import('../utils/web_evidence.js')
 const { weatherTool } = await import('../tools/weather.js')
 const { toolRegistry } = await import('../tools/registry.js')
 
@@ -89,6 +91,64 @@ async function testWebFetchHttpRecoveryCancellationDuringRetry() {
     await assert.rejects(promise, error => error.code === 'AGENT_CANCELLED' || error.name === 'AbortError')
 }
 
+async function testCloudMetadataAndApprovedPrivateOrigins() {
+    for (const ip of [
+        '169.254.169.254',
+        '100.100.100.200',
+        '::ffff:169.254.1.1',
+        '64:ff9b::169.254.169.254',
+        '64:ff9b:1::1',
+        'fe80::1',
+        'fd00:ec2::254'
+    ]) {
+        assert.equal(isCloudMetadataIp(ip), true, `应识别云元数据/链路本地 IP: ${ip}`)
+    }
+    for (const host of ['metadata', 'metadata.google.internal', 'metadata.goog', 'instance-data.ec2.internal']) {
+        assert.equal(isCloudMetadataHostname(host), true, `应识别云元数据主机名: ${host}`)
+    }
+
+    const configured = ['http://127.0.0.1:3001', 'http://169.254.169.254', 'http://metadata.google.internal', 'http://*.local', 'http://127.0.0.1:3001/repo']
+    assert.deepEqual(getConfiguredPrivateNetworkOrigins(configured), ['http://127.0.0.1:3001'])
+    assert.equal(classifyWebFetchTarget('http://127.0.0.1:3001/status', { privateNetworkOrigins: configured }).isConfiguredAllowed, true)
+    assert.equal(classifyWebFetchTarget('http://127.0.0.1:3002/status', { privateNetworkOrigins: configured }).isConfiguredAllowed, false)
+    assert.equal(classifyWebFetchTarget('http://metadata.google.internal/computeMetadata/v1').isCloudMetadata, true)
+
+    // Metadata and link-local addresses remain blocked even for callers using the broad private-network escape hatch.
+    for (const url of [
+        'http://169.254.169.254/latest/meta-data/',
+        'http://100.100.100.200/latest/meta-data/',
+        'http://[fe80::1]/',
+        'http://[fd00:ec2::254]/',
+        'http://metadata.google.internal/'
+    ]) {
+        await assert.rejects(() => assertPublicUrl(url, { allowPrivateNetwork: true }), /云元数据或链路本地地址/)
+    }
+
+    await assert.rejects(
+        () => resolvePublicUrl('https://rebind.example/metadata', {
+            dnsLookup: async () => [{ address: '169.254.169.254', family: 4 }]
+        }),
+        /云元数据或链路本地地址/
+    )
+
+    await assert.rejects(
+        () => resolvePublicUrl('https://internal-endpoint.example/', {
+            allowPrivateNetwork: true,
+            dnsLookup: async () => [{ address: '100.100.100.200', family: 4 }]
+        }),
+        /云元数据或链路本地地址/
+    )
+
+    await assert.rejects(() => resolvePublicUrl('http://gitea.local/', {
+        approvedPrivateOrigins: ['http://gitea.local'],
+        dnsLookup: async () => [{ address: '169.254.169.254', family: 4 }]
+    }), /云元数据或链路本地地址/)
+    const approved = { allowConfiguredPrivateNetwork: false, approvedPrivateOrigins: ['http://127.0.0.1:3001'] }
+    assert.equal((await assertPublicUrl('http://127.0.0.1:3001/AozoraYui/', approved)).origin, 'http://127.0.0.1:3001')
+    await assert.rejects(() => assertPublicUrl('http://127.0.0.1:3002/', approved), /本机或内网地址/)
+    await assert.rejects(() => assertPublicUrl('http://169.254.169.254/', { ...approved, approvedPrivateOrigins: ['http://169.254.169.254'] }), /云元数据或链路本地地址/)
+}
+
 async function testConfiguredPrivateWebFetchOrigin() {
     const options = {
         allowConfiguredPrivateNetwork: true,
@@ -111,6 +171,150 @@ async function testConfiguredPrivateWebFetchOrigin() {
         () => assertPublicUrl('http://192.168.2.194:3001/AozoraYui/AI-Plugin'),
         /本机或内网地址/
     )
+}
+
+async function testWebFetchContentDecodingAndStructuredReading() {
+    const gbkBytes = Buffer.from('c4e3bac3a3ac414e30', 'hex') // 你好，AN0 in GB18030/GBK
+    assert.equal(decodeResponseBuffer(gbkBytes, 'text/plain; charset=gb18030'), '你好，AN0')
+    assert.equal(decodeResponseBuffer(Buffer.from('正常 UTF-8 内容'), 'text/plain; charset=utf-8'), '正常 UTF-8 内容')
+    const gbkHtml = Buffer.concat([Buffer.from('<meta charset="gbk"><p>'), gbkBytes, Buffer.from('</p>')])
+    assert.match(decodeResponseBuffer(gbkHtml, 'text/html'), /你好，AN0/)
+
+    const html = `<html><head><title>项目文档</title><meta name="description" content="简短项目介绍"></head><body><nav>导航噪音</nav><main><article><h1>主要内容</h1><p>正文段落</p><pre><code class="language-js">const x = 1;
+  return x</code></pre><a href="/guide/start">使用指南</a><a href="/private?token=secret-value">私密链接</a></article></main><dialog>弹窗噪音</dialog><div role="dialog">权限弹窗噪音</div></body></html>`
+    const rendered = htmlToText(html, { baseUrl: 'https://docs.example/project', includeMetadata: true })
+    assert.match(rendered, /标题: 项目文档/)
+    assert.match(rendered, /简介: 简短项目介绍/)
+    assert.match(rendered, /# 主要内容/)
+    assert.match(rendered, /```js[\s\S]*const x = 1;\n  return x[\s\S]*```/)
+    assert.match(rendered, /\[使用指南\]\(https:\/\/docs\.example\/guide\/start\)/)
+    assert.doesNotMatch(rendered, /导航噪音|弹窗噪音|secret-value/)
+
+    const offset = sliceOrSearchWebContent('abcdefghij', { offset: 4, maxChars: 500 })
+    assert.match(offset.text, /^efghij/)
+    assert.equal(offset.offset, 4)
+    assert.equal(offset.nextOffset, null)
+    const searched = sliceOrSearchWebContent('标题\n第一段\n目标设备包括 A、B、C。\n最后一段', { query: '目标设备', maxChars: 500 })
+    assert.match(searched.text, /目标设备包括 A、B、C/)
+    assert.equal(searched.matchedCount, 1)
+    const longMatch = sliceOrSearchWebContent(`设备名单\n${'x'.repeat(1200)}目标设备在此`, { query: '目标设备', maxChars: 500 })
+    assert.equal(longMatch.truncated, true)
+    assert.match(longMatch.text, /更多命中已截断/)
+    assert.match(longMatch.text, /目标设备在此/, '长行截断不能把命中的正文截掉')
+
+    const userPlan = resolveGiteaApiPlan('https://gitea.example/AozoraYui')
+    assert.equal(userPlan.kind, 'user')
+    assert.match(userPlan.reposApiUrl, /\/api\/v1\/users\/AozoraYui\/repos/)
+    const repoPlan = resolveGiteaApiPlan('https://gitea.example/AozoraYui/AN0/releases')
+    assert.equal(repoPlan.kind, 'releases')
+    assert.match(repoPlan.apiUrl, /\/api\/v1\/repos\/AozoraYui\/AN0\/releases/)
+    const rawPlan = resolveGiteaApiPlan('https://gitea.example/AozoraYui/AN0/src/branch/main/tools/example.js')
+    assert.equal(rawPlan.kind, 'raw')
+    assert.ok(rawPlan.apiUrl.endsWith('/raw/branch/main/tools/example.js'))
+    assert.equal(resolveGiteaApiPlan('https://gitea.example/explore'), null)
+    assert.equal(resolveGiteaApiPlan('https://gitea.example/owner/repo/issues/12'), null)
+
+    const briefBody = '服务状态正常，当前运行版本为 1.2.3。所有核心接口均可用，最近一次检查也已成功完成。'
+    const shortDirect = assessFetchedContent('https://example.org/status', `【网页内容 (TEXT, ${briefBody.length} 字符)】${briefBody}`, { explicitUserUrl: true })
+    assert.equal(shortDirect.usableEvidence, true)
+    const shortAutoFetch = assessFetchedContent('https://example.org/status', briefBody)
+    assert.equal(shortAutoFetch.usableEvidence, false)
+    assert.equal(assessFetchedContent('https://example.org/status', `【网页内容 (TEXT, ${briefBody.length} 字符)】${briefBody}`).usableEvidence, false)
+    assert.equal(assessFetchedContent('https://example.org/doc', '【网页内容 (TEXT, 10 字符)】\n（offset=900 已超出正文总长度 10 字符，无更多内容）\n【网页内容结束】').contentChars, 0)
+    const shortStructured = assessFetchedContent('https://example.org/api', '【网页内容 (JSON, 46 字符)】{"service":"api","version":"1.2.3","ok":true}')
+    assert.equal(shortStructured.usableEvidence, true)
+
+    const userinfoResult = await webFetchTool.execute({ url: 'https://user:password@example.org/private' })
+    assert.match(userinfoResult.content, /不接受包含用户名或密码/)
+    assert.equal(assessFetchedContent('https://example.org/page', '【网页抓取失败】HTTP 404').reasonCode, 'http_404')
+    assert.equal(assessFetchedContent('https://example.org/page', '【网页抓取失败】页面疑似反爬/验证页').reasonCode, 'bot_wall')
+    const blocked = await webFetchTool.execute({ url: 'http://127.0.0.1:3001/doc' }, { allowConfiguredPrivateNetwork: false })
+    assert.equal(blocked.reasonCode, 'ssrf_private_blocked')
+    assert.equal(blocked.terminal, true)
+}
+
+async function testLocalGiteaAndCache() {
+    const previousOrigins = Config.WEB_FETCH_ALLOWED_PRIVATE_ORIGINS
+    const hits = []
+    const body = '仓库文档'.repeat(220) + '\n最后一段：更新方式见发行说明。'
+    const server = http.createServer((req, res) => {
+        hits.push(req.url)
+        if (req.url === '/redirect') {
+            res.writeHead(302, { location: 'http://127.0.0.1:1/another-origin' })
+            return res.end()
+        }
+        if (req.url.startsWith('/api/v1/')) {
+            res.setHeader('Content-Type', 'application/json')
+            const data = {
+                '/api/v1/users/tester': { login: 'tester', description: '测试用户' },
+                '/api/v1/users/tester/repos?limit=50': [{ full_name: 'tester/AN0', language: 'JavaScript' }],
+                '/api/v1/repos/tester/AN0': { full_name: 'tester/AN0', default_branch: 'main' },
+                '/api/v1/repos/tester/AN0/contents': [{ name: 'README.md', type: 'file' }],
+                '/api/v1/repos/tester/AN0/contents/README.md': { encoding: 'base64', content: Buffer.from(body).toString('base64') }
+            }
+            return res.end(JSON.stringify(data[req.url] || {}))
+        }
+        if (req.url.startsWith('/plain')) {
+            res.setHeader('Content-Type', 'text/plain; charset=utf-8')
+            if (req.url === '/plain/no-store') res.setHeader('Cache-Control', 'no-store')
+            if (req.url === '/plain/private') res.setHeader('Cache-Control', 'max-age=0, private, must-revalidate')
+            return res.end(body)
+        }
+        res.setHeader('Content-Type', 'text/html')
+        res.end('<html><head><meta name="generator" content="Gitea - Git with a cup of tea"></head><body>仓库页面</body></html>')
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const origin = `http://127.0.0.1:${server.address().port}`
+    const read = (path, args = {}, context = {}) => webFetchTool.execute({ url: origin + path, ...args }, {
+        userMessage: `帮我看一下 ${origin + path}`, isMaster: true, ...context
+    })
+    try {
+        Config.WEB_FETCH_ALLOWED_PRIVATE_ORIGINS = [origin, 'http://127.0.0.1:1']
+        const user = await read('/tester/')
+        assert.equal(user.ok, true)
+        assert.match(user.content, /Gitea 用户: tester/)
+        assert.match(user.content, /tester\/AN0/)
+        assert.equal(hits.length, 3)
+        const first = await read('/tester/AN0', { max_chars: 500 })
+        assert.match(first.content, /根目录结构/)
+        assert.match(first.content, /offset=500/)
+        const next = await read('/tester/AN0', { offset: 500 })
+        assert.match(next.content, /更新方式见发行说明/)
+        const match = await read('/tester/AN0', { query: '最后一段', max_chars: 500 })
+        assert.match(match.content, /更新方式见发行说明/)
+        assert.equal(hits.length, 7, '续读和定位不得重复请求仓库与 API')
+        assert.equal((await read('/tester/', {}, { allowConfiguredPrivateNetwork: false })).securityBlocked, true)
+        assert.equal((await read('/tester/', {}, { isMaster: false })).securityBlocked, true)
+        assert.equal((await read('/redirect')).securityBlocked, true, '不得把起始页的授权传给另一内网服务')
+        assert.equal(hits.length, 8)
+        for (const path of ['/plain/no-store', '/plain?token=test']) {
+            await read(path)
+            await read(path)
+            assert.equal(hits.filter(hit => hit === path).length, 2)
+        }
+        const firstReader = { accountId: 'first', webFetchBodyLimit: 500 }
+        const limited = await read('/plain/private', { max_chars: 1000 }, firstReader)
+        assert.match(limited.content, /offset=500/)
+        await read('/plain/private', { offset: 500 }, firstReader)
+        await read('/plain/private', { query: '最后一段' }, firstReader)
+        assert.equal(hits.filter(hit => hit === '/plain/private').length, 1)
+        await read('/plain/private', { offset: 500 }, { accountId: 'second' })
+        await read('/plain/private', {}, firstReader)
+        assert.equal(hits.filter(hit => hit === '/plain/private').length, 3, '私有快照只供同一账号翻页或定位，重新打开应刷新')
+        Config.WEB_FETCH_ALLOWED_PRIVATE_ORIGINS = []
+        assert.equal((await read('/tester/')).securityBlocked, true, '移除配置后旧缓存不能继续读取')
+        const scoped = { requestId: 'turn-1', delegatedMobileAdmin: true, approvedPrivateOrigins: [origin] }
+        assert.equal((await read('/plain', {}, { ...scoped, userMessage: '请查一下新闻' })).securityBlocked, true)
+        await read('/plain', {}, scoped)
+        await read('/plain', { offset: 500 }, scoped)
+        assert.equal((await read('/plain')).securityBlocked, true)
+        await read('/plain', {}, { ...scoped, requestId: 'turn-2' })
+        assert.equal(hits.filter(hit => hit === '/plain').length, 2, '审批缓存只能在同一轮复用')
+    } finally {
+        Config.WEB_FETCH_ALLOWED_PRIVATE_ORIGINS = previousOrigins
+        clearWebFetchCacheForTests()
+        await new Promise(resolve => server.close(resolve))
+    }
 }
 
 async function testBotWallDetectionAvoidsNormalPageTerms() {
@@ -179,6 +383,22 @@ async function testGitHubRepositoryFetchIncludesReadme() {
         return new Response(JSON.stringify(repoData), { status: 200 })
     })
     assert.equal(shortBudgetRequests.length, 1)
+
+    const queryResult = await fetchGitHubApi(
+        { kind: 'raw', apiUrl: 'https://raw.githubusercontent.com/owner/project/main/README.md' },
+        'https://github.com/owner/project/blob/main/README.md', 8000, undefined,
+        async () => new Response('title\nrelease notes mention AN0 v0.8.7\nother line'),
+        { query: 'AN0' }
+    )
+    assert.match(queryResult, /release notes mention AN0/)
+    assert.match(queryResult, /页内关键词/)
+    const offsetResult = await fetchGitHubApi(
+        { kind: 'raw', apiUrl: 'https://raw.githubusercontent.com/owner/project/main/README.md' },
+        'https://github.com/owner/project/blob/main/README.md', 8000, undefined,
+        async () => new Response('0123456789'),
+        { offset: 5 }
+    )
+    assert.match(offsetResult, /56789/)
 }
 
 await testLimitedResponseBody()
@@ -188,6 +408,7 @@ await testWebFetchHttpRecoveryRotatesProfiles()
 await testWebFetchHttpRecoveryStopsOnRateLimit()
 await testWebFetchHttpRecoveryCancellationDuringRetry()
 await testConfiguredPrivateWebFetchOrigin()
+await testCloudMetadataAndApprovedPrivateOrigins()
 await testBotWallDetectionAvoidsNormalPageTerms()
 await testWebFetchCancellationPropagates()
 await testWeatherCancellationPropagates()
@@ -263,6 +484,8 @@ async function testHtmlToTextStripsHiddenPromptInjection() {
 await testSearchUrlDecodingAndParsing()
 await testSearchRelevanceDoesNotZeroOutEnglishOrSiteQueries()
 await testHtmlToTextStripsHiddenPromptInjection()
+await testWebFetchContentDecodingAndStructuredReading()
+await testLocalGiteaAndCache()
 async function testSharedWebEvidenceLedgerAndGuard() {
     const instruction = '帮我联网核实一下某事件到底是不是真的，有没有官方通报'
     const reqs = buildWebResearchRequirements(instruction)
@@ -332,4 +555,4 @@ async function testDiverseAutoFetchAndMediaCaveatPass() {
 }
 
 await testDiverseAutoFetchAndMediaCaveatPass()
-console.log('Network eval: 15 passed, 0 failed')
+console.log('Network eval: 18 passed, 0 failed')

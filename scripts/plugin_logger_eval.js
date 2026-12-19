@@ -6,6 +6,7 @@ import path from 'node:path'
 const {
     createPluginLogger,
     formatLogPreview,
+    formatLogUrl,
     formatLogValueSummary,
     formatShortId,
     formatShortRequestId,
@@ -17,6 +18,9 @@ const {
     filterLogEntries,
     parseLogEntries
 } = await import('./an0_log.js')
+
+assert.equal(formatLogUrl('https://user:password@example.test/news?q=hidden#fragment'), 'https://example.test/news')
+assert.equal(formatLogUrl('invalid?token=hidden'), '[无效 URL]')
 
 const secretText = 'Authorization: Bearer bearer-secret api_key=api-secret token=token-secret'
 const sanitizedSecretText = sanitizeLogText(secretText)

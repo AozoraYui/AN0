@@ -1,4 +1,4 @@
-import { formatLogPreview, formatLogValueSummary, formatShortId, pluginLogger as logger, runWithPluginLogContext } from '../utils/plugin_logger.js'
+import { formatLogPreview, formatLogUrl, formatLogValueSummary, formatShortId, pluginLogger as logger, runWithPluginLogContext } from '../utils/plugin_logger.js'
 import plugin from '../../../lib/plugins/plugin.js'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -3138,7 +3138,7 @@ ${visualDescription}`
                                     }
                                     const settledFetches = await Promise.all(pendingFetches.map(async ({ topUrl, fetchArgs }, fetchIdx) => {
                                         try {
-                                            logger.info(`[AI-Plugin] 自动抓取搜索结果来源: ${topUrl}`)
+                                            logger.info(`[AI-Plugin] 自动抓取搜索结果来源: ${formatLogUrl(topUrl)}`)
                                             const fetchResult = await toolRegistry.execute('web_fetch', fetchArgs, true, {
                                                 userId: e.user_id,
                                                 groupId: e.group_id,
@@ -3146,7 +3146,7 @@ ${visualDescription}`
                                                 userMessage: originalUserMessage,
                                                 originalUserMessage,
                                                 signal: cancellationHandle?.signal,
-                                                allowConfiguredPrivateNetwork: e.isMaster === true,
+                                                allowConfiguredPrivateNetwork: false, // 搜索引擎返回的链接只能读取公网正文
                                                 timeoutMs: 12000,
                                                 enforceToolScope: false
                                             })

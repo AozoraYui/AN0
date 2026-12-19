@@ -229,14 +229,17 @@ function createFakeBrowser(options = {}) {
         })
         await fire('image', 'https://example.com/a.png')
         await fire('document', 'http://127.0.0.1:8080/secret')
+        await fire('document', 'http://127.0.0.1:3001/allowed')
         await fire('document', 'https://93.184.216.34/public')
     }, {
         blockResources: ['image', 'stylesheet', 'font', 'media'],
         validateSubrequests: true,
-        allowConfiguredPrivateNetwork: false
+        allowConfiguredPrivateNetwork: false,
+        approvedPrivateOrigins: ['http://127.0.0.1:3001']
     })
     assert.ok(events.includes('abort:image:https://example.com/a.png'))
     assert.ok(events.includes('abort:document:http://127.0.0.1:8080/secret'))
+    assert.ok(events.includes('continue:document:http://127.0.0.1:3001/allowed'))
     assert.ok(events.includes('continue:document:https://93.184.216.34/public'))
     await sleep(30)
     assert.equal(manager.getStats().running, false)

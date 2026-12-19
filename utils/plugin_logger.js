@@ -151,6 +151,17 @@ export function sanitizeLogText(value) {
         .replace(ANSI_PATTERN, '')
 }
 
+// 抓取日志只保留站点和路径，避免把 URL 凭据、搜索词或临时签名写入日志。
+export function formatLogUrl(value) {
+    try {
+        const parsed = new URL(value)
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            return `${parsed.origin}${parsed.pathname}`.slice(0, 300)
+        }
+    } catch { /* 无效 URL 不回显原文 */ }
+    return '[无效 URL]'
+}
+
 export function formatLogPreview(value, maxChars = 1000) {
     const text = sanitizeLogText(String(value ?? '')).replace(/\s+/g, ' ').trim()
     if (!text) return '[无文本输入]'
