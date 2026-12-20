@@ -1,4 +1,4 @@
-import { formatLogPreview, pluginLogger as logger } from '../utils/plugin_logger.js'
+import { formatLogPreview, formatLogUrl, pluginLogger as logger, sanitizeLogText } from '../utils/plugin_logger.js'
 /**
  * AI-Plugin 工具注册表
  * 管理所有内置工具，支持 Function Calling schema 生成和结果格式化
@@ -23,6 +23,96 @@ function safeErrorType(error) {
     return String(error?.name || 'Error').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'Error'
 }
 
+function safeErrorDetail(error, maxChars = 240) {
+    const raw = sanitizeLogText(String(error?.message || error || '')).replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim()
+    if (!raw) return ''
+    return raw.length > maxChars ? `${raw.slice(0, maxChars)}…` : raw
+}
+
+function safeToolArgsSummary(toolName, args = {}, isMobile = false) {
+    if (!args || typeof args !== 'object') return '参数字段=none'
+    const keys = Object.keys(args)
+    if (toolName === 'web_fetch') {
+        const parts = []
+        if (typeof args.url === 'string' && args.url.trim()) parts.push(`url=${formatLogUrl(args.url.trim())}`)
+        if (Number(args.offset) > 0) parts.push(`offset=${Math.floor(Number(args.offset))}`)
+        if (Number(args.max_chars) > 0) parts.push(`max_chars=${Math.floor(Number(args.max_chars))}`)
+        if (typeof args.query === 'string' && args.query.trim()) parts.push(`query_chars=${args.query.trim().length}`)
+        if (parts.length > 0) return parts.join(' · ')
+        return `参数字段=${keys.join(',') || 'none'}`
+    }
+    if (!isMobile) {
+        return `参数=${formatLogPreview(JSON.stringify(args), 240)}`
+    }
+    const parts = []
+    if (toolName === 'web_search') {
+        if (typeof args.query === 'string' && args.query.trim()) parts.push(`query=${formatLogPreview(args.query.trim(), 80)}`)
+        if (Array.isArray(args.queries) && args.queries.length > 0) parts.push(`queries=${args.queries.length}组`)
+        if (Number(args.count) > 0) parts.push(`count=${Math.floor(Number(args.count))}`)
+        if (Number(args.image_count) > 0) parts.push(`images=${Math.floor(Number(args.image_count))}`)
+    } else if (toolName === 'weather') {
+        const loc = String(args.location || args.city || args.query || '').trim()
+        if (loc) parts.push(`location=${formatLogPreview(loc, 60)}`)
+    } else if (toolName === 'shell_exec') {
+        if (typeof args.command === 'string' && args.command.trim()) parts.push(`cmd=${formatLogPreview(args.command.trim(), 120)}`)
+        if (typeof args.cwd === 'string' && args.cwd.trim()) parts.push(`cwd=${formatLogPreview(args.cwd.trim(), 80)}`)
+    } else if (toolName === 'shell_session') {
+        if (typeof args.action === 'string' && args.action.trim()) parts.push(`action=${formatLogPreview(args.action.trim(), 32)}`)
+        if (typeof args.input === 'string' && args.input.trim()) parts.push(`input=${formatLogPreview(args.input.trim(), 100)}`)
+    } else if (toolName.startsWith('workspace_')) {
+        if (typeof args.path === 'string' && args.path.trim()) parts.push(`path=${formatLogPreview(args.path.trim(), 120)}`)
+        if (typeof args.pattern === 'string' && args.pattern.trim()) parts.push(`pattern=${formatLogPreview(args.pattern.trim(), 80)}`)
+        if (typeof args.query === 'string' && args.query.trim()) parts.push(`query=${formatLogPreview(args.query.trim(), 80)}`)
+        if (typeof args.mode === 'string' && args.mode.trim()) parts.push(`mode=${formatLogPreview(args.mode.trim(), 32)}`)
+    } else if (toolName === 'memory_search') {
+        if (typeof args.query === 'string' && args.query.trim()) parts.push(`query=${formatLogPreview(args.query.trim(), 80)}`)
+        if (Number(args.limit) > 0) parts.push(`limit=${Math.floor(Number(args.limit))}`)
+    } else if (toolName === 'config_manage') {
+        if (typeof args.path === 'string' && args.path.trim()) parts.push(`path=${formatLogPreview(args.path.trim(), 100)}`)
+        if (typeof args.key_path === 'string' && args.key_path.trim()) parts.push(`key_path=${formatLogPreview(args.key_path.trim(), 80)}`)
+        if (typeof args.action === 'string' && args.action.trim()) parts.push(`action=${formatLogPreview(args.action.trim(), 32)}`)
+    } else if (toolName === 'draw_image') {
+        if (typeof args.model_group === 'string' && args.model_group.trim()) parts.push(`group=${formatLogPreview(args.model_group.trim(), 24)}`)
+        if (typeof args.prompt === 'string' && args.prompt.trim()) parts.push(`prompt=${formatLogPreview(args.prompt.trim(), 100)}`)
+    }
+    return parts.length > 0 ? parts.join(' · ') : `参数字段=${keys.join(',') || 'none'}`
+}
+
+function safeToolCompletionSummary(value, toolName) {
+    if (typeof value === 'string') return `返回=${value.length}字`
+    if (!value || typeof value !== 'object') return ''
+    try {
+        const parts = []
+        if (toolName === 'web_fetch') {
+            if (Number.isFinite(value.returnedChars)) parts.push(`返回=${value.returnedChars}字`)
+            else if (typeof value.content === 'string') parts.push(`返回=${value.content.length}字`)
+            if (typeof value.strategy === 'string' && value.strategy) parts.push(`方式=${value.strategy}`)
+            if (value.hasMore === true) parts.push('有续页')
+            return parts.join(' · ')
+        }
+        if (toolName === 'web_search') {
+            if (Array.isArray(value.results)) parts.push(`结果=${value.results.length}条`)
+            else if (Array.isArray(value.batches)) parts.push(`分组=${value.batches.length}组`)
+            return parts.join(' · ')
+        }
+        if (toolName === 'shell_exec' || toolName === 'shell_session') {
+            if (Number.isInteger(value.exitCode)) parts.push(`exit=${value.exitCode}`)
+            if (typeof value.stdout === 'string' && value.stdout.length > 0) parts.push(`stdout=${value.stdout.length}字`)
+            if (typeof value.stderr === 'string' && value.stderr.length > 0) parts.push(`stderr=${value.stderr.length}字`)
+            return parts.join(' · ')
+        }
+        if (Array.isArray(value.items)) parts.push(`条目=${value.items.length}`)
+        else if (Array.isArray(value.results)) parts.push(`结果=${value.results.length}条`)
+        else if (Array.isArray(value.matches)) parts.push(`命中=${value.matches.length}处`)
+        else if (Array.isArray(value.hits)) parts.push(`命中=${value.hits.length}条`)
+        else if (typeof value.content === 'string') parts.push(`返回=${value.content.length}字`)
+        else if (typeof value.text === 'string') parts.push(`返回=${value.text.length}字`)
+        else if (typeof value.output === 'string') parts.push(`返回=${value.output.length}字`)
+        if (typeof value.exitCode === 'number') parts.push(`exit=${value.exitCode}`)
+        return parts.join(' · ')
+    } catch { return '' }
+}
+
 function safeToolResultSummary(value, toolName) {
     if (typeof value === 'string') return `result_chars=${value.length}`
     if (value && typeof value === 'object') {
@@ -33,6 +123,8 @@ function safeToolResultSummary(value, toolName) {
                 const domain = String(value.domain || '').replace(/[^a-z0-9.:\[\]-]/gi, '').slice(0, 100)
                 return `reason=${reason}${domain ? ` · domain=${domain}` : ''}`
             }
+            const errDetail = value.error ? safeErrorDetail(value.error, 200) : ''
+            if (errDetail) return `error=${errDetail}`
             return `result_fields=${Object.keys(value).slice(0, 12).join(',') || 'none'}`
         } catch { return 'result=unavailable' }
     }
@@ -1052,7 +1144,7 @@ ${instruction}
             }
         }
 
-        const argsSummary = isMobile || name === 'web_fetch' ? `参数字段=${Object.keys(args).join(',') || 'none'}` : `参数=${formatLogPreview(JSON.stringify(args), 240)}`
+        const argsSummary = safeToolArgsSummary(name, args, isMobile)
         logger.info(`[AN0] ⚙ 工具调用${traceSuffix} | ${name} · ${argsSummary}`)
         const startedAt = Date.now()
         try {
@@ -1070,13 +1162,16 @@ ${instruction}
                     : (typeof result === 'string' ? result : JSON.stringify(result).slice(0, 300))
                 logger.warn(`[AN0] ✖ 工具失败${traceSuffix} | ${name} (${((Date.now() - startedAt) / 1000).toFixed(2)}s) · ${failureSummary}`)
             } else {
-                logger.info(`[AN0] ⚙ 工具完成${traceSuffix} | ${name} (${((Date.now() - startedAt) / 1000).toFixed(2)}s)`)
+                const completionNote = safeToolCompletionSummary(result, name)
+                logger.info(`[AN0] ⚙ 工具完成${traceSuffix} | ${name} (${((Date.now() - startedAt) / 1000).toFixed(2)}s)${completionNote ? ` · ${completionNote}` : ''}`)
             }
             return { success: true, data: result, protocol }
         } catch (err) {
             if (isAgentCancellationError(err, executionContext.signal)) throw err
-            if (isMobile || name === 'web_fetch') logger.error(`[AN0] ✖ 工具异常${traceSuffix} | ${name} (${((Date.now() - startedAt) / 1000).toFixed(2)}s) · error_type=${safeErrorType(err)}`)
-            else logger.error(`[AN0] ✖ 工具异常 | ${name}:`, err)
+            if (isMobile || name === 'web_fetch') {
+                const errDetail = safeErrorDetail(err, 240)
+                logger.error(`[AN0] ✖ 工具异常${traceSuffix} | ${name} (${((Date.now() - startedAt) / 1000).toFixed(2)}s) · error_type=${safeErrorType(err)}${errDetail ? ` · ${errDetail}` : ''}`)
+            } else logger.error(`[AN0] ✖ 工具异常 | ${name}:`, err)
             return {
                 success: false,
                 error: err.message,

@@ -694,16 +694,23 @@ export async function buildSemanticMemoryContext(db, query, options = {}) {
     if (Config.enable_vector_memory === false) return ''
     const text = String(query || '').trim()
     if (text.length < 3) return ''
+    const startedAt = Date.now()
     const hits = await searchSemanticMemory(text, {
         ...options,
         limit: options.limit || AUTO_CONTEXT_TOP_K
     })
-    if (hits.length === 0) return ''
+    const elapsedMs = Date.now() - startedAt
     const requestId = String(options.requestId || '').replace(/[^\w:-]/g, '').slice(0, 100)
-    logger.debug(`[AN0] • 向量检索 | 命中 ${hits.length} 条${requestId ? ` [request=${requestId}]` : ''}`)
-    return formatSemanticMemoryContext(hits, {
+    const reqTag = requestId ? ` [request=${requestId}]` : ''
+    if (hits.length === 0) {
+        logger.debug(`[AN0] • 向量检索 | 未命中 (${elapsedMs}ms)${reqTag}`)
+        return ''
+    }
+    const formatted = formatSemanticMemoryContext(hits, {
         maxChars: options.maxChars || Config.VECTOR_AUTO_CONTEXT_MAX_CHARS || AUTO_CONTEXT_MAX_CHARS
     })
+    logger.info(`[AN0] • 向量检索 | 命中 ${hits.length} 条 (${formatted.length}字 · ${elapsedMs}ms)${reqTag}`)
+    return formatted
 }
 
 function buildCheckpointRowVectorDocs(row = {}) {

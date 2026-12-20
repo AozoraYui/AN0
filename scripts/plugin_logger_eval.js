@@ -33,6 +33,10 @@ assert.ok(!plainJsonSecrets.includes('json-secret'))
 assert.ok(!plainJsonSecrets.includes('cookie-secret'))
 assert.ok(!plainJsonSecrets.includes('also-secret'))
 assert.ok(plainJsonSecrets.includes('956753394'))
+assert.equal(sanitizeLogText('创建增量总结成功: 2026-12-20 | Token: 入1581 出1068'), '创建增量总结成功: 2026-12-20 | Token: 入1581 出1068')
+assert.equal(sanitizeLogText('回复完成 | 消耗Token: 2345'), '回复完成 | 消耗Token: 2345')
+assert.equal(sanitizeLogText('{"token":123456,"token_str":"123456"}'), '{"token":[REDACTED],"token_str":"123456"}')
+assert.equal(sanitizeLogText('Token: sk-abcdefghijklmnop1234'), 'Token: [REDACTED]')
 
 const imagePayload = `data:image/png;base64,${'A'.repeat(4096)}`
 const sanitizedImage = sanitizeLogText(imagePayload)
@@ -117,6 +121,9 @@ await Promise.all([
     }),
     runWithPluginLogContext({ source: 'mobile_client', ip: 'not-an-ip\nspoof', requestId: 'mobile-req-2' }, async () => {
         logger.info('移动端非法 IP 过滤')
+    }),
+    runWithPluginLogContext({ source: 'qq_official_bot', requestId: 'ROBOT1.0_mlkw7H2zBIVsQkz3zO0-aSxxwUXq8CYju1O4xbLxtJ4WqbDLuTErz4eb06skcA-wX9IbKq5yTBIKuugInaGOfc9CcDq-extra1234567890!' }, async () => {
+        logger.info('[AN0] • 模型生成 [request=ROBOT10_mlkw7H2zBIVsQkz3zO0-aSxxwUXq8CYju1O4xbLxtJ4WqbDLuTErz4eb06skcA-wX9IbKq5yTBIKuugInaGOfc9CcDq-ext/fast_chat_background_image_safety] | qianye/gemini-3.8-flash-c (1.20s)')
     })
 ])
 logger.info('上下文外日志 [request=standalone-id/direct_stage]')
@@ -146,6 +153,8 @@ assert.match(content, /\[INFO \] \[mobile #req-2\] 移动端非法 IP 过滤/)
 assert.doesNotMatch(content, /not-an-ip/)
 assert.doesNotMatch(content, /\[qq #group:100:10\] 官方 Bot/)
 assert.match(content, /\[INFO \] 上下文外日志 \[request=standalone-id\/direct_stage\]/)
+assert.match(content, /\[INFO \] \[qq-bot #ROBOT1\.0_mlkw7H2zBIVsQkz\] • 模型生成 \[fast_chat_background_image_safety\] \| qianye\/gemini-3\.8-flash-c \(1\.20s\)/)
+assert.doesNotMatch(content, /request=ROBOT10_mlkw7H2zBIVsQkz3zO0/)
 assert.equal(fs.statSync(logDir).mode & 0o777, 0o700)
 assert.equal(fs.statSync(currentFile).mode & 0o777, 0o600)
 assert.ok(archivedFiles.includes(legacyYesterday), 'legacy ai-plugin.*.log should still be archived by maintenance')

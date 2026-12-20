@@ -31,6 +31,8 @@ const UUID_PREFIX_PATTERN = /^([0-9a-f]{8})-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-
 const logContextStorage = new AsyncLocalStorage()
 const SECRET_KEY_PATTERN = /^(?:api[ _-]?key|key|access[ _-]?token|refresh[ _-]?token|id[ _-]?token|token|authorization|auth|bearer|password|passwd|client[_-]?secret|secret|cookie|set-cookie|rkey|signature|sig)$/i
 const SECRET_ASSIGNMENT_PATTERN = /(["']?(?:api[ _-]?key|key|access[ _-]?token|refresh[ _-]?token|id[ _-]?token|token|authorization|auth|bearer|password|passwd|client[_-]?secret|secret|cookie|set-cookie|rkey|signature|sig)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+[^\s,;&}]+|[^"'\s,;&}\]]+)/gi
+const TOKEN_COUNT_PREFIX_PATTERN = /^token\s*:\s*$/i
+const TOKEN_COUNT_VALUE_PATTERN = /^(?:(?:入|出)\s*\d*|\d+(?:(?:→|->|\/)\d+)?)$/u
 const COOKIE_HEADER_PATTERN = /(["']?(?:cookie|set-cookie)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,\r\n]+)/gi
 const URL_SECRET_QUERY_PATTERN = /([?&](?:api[ _-]?key|key|access[ _-]?token|refresh[ _-]?token|id[ _-]?token|token|authorization|password|passwd|secret|cookie|rkey|signature|sig)=)[^&#\s]+/gi
 const ANSI_PATTERN = /\u001B\[[0-?]*[ -/]*[@-~]/g
@@ -98,17 +100,44 @@ function stripPluginBrandPrefix(text) {
     return String(text ?? '').replace(BRAND_PREFIX_PATTERN, '')
 }
 
+function normalizeTraceIdForMatch(value) {
+    return String(value ?? '').replace(/[^\w:-]/g, '')
+}
+
+function isSameTraceRequestId(candidate, contextRequestId) {
+    if (!candidate || !contextRequestId) return false
+    if (candidate === contextRequestId) return true
+    const normCand = normalizeTraceIdForMatch(candidate)
+    const normCtx = normalizeTraceIdForMatch(contextRequestId)
+    if (!normCand || !normCtx) return false
+    if (normCand === normCtx) return true
+    const shorter = Math.min(normCand.length, normCtx.length)
+    return shorter >= 24 && (normCtx.startsWith(normCand) || normCand.startsWith(normCtx))
+}
+
 function deduplicateContextTrace(text, context) {
     const raw = String(text ?? '')
     if (!context?.requestId) return raw
-    const escaped = escapeRegExp(context.requestId)
+    const ctxId = context.requestId
     return raw
-        .replace(new RegExp(`\\[request=${escaped}\\/([a-zA-Z0-9_.:-]+)\\]`, 'g'), '[$1]')
-        .replace(new RegExp(`\\s*\\[request=${escaped}\\]`, 'g'), '')
-        .replace(new RegExp(`\\brequest=${escaped}\\/([a-zA-Z0-9_.:-]+)`, 'g'), 'stage=$1')
-        .replace(new RegExp(`,\\s*request=${escaped}(?=,|\\s|$)`, 'g'), '')
-        .replace(new RegExp(`\\brequest=${escaped},\\s*`, 'g'), '')
-        .replace(new RegExp(`\\s+request=${escaped}(?=\\s|$)`, 'g'), '')
+        .replace(/\[request=([^\s\]/]+)\/([a-zA-Z0-9_.:-]+)\]/g, (match, reqId, stage) => (
+            isSameTraceRequestId(reqId, ctxId) ? `[${stage}]` : match
+        ))
+        .replace(/\s*\[request=([^\s\]]+)\]/g, (match, reqId) => (
+            isSameTraceRequestId(reqId, ctxId) ? '' : match
+        ))
+        .replace(/\brequest=([^\s,/]+)\/([a-zA-Z0-9_.:-]+)/g, (match, reqId, stage) => (
+            isSameTraceRequestId(reqId, ctxId) ? `stage=${stage}` : match
+        ))
+        .replace(/,\s*request=([^\s,]+)(?=,|\s|$)/g, (match, reqId) => (
+            isSameTraceRequestId(reqId, ctxId) ? '' : match
+        ))
+        .replace(/\brequest=([^\s,]+),\s*/g, (match, reqId) => (
+            isSameTraceRequestId(reqId, ctxId) ? '' : match
+        ))
+        .replace(/\s+request=([^\s,]+)(?=\s|$)/g, (match, reqId) => (
+            isSameTraceRequestId(reqId, ctxId) ? '' : match
+        ))
 }
 
 export function runWithPluginLogContext(context, callback) {
@@ -143,7 +172,13 @@ function replaceBase64Payload(value) {
 export function sanitizeLogText(value) {
     return replaceBase64Payload(String(value ?? ''))
         .replace(COOKIE_HEADER_PATTERN, '$1[REDACTED]')
-        .replace(SECRET_ASSIGNMENT_PATTERN, '$1[REDACTED]')
+        .replace(SECRET_ASSIGNMENT_PATTERN, (match, prefix) => {
+            const value = match.slice(prefix.length)
+            if (TOKEN_COUNT_PREFIX_PATTERN.test(prefix) && TOKEN_COUNT_VALUE_PATTERN.test(value)) {
+                return match
+            }
+            return `${prefix}[REDACTED]`
+        })
         .replace(URL_SECRET_QUERY_PATTERN, '$1[REDACTED]')
         .replace(/\bsk-[a-z0-9_-]{16,}\b/gi, '[REDACTED_API_KEY]')
         .replace(/\bAIza[a-z0-9_-]{20,}\b/gi, '[REDACTED_API_KEY]')

@@ -325,7 +325,7 @@ export class MobileAccountStore extends EventEmitter {
         await this._run(`INSERT INTO mobile_account_sessions
             (session_id, account_id, token_hash, session_kind, device_name, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         [sessionId, accountId, hashToken(token), kind, deviceOf(deviceName), now, expiresAt])
-        return { sessionId, token, expiresAt, neverExpires: isNeverExpires, sessionKind: kind, tokenVersion: 1 }
+        return { sessionId, token, expiresAt, neverExpires: isNeverExpires, sessionKind: kind, deviceName: deviceOf(deviceName), tokenVersion: 1 }
     }
     async _session(sessionId) {
         const row = await this._get(`SELECT s.*, a.username, a.disabled_at, l.qq_user_id
@@ -338,6 +338,7 @@ export class MobileAccountStore extends EventEmitter {
             expiresAt: row.expires_at,
             neverExpires: row.expires_at === 0,
             sessionKind: row.session_kind || SESSION_KIND_DEVICE,
+            deviceName: row.device_name || "",
             account: publicAccount(row)
         }
     }
@@ -446,13 +447,16 @@ export class MobileAccountStore extends EventEmitter {
                 await this._pruneDeviceSessions(current.account.id, now, current.sessionId, 9)
             }
             await this._run('UPDATE mobile_accounts SET last_seen_at = ? WHERE account_id = ?', [now, current.account.id])
+            const resolvedDeviceName = deviceOf(deviceName) || current.deviceName || ""
             return {
                 ...current,
                 token: next,
                 tokenVersion: current.tokenVersion + 1,
                 expiresAt,
                 neverExpires: false,
-                sessionKind: SESSION_KIND_DEVICE
+                sessionKind: SESSION_KIND_DEVICE,
+                deviceName: resolvedDeviceName,
+                promotedFromBackup
             }
         }))
     }

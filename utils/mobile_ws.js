@@ -983,6 +983,67 @@ export function parseMobileClientAgent(userAgent) {
     return { app, version, build, label }
 }
 
+const MOBILE_HANDSHAKE_SCOPE_LABELS = {
+    global: '全局接入码',
+    client_key: '专属凭据',
+    invite_onboarding: '临时接入码'
+}
+
+function sanitizeMobileLogField(value, maxChars = 80) {
+    if (typeof value !== 'string') return ''
+    const cleaned = sanitizeLogText(value).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim()
+    if (!cleaned) return ''
+    return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars)}…` : cleaned
+}
+
+function formatMobileDuration(ms) {
+    const totalSec = Math.max(0, Math.round((Number(ms) || 0) / 1000))
+    if (totalSec < 60) return `${totalSec}s`
+    const hours = Math.floor(totalSec / 3600)
+    const minutes = Math.floor((totalSec % 3600) / 60)
+    const seconds = totalSec % 60
+    if (hours > 0) return `${hours}h${minutes}m${seconds}s`
+    return `${minutes}m${seconds}s`
+}
+
+function formatMobileClientLabel(state) {
+    if (state?.clientInfo?.label) return state.clientInfo.label
+    if (state?.rawUserAgent) return `UA(${state.rawUserAgent})`
+    return 'unknown'
+}
+
+function formatMobileHandshakeScope(scope) {
+    const key = String(scope || 'global')
+    return MOBILE_HANDSHAKE_SCOPE_LABELS[key] || key
+}
+
+const MOBILE_OPERATIONAL_AUDIT_EVENTS = new Set([
+    'access_rotated',
+    'access_rotated_all',
+    'admin_revoked',
+    'password_reset_completed',
+    'invite_redeemed',
+    'onboarding_login_completed',
+    'backup_session_issued',
+    'backup_sessions_revoked',
+    'account_renamed',
+    'password_changed',
+    'invite_created',
+    'invite_revoked',
+    'invite_deleted',
+    'invite_expired_pruned',
+    'registration_mode_changed',
+    'admin_qq_bound',
+    'admin_qq_unbound',
+    'admin_account_renamed',
+    'admin_account_deleted',
+    'admin_enrollment_requested',
+    'admin_enrollment_granted',
+    'admin_draw_preset_created',
+    'admin_draw_preset_updated',
+    'admin_draw_preset_deleted'
+])
+
 function mobileTraceId(requestId) { return `mobile-${String(requestId || '').replace(/[^\w-]/g, '').slice(0, 64) || 'unknown'}` }
 function mobileErrorDiagnostic(error) {
     const text = String(error?.message || error || '')
@@ -1270,6 +1331,7 @@ export class MobileWsServer {
                 }
             }
             this._audit(revokeClientKeys ? 'access_rotated_all' : 'access_rotated')
+            logger.info(`[AN0] • 接入码轮换 | version=${key.version} · 吊销专属凭据=${revokeClientKeys ? '是' : '否'} · 吊销临时邀请=${revokeInvites ? '是' : '否'}`)
         }
         this.accountStore.on('server-access-changed', this.onAccessKeyChanged)
         this.httpServer = createServer({ maxHeaderSize: 8192, connectionsCheckingInterval: 1000 }, (request, response) => {
@@ -1317,7 +1379,13 @@ export class MobileWsServer {
                 this._rejectUpgrade(socket, 503, 'connection_limit', peer); return
             }
             const clientInfo = parseMobileClientAgent(request.headers['user-agent'])
-            try { this.wsServer.handleUpgrade(request, socket, head, ws => this._acceptConnection(ws, peer, clientInfo, handshake)) }
+            const connectionMeta = {
+                remoteIp: mobilePeer(request, false) || '',
+                rawUserAgent: sanitizeMobileLogField(request.headers['user-agent'], 120),
+                origin: sanitizeMobileLogField(origin, 120),
+                forwardedProto: this.config.trustProxy ? sanitizeMobileLogField(request.headers['x-forwarded-proto'], 16) : ''
+            }
+            try { this.wsServer.handleUpgrade(request, socket, head, ws => this._acceptConnection(ws, peer, clientInfo, handshake, connectionMeta)) }
             catch { socket.destroy() }
         })
         this.wsServer.on('error', () => logger.warn('[AI-Plugin] 移动端 WebSocket 协议异常'))
@@ -1345,10 +1413,28 @@ export class MobileWsServer {
     }
     _audit(event, peer = '') {
         this.securityCounters[event] = (this.securityCounters[event] || 0) + 1
+        if (MOBILE_OPERATIONAL_AUDIT_EVENTS.has(event)) return
         if (Date.now() - (this.securityLogTimes.get(event) || 0) < 60000) return
         this.securityLogTimes.set(event, Date.now())
         const ipInfo = typeof peer === 'string' && isIP(peer) ? ` · ip=${peer}` : ''
         logger.warn(`[AN0] ⚠ 安全事件 | ${event} · 累计=${this.securityCounters[event]}${ipInfo}`)
+    }
+    _onlineSummary() {
+        const accountIds = this._onlineAccountIds()
+        return `${this.connections.size}连接/${accountIds.size}账号`
+    }
+    _formatConnNetworkInfo(state) {
+        const parts = [`ip=${state?.peer || 'unknown'}`]
+        if (state?.remoteIp && state.remoteIp !== state.peer) {
+            parts.push(`via=${state.remoteIp}`)
+        }
+        if (state?.forwardedProto) {
+            parts.push(`proto=${state.forwardedProto}`)
+        }
+        if (state?.origin) {
+            parts.push(`origin=${state.origin}`)
+        }
+        return parts.join(' · ')
     }
     _rejectUpgrade(socket, status, code, peer = '') {
         this._audit(code, peer)
@@ -1425,37 +1511,78 @@ export class MobileWsServer {
         bucket.count++
         return true
     }
-    _acceptConnection(socket, peer, clientInfo = null, handshake = null) {
+    _acceptConnection(socket, peer, clientInfo = null, handshake = null, connectionMeta = {}) {
         if (this.stopping || this.connections.size >= this.config.maxConnections) { close(socket, 1013, 'server busy'); return }
         const effectiveHandshake = handshake || { scope: 'global', accessVersion: this.accessKey.version }
-        const state = { session: null, queue: Promise.resolve(), queuedFrames: 0, activeRequests: new Map(), pendingApprovals: new Map(), activeMediaTransfers: new Map(), imageUploads: new Map(), alive: true, missedPings: 0, lastActivity: Date.now(), peer, clientInfo, handshake: effectiveHandshake,
-            accessVersion: this.accessKey.version, failedAuth: 0, rateId: randomUUID() }
+        const connId = randomUUID().slice(0, 8)
+        const now = Date.now()
+        const state = {
+            connId,
+            connectedAt: now,
+            authenticatedAt: 0,
+            session: null,
+            deviceName: '',
+            queue: Promise.resolve(),
+            queuedFrames: 0,
+            activeRequests: new Map(),
+            pendingApprovals: new Map(),
+            activeMediaTransfers: new Map(),
+            imageUploads: new Map(),
+            alive: true,
+            missedPings: 0,
+            lastActivity: now,
+            peer,
+            remoteIp: connectionMeta.remoteIp || '',
+            rawUserAgent: connectionMeta.rawUserAgent || '',
+            origin: connectionMeta.origin || '',
+            forwardedProto: connectionMeta.forwardedProto || '',
+            clientInfo,
+            handshake: effectiveHandshake,
+            initialHandshakeScope: effectiveHandshake.scope || 'global',
+            accessVersion: this.accessKey.version,
+            failedAuth: 0,
+            frameCount: 0,
+            chatCount: 0,
+            closeDetail: '',
+            rateId: randomUUID()
+        }
         this.connections.add(socket); this.connectionStates.set(socket, state)
+        runWithPluginLogContext({ source: 'mobile_client', ip: state.peer }, () => {
+            logger.debug(`[AN0] • 连接握手 | conn=#${state.connId} · ${formatMobileClientLabel(state)} · ${this._formatConnNetworkInfo(state)} · 接入=${formatMobileHandshakeScope(state.initialHandshakeScope)} · 协议=v${MOBILE_WS_PROTOCOL} · 在线=${this._onlineSummary()}`)
+        })
         const baseAuthMs = this.config.authTimeoutSeconds * 1000
         const authMs = effectiveHandshake.scope === 'invite_onboarding' && Number.isFinite(effectiveHandshake.expiresAt)
             ? Math.max(5000, Math.min(Math.max(baseAuthMs, 15 * 60_000), effectiveHandshake.expiresAt - Date.now()))
             : baseAuthMs
         state.authTimer = setTimeout(() => {
+            state.closeDetail = 'authentication_timeout'
             this._audit('authentication_timeout', state.peer)
             send(socket, { type: 'error', code: 'authentication_timeout' }); close(socket, 1008, 'authentication timeout')
         }, authMs)
         state.authTimer.unref?.()
         const frameAllowed = () => {
             if (socket.readyState !== 1) return false
-            if (!this._limit('frames', state.rateId, 180)) { this._audit('frame_rate_limited', state.peer); socket.terminate(); return false }
+            if (!this._limit('frames', state.rateId, 180)) {
+                state.closeDetail = 'frame_rate_limited'
+                this._audit('frame_rate_limited', state.peer)
+                socket.terminate()
+                return false
+            }
             return true
         }
         socket.on('message', (data, binary) => {
             if (!frameAllowed()) return
-            if (++state.queuedFrames > 8) { close(socket, 1008, 'too many queued frames'); return }
-            state.queue = state.queue.then(() => this._handleFrame(socket, state, data, binary))
+            state.frameCount++
+            if (++state.queuedFrames > 8) { state.closeDetail = 'too_many_queued_frames'; close(socket, 1008, 'too many queued frames'); return }
+            state.queue = state.queue.then(() => runWithPluginLogContext({ source: 'mobile_client', ip: state.peer }, () => this._handleFrame(socket, state, data, binary)))
                 .catch(() => { send(socket, { type: 'error', code: 'internal_error', message: '请求处理失败，请稍后重试' }) })
                 .finally(() => { state.queuedFrames-- })
         })
         socket.on('ping', data => { if (frameAllowed()) socket.pong(data) })
         socket.on('pong', () => { if (frameAllowed()) { state.alive = true; state.missedPings = 0; state.lastActivity = Date.now() } })
-        socket.on('close', () => {
+        socket.on('close', (code, reasonBuf) => {
             clearTimeout(state.authTimer)
+            const abortedRequests = state.activeRequests.size
             for (const pending of state.pendingApprovals.values()) pending.cancel('disconnected')
             state.pendingApprovals.clear()
             for (const task of state.activeRequests.values()) task.controller.abort()
@@ -1465,13 +1592,30 @@ export class MobileWsServer {
             for (const [accId, activeTest] of this.activeModelTests) {
                 if (activeTest.socket === socket) activeTest.controller.abort()
             }
-            if (state.session) {
-                const accountId = state.session.account.id
+            const closedSession = state.session
+            if (closedSession) {
+                const accountId = closedSession.account.id
                 this._touchLastSeen(accountId, { force: true })
                 const challenge = this.adminChallenges.get(accountId)
-                if (challenge?.sessionId === state.session.sessionId) this.adminChallenges.delete(accountId)
+                if (challenge?.sessionId === closedSession.sessionId) this.adminChallenges.delete(accountId)
             }
             this.connections.delete(socket); this.connectionStates.delete(socket)
+            const closeReason = sanitizeMobileLogField(Buffer.isBuffer(reasonBuf) ? reasonBuf.toString('utf8') : String(reasonBuf || ''), 80) || state.closeDetail
+            const closeCode = Number.isInteger(code) ? code : 1006
+            const duration = formatMobileDuration(Date.now() - state.connectedAt)
+            const clientLabel = formatMobileClientLabel(state)
+            const deviceNote = state.deviceName ? ` · 设备=${state.deviceName}` : ''
+            const reasonNote = closeReason ? `(${closeReason})` : ''
+            const abortNote = abortedRequests > 0 ? ` · 中断请求=${abortedRequests}` : ''
+            runWithPluginLogContext({ source: 'mobile_client', ip: state.peer }, () => {
+                if (closedSession) {
+                    const roleTag = this.isAdminAccount(closedSession.account.id) ? '[admin]' : ''
+                    logger.info(`[AN0] • 连接断开 | ${closedSession.account.username}(${formatShortId(closedSession.account.id)})${roleTag} · ${clientLabel}${deviceNote} · conn=#${state.connId} · 会话=#${formatShortId(closedSession.sessionId)} · 在线=${duration} · 对话=${state.chatCount}次 · code=${closeCode}${reasonNote}${abortNote} · 剩余=${this._onlineSummary()}`)
+                } else {
+                    const unauthLevel = (closeCode !== 1000 && state.failedAuth > 0) || state.closeDetail === 'authentication_timeout' ? 'warn' : 'debug'
+                    logger[unauthLevel](`[AN0] • 未认证连接断开 | conn=#${state.connId} · ${clientLabel} · ${this._formatConnNetworkInfo(state)} · 耗时=${duration} · code=${closeCode}${reasonNote} · 剩余=${this._onlineSummary()}`)
+                }
+            })
         })
         socket.on('error', () => {})
         const onboardingOnly = effectiveHandshake.scope === 'invite_onboarding'
@@ -1606,6 +1750,7 @@ export class MobileWsServer {
         this.adminChallenges.delete(id)
         this.invalidateSessions({ accountId: id })
         this._audit('admin_revoked')
+        logger.info(`[AN0] • 移除管理员 | account=${formatShortId(id)} · 剩余管理员=${this.adminAccountIds.size}`)
         return true
     }
     _error(socket, message, code, text) {
@@ -1632,6 +1777,7 @@ export class MobileWsServer {
         for (const activeTest of this.activeModelTests.values()) {
             if (activeTest.socket === socket) activeTest.controller.abort()
         }
+        if (state) state.closeDetail = code
         send(socket, { type: 'account.invalidated', code })
         close(socket, 1008, code)
     }
@@ -1657,6 +1803,8 @@ export class MobileWsServer {
         }
         this.invalidateSessions({ sessionId: result.sessionId, except: socket })
         state.session = { sessionId: result.sessionId, tokenVersion: result.tokenVersion, expiresAt: result.expiresAt, account: result.account }
+        state.deviceName = sanitizeMobileLogField(result.deviceName || message?.device_name || '', 80)
+        state.authenticatedAt = Date.now()
         clearTimeout(state.authTimer)
         return true
     }
@@ -1725,6 +1873,7 @@ export class MobileWsServer {
                 ))
                 this.invalidateSessions({ accountId: account.id })
                 this._audit('password_reset_completed', state.peer)
+                logger.info(`[AN0] • 重置密码 | ${account.username}(${formatShortId(account.id)}) · conn=#${state.connId} · ${formatMobileClientLabel(state)} · 已吊销全部设备会话`)
                 send(socket, { type: 'account.password_reset.completed', request_id: message.request_id })
                 close(socket, 1000, 'password reset completed')
                 return
@@ -1803,13 +1952,26 @@ export class MobileWsServer {
                 }
                 if (!result) throw new MobileAccountError('authentication_failed', '登录凭据无效')
                 if (await this._setAuthenticated(socket, state, result, message)) {
-                    if (state.handshake?.scope === 'invite_onboarding') {
+                    const prevScope = state.handshake?.scope || 'global'
+                    if (prevScope === 'invite_onboarding') {
                         state.handshake = { scope: 'client_key', accountId: result.account.id, accessVersion: this.accessKey.version }
                     }
-                    if (message.type === 'account.register' || message.type === 'account.login') {
-                        const boundNote = message.type === 'account.register' && result.account.qqUserId ? ` · 预绑QQ=${result.account.qqUserId}` : ''
-                        logger.info(`[AN0] • 账号${message.type === 'account.register' ? '注册' : '登录'} | ${result.account.username}(${formatShortId(result.account.id)}) · ip=${state.peer || 'unknown'} · ${state.clientInfo?.label || 'unknown'}${boundNote}`)
-                    }
+                    const roleTag = this.isAdminAccount(result.account.id) ? '[admin]' : ''
+                    const clientLabel = formatMobileClientLabel(state)
+                    const deviceNote = state.deviceName ? ` · 设备=${state.deviceName}` : ''
+                    const qqNote = result.account.qqUserId
+                        ? (message.type === 'account.register' ? ` · 预绑QQ=${result.account.qqUserId}` : ` · QQ=${result.account.qqUserId}`)
+                        : ''
+                    const actionLabel = message.type === 'account.register'
+                        ? '账号注册'
+                        : message.type === 'account.login'
+                            ? '账号登录'
+                            : (result.promotedFromBackup ? '备份恢复上线' : '连接上线')
+                    const modeNote = message.type === 'account.session'
+                        ? (result.promotedFromBackup ? '备份令牌' : '会话恢复')
+                        : (prevScope === 'invite_onboarding' ? '临时接入码' : formatMobileHandshakeScope(prevScope))
+                    const networkInfo = this._formatConnNetworkInfo(state)
+                    logger.info(`[AN0] • ${actionLabel} | ${result.account.username}(${formatShortId(result.account.id)})${roleTag} · ${networkInfo} · ${clientLabel}${deviceNote} · 方式=${modeNote} · 协议=v${MOBILE_WS_PROTOCOL} · conn=#${state.connId} · 会话=#${formatShortId(result.sessionId)}${qqNote} · 在线=${this._onlineSummary()}`)
                     this._authReply(socket, message, result)
                 }
                 return
@@ -1889,6 +2051,8 @@ export class MobileWsServer {
                         { ttlDays: message.ttl_days, neverExpires: message.never_expires }
                     )
                     this._audit('backup_session_issued', state.peer)
+                    const ttlDesc = issued.neverExpires ? '长期有效' : `${message.ttl_days || 7}天`
+                    logger.info(`[AN0] • 签发备份会话 | ${session.account.username}(${formatShortId(session.account.id)}) · 会话=#${formatShortId(issued.sessionId)} · 有效期=${ttlDesc}`)
                     reply({
                         type: 'account.backup_session',
                         account: this._accountPayload(issued.account),
@@ -1905,6 +2069,7 @@ export class MobileWsServer {
                 case 'account.revoke_backup_sessions': {
                     const result = await this.accountStore.revokeAllBackupSessions(session.sessionId, session.tokenVersion)
                     this._audit('backup_sessions_revoked', state.peer)
+                    logger.info(`[AN0] • 吊销备份会话 | ${session.account.username}(${formatShortId(session.account.id)}) · 数量=${result.revokedCount}`)
                     reply({
                         type: 'account.backup_sessions_revoked',
                         revoked_count: result.revokedCount,
@@ -1919,11 +2084,14 @@ export class MobileWsServer {
                     if (typeof message.session_id !== 'string' || message.session_id.length > 64) { this._error(socket, message, 'invalid_session_id'); return }
                     const revoked = await this.accountStore.revokeSession(session.sessionId, message.session_id, session.tokenVersion)
                     if (!revoked) { this._error(socket, message, 'session_not_found'); return }
+                    logger.info(`[AN0] • 踢出设备会话 | ${session.account.username}(${formatShortId(session.account.id)}) · 目标会话=#${formatShortId(message.session_id)}`)
                     reply({ type: 'account.session_revoked', session_id: message.session_id })
                     this.invalidateSessions({ sessionId: message.session_id }); return
                 }
                 case 'account.logout':
                     await this.accountStore.logout(session.sessionId, session.tokenVersion)
+                    state.closeDetail = 'logged out'
+                    logger.info(`[AN0] • 主动登出 | ${session.account.username}(${formatShortId(session.account.id)}) · conn=#${state.connId} · 会话=#${formatShortId(session.sessionId)}${state.deviceName ? ` · 设备=${state.deviceName}` : ''}`)
                     reply({ type: 'account.logged_out' }); this.invalidateSessions({ sessionId: session.sessionId, except: socket }); close(socket, 1000, 'logged out'); return
                 case 'account.bind_qq': {
                     if (!this._limit('binding-account', session.account.id, 5) || !this._limit('binding-ip', state.peer, 10)) { this._error(socket, message, 'rate_limited'); return }
@@ -2081,6 +2249,9 @@ export class MobileWsServer {
             boundQqUserId: boundQq
         })
         this._audit('invite_created', state.peer)
+        const inviteNote = created.note ? ` · 备注=${sanitizeMobileLogField(created.note, 40)}` : ''
+        const inviteQq = created.boundQqUserId ? ` · 预绑QQ=${created.boundQqUserId}` : ''
+        logger.info(`[AN0] • 管理员创建邀请码 | ${session.account.username}(${formatShortId(session.account.id)}) · id=#${formatShortId(created.inviteId)} · 次数=${created.maxUses} · 有效=${Math.round((created.ttlSeconds || 0) / 60)}分钟${inviteQq}${inviteNote}`)
         send(socket, {
             type: 'admin.invite.created',
             request_id: message.request_id,
@@ -2109,6 +2280,7 @@ export class MobileWsServer {
         const revoked = await this.accountStore.revokeRegistrationInvite(message.invite_id)
         this._closeOnboardingSockets(revoked.inviteId)
         this._audit('invite_revoked', state.peer)
+        logger.info(`[AN0] • 管理员撤销邀请码 | ${session.account.username}(${formatShortId(session.account.id)}) · id=#${formatShortId(revoked.inviteId)}`)
         send(socket, {
             type: 'admin.invite.revoked',
             request_id: message.request_id,
@@ -2126,6 +2298,7 @@ export class MobileWsServer {
         }
         const deleted = await this.accountStore.deleteRegistrationInvite(message.invite_id)
         this._audit('invite_deleted', state.peer)
+        logger.info(`[AN0] • 管理员删除邀请码 | ${session.account.username}(${formatShortId(session.account.id)}) · id=#${formatShortId(deleted.inviteId)}`)
         send(socket, {
             type: 'admin.invite.deleted',
             request_id: message.request_id,
@@ -2139,6 +2312,7 @@ export class MobileWsServer {
         }
         const result = await this.accountStore.pruneExpiredUnusedInvites()
         this._audit('invite_expired_pruned', state.peer)
+        logger.info(`[AN0] • 管理员清理过期邀请码 | ${session.account.username}(${formatShortId(session.account.id)}) · 清理=${result.deletedCount}条`)
         send(socket, {
             type: 'admin.invite.pruned',
             request_id: message.request_id,
@@ -2153,6 +2327,7 @@ export class MobileWsServer {
         }
         this._writeRegistrationMode(mode)
         this._audit('registration_mode_changed', state.peer)
+        logger.info(`[AN0] • 管理员切换注册模式 | ${session.account.username}(${formatShortId(session.account.id)}) → ${mode}`)
         send(socket, {
             type: 'admin.invite.mode_updated',
             request_id: message.request_id,
@@ -2352,6 +2527,7 @@ export class MobileWsServer {
             this._error(socket, message, 'admin_enrollment_unavailable'); return
         }
         this._audit('admin_enrollment_requested', state.peer)
+        logger.info(`[AN0] • 管理员认领请求 | ${session.account.username}(${formatShortId(session.account.id)}) · 授权码已输出到控制台（5分钟有效）`)
         reply({ type: 'admin.enrollment.pending', expires_at: expiresAt })
     }
     _confirmAdminEnrollment(socket, state, session, message) {
@@ -2377,6 +2553,7 @@ export class MobileWsServer {
             return
         }
         this._audit('admin_enrollment_granted', state.peer)
+        logger.info(`[AN0] • 管理员认领完成 | ${session.account.username}(${formatShortId(session.account.id)}) 已升级为移动端管理员`)
         const account = this._accountPayload(session.account)
         for (const [other, current] of this.connectionStates) {
             if (current.session?.account.id === accountId) send(other, { type: 'account.role_changed', account })
@@ -2677,6 +2854,7 @@ export class MobileWsServer {
             : (allowDraw ? `chat/${modelGroup}+draw(${drawModelGroup})` : `chat/${modelGroup}`)
         const mediaLabel = images.length > 0 ? ` · 图=${images.length}(${imageBytes >= 1024 ? `${Math.round(imageBytes / 1024)}KB` : `${imageBytes}B`})` : ''
         const inputPreview = formatLogPreview(text.trim() || (resolvedDrawPreset ? `[作图预设: ${resolvedDrawPreset.command}]` : (images.length ? '[纯图片消息]' : '')))
+        state.chatCount = (state.chatCount || 0) + 1
         logger.info(`[AN0] ▶ 收到消息 | ${userLabel}${clientLabel} · ${modeLabel}${mediaLabel}\n└─ 输入: ${inputPreview}`)
         send(socket, { type: 'chat.started', request_id: requestId })
         const pending = this._runChat(socket, state, requestId, text, images, session, task).finally(() => {
@@ -3728,7 +3906,7 @@ export class MobileWsServer {
     }
     _handleApprovalDecision(socket, state, session, message) {
         if (!this.isAdminAccount(session.account.id)) {
-            this._audit('non_admin_approval_decision_rejected')
+            this._audit('non_admin_approval_decision_rejected', state.peer)
             this._error(socket, message, 'admin_required', '仅管理员账号可审批工具执行'); return
         }
         const approvalId = typeof message.approval_id === 'string' ? message.approval_id.trim() : ''
@@ -3759,7 +3937,12 @@ export class MobileWsServer {
         const approvalId = randomUUID()
         const expiresAt = Date.now() + MOBILE_APPROVAL_TIMEOUT_MS
         const { title, preview, cwd } = buildMobileApprovalPreview(call.name, call.args || {}, userMessage)
-        logger.info(`[AN0] ⚠ 审批挂起 | ${call.name} (risk=${evalResult.risk} · mode=${task?.approvalMode || 'auto'} · id=${formatShortId(approvalId)})`)
+        const rawFirstLine = String(preview || '').split(/\r?\n/)[0] || ''
+        const safeFirstLine = call.name === 'web_fetch' && /^https?:\/\//i.test(rawFirstLine.trim())
+            ? formatLogUrl(rawFirstLine.trim())
+            : rawFirstLine
+        const approvalSummaryLine = sanitizeMobileLogField(safeFirstLine, 140)
+        logger.info(`[AN0] ⚠ 审批挂起 | ${call.name} (risk=${evalResult.risk} · mode=${task?.approvalMode || 'auto'} · id=${formatShortId(approvalId)})${approvalSummaryLine ? ` · ${approvalSummaryLine}` : ''}`)
         task?.pauseTimeoutForApproval?.()
         try {
             const outcome = await new Promise(resolve => {
@@ -4548,6 +4731,9 @@ ${observationText}
                     && resolvedDiscovery?.mode === 'chat' && resolvedConfidence >= 0.65) {
                     candidateToolNames = candidateToolNames.filter(name => !isSemanticValidationTool(name))
                 }
+                if (semanticAuthorizedTools.length > 0 || resolvedDiscovery?.shouldAskUser === true) {
+                    logger.info(`[AN0] • 工具发现 | mode=${resolvedDiscovery?.mode || 'unknown'} · 置信=${resolvedConfidence.toFixed(2)} · 候选=${candidateToolNames.join(',') || 'none'}${resolvedDiscovery?.shouldAskUser ? ' · 需向用户确认' : ''}`)
+                }
                 logMobileStage(traceId, 'mobile_tool_discovery', discoveryStartedAt, `mode=${resolvedDiscovery?.mode || 'unknown'}, confidence=${resolvedConfidence.toFixed(2)}, discovered=${[...discovered].join(',') || 'none'}, authorized_candidates=${candidateToolNames.join(',') || 'none'}`)
             } catch (error) {
                 if (signal.aborted) throw error
@@ -5147,7 +5333,7 @@ ${observationText}
 
             if (roundCompletionStatus === 'waiting' || roundCompletionStatus === 'blocked') {
                 if (roundCompletionStatus === 'waiting') stoppedByPendingConfirmation = true
-                logger.debug(`[AN0] ⚙ Agent循环 | 第 ${agentRound} 轮状态=${roundCompletionStatus}，结束循环`)
+                logger.info(`[AN0] ⚙ Agent停止 | 第 ${agentRound} 轮状态=${roundCompletionStatus}，结束循环`)
                 break
             }
 
@@ -5188,7 +5374,7 @@ ${observationText}
                 break
             }
             if (agentRound >= maxAgentRounds || agentBudget.exhausted) {
-                logger.debug(`[AN0] ⚙ Agent循环 | 达到上限 (r${agentRound} · budget=${agentBudget.toolCalls}/${agentBudget.maxToolCalls})`)
+                logger.warn(`[AN0] ⚠ Agent达上限 | 第 ${agentRound}/${maxAgentRounds} 轮 · 工具预算=${agentBudget.toolCalls}/${agentBudget.maxToolCalls}`)
                 break
             }
             if (roundToolCalls.some(call => MOBILE_AGENT_STOP_TOOLS.includes(call.name))) {
@@ -5433,7 +5619,7 @@ ${observationText}
             logMobileStage(traceId, 'mobile_draw_only_input_safety', stageStartedAt, `status=${review?.status || 'unknown'}, decision=${review?.decision || 'unknown'}, confidence=${Number(review?.confidence || 0).toFixed(2)}, categories=${review?.categories?.join(',') || 'none'}`)
             if (signal.aborted || socket.readyState !== 1) return
             if (!review?.allowed) {
-                logger.debug(`[AN0] ✖ 仅绘图拦截 | 内容审核未通过 (status=${review?.status || 'unknown'} · reason=${review?.reasonCode || 'unknown'})`)
+                logger.warn(`[AN0] ✖ 仅绘图拦截 | 内容审核未通过 (status=${review?.status || 'unknown'} · reason=${review?.reasonCode || 'unknown'})`)
                 send(socket, { type: 'chat.blocked', request_id: requestId, message: getContentSafetyBlockMessage(review) })
                 return
             }
@@ -5692,7 +5878,7 @@ ${imageHistorySuffix}` : userDisplayText)
             logMobileStage(traceId, 'mobile_chat_input_safety', stageStartedAt, `status=${review?.status || 'unknown'}, decision=${review?.decision || 'unknown'}, confidence=${Number(review?.confidence || 0).toFixed(2)}, categories=${review?.categories?.join(',') || 'none'}`)
             if (signal.aborted || socket.readyState !== 1) return
             if (!review?.allowed) {
-                logger.debug(`[AN0] ✖ 对话拦截 | 内容审核未通过 (status=${review?.status || 'unknown'} · reason=${review?.reasonCode || 'unknown'})`)
+                logger.warn(`[AN0] ✖ 对话拦截 | 内容审核未通过 (status=${review?.status || 'unknown'} · reason=${review?.reasonCode || 'unknown'})`)
                 send(socket, { type: 'chat.blocked', request_id: requestId, message: getContentSafetyBlockMessage(review) }); return
             }
             let semanticMemory = ''

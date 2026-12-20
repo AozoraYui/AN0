@@ -574,7 +574,8 @@ function buildImageReadPlan(normalized, logs = []) {
             const readReason = forcedCurrentRead
                 ? ((normalized.instructionText || '').trim() ? '图文混合消息自动读图' : '纯图片消息自动读图')
                 : '用户明确要求读图'
-            logLines.push(`[AI-Plugin] [畅聊] ${readReason}，读取当前消息图片 ${currentUrls.length}/${currentCount} 张${omitted > 0 ? `，受上限 ${formatImageLimit(maxImages)} 省略 ${omitted} 张` : ''}`)
+            const targetLabel = normalized.groupId ? `群 ${normalized.groupId} · 用户=${formatShortId(normalized.userId)} · ` : ''
+            logLines.push(`[AI-Plugin] [畅聊] ${targetLabel}${readReason}，读取当前消息图片 ${currentUrls.length}/${currentCount} 张${omitted > 0 ? `，受上限 ${formatImageLimit(maxImages)} 省略 ${omitted} 张` : ''}`)
             if (omitted > 0) {
                 notes.push(`当前触发消息包含 ${currentCount} 张图片，本轮只读取了前 ${currentUrls.length} 张；其余图片未读取，请不要描述未读图片。`)
             }
@@ -868,7 +869,8 @@ async function persistCurrentMessageImageMemory(client, db, normalized, options 
     }
     const saved = await db.updateGroupMessageImageSummary(normalized.groupId, normalized.messageId, imageSummary)
     normalized.imageSummary = imageSummary
-    logger.info(`[AI-Plugin] [畅聊] ${options.reason || '后台读图'}图片摘要${saved ? '已写回群流水' : '未找到可更新记录'}: ${imageSummary.length} 字`)
+    const targetLabel = normalized.groupId ? `群 ${normalized.groupId} · 用户=${formatShortId(normalized.userId)} · ` : ''
+    logger.info(`[AI-Plugin] [畅聊] ${targetLabel}${options.reason || '后台读图'}图片摘要${saved ? '已写回群流水' : '未找到可更新记录'}: ${imageSummary.length} 字`)
     return saved
 }
 
@@ -1336,7 +1338,12 @@ export class FastChatHandler extends plugin {
         replyCooldown.set(cooldownKey, now)
 
         try {
-            await this.replyWithGroupContext(e, normalized, replyRequestId)
+            const runReply = () => this.replyWithGroupContext(e, normalized, replyRequestId)
+            if (typeof this.client?.withUsageTracking === 'function') {
+                await this.client.withUsageTracking(runReply)
+            } else {
+                await runReply()
+            }
         } catch (err) {
             logger.error(`[AI-Plugin] [畅聊] 回复失败: request=${replyRequestId}, 群=${e.group_id || 'unknown'}, 用户=${e.user_id || 'unknown'}`, err)
         }
@@ -2494,7 +2501,13 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
                 return
             }
         }
-        logger.info(`[AN0] ✔ 畅聊完成 | ${((Date.now() - replyStartedAt) / 1000).toFixed(2)}s · ${result.platform || 'unknown'} · 群 ${normalized.groupId}\n└─ 输出: ${formatLogPreview(replyText)}`)
+        const fastUsage = this.client?.getCurrentUsageSnapshot?.()
+        const fastIn = fastUsage?.promptReportedCalls > 0 ? fastUsage.prompt_tokens : (result?.usage?.prompt_tokens ?? null)
+        const fastOut = fastUsage?.completionReportedCalls > 0 ? fastUsage.completion_tokens : (result?.usage?.completion_tokens ?? null)
+        const fastTokensNote = (fastIn !== null || fastOut !== null)
+            ? ` · tokens=${fastIn ?? '?'}→${fastOut ?? '?'}${fastUsage?.missingUsageCalls > 0 ? '(部分)' : ''}`
+            : ''
+        logger.info(`[AN0] ✔ 畅聊完成 | ${((Date.now() - replyStartedAt) / 1000).toFixed(2)}s · ${result.platform || 'unknown'} · 群 ${normalized.groupId}${fastTokensNote}\n└─ 输出: ${formatLogPreview(replyText)}`)
         if (shouldCaptureCurrentImageMemory && !imageMemorySummary && imageParts.length > 0) {
             logger.debug('[AN0] • 后台读图 | 前台回复已发送，启动独立后台视觉摘要')
             try {

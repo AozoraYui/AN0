@@ -342,7 +342,8 @@ export class AiClient {
                 this._recordModelSuccess(statusKey, elapsedMs)
                 this._recordProviderSuccess(provider.id)
                 this.scheduleModelStatusSave()
-                logger.debug(`[AN0] • 意图模型${traceSuffix} | ${provider.name}/${modelConfig.model_id} (${elapsed}s)`)
+                const compactUsage = formatCompactUsage(result.usage)
+                logger.info(`[AN0] • 意图模型${traceSuffix} | ${provider.name}/${modelConfig.model_id} (${elapsed}s${compactUsage})`)
                 return result
             }
             const failure = this._classifyRequestError(result.internalError || result.error)
@@ -2016,7 +2017,7 @@ export class AiClient {
                     const compactUsage = formatCompactUsage(result.usage)
                     const retryNote = attempt > 1 ? ` · 重试#${attempt}` : ''
                     if (isAuxiliaryModelStage(requestOptions.stage)) {
-                        logger.debug(`[AN0] • 子阶段模型${traceSuffix} | ${provider.name}/${modelId} (${elapsed}s${retryNote}${compactUsage})`)
+                        logger.info(`[AN0] • 子阶段模型${traceSuffix} | ${provider.name}/${modelId} (${elapsed}s${retryNote}${compactUsage})`)
                     } else {
                         logger.info(`[AN0] • 模型生成${traceSuffix} | ${provider.name}/${modelId} (${elapsed}s${retryNote}${compactUsage})`)
                     }
@@ -2028,6 +2029,9 @@ export class AiClient {
                 const failure = this._classifyRequestError(result.internalError || result.error)
                 if (failure.scope === 'provider' && this._prioritizeProviderFallback(poolToTry, provider.id)) {
                     logger.warn(`[AN0] ↻ 模型切换${traceSuffix} | ${provider.name}/${modelId} (${failure.reason || '供应商级失败'}) → 优先切换其他供应商`)
+                } else if (poolToTry.length > 0 && attempt < maxAttempts) {
+                    const nextCandidate = poolToTry[0]
+                    logger.warn(`[AN0] ↻ 模型切换${traceSuffix} | ${provider.name}/${modelId} (${failure.reason || '模型调用失败'}) → 下一候选 ${nextCandidate.provider.name}/${nextCandidate.modelId}`)
                 }
                 this._recordModelFail(statusKey)
                 this._recordProviderFail(provider.id, failure)

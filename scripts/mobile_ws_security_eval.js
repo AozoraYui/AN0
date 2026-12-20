@@ -275,14 +275,24 @@ try {
         assert.equal((await rejectUpgrade(proxy.url, { headers: { ...headers, 'X-Forwarded-For': '203.0.113.8', 'X-Forwarded-Proto': 'http' } })).status, 403)
         assert.equal((await rejectUpgrade(proxy.url, { headers: { ...headers, 'X-Forwarded-For': '203.0.113.8, 127.0.0.1', 'X-Forwarded-Proto': 'https' } })).status, 403)
         const proxyStart = logs.length
-        const realIpPhone = await proxy.connect({ 'X-Forwarded-For': '203.0.113.8', 'X-Forwarded-Proto': 'https' })
+        const realIpPhone = await proxy.connect({ 'X-Forwarded-For': '203.0.113.8', 'X-Forwarded-Proto': 'https', 'User-Agent': 'AN0/0.8.7 (Build 64; Android)' })
         await proxy.connect({ 'X-Forwarded-For': '203.0.113.9', 'X-Forwarded-Proto': 'https' })
-        await authenticate(realIpPhone, 'proxy_alice')
+        const proxyAuth = await authenticate(realIpPhone, 'proxy_alice')
         await chat(realIpPhone, 'proxy-ip-chat')
+        realIpPhone.socket.close(1000, 'client_switch')
+        await realIpPhone.closed
+        const resumedPhone = await proxy.connect({ 'X-Forwarded-For': '203.0.113.8', 'X-Forwarded-Proto': 'https', 'User-Agent': 'AN0/0.8.7 (Build 64; Android)' })
+        await resumedPhone.request({ type: 'account.session', token: proxyAuth.session.token, device_name: 'Xiaomi 17 Ultra', request_id: 'proxy-resume-1' }, 'account.authenticated')
+        await resumedPhone.request({ type: 'account.logout', request_id: 'proxy-logout-1' }, 'account.logged_out')
+        await resumedPhone.closed
         const proxyLogs = logs.slice(proxyStart).join('\n')
-        assert.match(proxyLogs, /• 账号注册 \| proxy_alice\([0-9a-f]{8}\) · ip=203\.0\.113\.8/)
+        assert.match(proxyLogs, /\[mobile 203\.0\.113\.8\] • 账号注册 \| proxy_alice\([0-9a-f]{8}\) · ip=203\.0\.113\.8 · via=127\.0\.0\.1 · proto=https · AN0 0\.8\.7 \(Build 64\) · 方式=全局接入码 · 协议=v3 · conn=#[0-9a-f]{8} · 会话=#[0-9a-f]{8}/)
         assert.match(proxyLogs, /\[mobile 203\.0\.113\.8 #proxy-ip-chat\] ▶ 收到消息/)
         assert.match(proxyLogs, /\[mobile 203\.0\.113\.8 #proxy-ip-chat\] ✔ 回复完成/)
+        assert.match(proxyLogs, /\[mobile 203\.0\.113\.8\] • 连接断开 \| proxy_alice\([0-9a-f]{8}\) · AN0 0\.8\.7 \(Build 64\) · conn=#[0-9a-f]{8} · 会话=#[0-9a-f]{8} · 在线=\d+s · 对话=1次 · code=1000\(client_switch\)/)
+        assert.match(proxyLogs, /\[mobile 203\.0\.113\.8\] • 连接上线 \| proxy_alice\([0-9a-f]{8}\) · ip=203\.0\.113\.8 · via=127\.0\.0\.1 · proto=https · AN0 0\.8\.7 \(Build 64\) · 设备=Xiaomi 17 Ultra · 方式=会话恢复/)
+        assert.match(proxyLogs, /\[mobile 203\.0\.113\.8\] • 主动登出 \| proxy_alice\([0-9a-f]{8}\)/)
+        assert.ok(!proxyLogs.includes(proxyAuth.session.token), 'Session token must never appear in connection logs')
     } finally { await proxy.cleanup() }
 
     const attempts = await fixture()

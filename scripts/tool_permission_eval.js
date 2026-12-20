@@ -351,6 +351,57 @@ check('compileToolPlan 直通路径跳过二次编译并返回 blockedTools 数�
     check('即便开启移动端绘图开关，明确否定词仍拦截 draw_image', withNegation.tools.length === 0 && withNegation.blocked.length === 1)
 }
 
+// Tool execute log summary & redaction checks
+{
+    const logStart = capturedLogs.length
+    const originalFetch = toolRegistry.get('web_fetch')
+    const mockTools = [
+        {
+            name: 'web_fetch',
+            description: 'mock web_fetch',
+            permission: 'user',
+            parameters: { type: 'object', properties: { url: { type: 'string' }, offset: { type: 'number' }, query: { type: 'string' } } },
+            async execute() { return { ok: true, returnedChars: 1234, strategy: 'http', hasMore: true } }
+        },
+        {
+            name: 'mock_fail_tool',
+            description: 'mock fail tool',
+            permission: 'user',
+            parameters: { type: 'object', properties: {} },
+            async execute() { throw new Error('upstream fail api_key=SECRET_KEY_VALUE_999') }
+        }
+    ]
+    toolRegistry.register(mockTools[0])
+    toolRegistry.register(mockTools[1])
+    try {
+        await toolRegistry.execute('web_fetch', { url: 'https://docs.example.test/guide?token=SECRET_URL_TOKEN', offset: 500, query: 'sensitive query' }, false, {
+            platform: 'mobile_client',
+            requestId: 'tool-log-test-1'
+        })
+        await toolRegistry.execute('mock_fail_tool', {}, false, {
+            platform: 'mobile_client',
+            requestId: 'tool-log-test-2'
+        })
+    } finally {
+        if (originalFetch) toolRegistry.register(originalFetch)
+        toolRegistry.tools.delete('mock_fail_tool')
+    }
+    const execLogs = capturedLogs.slice(logStart).join('\n')
+    check('web_fetch 调用日志显示脱敏站点路径与分页参数且不泄露 query/token',
+        execLogs.includes('url=https://docs.example.test/guide')
+        && execLogs.includes('offset=500')
+        && execLogs.includes('query_chars=15')
+        && !execLogs.includes('SECRET_URL_TOKEN')
+        && !execLogs.includes('sensitive query'),
+        execLogs)
+    check('web_fetch 完成日志附带返回字数、抓取方式与续页提示',
+        execLogs.includes('返回=1234字') && execLogs.includes('方式=http') && execLogs.includes('有续页'),
+        execLogs)
+    check('移动端工具异常日志携带脱敏后的错误详情且不泄露密钥',
+        execLogs.includes('error_type=Error') && execLogs.includes('upstream fail') && execLogs.includes('[REDACTED]') && !execLogs.includes('SECRET_KEY_VALUE_999'),
+        execLogs)
+}
+
 if (failures.length > 0) {
     console.error(`Tool permission eval: ${passed} passed, ${failures.length} failed`)
     process.exitCode = 1
