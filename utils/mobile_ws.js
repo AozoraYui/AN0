@@ -26,7 +26,7 @@ import { findPendingWorkspaceVerification, normalizeAgentCompletionStatus } from
 import { buildAgentTaskPlan, updateAgentTaskPlanFromObservations } from './agent_plan.js'
 import { hasImplicitRecentTaskReference } from './agent_reference.js'
 import { AGENT_TASK_OBSERVATION_MAX_CHARS, AGENT_TASK_STEP_MAX_CHARS, AGENT_TASK_SUMMARY_MAX_CHARS, createOrResumeAgentTask, finalizeAgentTask, recordAgentTaskStep, updateAgentTaskProgress } from './agent_task_runtime.js'
-import { extractUrlsFromText, filterToolCallsByIntent, formatToolExecutionStatusContext, hasExplicitImageSearchIntent, hasExplicitUserProfileUpdateIntent, hasNegatedDrawIntent, hasIncompleteToolExecutionOutcomes, inferAutonomousUserProfileUpdate, isContinuationToolInstruction, isExplicitWebFetchUrl, isSemanticValidationTool, selectToolCandidates, shouldSemanticallyValidateToolCandidates } from './tool_intent.js'
+import { extractUrlsFromText, filterToolCallsByIntent, formatToolExecutionStatusContext, hasExplicitImageSearchIntent, hasExplicitUserProfileUpdateIntent, hasNegatedDrawIntent, hasIncompleteToolExecutionOutcomes, inferAutonomousUserProfileUpdate, isContinuationToolInstruction, isExplicitWebFetchOrigin, isExplicitWebFetchUrl, isSemanticValidationTool, selectToolCandidates, shouldSemanticallyValidateToolCandidates } from './tool_intent.js'
 import { MOBILE_ADMIN_DELEGATED_TOOLS } from './tool_scope.js'
 import { applyWebEvidenceFallback, buildWebEvidenceCorrectionHint, buildWebResearchRequirements, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, selectDiverseAutoFetchCandidates, updateWebEvidenceState } from './web_evidence.js'
 import { claimPendingAction, clearPendingAction, loadPendingAction, parseStrictPendingDecision, releasePendingActionClaim } from './pending_actions.js'
@@ -849,7 +849,7 @@ function buildHistorySearchSnippet(formatted, tokens, maxChars = MAX_MOBILE_HIST
     if (captions.length > 0) return `[图片] ${buildSnippetAroundMatch(captions[0], tokens, Math.max(40, maxChars - 5))}`
     return formatted?.images?.length ? `[图片 ×${formatted.images.length}]` : ''
 }
-function evaluateMobileToolApproval(toolName, args = {}, approvalMode = 'auto', userMessage = '') {
+function evaluateMobileToolApproval(toolName, args = {}, approvalMode = 'auto', userMessage = '', approvedPrivateOrigins = null) {
     const risk = classifyToolCallRisk({ name: toolName, args })
     if (toolName === 'web_fetch') {
         const target = classifyWebFetchTarget(args.url)
@@ -858,8 +858,14 @@ function evaluateMobileToolApproval(toolName, args = {}, approvalMode = 'auto', 
             return { needsApproval: false, risk, reason: '' }
         }
         if (target.isPrivate) {
-            // 仅管理员当前原话中明确给出的地址可临时授权，网页和工具输出不能代替用户决定。
-            if (!isExplicitWebFetchUrl(args.url, userMessage)) return { needsApproval: false, risk: 'high', reason: '' }
+            // 同轮已批准的内网 origin 允许跟进同源子链接，不再重复阻断或重复弹窗。
+            if (approvedPrivateOrigins instanceof Set && approvedPrivateOrigins.has(target.origin)) {
+                return { needsApproval: false, risk: 'high', reason: '', approvedPrivateOrigin: target.origin }
+            }
+            // 仅管理员当前原话中明确给出的地址（或其同源子路径）可临时授权，网页和工具输出不能代替用户决定。
+            if (!isExplicitWebFetchUrl(args.url, userMessage) && !isExplicitWebFetchOrigin(args.url, userMessage)) {
+                return { needsApproval: false, risk: 'high', reason: '' }
+            }
             return {
                 needsApproval: approvalMode !== 'full_access',
                 risk: 'high',
@@ -4830,6 +4836,7 @@ ${observationText}
             }
         })
 
+        const turnApprovedPrivateOrigins = new Set()
         for (let agentRound = 1; agentRound <= maxAgentRounds && toolCalls.length > 0; agentRound++) {
             const roundWasAutoVerification = nextRoundIsAutoVerification
             nextRoundIsAutoVerification = false
@@ -4860,12 +4867,13 @@ ${observationText}
                 context: buildToolContext(),
                 beforeExecute: (interactiveApproval || mobileFullAccess)
                     ? async (call) => {
-                        const evalResult = evaluateMobileToolApproval(call.name, call.args || {}, approvalMode, text)
-                        const privateOriginPatch = evalResult.approvedPrivateOrigin
-                            ? { approvedPrivateOrigins: [evalResult.approvedPrivateOrigin] }
-                            : null
+                        const evalResult = evaluateMobileToolApproval(call.name, call.args || {}, approvalMode, text, turnApprovedPrivateOrigins)
                         if (!evalResult.needsApproval) {
-                            return privateOriginPatch ? { approved: true, contextPatch: privateOriginPatch } : { approved: true }
+                            if (evalResult.approvedPrivateOrigin) {
+                                turnApprovedPrivateOrigins.add(evalResult.approvedPrivateOrigin)
+                                return { approved: true, contextPatch: { approvedPrivateOrigins: [...turnApprovedPrivateOrigins] } }
+                            }
+                            return { approved: true }
                         }
                         if (!interactiveApproval) {
                             return { approved: false, decision: 'reject', error: '当前连接不支持交互审批，已阻止执行该高风险操作' }
@@ -4873,8 +4881,12 @@ ${observationText}
                         const outcome = await this._requestInteractiveApproval(
                             socket, socketState, session, activeTask, requestId, traceId, call, evalResult, text, signal
                         )
-                        if (outcome?.approved && privateOriginPatch) {
-                            return { ...outcome, contextPatch: { ...(outcome.contextPatch || {}), ...privateOriginPatch } }
+                        if (outcome?.approved && evalResult.approvedPrivateOrigin) {
+                            turnApprovedPrivateOrigins.add(evalResult.approvedPrivateOrigin)
+                            return {
+                                ...outcome,
+                                contextPatch: { ...(outcome.contextPatch || {}), approvedPrivateOrigins: [...turnApprovedPrivateOrigins] }
+                            }
                         }
                         return outcome
                     }

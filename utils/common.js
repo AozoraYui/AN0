@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import net from 'node:net'
 import dns from 'node:dns/promises'
+import zlib from 'node:zlib'
 import { HttpsProxyAgent } from 'https-proxy-agent'
 import { Config, expandPrompt } from './config.js'
 import { hydrateCachedForwardMessage } from './outbound_message.js'
@@ -548,15 +549,38 @@ export async function fetchWithProxy(url, options = {}) {
                 reject(new Error(`响应体超过 ${maxResponseBytes} 字节上限`))
                 return
             }
-            res.on('data', chunk => {
+            const contentEncoding = String(res.headers['content-encoding'] || '').trim().toLowerCase()
+            let bodyStream = res
+            if (contentEncoding === 'gzip' || contentEncoding === 'x-gzip') {
+                bodyStream = res.pipe(zlib.createGunzip())
+            } else if (contentEncoding === 'deflate') {
+                bodyStream = res.pipe(zlib.createInflate())
+            } else if (contentEncoding === 'br') {
+                bodyStream = res.pipe(zlib.createBrotliDecompress())
+            }
+            let settled = false
+            const failStream = (err) => {
+                if (settled) return
+                settled = true
+                cleanupAbort()
+                if (bodyStream !== res) bodyStream.destroy()
+                req.destroy()
+                reject(err)
+            }
+            if (bodyStream !== res) {
+                bodyStream.on('error', err => failStream(err))
+            }
+            bodyStream.on('data', chunk => {
                 totalBytes += chunk.length
                 if (totalBytes > maxResponseBytes) {
-                    req.destroy(new Error(`响应体超过 ${maxResponseBytes} 字节上限`))
+                    failStream(new Error(`响应体超过 ${maxResponseBytes} 字节上限`))
                     return
                 }
                 chunks.push(chunk)
             })
-            res.on('end', () => {
+            bodyStream.on('end', () => {
+                if (settled) return
+                settled = true
                 cleanupAbort()
                 const buffer = Buffer.concat(chunks)
                 const data = buffer.toString()
