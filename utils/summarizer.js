@@ -29,7 +29,7 @@ export async function summarizeSingleChunk(historyText, modelGroupKey, client) {
         + `\n${historyText}`
 
     const payload = { "contents": [{ "role": "user", "parts": [{ "text": prompt }] }] }
-    const result = await client.makeRequest('chat', payload, modelGroupKey, Config.CHECKPOINT_MAX_LENGTH)
+    const result = await client.makeRequest('chat', payload, modelGroupKey, Config.CHECKPOINT_MAX_LENGTH, { stage: 'full_summary_single' })
 
     if (result.success && !isAIErrorResponse(result.data)) {
         return { summary: result.data.trim(), usage: result.usage || null }
@@ -49,7 +49,7 @@ export async function summarizeChunk(chunkText, chunkIndex, totalChunks, modelGr
         + `\n${chunkText}`
 
     const payload = { "contents": [{ "role": "user", "parts": [{ "text": prompt }] }] }
-    const result = await client.makeRequest('chat', payload, modelGroupKey, Config.CHECKPOINT_MAX_LENGTH)
+    const result = await client.makeRequest('chat', payload, modelGroupKey, Config.CHECKPOINT_MAX_LENGTH, { stage: `full_summary_chunk_${chunkIndex}` })
 
     if (result.success && !isAIErrorResponse(result.data)) {
         return { summary: result.data.trim(), usage: result.usage || null }

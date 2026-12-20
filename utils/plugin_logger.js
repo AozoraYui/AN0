@@ -25,7 +25,8 @@ const LEVEL_PRIORITY = {
 const SOURCE_LABELS = {
     mobile_client: 'mobile',
     qq_official_bot: 'qq-bot',
-    qq: 'qq'
+    qq: 'qq',
+    scheduler: 'scheduler'
 }
 const UUID_PREFIX_PATTERN = /^([0-9a-f]{8})-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const logContextStorage = new AsyncLocalStorage()

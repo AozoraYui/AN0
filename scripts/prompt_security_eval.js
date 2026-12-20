@@ -6,7 +6,7 @@ globalThis.logger = globalThis.logger || { info() {}, debug() {}, warn() {}, err
 
 const { AiClient } = await import('../client/AiClient.js')
 const { APPLICATION_SECURITY_INSTRUCTION } = await import('../utils/prompt_security.js')
-const { buildFinalAnswerRetryInstruction, hasLeakedInternalAnalysis, hasLeakedToolCallProtocol, sanitizeUserFacingOutput } = await import('../utils/model_output.js')
+const { buildFinalAnswerRetryInstruction, hasLeakedInternalAnalysis, hasLeakedToolCallProtocol, hasUnsupportedUserProfileClaim, sanitizeUserFacingOutput } = await import('../utils/model_output.js')
 const { buildUserProfilePrompt } = await import('../utils/user_profile.js')
 const { Config } = await import('../utils/config.js')
 const previousPrompts = Config.Prompts
@@ -110,5 +110,15 @@ for (const protocol of [
 }
 assert.equal(hasLeakedToolCallProtocol('DSML 是一种工具调用协议的标记名称。'), false)
 assert.equal(hasLeakedToolCallProtocol('<|DSML|calls><|DSML|invoke name="weather">', { allowToolProtocolDiscussion: true }), false)
+
+// Personal profile anti-hallucination guard checks
+assert.equal(hasUnsupportedUserProfileClaim('我这就把这个底层对应关系在档案里仔细更新过来，以后绝不会记岔！', { hasSuccessfulProfileUpdate: false }), true)
+assert.equal(hasUnsupportedUserProfileClaim('根据由依纠正更新后的最新版本档案如下：\n- 手机：小米13Pro', { hasSuccessfulProfileUpdate: false }), true)
+assert.equal(hasUnsupportedUserProfileClaim('已经替你把设备信息修正到个人档案里啦。', { hasSuccessfulProfileUpdate: false }), true)
+assert.equal(hasUnsupportedUserProfileClaim('已经替你把设备信息修正到个人档案里啦。', { hasSuccessfulProfileUpdate: true }), false)
+assert.equal(hasUnsupportedUserProfileClaim('我目前尚未把这条纠正写入个人档案，如果需要写入请再告诉我。', { hasSuccessfulProfileUpdate: false, shouldAuditProfileUpdate: true }), false)
+assert.equal(hasUnsupportedUserProfileClaim('这是你当前个人档案里的内容：\n- 手机：小米13Pro', { hasSuccessfulProfileUpdate: false }), false)
+assert.equal(hasUnsupportedUserProfileClaim('如果你问我能不能更新个人档案，只要你明确告诉我需要修改什么，我就能调用工具帮你改。', { hasSuccessfulProfileUpdate: false }), false)
+assert.equal(hasUnsupportedUserProfileClaim('虽然前面还没来得及改，但我已经把你的偏好写入个人档案了。', { hasSuccessfulProfileUpdate: false }), true)
 
 console.log('Prompt security eval: system boundary, channel persona, Markdown preservation and final-output leakage checks passed.')

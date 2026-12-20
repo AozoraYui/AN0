@@ -1248,6 +1248,15 @@ try {
             const rejectedErr = await phone.wait('chat.error', 'profile-claim-rejected')
             assert.equal(rejectedErr.code, 'unsafe_model_output')
 
+            // 即使用户没写“写入个人档案”关键词，只是口语纠正事实，模型也禁止假装“这就更新档案”
+            profileFixture.ai.outputQueue = [
+                '我这就把这个底层对应关系在档案里仔细更新过来，以后绝不会记岔！',
+                '明白啦，我目前只是在本轮对话里先记着，尚未写入你的个人档案。'
+            ]
+            const implicitCorrection = await chat(phone, '纠正一下，我的小米13Pro澎湃OS4是基于安卓17的哦', 'profile-implicit-claim-corrected')
+            assert.match(implicitCorrection.text, /尚未写入/)
+            assert.ok(profileFixture.ai.calls.some(c => c.options.stage === 'mobile_final_answer_correction' && c.options.requestId === 'mobile-profile-implicit-claim-corrected'))
+
             // 刷机/流程方案讨论：常规点评和祝福语不应误触发 unsupported_tool_claim
             profileFixture.ai.outputQueue = ['我帮你检查了一下这套刷机流程，建议把所有已启用的模块全部关掉，等待刷入流程完成后再重启。因为底层已经把槽位切换到 B 槽，祝你这次升级成功！']
             const flashPlanReply = await chat(phone, '我设想中的流程是这样的：\n1. 利用 adb pull 把下载到手机上的 OS4 拉到电脑\n2. 等待刷入完成后直接 adb reboot bootloader 重启到 fastboot', 'flash-plan-no-false-positive')
@@ -1849,9 +1858,60 @@ try {
         assert.equal(planR1Call?.group, 'pro', 'mobile_tool_plan should use selected pro model group')
         assert.equal(obsR1Call?.group, 'pro', 'mobile_agent_observer_r1 should use selected pro model group')
         assert.equal(planR2Call?.group, 'pro', 'mobile_tool_plan_r2 should use selected pro model group')
+        assert.ok(Number(planR1Call?.maxTokens) >= 4096, `mobile_tool_plan maxTokens should be >= 4096, got ${planR1Call?.maxTokens}`)
+        assert.ok(Number(obsR1Call?.maxTokens) >= 4096, `mobile_agent_observer_r1 maxTokens should be >= 4096, got ${obsR1Call?.maxTokens}`)
         const multiFinalPayload = JSON.stringify(multiCalls.find(c => c.options.stage === 'mobile_chat').payload)
         assert.match(multiFinalPayload, /工具：system_info（ok）/)
         assert.match(multiFinalPayload, /SMART_MULTI_ROUND_OK/)
+
+        // 8A-2: Observer finishReason=length with truncated JSON retries once with doubled maxTokens and stops cleanly
+        let obsTruncAttempts = 0
+        realRegFixture.ai.makeRequestHandler = async ({ options, usage, maxTokens }) => {
+            if (options.stage === 'mobile_tool_discovery_fallback' || options.stage === 'mobile_tool_discovery') {
+                return { success: true, platform: 'fixture/disc', usage, data: JSON.stringify({ mode: 'task', tools: ['system_info'], confidence: 0.92, reason: '查询服务器信息' }) }
+            }
+            if (options.stage === 'mobile_tool_plan') {
+                return {
+                    success: true, platform: 'fixture/plan-pro', usage,
+                    data: JSON.stringify({
+                        need_tools: true,
+                        reason: '检查系统信息',
+                        resolved_request: '读取服务器基础信息',
+                        task_kind: 'multi_step',
+                        requires_followup_check: true,
+                        success_criteria: ['拿到基础系统信息'],
+                        tool_plan: [{ tool: 'system_info', purpose: '读取系统基础信息', params: {} }]
+                    })
+                }
+            }
+            if (options.stage === 'mobile_agent_observer_r1') {
+                obsTruncAttempts += 1
+                if (obsTruncAttempts === 1) {
+                    return { success: true, platform: 'fixture/obs-trunc', usage, finishReason: 'length', data: '{"summary":"被思考链截断' }
+                }
+                return {
+                    success: true, platform: 'fixture/obs-retry-ok', usage,
+                    data: JSON.stringify({
+                        summary: '系统信息已完整拿到',
+                        last_observation: '已获取完整系统信息',
+                        completion_status: 'ready',
+                        next_hint: ''
+                    })
+                }
+            }
+            if (options.stage === 'mobile_chat') {
+                return { success: true, usage, modelId: 'vendor/pro-model', data: '服务器基础信息已读取完毕。' }
+            }
+            return undefined
+        }
+        const truncStart = realRegFixture.ai.calls.length
+        const truncRes = await chat(phone, '你查一下服务器信息和磁盘占用状态并复核', 'real-obs-trunc-retry', undefined, { model_group: 'pro' })
+        assert.equal(truncRes.saved, true)
+        const truncCalls = realRegFixture.ai.calls.slice(truncStart)
+        const obsCalls = truncCalls.filter(c => c.options.stage === 'mobile_agent_observer_r1')
+        assert.equal(obsCalls.length, 2, 'truncated observer JSON should retry once with expanded maxTokens')
+        assert.ok(Number(obsCalls[1].maxTokens) > Number(obsCalls[0].maxTokens), 'retried observer should double maxTokens')
+        assert.equal(truncCalls.some(c => c.options.stage === 'mobile_tool_plan_r2'), false, 'retried ready observer should avoid unnecessary round 2 planning')
 
         // 8B: Semantic validation rejects high-impact false positive -> strips shell_exec
         realRegFixture.ai.makeRequestHandler = async ({ options, usage }) => {

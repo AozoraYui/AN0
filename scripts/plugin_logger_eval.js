@@ -199,4 +199,25 @@ await debugLogger.close()
 
 fs.rmSync(logDir, { recursive: true, force: true })
 fs.rmSync(debugDir, { recursive: true, force: true })
+// Verify nested scheduler log context detaches from mobile request context
+const detachDir = fs.mkdtempSync(path.join(os.tmpdir(), 'an0-detach-log-eval-'))
+const detachLogger = createPluginLogger({
+    logDir: detachDir,
+    clock: () => now,
+    getConsoleLogger: () => ({ info() {}, warn() {} })
+})
+await runWithPluginLogContext({ source: 'mobile_client', ip: '203.0.113.42', requestId: 'mobile-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }, async () => {
+    detachLogger.info('[AN0] ✔ 回复完成')
+    await runWithPluginLogContext({ source: 'scheduler', requestId: 'summary-7e517155' }, async () => {
+        detachLogger.info('[AN0] • 模型生成 [incremental_summary] | flash')
+    })
+})
+await detachLogger.flush()
+const detachContent = fs.readFileSync(path.join(detachDir, 'an0.2026-10-26.log'), 'utf8')
+assert.match(detachContent, /\[mobile 203\.0\.113\.42 #aaaaaaaa\] ✔ 回复完成/)
+assert.match(detachContent, /\[scheduler #summary-7e517155\] • 模型生成 \[incremental_summary\]/)
+assert.ok(!detachContent.includes('[mobile 203.0.113.42 #aaaaaaaa] • 模型生成 [incremental_summary]'))
+await detachLogger.close()
+fs.rmSync(detachDir, { recursive: true, force: true })
+
 console.log('Plugin logger eval: passed')

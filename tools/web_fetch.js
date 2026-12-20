@@ -728,16 +728,20 @@ async function fetchWebPageWithReader(url, reason = '常规抓取失败', signal
         })
         if (res.status === 429) {
             readerUnavailableUntil = Date.now() + 60 * 1000
+            logger.warn(`[AI-Plugin] WebFetch Reader 降级失败: ${formatLogUrl(url)} - HTTP 429 频率限制`)
             return { ok: false, error: 'Reader 服务触发频率限制（HTTP 429）' }
         }
         if (!res.ok) {
+            logger.warn(`[AI-Plugin] WebFetch Reader 降级失败: ${formatLogUrl(url)} - HTTP ${res.status}`)
             return { ok: false, error: `Reader 服务 HTTP ${res.status}` }
         }
         const text = (await readResponseTextLimited(res)).trim()
         if (!text.trim()) {
+            logger.warn(`[AI-Plugin] WebFetch Reader 降级失败: ${formatLogUrl(url)} - 未返回可读文本`)
             return { ok: false, error: 'Reader 服务未返回可读文本' }
         }
         if (isLikelyBotWall(text, '')) {
+            logger.warn(`[AI-Plugin] WebFetch Reader 降级失败: ${formatLogUrl(url)} - 返回疑似反爬/验证页`)
             return { ok: false, error: 'Reader 服务返回的仍像验证页/反爬页' }
         }
         readerUnavailableUntil = 0
@@ -747,7 +751,7 @@ async function fetchWebPageWithReader(url, reason = '常规抓取失败', signal
         if (isRetryableTransportError(err)) {
             readerUnavailableUntil = Date.now() + READER_FAILURE_COOLDOWN_MS
         }
-        logger.warn(`[AI-Plugin] WebFetch Reader 降级失败: ${formatLogUrl(url)} - ${safeWebFetchDiagnostic(err.message)}`)
+        logger.warn(`[AI-Plugin] WebFetch Reader 降级失败: ${formatLogUrl(url)} - ${safeWebFetchDiagnostic(err?.message || err?.name || '') || '未知错误'}`)
         return { ok: false, error: err.message }
     }
 }

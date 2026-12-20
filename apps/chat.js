@@ -835,16 +835,25 @@ ${observationText}
 
     const payload = { contents: [{ role: 'user', parts: [{ text: prompt }] }] }
     const observerStartedAt = Date.now()
-    const result = await client.makeRequest('chat', payload, modelGroupKey, 1024, requestOptions)
+    const observerMaxTokens = Math.max(4096, Number(Config.intent_max_tokens) || 4096)
+    let result = await client.makeRequest('chat', payload, modelGroupKey, observerMaxTokens, requestOptions)
     const traceLabel = requestOptions.traceId ? `, request=${requestOptions.traceId}` : ''
     logger.debug(`[AN0] • Agent观察${traceLabel} | r${round} ${Date.now() - observerStartedAt}ms · success=${result?.success === true}`)
     if (!result.success || !result.data) {
         logger.warn(`[AI-Plugin] Agent观察摘要失败: ${result.error || '无返回'}`)
         return null
     }
-    const parsed = parseJsonObject(result.data)
+    let parsed = parseJsonObject(result.data)
+    if (!parsed
+        && (result.finishReason === 'length' || result.finishReason === 'max_tokens')
+        && observerMaxTokens < 16384) {
+        const expandedMaxTokens = Math.min(16384, observerMaxTokens * 2)
+        logger.warn(`[AN0] ↻ Agent观察重试 | 第 ${round} 轮观察器输出截断且 JSON 无效，放宽 max_tokens=${expandedMaxTokens} 重试一次`)
+        result = await client.makeRequest('chat', payload, modelGroupKey, expandedMaxTokens, requestOptions)
+        if (result?.success && result.data) parsed = parseJsonObject(result.data)
+    }
     if (!parsed) {
-        logger.warn(`[AI-Plugin] Agent观察摘要 JSON 解析失败: ${String(result.data).slice(0, 200)}`)
+        logger.warn(`[AI-Plugin] Agent观察摘要 JSON 解析失败: ${String(result?.data || '').slice(0, 200)}`)
         return null
     }
     const status = String(parsed.completion_status || '').toLowerCase()
@@ -1765,7 +1774,8 @@ ${agentRoundBlock}
 }`
 
     const payload = { contents: [{ role: 'user', parts: [{ text: prompt }] }] }
-    const result = await client.makeRequest('chat', payload, modelGroupKey, 2048, {
+    const planMaxTokens = Math.max(4096, Number(Config.intent_max_tokens) || 4096)
+    const result = await client.makeRequest('chat', payload, modelGroupKey, planMaxTokens, {
         ...requestOptions,
         requestId: requestOptions.requestId || traceId,
         stage: requestOptions.stage || `tool_plan_${agentRound || 1}`
@@ -2650,6 +2660,7 @@ ${visualDescription}`
                     const semanticCandidateCheck = shouldSemanticallyValidateToolCandidates(planningCandidates.tools, {
                         hasImages: allImages.length > 0 || hasLocalImageInput
                     })
+                    const recentConversationContext = formatHistoryForToolPlanner(history, 4, 300)
                     if (planningCandidates.tools.length === 0 || semanticCandidateCheck) {
                         const discovery = await toolRegistry.discoverToolCandidates(
                             currentToolInstruction || userMessage,
@@ -2658,6 +2669,7 @@ ${visualDescription}`
                             {
                                 currentInstruction: currentToolInstruction,
                                 planningContext: planningContextForTools,
+                                recentConversationContext,
                                 hasImages: allImages.length > 0 || hasLocalImageInput,
                                 maxTools: 8,
                                 requestId: requestTraceId
@@ -2673,6 +2685,7 @@ ${visualDescription}`
                                 {
                                     currentInstruction: currentToolInstruction,
                                     planningContext: planningContextForTools,
+                                    recentConversationContext,
                                     requestId: requestTraceId
                                 }
                             )
@@ -4546,15 +4559,17 @@ ${visualDescription}`
                     }
 
                     if (summaryCounter.shouldTrigger) {
-                        logger.info(`[AI-Plugin] 用户 ${userId} 距上次增量总结已达 ${summaryCounter.count} 轮，自动触发增量总结`)
                         const todayStr = getTodayDateStr()
-                        try {
-                            await this.conversationManager.createIncrementalCheckpoint(memoryUserId, todayStr, 0, modelGroupKey)
-                            await this.conversationManager.resetAutoSummaryCounter(memoryUserId)
-                            logger.info(`[AI-Plugin] 用户 ${memoryUserId} 增量总结完成，自动总结计数已重置，保留对话历史`)
-                        } catch (summaryErr) {
-                            logger.error(`[AI-Plugin] 自动增量总结失败:`, summaryErr)
-                        }
+                        await runWithPluginLogContext({ source: 'scheduler', requestId: `summary-${formatShortId(memoryUserId)}` }, async () => {
+                            logger.info(`[AI-Plugin] 用户 ${userId} 距上次增量总结已达 ${summaryCounter.count} 轮，自动触发增量总结`)
+                            try {
+                                await this.conversationManager.createIncrementalCheckpoint(memoryUserId, todayStr, 0, modelGroupKey)
+                                await this.conversationManager.resetAutoSummaryCounter(memoryUserId)
+                                logger.info(`[AI-Plugin] 用户 ${memoryUserId} 增量总结完成，自动总结计数已重置，保留对话历史`)
+                            } catch (summaryErr) {
+                                logger.error(`[AI-Plugin] 自动增量总结失败:`, summaryErr)
+                            }
+                        })
                     }
                 }
             } else {

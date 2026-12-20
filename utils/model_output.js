@@ -352,10 +352,35 @@ export function shouldAuditUnsupportedToolClaim(instruction = '', options = {}) 
     return disposalCommandRe.test(value)
 }
 
+const PROFILE_NOUN_SOURCE = '(?:个人档案|用户档案|用户画像|个人画像|长期档案|档案|画像|长期记忆)'
+const PROFILE_UPDATE_ACTION_SOURCE = '(?:记住|记录|记下|记入|写入|写进|同步|加入|保存|归档|更新|修改|修正|纠正|补全|改好|更新完毕|修正完毕|修改完毕)'
+const PROFILE_HONEST_NEGATION_RE = /(?:尚未|还没|还没有|暂未|未能|未曾|并未|并没有|没有|没能|无法|不能|不会|不会自动|暂不|暂无|还未|没成功|尚未成功)[^，,。！？!?\n]{0,20}(?:写入|写进|更新|修改|修正|纠正|同步|保存|归档|记录|记住|记入|生效|落库)|(?:如果|若|要是|如)(?:需要|想让)我?[^，,。！？!?\n]{0,12}(?:写入|更新|修改|修正|记录|同步|保存)|(?:只|仅)在(?:当前)?(?:对话|回复|本次聊天)(?:里|中)(?:记住|记着|参考)/i
+const PROFILE_STRONG_CLAIM_PATTERNS = [
+    new RegExp(`(?:已经|已|刚刚|刚才|成功|这就|马上|立刻|现在就|正在|我会|我将|替你|帮你|为你|先帮你|先替你|先为你)[^。！？!?\\n]{0,28}${PROFILE_UPDATE_ACTION_SOURCE}[^。！？!?\\n]{0,40}${PROFILE_NOUN_SOURCE}`, 'i'),
+    new RegExp(`(?:这就|马上|立刻|现在就|已经|已|刚刚|刚才|正在|替你|帮你|为你)[^。！？!?\\n]{0,28}(?:在|把|将)[^。！？!?\\n]{0,28}${PROFILE_NOUN_SOURCE}[^。！？!?\\n]{0,20}${PROFILE_UPDATE_ACTION_SOURCE}`, 'i'),
+    new RegExp(`${PROFILE_NOUN_SOURCE}(?:里|中|内|内容|记录)?[^。！？!?\\n]{0,16}(?:已经|已|刚刚|刚才|成功|这就|马上|立刻)(?:被)?(?:同步|更新|修改|修正|纠正|写入|写进|保存|归档|补全|改好)`, 'i'),
+    new RegExp(`(?:纠正|修正|修改|刚刚|刚才|最新)更新后的(?:最新)?(?:版本)?${PROFILE_NOUN_SOURCE}`, 'i')
+]
+const PROFILE_LOOSE_CLAIM_PATTERN = /(?:已经|已|刚刚|刚才|成功|会|将)[^。！？!?\n]{0,24}(?:记住|记录|记下|写入|写进|同步|加入|保存|归档|更新|修改|修正|纠正)[^。！？!?\n]{0,48}(?:个人档案|用户档案|用户画像|个人画像|档案|画像|长期记忆)|(?:个人档案|用户档案|用户画像|个人画像|档案|画像|长期记忆)[^。！？!?\n]{0,24}(?:已|已经|成功)?(?:更新|修改|修正|纠正|写入|写进|同步|保存|归档)|(?:这条|生日|偏好|信息)[^。！？!?\n]{0,24}(?:已经|已|成功)?(?:记住|记录|写入|同步|归档|保存)/i
+
 export function hasUnsupportedUserProfileClaim(text, options = {}) {
     const value = sanitizeModelOutput(text, options)
-    if (!value || options.shouldAuditProfileUpdate !== true || options.hasSuccessfulProfileUpdate === true) return false
-    return /(?:已经|已|刚刚|刚才|成功|会|将).{0,24}(?:记住|记录|记下|写入|写进|同步|加入|保存|归档|更新).{0,48}(?:个人档案|用户档案|用户画像|个人画像|档案|画像|长期记忆)|(?:个人档案|用户档案|用户画像|个人画像|档案|画像|长期记忆).{0,24}(?:已|已经|成功)?(?:更新|写入|写进|同步|保存|归档)|(?:这条|生日|偏好|信息).{0,24}(?:已经|已|成功)?(?:记住|记录|写入|同步|归档|保存)/i.test(value)
+    if (!value || options.hasSuccessfulProfileUpdate === true) return false
+    const strictAudit = options.shouldAuditProfileUpdate === true
+    const clauses = value
+        .split(/[。！？!?；;，,\n]+/)
+        .map(part => part.trim())
+        .filter(Boolean)
+    for (const clause of clauses) {
+        if (PROFILE_HONEST_NEGATION_RE.test(clause)) continue
+        if (PROFILE_STRONG_CLAIM_PATTERNS.some(pattern => pattern.test(clause))) {
+            return true
+        }
+        if (strictAudit && PROFILE_LOOSE_CLAIM_PATTERN.test(clause)) {
+            return true
+        }
+    }
+    return false
 }
 
 export function needsFinalAnswerRetry(text, options = {}) {

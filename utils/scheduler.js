@@ -1,4 +1,4 @@
-import { pluginLogger as logger } from './plugin_logger.js'
+import { pluginLogger as logger, runWithPluginLogContext } from './plugin_logger.js'
 import schedule from 'node-schedule'
 import { getTodayDateStr, isAIErrorResponse } from './common.js'
 import { Config, expandPrompt } from './config.js'
@@ -14,13 +14,17 @@ export class AIScheduler {
 
     start() {
         this.jobs.dailyIncremental = schedule.scheduleJob('50 23 * * *', async () => {
-            logger.info('[AI-Plugin] 开始执行每日增量锚点总结任务...')
-            await this._runDailyIncrementalCheckpoint()
+            await runWithPluginLogContext({ source: 'scheduler', requestId: `daily-${getTodayDateStr()}` }, async () => {
+                logger.info('[AI-Plugin] 开始执行每日增量锚点总结任务...')
+                await this._runDailyIncrementalCheckpoint()
+            })
         })
 
         this.jobs.monthlyFull = schedule.scheduleJob('0 2 1 * *', async () => {
-            logger.info('[AI-Plugin] 开始执行每月全量锚点总结任务...')
-            await this._runMonthlyFullCheckpoint()
+            await runWithPluginLogContext({ source: 'scheduler', requestId: `monthly-${getTodayDateStr()}` }, async () => {
+                logger.info('[AI-Plugin] 开始执行每月全量锚点总结任务...')
+                await this._runMonthlyFullCheckpoint()
+            })
         })
 
         logger.info('[AI-Plugin] 定时任务已启动: 每日23:50增量锚点, 每月1日02:00全量锚点')
@@ -92,7 +96,7 @@ export class AIScheduler {
         }
 
         const payload = { "contents": [{ "role": "user", "parts": [{ "text": summaryPrompt }] }] }
-        const result = await this.client.makeRequest('chat', payload, modelGroupKey, Config.CHECKPOINT_MAX_LENGTH)
+        const result = await this.client.makeRequest('chat', payload, modelGroupKey, Config.CHECKPOINT_MAX_LENGTH, { stage: 'incremental_summary' })
 
         let summaryText = ""
         if (result.success && !isAIErrorResponse(result.data)) {
@@ -110,7 +114,8 @@ export class AIScheduler {
         await updateUserProfileFromSummary(global.AIPluginConversationManager.db, this.client, userId, summaryText, {
             summaryType: 'incremental',
             dateStr: today,
-            modelGroupKey
+            modelGroupKey,
+            stage: 'summary_profile_update'
         })
         logger.info(`[AI-Plugin] 为用户 ${userId} 创建增量总结成功: ${today}${tokenLog}`)
         if (typeof global.AIPluginConversationManager.resetAutoSummaryCounter === 'function') {
@@ -167,7 +172,8 @@ export class AIScheduler {
             await updateUserProfileFromSummary(global.AIPluginConversationManager.db, this.client, userId, result.summary, {
                 summaryType: 'full',
                 dateStr: today,
-                modelGroupKey: 'flash'
+                modelGroupKey: 'flash',
+                stage: 'summary_profile_update'
             })
             logger.info(`[AI-Plugin] 为用户 ${userId} 创建全量锚点成功: ${today} (${allHistory.length}条) | Token: 入${chunkUsage.prompt_tokens} 出${chunkUsage.completion_tokens}`)
             return
@@ -210,7 +216,7 @@ export class AIScheduler {
             + `\n${chunkSummaries.map((s, i) => `=== 第${i + 1}段 ===\n${s}`).join('\n\n')}`
 
         const payload = { "contents": [{ "role": "user", "parts": [{ "text": mergePrompt }] }] }
-        const result = await this.client.makeRequest('chat', payload, 'flash', Config.CHECKPOINT_MAX_LENGTH)
+        const result = await this.client.makeRequest('chat', payload, 'flash', Config.CHECKPOINT_MAX_LENGTH, { stage: 'full_summary_merge' })
 
         let fullContext = ""
         let mergeUsage = null
@@ -227,7 +233,8 @@ export class AIScheduler {
         await updateUserProfileFromSummary(global.AIPluginConversationManager.db, this.client, userId, fullContext, {
             summaryType: 'full',
             dateStr: today,
-            modelGroupKey: 'flash'
+            modelGroupKey: 'flash',
+            stage: 'summary_profile_update'
         })
 
         let tokenLog = `分段入${chunkUsage.prompt_tokens} 出${chunkUsage.completion_tokens}`

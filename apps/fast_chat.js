@@ -1550,6 +1550,13 @@ export class FastChatHandler extends plugin {
             const semanticCandidateCheck = shouldSemanticallyValidateToolCandidates(candidateSelection.tools, {
                 hasImages: normalized.imageMeta.length > 0 || hasLocalImageInput
             })
+            const recentConversationContext = (logs || [])
+                .filter(item => item && String(item.messageId || '') !== String(normalized.messageId || ''))
+                .slice(-6)
+                .map(item => `${item.isBot ? Config.AI_NAME : (item.nickname || `用户${item.userId}`)}: ${truncateText(item.normalizedText || '', 240)}`)
+                .filter(Boolean)
+                .join('
+')
             if ((candidateSelection.tools.length === 0 || semanticCandidateCheck)
                 && enabledTools.length > 0 && toolRoutingText.trim().length >= 4) {
                 semanticDiscovery = await toolRegistry.discoverToolCandidates(
@@ -1559,6 +1566,7 @@ export class FastChatHandler extends plugin {
                     {
                         currentInstruction: toolRoutingText,
                         planningContext: recentAgentTaskPlanningContext,
+                        recentConversationContext,
                         hasImages: normalized.imageMeta.length > 0 || hasLocalImageInput,
                         maxTools: 8
                     }
@@ -1571,7 +1579,8 @@ export class FastChatHandler extends plugin {
                         semanticDiscovery,
                         {
                             currentInstruction: toolRoutingText,
-                            planningContext: recentAgentTaskPlanningContext
+                            planningContext: recentAgentTaskPlanningContext,
+                            recentConversationContext
                         }
                     )
                     if (adjudication) {
@@ -2635,11 +2644,13 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
             }
 
             if (summaryCounter.shouldTrigger) {
-                logger.info(`[AI-Plugin] [畅聊] 用户 ${userId} 距上次增量总结已达 ${summaryCounter.count} 轮，自动触发增量总结`)
                 const todayStr = getTodayDateStr()
-                await this.conversationManager.createIncrementalCheckpoint(userId, todayStr, 0, 'flash')
-                await this.conversationManager.resetAutoSummaryCounter(userId)
-                logger.info(`[AI-Plugin] [畅聊] 用户 ${userId} 增量总结完成，自动总结计数已重置`)
+                await runWithPluginLogContext({ source: 'scheduler', requestId: `summary-${formatShortId(userId)}` }, async () => {
+                    logger.info(`[AI-Plugin] [畅聊] 用户 ${userId} 距上次增量总结已达 ${summaryCounter.count} 轮，自动触发增量总结`)
+                    await this.conversationManager.createIncrementalCheckpoint(userId, todayStr, 0, 'flash')
+                    await this.conversationManager.resetAutoSummaryCounter(userId)
+                    logger.info(`[AI-Plugin] [畅聊] 用户 ${userId} 增量总结完成，自动总结计数已重置`)
+                })
             }
         } catch (err) {
             logger.warn(`[AI-Plugin] [畅聊] 同步畅聊记录到普通对话记忆失败: ${err.message}`)

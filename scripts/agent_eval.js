@@ -1824,6 +1824,9 @@ check('高风险确认拒绝含糊同意表达', parseStrictPendingDecision({ ty
 check('统一高风险工具确认同样拒绝含糊表达', parseStrictPendingDecision({ type: 'tool_call', risk: 'high' }, '#c好吧')?.decision === 'none')
 check('共享指代解析识别括号群续问', hasImplicitRecentTaskReference('#c我在括号那个群还说了些啥'))
 check('共享指代解析不污染完整指定群请求', !hasImplicitRecentTaskReference('#c你看看名字叫「【】」的群最近几个小时聊了些啥'))
+check('共享指代解析识别遗漏反问续接', hasImplicitRecentTaskReference('你是不是忘了18系列还有一台'))
+check('共享指代解析识别纠错续接', hasImplicitRecentTaskReference('纠正一下，小米13Pro的澎湃OS4是基于安卓17的'))
+check('共享指代解析识别少说漏提追问', hasImplicitRecentTaskReference('感觉还漏了一款呢'))
 check('共享任务参数读取选择最近一次同名工具', getRecentTaskToolArgs({ steps: [
     { toolName: 'group_chat_context', toolArgs: { query: '旧群' } },
     { toolName: 'shell_exec', toolArgs: { command: 'pwd' } },
