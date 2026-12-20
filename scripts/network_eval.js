@@ -221,9 +221,7 @@ async function testWebFetchContentDecodingAndStructuredReading() {
     const shortAutoFetch = assessFetchedContent('https://example.org/status', briefBody)
     assert.equal(shortAutoFetch.usableEvidence, false)
     assert.equal(assessFetchedContent('https://example.org/status', `【网页内容 (TEXT, ${briefBody.length} 字符)】${briefBody}`).usableEvidence, false)
-    const outOfRange = assessFetchedContent('https://example.org/doc', '【网页内容 (TEXT, 10 字符)】
-（offset=900 已超出正文总长度 10 字符，无更多内容）
-【网页内容结束】')
+    const outOfRange = assessFetchedContent('https://example.org/doc', '【网页内容 (TEXT, 10 字符)】\n（offset=900 已超出正文总长度 10 字符，无更多内容）\n【网页内容结束】')
     assert.equal(outOfRange.contentChars, 0)
     assert.equal(outOfRange.reasonCode, 'offset_out_of_range')
     const shortStructured = assessFetchedContent('https://example.org/api', '【网页内容 (JSON, 46 字符)】{"service":"api","version":"1.2.3","ok":true}')
@@ -274,6 +272,14 @@ async function testLocalGiteaAndCache() {
             res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Encoding': 'gzip' })
             return res.end(zlib.gzipSync(Buffer.from('GZIP_DECODE_OK ' + body)))
         }
+        if (req.url === '/br-page') {
+            res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Encoding': 'br' })
+            return res.end(zlib.brotliCompressSync(Buffer.from('BROTLI_DECODE_OK ' + body)))
+        }
+        if (req.url === '/gzip-bomb') {
+            res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Encoding': 'gzip' })
+            return res.end(zlib.gzipSync(Buffer.alloc(32 * 1024, 65)))
+        }
         if (req.url.startsWith('/plain')) {
             res.setHeader('Content-Type', 'text/plain; charset=utf-8')
             if (req.url === '/plain/no-store') res.setHeader('Cache-Control', 'no-store')
@@ -305,8 +311,30 @@ async function testLocalGiteaAndCache() {
         assert.equal(hits.length, 7, '续读和定位不得重复请求仓库与 API')
         assert.equal((await read('/tester/', {}, { allowConfiguredPrivateNetwork: false })).securityBlocked, true)
         assert.equal((await read('/tester/', {}, { isMaster: false })).securityBlocked, true)
+        const dirPage = await read('/tester/AN0/src/branch/main/tools')
+        assert.equal(dirPage.ok, true)
+        assert.match(dirPage.content, /Gitea 目录: tester\/AN0\/tools/)
+        assert.match(dirPage.content, /web_fetch\.js/)
+
+        const lowerReadme = await read('/tester/lower')
+        assert.equal(lowerReadme.ok, true)
+        assert.match(lowerReadme.content, /小写 README 正文内容/)
+
+        const gzipPage = await read('/gzip-page')
+        assert.equal(gzipPage.ok, true)
+        assert.match(gzipPage.content, /GZIP_DECODE_OK/)
+
+        const brPage = await read('/br-page')
+        assert.equal(brPage.ok, true)
+        assert.match(brPage.content, /BROTLI_DECODE_OK/)
+
+        await assert.rejects(
+            () => fetchWithProxy(origin + '/gzip-bomb', { approvedPrivateOrigins: [origin], maxResponseBytes: 4096 }),
+            /响应体超过 4096 字节上限/
+        )
+
         assert.equal((await read('/redirect')).securityBlocked, true, '不得把起始页的授权传给另一内网服务')
-        assert.equal(hits.length, 8)
+        assert.equal(hits.filter(hit => hit === '/redirect').length, 1)
         for (const path of ['/plain/no-store', '/plain?token=test']) {
             await read(path)
             await read(path)
@@ -327,6 +355,8 @@ async function testLocalGiteaAndCache() {
         assert.equal((await read('/plain', {}, { ...scoped, userMessage: '请查一下新闻' })).securityBlocked, true)
         await read('/plain', {}, scoped)
         await read('/plain', { offset: 500 }, scoped)
+        const sameOriginChild = await read('/plain/sub', {}, { ...scoped, userMessage: `请先看 ${origin}/plain` })
+        assert.equal(sameOriginChild.ok, true, '同源内网子路径在用户明确给出该 origin 且已授权时应允许跟进')
         assert.equal((await read('/plain')).securityBlocked, true)
         await read('/plain', {}, { ...scoped, requestId: 'turn-2' })
         assert.equal(hits.filter(hit => hit === '/plain').length, 2, '审批缓存只能在同一轮复用')

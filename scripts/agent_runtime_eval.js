@@ -12,6 +12,7 @@ const {
     getAgentBudgetSnapshot,
     getAgentTelemetrySnapshot,
     resolveAgentRoundCompletion,
+    shouldContinueAgentRound,
     summarizeAgentExecutions
 } = await import('../utils/agent_runtime.js')
 const { createAgentOutcomeLedger } = await import('../utils/agent_runtime.js')

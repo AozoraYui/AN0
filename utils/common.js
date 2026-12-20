@@ -542,6 +542,7 @@ export async function fetchWithProxy(url, options = {}) {
             }
             const chunks = []
             let totalBytes = 0
+            let rawBytes = 0
             const declaredLength = Number(res.headers['content-length'])
             if (Number.isFinite(declaredLength) && declaredLength > maxResponseBytes) {
                 res.resume()
@@ -549,26 +550,47 @@ export async function fetchWithProxy(url, options = {}) {
                 reject(new Error(`响应体超过 ${maxResponseBytes} 字节上限`))
                 return
             }
-            const contentEncoding = String(res.headers['content-encoding'] || '').trim().toLowerCase()
+            const encodings = String(res.headers['content-encoding'] || '')
+                .split(',')
+                .map(part => part.trim().toLowerCase())
+                .filter(part => part && part !== 'identity')
             let bodyStream = res
-            if (contentEncoding === 'gzip' || contentEncoding === 'x-gzip') {
-                bodyStream = res.pipe(zlib.createGunzip())
-            } else if (contentEncoding === 'deflate') {
-                bodyStream = res.pipe(zlib.createInflate())
-            } else if (contentEncoding === 'br') {
-                bodyStream = res.pipe(zlib.createBrotliDecompress())
+            const decoders = []
+            for (let idx = encodings.length - 1; idx >= 0; idx--) {
+                const enc = encodings[idx]
+                let decoder = null
+                if (enc === 'gzip' || enc === 'x-gzip') decoder = zlib.createGunzip({ maxOutputLength: maxResponseBytes + 1 })
+                else if (enc === 'deflate') decoder = zlib.createInflate({ maxOutputLength: maxResponseBytes + 1 })
+                else if (enc === 'br') decoder = zlib.createBrotliDecompress({ maxOutputLength: maxResponseBytes + 1 })
+                else break
+                decoders.push(decoder)
+                bodyStream = bodyStream.pipe(decoder)
             }
             let settled = false
             const failStream = (err) => {
                 if (settled) return
                 settled = true
                 cleanupAbort()
-                if (bodyStream !== res) bodyStream.destroy()
+                for (const decoder of decoders) decoder.destroy()
+                res.destroy()
                 req.destroy()
                 reject(err)
             }
-            if (bodyStream !== res) {
-                bodyStream.on('error', err => failStream(err))
+            res.on('data', chunk => {
+                rawBytes += chunk.length
+                if (rawBytes > maxResponseBytes) {
+                    failStream(new Error(`响应体超过 ${maxResponseBytes} 字节上限`))
+                }
+            })
+            res.on('error', err => failStream(err))
+            for (const decoder of decoders) {
+                decoder.on('error', err => {
+                    if (err?.code === 'ERR_BUFFER_TOO_LARGE' || /maxOutputLength/i.test(String(err?.message || ''))) {
+                        failStream(new Error(`响应体超过 ${maxResponseBytes} 字节上限`))
+                        return
+                    }
+                    failStream(err)
+                })
             }
             bodyStream.on('data', chunk => {
                 totalBytes += chunk.length
@@ -584,6 +606,11 @@ export async function fetchWithProxy(url, options = {}) {
                 cleanupAbort()
                 const buffer = Buffer.concat(chunks)
                 const data = buffer.toString()
+                const responseHeaders = { ...res.headers }
+                if (decoders.length > 0) {
+                    delete responseHeaders['content-encoding']
+                    delete responseHeaders['content-length']
+                }
                 const jsonResponse = () => {
                     try {
                         return Promise.resolve(JSON.parse(data))
@@ -595,20 +622,34 @@ export async function fetchWithProxy(url, options = {}) {
                     ok: res.statusCode >= 200 && res.statusCode < 300,
                     status: res.statusCode,
                     url: targetUrl,
-                    headers: createHeadersLike(res.headers),
+                    headers: createHeadersLike(responseHeaders),
                     text: () => Promise.resolve(data),
                     json: jsonResponse,
                     arrayBuffer: () => Promise.resolve(buffer)
                 })
             })
+            activeFailStream = failStream
         })
-        const abortHandler = () => req.destroy(createAbortError())
+        let activeFailStream = null
+        const abortHandler = () => {
+            const err = createAbortError()
+            if (activeFailStream) activeFailStream(err)
+            else req.destroy(err)
+        }
         if (signal) signal.addEventListener('abort', abortHandler, { once: true })
         req.on('error', error => {
             if (signal && abortHandler) signal.removeEventListener('abort', abortHandler)
-            reject(error)
+            if (activeFailStream) activeFailStream(error)
+            else reject(error)
         })
-        req.on('timeout', () => { req.destroy(new Error('请求超时')); reject(new Error('请求超时')) })
+        req.on('timeout', () => {
+            const err = new Error('请求超时')
+            if (activeFailStream) activeFailStream(err)
+            else {
+                req.destroy(err)
+                reject(err)
+            }
+        })
         if (currentBody) req.write(currentBody)
         req.end()
         }).catch(reject)

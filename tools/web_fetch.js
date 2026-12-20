@@ -7,7 +7,7 @@ import { formatLogUrl, pluginLogger as logger } from '../utils/plugin_logger.js'
 import { toolRegistry } from './registry.js'
 import { assessFetchedContent, classifyWebUrl } from '../utils/web_evidence.js'
 import { assertPublicUrl, classifyWebFetchTarget, createTimeoutSignal, fetchWithProxy, getProxyCandidates, isAbortError, isConfiguredPrivateNetworkUrl, resolveProxyUrl, throwIfAborted } from '../utils/common.js'
-import { isExplicitWebFetchUrl } from '../utils/tool_intent.js'
+import { isExplicitWebFetchOrigin, isExplicitWebFetchUrl } from '../utils/tool_intent.js'
 import { withLocalBrowserPage } from '../utils/local_browser.js'
 
 const DEFAULT_MAX_CHARS = 16000
@@ -36,6 +36,7 @@ const DEFAULT_HEADERS = {
     'User-Agent': BROWSER_USER_AGENT,
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
     'Accept-Language': 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Accept-Encoding': 'gzip, deflate, br',
     'Cache-Control': 'no-cache',
     'Pragma': 'no-cache',
     'DNT': '1',
@@ -835,12 +836,13 @@ async function fetchWebPageWithBrowser(url, reason = 'HTTP 抓取失败', signal
                 const mainCandidate = document.querySelector('article, main, [role="main"]')
                 const mainText = mainCandidate?.innerText?.trim() || ''
                 const bodyText = document.body?.innerText?.trim() || ''
-                const chosenText = mainText.length >= 260 && mainText.length >= bodyText.length * 0.35
-                    ? mainText
-                    : bodyText
+                const useMain = mainText.length >= 260 && mainText.length >= bodyText.length * 0.35
+                const chosenText = useMain ? mainText : bodyText
+                const chosenHtml = (useMain ? mainCandidate?.outerHTML : document.body?.outerHTML) || ''
                 return {
                     title: pageTitle,
                     text: chosenText,
+                    chosenHtml,
                     html: document.documentElement?.outerHTML || '',
                     url: location.href,
                 }
@@ -850,7 +852,13 @@ async function fetchWebPageWithBrowser(url, reason = 'HTTP 抓取失败', signal
                 await assertPublicUrl(data.url, { approvedPrivateOrigins, rejectUrlCredentials: true })
             }
 
-            const text = normalizePlainText(data.text || '')
+            const plainText = normalizePlainText(data.text || '')
+            const structuredText = data.chosenHtml
+                ? htmlToText(data.chosenHtml, { baseUrl: data.url || url, includeMetadata: false })
+                : ''
+            const text = structuredText.length >= Math.min(120, Math.floor(plainText.length * 0.6))
+                ? structuredText
+                : plainText
             if (!text.trim()) {
                 return { ok: false, error: '浏览器已打开页面，但没有提取到可读正文' }
             }
@@ -1224,6 +1232,54 @@ function extractPreferredMainHtml(cleanedHtml = '') {
     return cleanedHtml
 }
 
+const HTML_VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'])
+const HIDDEN_TAG_OPEN_RE = /<([a-z][a-z0-9]*)\b([^>]*(?:\bhidden\b|aria-hidden\s*=\s*["']true["']|role\s*=\s*["']dialog["']|style\s*=\s*["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))[^"']*["'])[^>]*)>/gi
+
+function stripHiddenHtmlElements(source = '') {
+    let html = String(source || '')
+    for (let pass = 0; pass < 6; pass++) {
+        HIDDEN_TAG_OPEN_RE.lastIndex = 0
+        let match
+        let out = ''
+        let cursor = 0
+        let changed = false
+        while ((match = HIDDEN_TAG_OPEN_RE.exec(html)) !== null) {
+            const start = match.index
+            if (start < cursor) continue
+            const tagName = match[1].toLowerCase()
+            const rawAttrs = match[2] || ''
+            const openEnd = start + match[0].length
+            out += html.slice(cursor, start)
+            changed = true
+            if (HTML_VOID_TAGS.has(tagName) || /\/\s*$/.test(rawAttrs)) {
+                cursor = openEnd
+                continue
+            }
+            const tagScanner = new RegExp(`<(\\/?)${tagName}(?:\\s[^>]*?)?>`, 'gi')
+            tagScanner.lastIndex = openEnd
+            let depth = 1
+            let endPos = html.length
+            let token
+            while ((token = tagScanner.exec(html)) !== null) {
+                const isClosing = token[1] === '/'
+                const isSelfClosing = !isClosing && /\/\s*>$/.test(token[0])
+                if (isSelfClosing) continue
+                depth += isClosing ? -1 : 1
+                if (depth === 0) {
+                    endPos = token.index + token[0].length
+                    break
+                }
+            }
+            cursor = endPos
+            HIDDEN_TAG_OPEN_RE.lastIndex = cursor
+        }
+        if (!changed) break
+        out += html.slice(cursor)
+        html = out
+    }
+    return html
+}
+
 export function htmlToText(html, options = {}) {
     const rawHtml = String(html || '')
     const baseUrl = typeof options === 'string' ? options : String(options?.baseUrl || '')
@@ -1240,13 +1296,8 @@ export function htmlToText(html, options = {}) {
     text = text.replace(/<(script|style|noscript|template|iframe|object|embed|svg|head|nav|footer|header|aside|form|select|option|canvas|dialog)[\s>][\s\S]*?<\/\1>/gi, '')
     text = text.replace(/<(script|style|noscript|template|iframe|object|embed|svg|head|nav|footer|header|aside|input)[\s>][^>]*\/?>/gi, '')
 
-    // 剥离隐藏元素（hidden / aria-hidden="true" / display:none / visibility:hidden / modal dialog），防范不可见文本提示词注入与弹窗噪音
-    const hiddenBlockPattern = /<([a-z][a-z0-9]*)\b[^>]*(?:\bhidden\b|aria-hidden\s*=\s*["']true["']|role\s*=\s*["']dialog["']|style\s*=\s*["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))[^"']*["'])[^>]*>[\s\S]*?<\/\1>/gi
-    for (let pass = 0; pass < 3; pass++) {
-        const next = text.replace(hiddenBlockPattern, '')
-        if (next === text) break
-        text = next
-    }
+    // 剥离隐藏元素（hidden / aria-hidden="true" / display:none / visibility:hidden / modal dialog），支持同名嵌套标签，防范不可见文本提示词注入与弹窗噪音
+    text = stripHiddenHtmlElements(text)
 
     // 优先抽取主阅读区（article / main），剥离侧边栏与杂项外壳
     text = extractPreferredMainHtml(text)
@@ -1432,8 +1483,17 @@ export function resolveGiteaApiPlan(rawUrl = '') {
     }
     if (section === 'src' && rest.length >= 3 && (rest[0] === 'branch' || rest[0] === 'commit' || rest[0] === 'tag')) {
         const ref = rest[1]
-        const filePath = rest.slice(2).map(encodeURIComponent).join('/')
-        return { kind: 'raw', origin, owner, repo, ref, filePath: rest.slice(2).join('/'), apiUrl: `${origin}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/raw/${rest[0]}/${encodeURIComponent(ref)}/${filePath}` }
+        const encodedPath = rest.slice(2).map(encodeURIComponent).join('/')
+        return {
+            kind: 'raw',
+            origin,
+            owner,
+            repo,
+            ref,
+            filePath: rest.slice(2).join('/'),
+            apiUrl: `${origin}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/raw/${rest[0]}/${encodeURIComponent(ref)}/${encodedPath}`,
+            contentsApiUrl: `${repoBase}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`
+        }
     }
     return null
 }
@@ -1487,13 +1547,21 @@ async function tryFetchGiteaStructured(finalUrl, options = {}) {
             return { kind: 'user', fullText: lines.join('\n') }
         }
         if (plan.kind === 'repo') {
-            const [repo, contents, readme] = await Promise.all([
+            let [repo, contents, readme] = await Promise.all([
                 fetchJson(plan.apiUrl).catch(() => null),
                 fetchJson(plan.contentsApiUrl).catch(() => null),
                 fetchJson(plan.readmeApiUrl).catch(() => null)
             ])
             throwIfAborted(options.signal)
             if (!repo) return null
+            if (!readme?.content && Array.isArray(contents)) {
+                const altReadme = contents.find(entry => entry?.type === 'file' && /^readme(?:\.(?:md|markdown|rst|txt))?$/i.test(String(entry.name || '')) && entry.name !== 'README.md')
+                if (altReadme?.name) {
+                    const repoBase = plan.apiUrl
+                    readme = await fetchJson(`${repoBase}/contents/${encodeURIComponent(altReadme.name)}`).catch(() => null)
+                    throwIfAborted(options.signal)
+                }
+            }
             const lines = [
                 `Gitea 仓库: ${repo.full_name || `${plan.owner}/${plan.repo}`}`,
                 `地址: ${repo.html_url || finalUrl}`,
@@ -1557,6 +1625,31 @@ async function tryFetchGiteaStructured(finalUrl, options = {}) {
             return { kind: plan.kind, fullText: lines.join('\n') }
         }
         if (plan.kind === 'raw') {
+            const formatDirEntries = (entries) => {
+                const sorted = [...entries].sort((a, b) => (a.type === b.type ? String(a.name).localeCompare(String(b.name)) : (a.type === 'dir' ? -1 : 1)))
+                const lines = [`Gitea 目录: ${plan.owner}/${plan.repo}/${plan.filePath} (${plan.ref}，共 ${sorted.length} 项)：`]
+                for (const entry of sorted.slice(0, 120)) {
+                    const prefix = entry.type === 'dir' ? '[目录]' : '[文件]'
+                    const size = entry.type === 'file' && Number.isFinite(Number(entry.size)) ? ` (${formatBytes(entry.size)})` : ''
+                    const link = entry.html_url ? ` [查看](${entry.html_url})` : ''
+                    lines.push(`- ${prefix} ${entry.name}${size}${link}`)
+                }
+                return { kind: 'dir', fullText: lines.join('\n') }
+            }
+            const likelyDir = !/\.[a-z0-9]{1,10}$/i.test(plan.filePath)
+            if (likelyDir && plan.contentsApiUrl) {
+                const entries = await fetchJson(plan.contentsApiUrl).catch(() => null)
+                throwIfAborted(options.signal)
+                if (Array.isArray(entries)) return formatDirEntries(entries)
+                if (entries && entries.type === 'file' && entries.content) {
+                    const decoded = entries.encoding === 'base64'
+                        ? Buffer.from(String(entries.content).replace(/\s+/g, ''), 'base64').toString('utf8')
+                        : String(entries.content)
+                    if (!decoded.includes('\0')) {
+                        return { kind: 'raw', fullText: `文件: ${plan.owner}/${plan.repo}/${plan.filePath} (${plan.ref})\n\n${decoded}` }
+                    }
+                }
+            }
             const res = await fetchPublicHttp(plan.apiUrl, {
                 method: 'GET',
                 headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'text/plain,*/*' },
@@ -1565,7 +1658,14 @@ async function tryFetchGiteaStructured(finalUrl, options = {}) {
                 approvedPrivateOrigins: options.approvedPrivateOrigins,
                 signal: createTimeoutSignal(Math.min(12000, Number(options.timeoutMs) || 12000), options.signal)
             })
-            if (!res.ok) return null
+            if (!res.ok) {
+                if (!likelyDir && plan.contentsApiUrl) {
+                    const entries = await fetchJson(plan.contentsApiUrl).catch(() => null)
+                    throwIfAborted(options.signal)
+                    if (Array.isArray(entries)) return formatDirEntries(entries)
+                }
+                return null
+            }
             applyWebCachePolicy(options.view, res)
             const rawText = await readResponseTextLimited(res)
             if (rawText.includes('\0')) return null
@@ -1743,7 +1843,9 @@ export const webFetchTool = {
     },
 
     async execute(args, context = {}) {
-        const explicitUserUrl = isExplicitWebFetchUrl(args.url, context.originalUserMessage || context.userMessage || '')
+        const userText = context.originalUserMessage || context.userMessage || ''
+        const explicitUserUrl = isExplicitWebFetchUrl(args.url, userText)
+        const explicitUserOrigin = explicitUserUrl || isExplicitWebFetchOrigin(args.url, userText)
         const reader = context.accountId || context.userId
         const maxChars = Math.min(Number(args.max_chars) || DEFAULT_MAX_CHARS, context.webFetchBodyLimit || 40000)
         const content = await fetchWebPage(args.url, maxChars, {
@@ -1753,7 +1855,7 @@ export const webFetchTool = {
                 && (context.isMaster === true || context.delegatedMobileAdmin === true),
             allowGitHubToken: context.enforceToolScope !== false && (context.isMaster === true || context.delegatedMobileAdmin === true),
             requestId: context.requestId,
-            approvedPrivateOrigins: explicitUserUrl && context.delegatedMobileAdmin === true ? context.approvedPrivateOrigins : undefined,
+            approvedPrivateOrigins: explicitUserOrigin && context.delegatedMobileAdmin === true ? context.approvedPrivateOrigins : undefined,
             timeoutMs: context.timeoutMs,
             offset: args.offset,
             query: args.query

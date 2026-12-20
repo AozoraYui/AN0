@@ -1196,7 +1196,7 @@ export function hasSemanticValidationFamily(families = []) {
 }
 
 const TRAILING_URL_ACTIONS = /(?:打开(?:一下|下)?|访问(?:一下|下)?|查看(?:一下|下)?|看看|看下|看一下|看一眼|查(?:一下|下)?|读(?:一下|下)?|读取(?:一下|下)?|分析(?:一下|下)?|总结(?:一下|下)?|概括(?:一下|下)?|解释(?:一下|下)?|确认一下|核实一下|一下|下)$/i
-const TRAILING_URL_CHINESE_CLAUSES = /(?:怎么样|怎么样|如何|好不好|行不行|对不对|是不是|有没有|能不能|可以吗|是什么|是啥|说了什么|写了什么|讲了什么|有什么|的内容|的页面|的文档|的源码|的说明|的链接|里面|里边|吗|呢|吧|啊|呀)$/i
+const TRAILING_URL_CHINESE_CLAUSES = /(?:怎么样|如何|好不好|行不行|对不对|是不是|有没有|能不能|可以吗|是什么|是啥|说了什么|写了什么|讲了什么|有什么|的内容|的页面|的文档|的源码|的说明|的链接|里面|里边|吗|呢|吧|啊|呀)$/i
 
 function cleanExtractedUrl(candidate = '') {
     let value = String(candidate || '').replace(/[)\]}）)】》」』”’.,，。!?！？;；:：]+$/g, '')
@@ -1213,7 +1213,7 @@ function cleanExtractedUrl(candidate = '') {
         if (!match) break
         const suffix = match[0]
         const previous = value.slice(0, -suffix.length)
-        const hasNonRootTrailingSlash = /^https?://[^/]+/.+/$/i.test(previous)
+        const hasNonRootTrailingSlash = /^https?:\/\/[^/]+\/.+\/$/i.test(previous)
         if (!/[A-Za-z0-9_#?=&%~-]$/.test(previous) && !hasNonRootTrailingSlash) break
         value = previous
     }

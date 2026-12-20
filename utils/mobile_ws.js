@@ -858,11 +858,11 @@ function evaluateMobileToolApproval(toolName, args = {}, approvalMode = 'auto', 
             return { needsApproval: false, risk, reason: '' }
         }
         if (target.isPrivate) {
-            // 同轮已批准的内网 origin 允许跟进同源子链接，不再重复阻断或重复弹窗。
+            // 同轮已批准的内网 origin 允许继续跟进同源子链接（前提是原话包含该 origin），不再重复阻断或重复弹窗。
             if (approvedPrivateOrigins instanceof Set && approvedPrivateOrigins.has(target.origin)) {
                 return { needsApproval: false, risk: 'high', reason: '', approvedPrivateOrigin: target.origin }
             }
-            // 仅管理员当前原话中明确给出的地址（或其同源子路径）可临时授权，网页和工具输出不能代替用户决定。
+            // 仅管理员当前原话中明确给出的地址（或其同源子路径）可触发临时授权；网页/工具输出中出现的其他内网 origin 一律不弹审批并交由网络层拒绝。
             if (!isExplicitWebFetchUrl(args.url, userMessage) && !isExplicitWebFetchOrigin(args.url, userMessage)) {
                 return { needsApproval: false, risk: 'high', reason: '' }
             }
@@ -4871,7 +4871,7 @@ ${observationText}
                         if (!evalResult.needsApproval) {
                             if (evalResult.approvedPrivateOrigin) {
                                 turnApprovedPrivateOrigins.add(evalResult.approvedPrivateOrigin)
-                                return { approved: true, contextPatch: { approvedPrivateOrigins: [...turnApprovedPrivateOrigins] } }
+                                return { approved: true, contextPatch: { approvedPrivateOrigins: [evalResult.approvedPrivateOrigin] } }
                             }
                             return { approved: true }
                         }
@@ -4885,7 +4885,7 @@ ${observationText}
                             turnApprovedPrivateOrigins.add(evalResult.approvedPrivateOrigin)
                             return {
                                 ...outcome,
-                                contextPatch: { ...(outcome.contextPatch || {}), approvedPrivateOrigins: [...turnApprovedPrivateOrigins] }
+                                contextPatch: { ...(outcome.contextPatch || {}), approvedPrivateOrigins: [evalResult.approvedPrivateOrigin] }
                             }
                         }
                         return outcome

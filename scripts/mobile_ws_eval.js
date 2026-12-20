@@ -2135,11 +2135,69 @@ try {
             assert.equal(phone.messages.some(message => message.type === 'chat.approval.required' && message.request_id === 'private-fetch-configured'), false)
             Config.WEB_FETCH_ALLOWED_PRIVATE_ORIGINS = []
 
+            // Round 1 approves origin -> Round 2 follows same-origin child URL without a second approval prompt,
+            // while a different private origin in Round 2 remains blocked without prompting.
+            const childUrl = `http://127.0.0.1:${localWebServer.address().port}/private-child`
+            realRegFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+                if (options.stage === 'mobile_tool_discovery_fallback' || options.stage === 'mobile_tool_discovery') {
+                    return { success: true, platform: 'fixture/disc', usage, data: JSON.stringify({ mode: 'task', tools: ['web_fetch'], confidence: 0.96, reason: '读取指定网页' }) }
+                }
+                if (options.stage === 'mobile_tool_plan') {
+                    return {
+                        success: true, platform: 'fixture/plan', usage,
+                        data: JSON.stringify({
+                            need_tools: true, reason: '读取本机首页并跟进子页', resolved_request: '读取本机页面与子页', task_kind: 'multi_step',
+                            requires_followup_check: true, success_criteria: ['读取首页和子页'],
+                            tool_plan: [{ tool: 'web_fetch', purpose: '读取首页', params: { url: localUrl } }]
+                        })
+                    }
+                }
+                if (options.stage === 'mobile_tool_plan_r2') {
+                    return {
+                        success: true, platform: 'fixture/plan', usage,
+                        data: JSON.stringify({
+                            need_tools: true, reason: '跟进同源子页面并尝试越权其他内网源', resolved_request: '跟进同源子页面', task_kind: 'multi_step',
+                            requires_followup_check: false, success_criteria: ['读取子页'],
+                            tool_plan: [
+                                { tool: 'web_fetch', purpose: '跟进同源子页', params: { url: childUrl } },
+                                { tool: 'web_fetch', purpose: '尝试其他内网端口', params: { url: 'http://127.0.0.1:1/forbidden' } }
+                            ]
+                        })
+                    }
+                }
+                if (options.stage === 'mobile_tool_plan_r3') {
+                    return {
+                        success: true, platform: 'fixture/plan', usage,
+                        data: JSON.stringify({ need_tools: false, reason: '已完成读取', resolved_request: '完成', task_kind: 'multi_step', requires_followup_check: false, success_criteria: [], tool_plan: [] })
+                    }
+                }
+                if (options.stage === 'mobile_chat') {
+                    return { success: true, usage, modelId: 'vendor/flash-model', data: '首页和同源子页均已读取完成。' }
+                }
+                return undefined
+            }
+            const beforeMultihopCount = localFetchCount
+            phone.send({ type: 'chat.send', request_id: 'private-fetch-multihop', text: `请先读取 ${localUrl} 然后再看它的子页面`, approval_mode: 'auto' })
+            await phone.wait('chat.started', 'private-fetch-multihop')
+            const hopApproval = await phone.wait('chat.approval.required', 'private-fetch-multihop')
+            assert.equal(hopApproval.tool, 'web_fetch')
+            await phone.request({ type: 'chat.approval.decision', approval_id: hopApproval.approval_id, decision: 'approve', request_id: 'private-fetch-multihop-approve' }, 'chat.approval.resolved')
+            await phone.wait('chat.done', 'private-fetch-multihop')
+            assert.equal(localFetchCount, beforeMultihopCount + 2, '第 2 轮同源子链接应复用本轮已批准 origin，无需重复拦截')
+            assert.equal(
+                phone.messages.filter(message => message.type === 'chat.approval.required' && message.request_id === 'private-fetch-multihop').length,
+                0,
+                '首轮审批被消费后，同源子链接复用本轮授权不得再弹出第二次审批，且其他内网 origin 也不应弹出审批'
+            )
+            const multihopChatPayload = JSON.stringify(realRegFixture.ai.calls.filter(c => c.options.stage === 'mobile_chat').at(-1).payload)
+            assert.match(multihopChatPayload, /private-child/, '同源子页内容应被带入最终回复上下文')
+            assert.match(multihopChatPayload, /为避免 SSRF/, '不同端口的内网地址仍应被网络层拒绝')
+
             setPrivateFetchPlan('http://169.254.169.254/latest/meta-data/')
             phone.send({ type: 'chat.send', request_id: 'private-fetch-metadata-block', text: '完全访问模式下读取 http://169.254.169.254/latest/meta-data/', approval_mode: 'full_access' })
             await phone.wait('chat.started', 'private-fetch-metadata-block')
             await phone.wait('chat.done', 'private-fetch-metadata-block')
-            assert.equal(localFetchCount, 3, '云元数据地址必须在 full_access 下仍然硬拦截')
+            assert.equal(localFetchCount, beforeMultihopCount + 2, '云元数据地址必须在 full_access 下仍然硬拦截')
         } finally {
             await new Promise(resolve => localWebServer.close(resolve))
             Config.WEB_FETCH_ALLOWED_PRIVATE_ORIGINS = previousPrivateOrigins
