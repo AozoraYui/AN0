@@ -1555,8 +1555,7 @@ export class FastChatHandler extends plugin {
                 .slice(-6)
                 .map(item => `${item.isBot ? Config.AI_NAME : (item.nickname || `用户${item.userId}`)}: ${truncateText(item.normalizedText || '', 240)}`)
                 .filter(Boolean)
-                .join('
-')
+                .join('\n')
             if ((candidateSelection.tools.length === 0 || semanticCandidateCheck)
                 && enabledTools.length > 0 && toolRoutingText.trim().length >= 4) {
                 semanticDiscovery = await toolRegistry.discoverToolCandidates(
