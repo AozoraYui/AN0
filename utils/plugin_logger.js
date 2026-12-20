@@ -11,7 +11,7 @@ const DEFAULT_LOG_DIR = path.join(PLUGIN_DIR, 'logs')
 export const LOG_FILE_PREFIX = 'an0.'
 export const LEGACY_LOG_FILE_PREFIX = 'ai-plugin.'
 const LOG_RETENTION_DAYS = 180
-const MAX_LOG_ENTRY_CHARS = 24000
+const MAX_LOG_ENTRY_CHARS = 256000
 const LEVEL_NAMES = new Set(['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'mark'])
 const LEVEL_PRIORITY = {
     trace: 10,
@@ -197,10 +197,15 @@ export function formatLogUrl(value) {
     return '[无效 URL]'
 }
 
-export function formatLogPreview(value, maxChars = 1000) {
+export function formatLogPreview(value, maxChars = Infinity) {
     const text = sanitizeLogText(String(value ?? '')).replace(/\s+/g, ' ').trim()
     if (!text) return '[无文本输入]'
-    const limit = Math.max(1, Math.floor(Number(maxChars) || 1000))
+    if (maxChars === Infinity || maxChars === null || maxChars === undefined || maxChars <= 0) {
+        return text
+    }
+    const parsedLimit = Number(maxChars)
+    if (!Number.isFinite(parsedLimit) || parsedLimit <= 0) return text
+    const limit = Math.max(1, Math.floor(parsedLimit))
     const characters = Array.from(text)
     if (characters.length <= limit) return text
     return `${characters.slice(0, limit).join('')}…[原文共 ${characters.length} 字]`
