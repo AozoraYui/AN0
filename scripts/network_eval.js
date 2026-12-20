@@ -9,11 +9,11 @@ global.logger = {
     error() {}
 }
 
-const { assertPublicUrl, classifyWebFetchTarget, fetchWithProxy, getConfiguredPrivateNetworkOrigins, isAbortError, isCloudMetadataHostname, isCloudMetadataIp, isConfiguredPrivateNetworkUrl, readResponseBodyTextLimited, resolvePublicUrl } = await import('../utils/common.js')
+const { assertPublicUrl, classifyTransportFailure, classifyWebFetchTarget, fetchWithProxy, getConfiguredPrivateNetworkOrigins, isAbortError, isCloudMetadataHostname, isCloudMetadataIp, isConfiguredPrivateNetworkUrl, readResponseBodyTextLimited, resolvePublicUrl } = await import('../utils/common.js')
 const { Config } = await import('../utils/config.js')
 const { clearWebFetchCacheForTests, decodeResponseBuffer, fetchGitHubApi, fetchHttpWithRecovery, htmlToText, isLikelyBotWall, normalizePlainText, resolveGiteaApiPlan, sliceOrSearchWebContent, webFetchTool } = await import('../tools/web_fetch.js')
 const { decodeBingRedirectUrl, decodeToutiaoRedirectUrl, filterRelevantSearchResults, isSearchAntiBotPage, parseBaiduSearchResults, parseBingSearchResults, parseSo360SearchResults } = await import('../tools/search.js')
-const { applyWebEvidenceFallback, assessFetchedContent, assessSearchResults, buildWebEvidenceCorrectionHint, buildWebEvidenceFallbackReply, buildWebResearchRequirements, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, selectDiverseAutoFetchCandidates, updateWebEvidenceState } = await import('../utils/web_evidence.js')
+const { applyWebEvidenceFallback, assessFetchedContent, assessSearchResults, buildWebEvidenceCorrectionHint, buildWebEvidenceFallbackReply, buildWebResearchRequirements, classifyWebUrl, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, selectDiverseAutoFetchCandidates, updateWebEvidenceState } = await import('../utils/web_evidence.js')
 const { weatherTool } = await import('../tools/weather.js')
 const { toolRegistry } = await import('../tools/registry.js')
 
@@ -607,4 +607,102 @@ async function testDiverseAutoFetchAndMediaCaveatPass() {
 }
 
 await testDiverseAutoFetchAndMediaCaveatPass()
-console.log('Network eval: 18 passed, 0 failed')
+
+async function testTransportFailureClassificationAndUrlGuardRefinements() {
+    // 1) Normal technical documentation URLs containing error/upgrade/verify words must remain direct
+    for (const docUrl of [
+        'https://docs.example.com/guide/error-handling',
+        'https://docs.example.com/upgrade/v2',
+        'https://docs.example.com/api/verify-email',
+        'https://github.com/owner/repo/blob/main/docs/errors.md'
+    ]) {
+        const info = classifyWebUrl(docUrl)
+        assert.equal(info.category, 'direct', `文档路径不应被误拦为错误页: ${docUrl}`)
+        assert.equal(info.direct, true)
+    }
+    // Actual error/challenge URLs must still be classified as error_page
+    for (const errUrl of [
+        'https://weixin.qq.com/cgi-bin/readtemplate?t=weixin_external_links_content_management&waerrpage=1',
+        'https://example.com/404.html',
+        'https://example.com/error',
+        'https://example.com/cdn-cgi/challenge-platform/h/b',
+        'https://example.com/captcha?next=/'
+    ]) {
+        const info = classifyWebUrl(errUrl)
+        assert.equal(info.category, 'error_page', `真实错误/验证页应仍被识别: ${errUrl}`)
+        assert.equal(info.direct, false)
+    }
+
+    // 2) Transport failure classification (inspired by deepseek-harness transport-failure.ts)
+    const dnsErr = Object.assign(new Error('getaddrinfo ENOTFOUND no-such.invalid'), { code: 'ENOTFOUND' })
+    const dnsClassified = classifyTransportFailure(new TypeError('fetch failed', { cause: dnsErr }))
+    assert.equal(dnsClassified.code, 'dns_failed')
+    assert.equal(dnsClassified.systemCode, 'ENOTFOUND')
+
+    const tlsErr = Object.assign(new Error('self-signed certificate'), { code: 'DEPTH_ZERO_SELF_SIGNED_CERT' })
+    assert.equal(classifyTransportFailure(tlsErr).code, 'tls_cert_invalid')
+
+    // Dual-stack AggregateError: IPv6 ENETUNREACH + IPv4 ECONNREFUSED -> connection_refused
+    const agg = new AggregateError([
+        Object.assign(new Error('connect ENETUNREACH ::1:8080'), { code: 'ENETUNREACH' }),
+        Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8080'), { code: 'ECONNREFUSED' })
+    ], 'connect failed')
+    const aggClassified = classifyTransportFailure(agg)
+    assert.equal(aggClassified.code, 'connection_refused')
+
+    assert.equal(assessFetchedContent('https://no-such.invalid/', '【网页抓取失败】HTTP 请求异常: [dns_failed] 域名解析失败 (ENOTFOUND)').reasonCode, 'dns_failed')
+    assert.equal(assessFetchedContent('https://selfsigned.local/', '【网页抓取失败】HTTP 请求异常: [tls_cert_invalid] TLS 证书校验失败 (DEPTH_ZERO_SELF_SIGNED_CERT)').reasonCode, 'tls_cert_invalid')
+    assert.equal(assessFetchedContent('http://127.0.0.1:9/', '【网页抓取失败】HTTP 请求异常: [connection_refused] 目标服务拒绝连接 (ECONNREFUSED)').reasonCode, 'connection_refused')
+
+    // 3) Bounded chunked stream truncation when truncateOnMaxBytes=true (no Content-Length)
+    const streamServer = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+        if (req.url === '/one-big-chunk') {
+            res.end('ONE_BIG_' + 'B'.repeat(8192))
+            return
+        }
+        for (let i = 0; i < 12; i++) {
+            res.write(`CHUNK_${i}_` + 'A'.repeat(1024) + '\n')
+        }
+        res.end()
+    })
+    await new Promise(resolve => streamServer.listen(0, '127.0.0.1', resolve))
+    try {
+        const origin = `http://127.0.0.1:${streamServer.address().port}`
+        const truncatedRes = await fetchWithProxy(`${origin}/big-stream`, {
+            approvedPrivateOrigins: [origin],
+            maxResponseBytes: 4096,
+            truncateOnMaxBytes: true
+        })
+        assert.equal(truncatedRes.ok, true)
+        assert.equal(truncatedRes.truncated, true)
+        const text = await truncatedRes.text()
+        assert.ok(Buffer.byteLength(text, 'utf8') <= 4096)
+        assert.match(text, /^CHUNK_0_/)
+
+        const oneBig = await fetchWithProxy(`${origin}/one-big-chunk`, {
+            approvedPrivateOrigins: [origin],
+            maxResponseBytes: 4096,
+            truncateOnMaxBytes: true
+        })
+        assert.equal(oneBig.ok, true)
+        assert.equal(oneBig.truncated, true)
+        const oneBigText = await oneBig.text()
+        assert.equal(Buffer.byteLength(oneBigText, 'utf8'), 4096)
+        assert.match(oneBigText, /^ONE_BIG_B+/)
+
+        // Without truncateOnMaxBytes, strict byte cap still rejects
+        await assert.rejects(
+            () => fetchWithProxy(`${origin}/big-stream`, {
+                approvedPrivateOrigins: [origin],
+                maxResponseBytes: 4096
+            }),
+            /响应体超过 4096 字节上限/
+        )
+    } finally {
+        await new Promise(resolve => streamServer.close(resolve))
+    }
+}
+
+await testTransportFailureClassificationAndUrlGuardRefinements()
+console.log('Network eval: 19 passed, 0 failed')

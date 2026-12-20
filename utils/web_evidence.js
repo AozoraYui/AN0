@@ -21,7 +21,9 @@ const SEARCH_PAGE_RULES = [
 
 const ERROR_PAGE_PATTERNS = [
     /waerrpage/i,
-    /(?:^|\/)(?:404|403|500|error|errors|upgrade|captcha|verify|challenge)(?:\/|$|[?._-])/i
+    /^\/(?:404|403|500|502|503|error|errors|error[-_]?page)(?:\.(?:html?|php|aspx?|jsp))?\/?$/i,
+    /(?:^|\/)(?:404|403|500|error[-_]?page|captcha|challenge-platform)(?:\.(?:html?|php|aspx?|jsp))?(?:\/|$|\?)/i,
+    /^\/(?:cdn-cgi\/challenge-platform|captcha|verify(?:\.(?:html?|php))?)\/?(?:\?|$)/i
 ]
 
 const TERMINAL_WEB_BLOCK_PATTERNS = [
@@ -480,6 +482,7 @@ export function assessFetchedContent(requestedUrl = '', content = '', options = 
     const isStructured = /\((?:JSON|YAML|Gitea|GitHub)\b/i.test(prefix)
     const isDirectUserUrl = options.explicitUserUrl === true
     const errorContent = ERROR_CONTENT_PATTERNS.some(pattern => pattern.test(text))
+        && !(text.length >= 900 && !/^(?:just a moment|attention required|access denied|请完成验证|安全验证|验证码|404|403|页面不存在)/i.test(text.slice(0, 120)))
         && !(/\((?:Gitea|GitHub)\b/i.test(prefix) && text.length >= 600)
     const minUsableChars = isStructured ? 30 : (isDirectUserUrl ? 40 : 180)
     let usableEvidence = true
@@ -501,7 +504,22 @@ export function assessFetchedContent(requestedUrl = '', content = '', options = 
         } else if (/反爬|人机验证|验证页/.test(body)) {
             reasonCode = 'bot_wall'
             reason = '目标网页要求验证，未提取到正文'
-        } else if (/超时|timed? ?out/i.test(body)) {
+        } else if (/\[dns_failed\]|域名解析失败|ENOTFOUND|EAI_AGAIN/i.test(body)) {
+            reasonCode = 'dns_failed'
+            reason = '目标域名解析失败'
+        } else if (/\[connection_refused\]|目标服务拒绝连接|ECONNREFUSED/i.test(body)) {
+            reasonCode = 'connection_refused'
+            reason = '目标服务器拒绝连接'
+        } else if (/\[tls_cert_invalid\]|TLS\s*证书校验失败|CERT_|SELF_SIGNED|HOSTNAME_MISMATCH/i.test(body)) {
+            reasonCode = 'tls_cert_invalid'
+            reason = '目标服务器 TLS 证书校验失败'
+        } else if (/\[connection_interrupted\]|连接被意外中断|ECONNRESET|socket hang up/i.test(body)) {
+            reasonCode = 'connection_interrupted'
+            reason = '与目标服务器的连接被中断'
+        } else if (/\[network_unreachable\]|目标网络或主机不可达|ENETUNREACH|EHOSTUNREACH/i.test(body)) {
+            reasonCode = 'network_unreachable'
+            reason = '目标网络或主机不可达'
+        } else if (/\[connection_timeout\]|超时|timed? ?out|ETIMEDOUT/i.test(body)) {
             reasonCode = 'timeout'
             reason = '请求目标网页超时'
         } else {

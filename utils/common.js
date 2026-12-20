@@ -473,6 +473,92 @@ export async function resolveProxyUrl(options = {}) {
     return ''
 }
 
+const TRANSPORT_UNREACHABLE_CLASS = {
+    code: 'network_unreachable',
+    summary: '目标网络或主机不可达',
+    systemCodes: ['ENETUNREACH', 'EHOSTUNREACH', 'ENETDOWN', 'EHOSTDOWN']
+}
+
+const TRANSPORT_FAILURE_CLASSES = [
+    {
+        code: 'dns_failed',
+        summary: '域名解析失败',
+        systemCodes: ['ENOTFOUND', 'EAI_AGAIN', 'EAI_FAIL', 'EAI_NONAME', 'EAI_NODATA']
+    },
+    {
+        code: 'connection_refused',
+        summary: '目标服务拒绝连接',
+        systemCodes: ['ECONNREFUSED']
+    },
+    {
+        code: 'connection_timeout',
+        summary: '连接或响应超时',
+        systemCodes: ['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT']
+    },
+    {
+        code: 'tls_cert_invalid',
+        summary: 'TLS 证书校验失败',
+        systemCodes: [
+            'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'CERT_REVOKED', 'CERT_UNTRUSTED', 'CERT_REJECTED',
+            'CERT_SIGNATURE_FAILURE', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
+            'UNABLE_TO_GET_ISSUER_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+            'UNABLE_TO_DECRYPT_CERT_SIGNATURE', 'CERT_CHAIN_TOO_LONG', 'INVALID_CA', 'HOSTNAME_MISMATCH',
+            'ERR_TLS_CERT_ALTNAME_INVALID'
+        ]
+    },
+    {
+        code: 'connection_interrupted',
+        summary: '连接被意外中断',
+        systemCodes: ['ECONNRESET', 'ECONNABORTED', 'EPIPE', 'UND_ERR_SOCKET']
+    },
+    TRANSPORT_UNREACHABLE_CLASS
+]
+
+function innermostErrorCause(error) {
+    let current = error
+    for (let hop = 0; hop < 4 && current && typeof current === 'object' && current.cause !== undefined; hop++) {
+        current = current.cause
+    }
+    return current
+}
+
+function extractSystemErrorCode(error) {
+    if (!error || typeof error !== 'object') return ''
+    return typeof error.code === 'string' && error.code ? error.code : ''
+}
+
+export function classifyTransportFailure(error) {
+    const innermost = innermostErrorCause(error)
+    const isAggregate = innermost instanceof AggregateError && Array.isArray(innermost.errors) && innermost.errors.length > 0
+    const attempts = isAggregate ? innermost.errors.map(innermostErrorCause) : [innermost]
+    const systemCodes = attempts.map(extractSystemErrorCode)
+    const matchedClasses = new Set(systemCodes.map(code =>
+        TRANSPORT_FAILURE_CLASSES.find(entry => code && entry.systemCodes.includes(code))
+    ))
+    // 双栈环境下（例如 IPv6 ENETUNREACH + IPv4 ECONNREFUSED），剔除无路由噪音保留真实错误类别
+    if (matchedClasses.size === 2) matchedClasses.delete(TRANSPORT_UNREACHABLE_CLASS)
+    const [only] = matchedClasses
+    const failure = matchedClasses.size === 1 && only
+        ? only
+        : (/超时|timed? ?out/i.test(String(innermost?.message || error?.message || ''))
+            ? { code: 'connection_timeout', summary: '连接或响应超时' }
+            : { code: 'network_error', summary: '网络请求失败' })
+    const uniqueSystemCodes = [...new Set(systemCodes.filter(Boolean))]
+    const systemCode = uniqueSystemCodes.length === 1 ? uniqueSystemCodes[0] : ''
+    const detailParts = isAggregate
+        ? attempts.slice(0, 4).map(item => String(item?.message || item || '')).filter(Boolean)
+        : [String(innermost?.message || error?.message || error || '')]
+    const overflow = isAggregate && attempts.length > 4 ? `; 另有 ${attempts.length - 4} 次尝试` : ''
+    const rawDetail = `${detailParts.join('; ')}${overflow}`.slice(0, 360)
+    const message = `${failure.summary}${systemCode ? ` (${systemCode})` : ''}${rawDetail ? `: ${rawDetail}` : ''}`
+    return {
+        code: failure.code,
+        systemCode,
+        summary: failure.summary,
+        message
+    }
+}
+
 export async function fetchWithProxy(url, options = {}) {
     const signal = options.signal
     const createAbortError = () => {
@@ -488,6 +574,7 @@ export async function fetchWithProxy(url, options = {}) {
     const requestTimeout = options.timeout || 600000
     const maxRedirects = Math.max(0, Math.min(10, Number(options.maxRedirects ?? 5) || 0))
     const maxResponseBytes = Math.max(1024, Number(options.maxResponseBytes) || DEFAULT_MAX_RESPONSE_BYTES)
+    const truncateOnMaxBytes = options.truncateOnMaxBytes === true
     const request = (
         targetUrl,
         redirectCount = 0,
@@ -567,47 +654,21 @@ export async function fetchWithProxy(url, options = {}) {
                 bodyStream = bodyStream.pipe(decoder)
             }
             let settled = false
-            const failStream = (err) => {
+            let truncatedByBytes = false
+            const finishStream = (truncated = false) => {
                 if (settled) return
                 settled = true
+                truncatedByBytes = truncated
                 cleanupAbort()
-                for (const decoder of decoders) decoder.destroy()
-                res.destroy()
-                req.destroy()
-                reject(err)
-            }
-            res.on('data', chunk => {
-                rawBytes += chunk.length
-                if (rawBytes > maxResponseBytes) {
-                    failStream(new Error(`响应体超过 ${maxResponseBytes} 字节上限`))
+                if (truncated) {
+                    for (const decoder of decoders) decoder.destroy()
+                    res.destroy()
+                    req.destroy()
                 }
-            })
-            res.on('error', err => failStream(err))
-            for (const decoder of decoders) {
-                decoder.on('error', err => {
-                    if (err?.code === 'ERR_BUFFER_TOO_LARGE' || /maxOutputLength/i.test(String(err?.message || ''))) {
-                        failStream(new Error(`响应体超过 ${maxResponseBytes} 字节上限`))
-                        return
-                    }
-                    failStream(err)
-                })
-            }
-            bodyStream.on('data', chunk => {
-                totalBytes += chunk.length
-                if (totalBytes > maxResponseBytes) {
-                    failStream(new Error(`响应体超过 ${maxResponseBytes} 字节上限`))
-                    return
-                }
-                chunks.push(chunk)
-            })
-            bodyStream.on('end', () => {
-                if (settled) return
-                settled = true
-                cleanupAbort()
                 const buffer = Buffer.concat(chunks)
                 const data = buffer.toString()
                 const responseHeaders = { ...res.headers }
-                if (decoders.length > 0) {
+                if (decoders.length > 0 || truncated) {
                     delete responseHeaders['content-encoding']
                     delete responseHeaders['content-length']
                 }
@@ -622,12 +683,65 @@ export async function fetchWithProxy(url, options = {}) {
                     ok: res.statusCode >= 200 && res.statusCode < 300,
                     status: res.statusCode,
                     url: targetUrl,
+                    truncated: truncatedByBytes,
                     headers: createHeadersLike(responseHeaders),
                     text: () => Promise.resolve(data),
                     json: jsonResponse,
                     arrayBuffer: () => Promise.resolve(buffer)
                 })
+            }
+            const failStream = (err) => {
+                if (settled) return
+                settled = true
+                cleanupAbort()
+                for (const decoder of decoders) decoder.destroy()
+                res.destroy()
+                req.destroy()
+                reject(err)
+            }
+            if (decoders.length > 0) {
+                res.on('data', chunk => {
+                    rawBytes += chunk.length
+                    if (rawBytes > maxResponseBytes) {
+                        if (truncateOnMaxBytes && chunks.length > 0) {
+                            finishStream(true)
+                        } else {
+                            failStream(new Error(`响应体超过 ${maxResponseBytes} 字节上限`))
+                        }
+                    }
+                })
+            }
+            res.on('error', err => failStream(err))
+            for (const decoder of decoders) {
+                decoder.on('error', err => {
+                    if (err?.code === 'ERR_BUFFER_TOO_LARGE' || /maxOutputLength/i.test(String(err?.message || ''))) {
+                        if (truncateOnMaxBytes && chunks.length > 0) {
+                            finishStream(true)
+                            return
+                        }
+                        failStream(new Error(`响应体超过 ${maxResponseBytes} 字节上限`))
+                        return
+                    }
+                    failStream(err)
+                })
+            }
+            bodyStream.on('data', chunk => {
+                if (settled) return
+                const remaining = maxResponseBytes - totalBytes
+                if (chunk.length > remaining) {
+                    if (truncateOnMaxBytes) {
+                        if (remaining > 0) chunks.push(chunk.subarray(0, remaining))
+                        totalBytes = maxResponseBytes
+                        finishStream(true)
+                        return
+                    }
+                    failStream(new Error(`响应体超过 ${maxResponseBytes} 字节上限`))
+                    return
+                }
+                totalBytes += chunk.length
+                chunks.push(chunk)
             })
+            bodyStream.on('end', () => finishStream(false))
             activeFailStream = failStream
         })
         let activeFailStream = null

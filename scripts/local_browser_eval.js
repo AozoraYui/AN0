@@ -44,6 +44,10 @@ function createFakeBrowser(options = {}) {
                 async setUserAgent() {},
                 async setExtraHTTPHeaders() {},
                 async setViewport() {},
+                async evaluateOnNewDocument(fn) {
+                    pageState.initScripts = pageState.initScripts || []
+                    pageState.initScripts.push(fn)
+                },
                 setDefaultNavigationTimeout() {},
                 setDefaultTimeout() {},
                 async setRequestInterception(flag) {
@@ -251,4 +255,20 @@ function createFakeBrowser(options = {}) {
     assert.equal(process.listenerCount('SIGTERM'), 0)
 }
 
-console.log('Local browser eval: 8 passed, 0 failed')
+// 9. 默认注入基础反无头检测初始化脚本（可通过 stealth: false 关闭）
+{
+    const manager = createLocalBrowserManager({
+        idleCloseMs: 0,
+        launcher: async () => ({ browser: createFakeBrowser().browser, provider: 'fake-chrome' })
+    })
+    await manager.withPage(async page => {
+        assert.equal(page._state.initScripts?.length, 1)
+    })
+    await manager.withPage(async page => {
+        assert.equal(page._state.initScripts?.length || 0, 0)
+    }, { stealth: false })
+    await sleep(30)
+    assert.equal(manager.getStats().running, false)
+}
+
+console.log('Local browser eval: 9 passed, 0 failed')

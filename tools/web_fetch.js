@@ -6,7 +6,7 @@ import { formatLogUrl, pluginLogger as logger } from '../utils/plugin_logger.js'
 
 import { toolRegistry } from './registry.js'
 import { assessFetchedContent, classifyWebUrl } from '../utils/web_evidence.js'
-import { assertPublicUrl, classifyWebFetchTarget, createTimeoutSignal, fetchWithProxy, getProxyCandidates, isAbortError, isConfiguredPrivateNetworkUrl, resolveProxyUrl, throwIfAborted } from '../utils/common.js'
+import { assertPublicUrl, classifyTransportFailure, classifyWebFetchTarget, createTimeoutSignal, fetchWithProxy, getProxyCandidates, isAbortError, isConfiguredPrivateNetworkUrl, resolveProxyUrl, throwIfAborted } from '../utils/common.js'
 import { isExplicitWebFetchOrigin, isExplicitWebFetchUrl } from '../utils/tool_intent.js'
 import { withLocalBrowserPage } from '../utils/local_browser.js'
 
@@ -349,7 +349,8 @@ async function fetchPublicHttp(url, options = {}, maxRedirects = MAX_CLIENT_REDI
             headers,
             redirect: 'manual',
             timeout: options.timeout || REQUEST_TIMEOUT_MS,
-            maxResponseBytes: MAX_RESPONSE_SIZE,
+            maxResponseBytes: options.maxResponseBytes || MAX_RESPONSE_SIZE,
+            truncateOnMaxBytes: options.truncateOnMaxBytes === true,
             autoDetectProxy: options.autoDetectProxy !== false,
         })
         const location = response.headers.get('location')
@@ -485,7 +486,7 @@ export function decodeResponseBuffer(buffer, contentType = '') {
     }
 }
 
-async function readResponseTextLimited(response, maxBytes = MAX_RESPONSE_SIZE) {
+async function readResponseTextLimited(response, maxBytes = MAX_RESPONSE_SIZE, options = {}) {
     const declaredLength = Number(response?.headers?.get?.('content-length'))
     if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
         throw new Error(`响应体超过 ${maxBytes} 字节上限`)
@@ -493,12 +494,18 @@ async function readResponseTextLimited(response, maxBytes = MAX_RESPONSE_SIZE) {
     const contentType = response?.headers?.get?.('content-type') || ''
     if (typeof response?.arrayBuffer === 'function') {
         const raw = await response.arrayBuffer()
-        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
-        if (buf.length > maxBytes) throw new Error(`响应体超过 ${maxBytes} 字节上限`)
+        let buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
+        if (buf.length > maxBytes) {
+            if (options.truncateOnMaxBytes === true) buf = buf.subarray(0, maxBytes)
+            else throw new Error(`响应体超过 ${maxBytes} 字节上限`)
+        }
         return decodeResponseBuffer(buf, contentType)
     }
     const text = await response.text()
-    if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error(`响应体超过 ${maxBytes} 字节上限`)
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+        if (options.truncateOnMaxBytes === true) return Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8')
+        throw new Error(`响应体超过 ${maxBytes} 字节上限`)
+    }
     return text
 }
 
@@ -1754,15 +1761,23 @@ async function fetchWebPage(url, maxChars = DEFAULT_MAX_CHARS, options = {}) {
             ...network,
             method: 'GET',
             timeout: requestTimeoutMs,
+            truncateOnMaxBytes: true,
             signal: createTimeoutSignal(requestTimeoutMs, signal)
         })
         res = fetched.response
-        logger.info(`[AN0] WebFetch HTTP 请求完成: profile=${fetched.profile}, attempts=${fetched.attempts}, status=${res.status}`)
+        logger.info(`[AN0] WebFetch HTTP 请求完成: profile=${fetched.profile}, attempts=${fetched.attempts}, status=${res.status}${res.truncated ? ', truncatedByBytes=true' : ''}`)
     } catch (err) {
         if (isAbortError(err, signal)) throw err
-        const reason = safeWebFetchDiagnostic(err.message)
+        const classified = classifyTransportFailure(err)
+        const reason = safeWebFetchDiagnostic(err.code === 'NETWORK_POLICY_BLOCKED' || /响应体超过/.test(String(err.message || ''))
+            ? err.message
+            : `[${classified.code}] ${classified.message}`)
         logger.warn(`[AN0] WebFetch 请求失败: ${formatLogUrl(targetUrl)} - ${reason}`)
         if (err.code === 'NETWORK_POLICY_BLOCKED' || /响应体超过/.test(reason)) return `\n\n【网页抓取失败】${reason}\n`
+        // DNS 不存在 / TLS 证书非法 / 明确拒绝连接时仍尝试降级仅对公网可经浏览器/代理挽救的场景有意义；内网或 DNS 明确不存在直接带清晰诊断返回
+        if (target.isPrivate && ['dns_failed', 'connection_refused', 'tls_cert_invalid'].includes(classified.code)) {
+            return `\n\n【网页抓取失败】HTTP 请求异常: ${reason}\n`
+        }
         return fallback(`HTTP 请求异常: ${reason}`)
     }
     if (!res.ok) {
@@ -1779,14 +1794,15 @@ async function fetchWebPage(url, maxChars = DEFAULT_MAX_CHARS, options = {}) {
     }
     let body
     try {
-        body = await readResponseTextLimited(res)
+        body = await readResponseTextLimited(res, MAX_RESPONSE_SIZE, { truncateOnMaxBytes: true })
     } catch (err) {
         if (isAbortError(err, signal)) throw err
         return `\n\n【网页抓取失败】读取响应出错: ${safeWebFetchDiagnostic(err.message)}。\n`
     }
+    const streamTruncatedNote = res.truncated ? '（原响应流超出体积上限，已截取前段内容）\n' : ''
     if (!isHtml) {
         const label = contentType.includes('json') ? 'JSON' : (contentType.includes('yaml') ? 'YAML' : 'TEXT')
-        return renderWebDocument(targetUrl, { fullText: body, label, finalUrl }, view)
+        return renderWebDocument(targetUrl, { fullText: `${streamTruncatedNote}${body}`, label, finalUrl }, view)
     }
 
     const depth = options.clientRedirectDepth || 0
@@ -1804,7 +1820,7 @@ async function fetchWebPage(url, maxChars = DEFAULT_MAX_CHARS, options = {}) {
     if (isLikelyBotWall(fullText, body)) return fallback('页面疑似反爬/验证页')
     if (!fullText.trim()) return fallback('HTTP 提取文本为空')
     if (isLikelyShellHtml(fullText, body)) return fallback('页面疑似需要浏览器渲染')
-    return renderWebDocument(targetUrl, { fullText, label: 'HTML', finalUrl }, view)
+    return renderWebDocument(targetUrl, { fullText: `${streamTruncatedNote}${fullText}`, label: 'HTML', finalUrl }, view)
 }
 
 export const webFetchTool = {

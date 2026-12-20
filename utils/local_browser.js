@@ -427,6 +427,27 @@ export function createLocalBrowserManager(options = {}) {
             if (pageOptions.viewport !== false && typeof page.setViewport === 'function') {
                 await page.setViewport(pageOptions.viewport || { width: 1365, height: 900, deviceScaleFactor: 1 })
             }
+            if (pageOptions.stealth !== false && typeof page.evaluateOnNewDocument === 'function') {
+                await page.evaluateOnNewDocument(() => {
+                    try {
+                        Object.defineProperty(navigator, 'webdriver', { get: () => undefined, configurable: true })
+                    } catch {}
+                    try {
+                        Object.defineProperty(navigator, 'languages', { get: () => ['zh-CN', 'zh', 'en-US', 'en'], configurable: true })
+                    } catch {}
+                    try {
+                        Object.defineProperty(navigator, 'platform', { get: () => 'Win32', configurable: true })
+                    } catch {}
+                    try {
+                        if (!window.chrome) {
+                            Object.defineProperty(window, 'chrome', {
+                                value: { runtime: {}, app: { isInstalled: false } },
+                                configurable: true
+                            })
+                        }
+                    } catch {}
+                }).catch(() => {})
+            }
             const navTimeoutMs = Math.max(1000, Number(pageOptions.timeoutMs) || 15000)
             if (typeof page.setDefaultNavigationTimeout === 'function') {
                 page.setDefaultNavigationTimeout(navTimeoutMs)
