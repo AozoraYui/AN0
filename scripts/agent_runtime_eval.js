@@ -326,4 +326,10 @@ await testMalformedToolResultsBecomeStructuredFailures()
 await testAgentExecutionContextAndCancellation()
 testCrossModeExecutionSummary()
 testSharedRoundCompletionStateMachine()
-console.log('Agent runtime eval: 8 passed, 0 failed')
+assert.equal(shouldContinueAgentRound({
+    toolCalls: [{ name: 'web_fetch', args: { url: 'https://example.com/long' } }],
+    protocols: [{ ok: true }],
+    instruction: '帮我总结一下这个链接',
+    accumulatedText: '正文内容...(已截断：当前展示第 1-5000 / 共 20000 字符；如需继续阅读后半段，请带 offset=5000 或 query 关键词再次调用 web_fetch)'
+}), true, 'web_fetch 长文截断提示应触发自动续跑')
+console.log('Agent runtime eval: 9 passed, 0 failed')

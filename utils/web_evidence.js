@@ -512,6 +512,11 @@ export function assessFetchedContent(requestedUrl = '', content = '', options = 
         usableEvidence = false
         quality = 'none'
         reason = urlInfo.reason
+    } else if (/^（offset=d+s*已超出正文总长度/.test(body)) {
+        usableEvidence = false
+        quality = 'none'
+        reasonCode = 'offset_out_of_range'
+        reason = '请求的 offset 已超出网页正文总长度，无更多内容'
     } else if (errorContent) {
         usableEvidence = false
         quality = 'none'

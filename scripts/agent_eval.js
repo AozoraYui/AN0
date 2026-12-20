@@ -8,6 +8,8 @@ const { PLUGIN_RELATIVE_PATH } = await import('../utils/plugin_paths.js')
 
 const {
     extractUrlsFromText,
+    isExplicitWebFetchOrigin,
+    isExplicitWebFetchUrl,
     filterToolCallsByIntent,
     hasExplicitGroupFileDownloadIntent,
     hasExplicitGroupFileListIntent,
@@ -2756,6 +2758,15 @@ check('URL提取会剥离链接后的中文动作词', (() => {
     return urls.length === 1 && urls[0] === 'http://192.168.2.194:3001/AozoraYui/AI-Plugin'
 })())
 check('URL提取不会误删合法中文路径', extractUrlsFromText('访问 https://example.com/看下')[0] === 'https://example.com/看下')
+check('URL提取会剥离紧贴的中文问句尾缀', (() => {
+    const msg = '看一下http://192.168.2.194:3001/AozoraYui/怎么样'
+    const urls = extractUrlsFromText(msg)
+    return urls.length === 1
+        && urls[0] === 'http://192.168.2.194:3001/AozoraYui/'
+        && isExplicitWebFetchUrl('http://192.168.2.194:3001/AozoraYui/', msg)
+        && isExplicitWebFetchOrigin('http://192.168.2.194:3001/AozoraYui/AN0', msg)
+        && !isExplicitWebFetchOrigin('http://192.168.2.194:3002/AozoraYui/', msg)
+})())
 check('SSRF网页失败属于终止失败而非可重试失败', (() => {
     const result = assessFetchedContent('http://192.168.2.194:3001/repo', '【网页抓取失败】为避免 SSRF，已阻止访问本机或内网地址')
     const state = updateWebEvidenceState({}, 'web_fetch', result)

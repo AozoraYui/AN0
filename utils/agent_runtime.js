@@ -115,7 +115,7 @@ export function shouldContinueAgentRound(options = {}) {
     const instruction = String(options.instruction || '').trim()
     const contextTail = String(options.accumulatedText || '').slice(-12000)
     if (/目录安全检查|已阻止执行|安全检查阻止|请先向主人确认下一步/i.test(contextTail)) return false
-    if (/输出未读完|offset_chars|仍未读完|分页: 已显示/i.test(contextTail)) return true
+    if (/输出未读完|offset_chars|仍未读完|分页: 已显示|如需继续阅读后半段|请带\s*offset=\d+/i.test(contextTail)) return true
     if (/(?:先|首先|第一步).{0,100}(?:再|然后|接着|之后|最后)|(?:然后|接着|再|顺便|同时|并且|以及|还有).{0,80}(?:看|查|读|读取|分析|统计|确认|验证|整理|总结|执行|修复|修改|更新|跑)/i.test(instruction)) return true
     if (/(?:读(?:一下|下)?|读取|看(?:一下|下|看)?|查(?:一下|下|查)?|查看|查询|检查|检测|诊断|排查|获取).{1,40}(?:还有|以及|并且|外加|顺便).{1,40}(?:信息|状态|情况|日志|温度|健康|smart|S\.M\.A\.R\.T|硬盘|磁盘|配置|结果|数据|列表|详情|内容)/i.test(instruction)) return true
 
