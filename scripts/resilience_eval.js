@@ -991,4 +991,44 @@ await testTimeoutClassificationAndNoSameModelRetry()
 testFinishReasonAndMultimodalTimeout()
 await testModelCapacityFailureStaysWithinSameProviderOrder()
 await testSuppressErrorDetailsLogsSanitizedRealErrorWhileKeepingReturnGeneric()
-console.log('Resilience eval: 25 passed, 0 failed')
+async function testQuickIntentRequestShortCircuitsCancellation() {
+    const client = Object.create(AiClient.prototype)
+    client.modelsConfig = [{ id: 'p1', name: 'qianye' }]
+    Object.defineProperty(client, 'webSearchIntentModels', {
+        value: [
+            { id: 'm1', provider_id: 'p1', model_id: 'm1', multimodal: true },
+            { id: 'm2', provider_id: 'p1', model_id: 'm2', multimodal: true },
+            { id: 'm3', provider_id: 'p1', model_id: 'm3', multimodal: true }
+        ]
+    })
+    const ac = new AbortController()
+    let attemptCount = 0
+    let failCount = 0
+    client.attemptRequest = async () => {
+        attemptCount += 1
+        ac.abort()
+        return { success: false, cancelled: true, error: '请求已取消', code: 'AGENT_CANCELLED' }
+    }
+    client._recordModelFail = () => { failCount += 1 }
+    client._recordProviderFail = () => { failCount += 1 }
+    client.scheduleModelStatusSave = () => {}
+    const capturedWarns = []
+    const prevWarn = global.logger.warn
+    global.logger.warn = (...args) => capturedWarns.push(args.join(' '))
+    try {
+        const res = await client.quickIntentRequest({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }, {
+            signal: ac.signal,
+            requestId: 'cancel-check',
+            stage: 'mobile_tool_discovery'
+        })
+        assert.equal(res?.cancelled, true)
+        assert.equal(attemptCount, 1, 'cancelled quickIntentRequest must not iterate remaining models')
+        assert.equal(failCount, 0, 'cancelled quickIntentRequest must not record model or provider failures')
+        assert.equal(capturedWarns.length, 0, 'cancelled quickIntentRequest must not log unknown error warnings')
+    } finally {
+        global.logger.warn = prevWarn
+    }
+}
+
+await testQuickIntentRequestShortCircuitsCancellation()
+console.log('Resilience eval: 26 passed, 0 failed')

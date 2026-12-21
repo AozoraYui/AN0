@@ -293,6 +293,9 @@ export class AiClient {
         let attempts = 0
         let emptyResponseRetried = false
         for (const modelConfig of intentModels) {
+            if (requestOptions.signal?.aborted) {
+                return { success: false, cancelled: true, error: '请求已取消', code: 'AGENT_CANCELLED' }
+            }
             if (attempts >= maxAttempts) break
             const provider = this.modelsConfig.find(p => p.id === modelConfig.provider_id)
             if (!provider) {
@@ -345,6 +348,10 @@ export class AiClient {
                 const compactUsage = formatCompactUsage(result.usage)
                 logger.info(`[AN0] • 意图模型${traceSuffix} | ${provider.name}/${modelConfig.model_id} (${elapsed}s${compactUsage})`)
                 return result
+            }
+            if (result.cancelled || requestOptions.signal?.aborted) {
+                logger.debug(`[AN0] • 意图取消${traceSuffix} | ${provider.name}/${modelConfig.model_id} (${elapsed}s)`)
+                return result.cancelled ? result : { success: false, cancelled: true, error: '请求已取消', code: 'AGENT_CANCELLED' }
             }
             const failure = this._classifyRequestError(result.internalError || result.error)
             this._recordModelFail(statusKey, failure)

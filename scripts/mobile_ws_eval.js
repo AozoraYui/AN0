@@ -3897,6 +3897,63 @@ try {
             cpWire.socket.close()
         } finally { await cpFixture.cleanup() }
 
+        // Disconnect grace & reconnect reattach: unexpected TCP drop during generation does not kill in-flight reply
+        const graceFixture = await fixture({ registration_mode: 'open' })
+        try {
+            const firstWire = await graceFixture.connect()
+            await firstWire.wait('server.hello')
+            const auth = await register(firstWire, 'grace_user')
+            const owner = `mobile_${auth.account.id}`
+
+            // Case A: Socket drops during generation -> reconnects with same session before completion -> receives chat.done on new socket
+            graceFixture.ai.chatGate = gate()
+            graceFixture.ai.output = '弱网闪断重连后收到的完整回复'
+            firstWire.send({ type: 'chat.send', text: '晚上好呀', request_id: 'grace-reattach-1' })
+            await firstWire.wait('chat.started', 'grace-reattach-1')
+            await graceFixture.ai.chatGate.entered
+            firstWire.socket.terminate()
+            await firstWire.closed
+            await new Promise(r => setTimeout(r, 30))
+            assert.equal(graceFixture.server.detachedTasks.size, 1, 'unexpected disconnect should keep task in detached grace pool')
+
+            const secondWire = await graceFixture.connect()
+            await secondWire.wait('server.hello')
+            const resumedAuth = await secondWire.request({
+                type: 'account.session',
+                token: auth.session.token,
+                device_name: 'Android',
+                request_id: 'grace-resume-1'
+            }, 'account.authenticated')
+            assert.equal(resumedAuth.account.id, auth.account.id)
+            assert.equal(graceFixture.server.detachedTasks.size, 0, 'reconnecting same session should reattach detached task')
+
+            const pushedDone = secondWire.wait('chat.done', 'grace-reattach-1')
+            graceFixture.ai.chatGate.release()
+            graceFixture.ai.chatGate = null
+            const doneFrame = await pushedDone
+            assert.equal(doneFrame.text, '弱网闪断重连后收到的完整回复')
+            assert.equal(doneFrame.saved, true)
+            await Promise.allSettled([...graceFixture.server.inFlight])
+            const savedAfterReattach = await graceFixture.db.getConversationHistory(owner)
+            assert.equal(savedAfterReattach.length, 2)
+
+            // Case B: Socket drops and reply finishes BEFORE client reconnects -> still persisted to history so reconnect sync sees it
+            graceFixture.ai.chatGate = gate()
+            graceFixture.ai.output = '断连期间已完成并落盘的回复'
+            secondWire.send({ type: 'chat.send', text: '第二句测试', request_id: 'grace-persist-2' })
+            await secondWire.wait('chat.started', 'grace-persist-2')
+            await graceFixture.ai.chatGate.entered
+            secondWire.socket.terminate()
+            await secondWire.closed
+            await new Promise(r => setTimeout(r, 30))
+            graceFixture.ai.chatGate.release()
+            graceFixture.ai.chatGate = null
+            await Promise.allSettled([...graceFixture.server.inFlight])
+            const savedOffline = await graceFixture.db.getConversationHistory(owner)
+            assert.equal(savedOffline.length, 4)
+            assert.equal(savedOffline.at(-1).parts[0].text, '断连期间已完成并落盘的回复')
+        } finally { await graceFixture.cleanup() }
+
         console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, 5m invite/onboarding access codes, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {
     process.chdir(cwd)

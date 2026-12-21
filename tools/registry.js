@@ -937,12 +937,18 @@ ${instruction}
                     stage: discoveryStage, signal: options.signal, suppressErrorDetails: true
                 })
             }
+            if (result?.cancelled) {
+                return { mode: 'chat', tools: [], confidence: 0, cancelled: true, reason: '请求已取消' }
+            }
             if (!result?.success && client.makeRequest) {
                 if (result) logger.warn(`[AI-Plugin] 语义工具发现专用模型不可用，降级到 Flash 模型组${traceSuffix}`)
                 result = await client.makeRequest('chat', payload, 'flash', Config.intent_max_tokens, {
                     requestId: options.requestId,
                     stage: discoveryFallbackStage, signal: options.signal, suppressErrorDetails: true
                 })
+            }
+            if (result?.cancelled || options.signal?.aborted) {
+                return { mode: 'chat', tools: [], confidence: 0, cancelled: true, reason: '请求已取消' }
             }
             if (!result?.success || !result.data) {
                 logger.warn(`[AI-Plugin] 语义工具发现无有效模型响应${traceSuffix}`)
@@ -1462,6 +1468,9 @@ ${JSON.stringify(mainPlan, null, 2)}
                     signal: options.signal,
                     suppressErrorDetails: suppressDetails
                 })
+                if (result?.cancelled || options.signal?.aborted) {
+                    return { tools: [], intent: '', routedBy: 'cancelled', routeStatus: 'cancelled', blockedTools: [] }
+                }
                 if (!result?.success) {
                     logger.warn(`[AI-Plugin] 工具计划编译专用模型失败，降级到 Flash 模型组${traceSuffix}`)
                 }
@@ -1675,6 +1684,9 @@ ${toolDescriptionText}
             // 优先使用配置的意图分析专用模型（deepseek-v4-flash 等）
             if (Array.isArray(client.webSearchIntentModels) && client.webSearchIntentModels.length > 0) {
                 result = await client.quickIntentRequest(analysisPayload, requestOptions)
+                if (result?.cancelled || options.signal?.aborted) {
+                    return { tools: [], intent: '', routedBy: 'cancelled', routeStatus: 'cancelled', blockedTools: [] }
+                }
                 if (!result?.success) {
                     logger.warn(`[AI-Plugin] 工具路由专用模型均失败，降级到 Flash 模型组${traceSuffix}`)
                 }

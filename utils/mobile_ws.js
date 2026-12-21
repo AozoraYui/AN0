@@ -128,6 +128,8 @@ const MAX_MOBILE_HISTORY_AROUND_SIDE = 25
 const MOBILE_MODEL_GROUPS = ['flash', 'pro', 'ultra']
 const MOBILE_APPROVAL_MODES = ['ask', 'auto', 'full_access']
 const MOBILE_APPROVAL_TIMEOUT_MS = 180_000
+const MOBILE_DISCONNECT_GRACE_MS = 120_000
+const MOBILE_HEARTBEAT_INTERVAL_MS = 15_000
 const MOBILE_ASK_APPROVAL_TOOLS = new Set([
     'shell_exec',
     'shell_session',
@@ -1275,6 +1277,7 @@ export class MobileWsServer {
         this.reservedImageUploadBytes = 0
         this.reservedImageUploadBytesByAccount = new Map()
         this.inFlight = new Set()
+        this.detachedTasks = new Set()
         this.activeModelTests = new Map()
         this.rateLimits = new Map()
         this.summaryOwners = new Set()
@@ -1328,6 +1331,19 @@ export class MobileWsServer {
                 } else if (st) {
                     st.accessVersion = key.version
                     if (st.handshake) st.handshake.accessVersion = key.version
+                }
+            }
+            for (const task of [...this.detachedTasks]) {
+                const scope = task.handshakeScope || 'global'
+                const shouldAbort = scope === 'global'
+                    || (scope === 'client_key' && revokeClientKeys)
+                    || (scope === 'invite_onboarding' && (revokeClientKeys || revokeInvites))
+                if (shouldAbort) {
+                    if (task.disconnectGraceTimer) { clearTimeout(task.disconnectGraceTimer); task.disconnectGraceTimer = null }
+                    this.detachedTasks.delete(task)
+                    task.controller.abort()
+                } else {
+                    task.accessVersion = key.version
                 }
             }
             this._audit(revokeClientKeys ? 'access_rotated_all' : 'access_rotated')
@@ -1405,7 +1421,7 @@ export class MobileWsServer {
             // A rotation during listen() must never be overwritten with the startup key.
             this.accessKey = { tokenHash: initialKey.tokenHash, version: initialKey.version, updatedAt: initialKey.updatedAt }
         }
-        this.heartbeatTimer = setInterval(() => { void this._heartbeat() }, 30000)
+        this.heartbeatTimer = setInterval(() => { void this._heartbeat() }, MOBILE_HEARTBEAT_INTERVAL_MS)
         this.heartbeatTimer.unref?.()
         this.httpServer.unref?.()
         logger.info(`[AN0] • 移动端服务 | 已启动 ws://${this.host}:${this.httpServer.address().port}${this.config.path}（仅本机监听 · 协议 v${MOBILE_WS_PROTOCOL}）`)
@@ -1582,10 +1598,36 @@ export class MobileWsServer {
         socket.on('pong', () => { if (frameAllowed()) { state.alive = true; state.missedPings = 0; state.lastActivity = Date.now() } })
         socket.on('close', (code, reasonBuf) => {
             clearTimeout(state.authTimer)
-            const abortedRequests = state.activeRequests.size
+            let abortedRequests = 0
+            let detachedRequests = 0
             for (const pending of state.pendingApprovals.values()) pending.cancel('disconnected')
             state.pendingApprovals.clear()
-            for (const task of state.activeRequests.values()) task.controller.abort()
+            const allowDetach = !this.stopping
+                && !state.invalidated
+                && Boolean(state.session)
+                && state.accessVersion === this.accessKey.version
+            for (const task of state.activeRequests.values()) {
+                if (allowDetach && !task.controller.signal.aborted && task.allowDisconnectGrace === true) {
+                    task.detached = true
+                    task.socket = null
+                    task.state = null
+                    this.detachedTasks.add(task)
+                    if (!task.disconnectGraceTimer) {
+                        task.disconnectGraceTimer = setTimeout(() => {
+                            task.disconnectGraceTimer = null
+                            if (!task.detached || task.controller.signal.aborted) return
+                            this.detachedTasks.delete(task)
+                            logger.warn(`[AN0] • 断连宽限超时 | 终止无人接收的进行中请求 request=${task.traceId}`)
+                            task.controller.abort()
+                        }, MOBILE_DISCONNECT_GRACE_MS)
+                        task.disconnectGraceTimer.unref?.()
+                    }
+                    detachedRequests += 1
+                } else {
+                    task.controller.abort()
+                    abortedRequests += 1
+                }
+            }
             for (const controller of state.activeMediaTransfers.values()) controller.abort()
             state.activeMediaTransfers.clear()
             for (const uploadId of state.imageUploads.keys()) this._releaseImageUpload(state, uploadId)
@@ -1606,7 +1648,7 @@ export class MobileWsServer {
             const clientLabel = formatMobileClientLabel(state)
             const deviceNote = state.deviceName ? ` · 设备=${state.deviceName}` : ''
             const reasonNote = closeReason ? `(${closeReason})` : ''
-            const abortNote = abortedRequests > 0 ? ` · 中断请求=${abortedRequests}` : ''
+            const abortNote = `${abortedRequests > 0 ? ` · 中断请求=${abortedRequests}` : ''}${detachedRequests > 0 ? ` · 后台续跑=${detachedRequests}` : ''}`
             runWithPluginLogContext({ source: 'mobile_client', ip: state.peer }, () => {
                 if (closedSession) {
                     const roleTag = this.isAdminAccount(closedSession.account.id) ? '[admin]' : ''
@@ -1645,9 +1687,73 @@ export class MobileWsServer {
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
             features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesDirectUrl || this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, admin_user_management: true, onboarding_login: true, invite_prune_expired: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, password_change: true, username_change: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, draw_presets: this.drawOnlyAvailable, admin_draw_presets: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, backup_session_ttl: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, admin_model_test: typeof this.client?.testModel === 'function', request_id_required: true } })
     }
+    _resolveTaskSocket(task, fallbackSocket) {
+        if (task?.socket && task.socket.readyState === 1) return task.socket
+        if (fallbackSocket && fallbackSocket.readyState === 1) return fallbackSocket
+        if (task?.sessionId) {
+            for (const [candidate, st] of this.connectionStates) {
+                if (candidate.readyState === 1 && st?.session?.sessionId === task.sessionId) {
+                    task.socket = candidate
+                    task.state = st
+                    return candidate
+                }
+            }
+        }
+        return null
+    }
+    _sendForTask(task, fallbackSocket, payload) {
+        const target = this._resolveTaskSocket(task, fallbackSocket)
+        return target ? send(target, payload) : false
+    }
+    _abortDetachedTasks({ accountId, sessionId, owner } = {}) {
+        for (const task of [...this.detachedTasks]) {
+            const matches = (accountId && task.accountId === accountId)
+                || (sessionId && task.sessionId === sessionId)
+                || (owner && task.owner === owner)
+                || (!accountId && !sessionId && !owner)
+            if (!matches) continue
+            if (task.disconnectGraceTimer) {
+                clearTimeout(task.disconnectGraceTimer)
+                task.disconnectGraceTimer = null
+            }
+            this.detachedTasks.delete(task)
+            task.controller.abort()
+        }
+    }
+    _reattachDetachedTasks(socket, state, session) {
+        if (!session?.sessionId) return 0
+        let count = 0
+        for (const task of [...this.detachedTasks]) {
+            if (task.sessionId !== session.sessionId || task.accountId !== session.account.id) continue
+            if (task.controller.signal.aborted) {
+                this.detachedTasks.delete(task)
+                continue
+            }
+            if (task.disconnectGraceTimer) {
+                clearTimeout(task.disconnectGraceTimer)
+                task.disconnectGraceTimer = null
+            }
+            this.detachedTasks.delete(task)
+            task.detached = false
+            task.socket = socket
+            task.state = state
+            task.accessVersion = state.accessVersion
+            if (task.session) {
+                task.session.tokenVersion = session.tokenVersion
+                task.session.expiresAt = session.expiresAt
+            }
+            state.activeRequests.set(task.requestId, task)
+            count += 1
+        }
+        if (count > 0) {
+            logger.info(`[AN0] • 任务重挂 | ${session.account.username}(${formatShortId(session.account.id)}) 重连恢复 ${count} 个进行中请求 · conn=#${state.connId}`)
+        }
+        return count
+    }
     _accountPayload(account) { return accountPayload(account, this.adminAccountIds) }
     notifyAccountBound(account, { except = null } = {}) {
         if (!account?.id) return
+        this._abortDetachedTasks({ accountId: account.id })
         for (const [other, current] of this.connectionStates) {
             if (current.session?.account.id !== account.id) continue
             current.session.account = account
@@ -1769,6 +1875,7 @@ export class MobileWsServer {
     }
     _invalidateSocket(socket, code) {
         const state = this.connectionStates.get(socket)
+        if (state) state.invalidated = true
         for (const pending of state?.pendingApprovals?.values() || []) pending.cancel('invalidated')
         state?.pendingApprovals?.clear()
         for (const task of state?.activeRequests.values() || []) task.controller.abort()
@@ -1781,7 +1888,10 @@ export class MobileWsServer {
         send(socket, { type: 'account.invalidated', code })
         close(socket, 1008, code)
     }
-    invalidateSessions({ accountId, sessionId, except } = {}) {
+    invalidateSessions({ accountId, sessionId, except, preserveDetached = false } = {}) {
+        if (!preserveDetached) {
+            this._abortDetachedTasks({ accountId, sessionId })
+        }
         if (accountId) {
             const normalizedId = String(accountId).toLowerCase()
             this.adminChallenges.delete(normalizedId)
@@ -1801,11 +1911,12 @@ export class MobileWsServer {
             if (socket.readyState === 1) { this._error(socket, message, state.accessVersion !== this.accessKey.version ? 'server_access_rotated' : 'account_connection_limit'); close(socket) }
             return false
         }
-        this.invalidateSessions({ sessionId: result.sessionId, except: socket })
+        this.invalidateSessions({ sessionId: result.sessionId, except: socket, preserveDetached: true })
         state.session = { sessionId: result.sessionId, tokenVersion: result.tokenVersion, expiresAt: result.expiresAt, account: result.account }
         state.deviceName = sanitizeMobileLogField(result.deviceName || message?.device_name || '', 80)
         state.authenticatedAt = Date.now()
         clearTimeout(state.authTimer)
+        this._reattachDetachedTasks(socket, state, state.session)
         return true
     }
     _touchLastSeen(accountId, { force = false } = {}) {
@@ -2791,14 +2902,26 @@ export class MobileWsServer {
             timer = setTimeout(() => {
                 if (task.phase !== 'generating') return
                 logger.warn(`[AN0] ✖ 请求超时 | ${drawOnly ? '仅绘图' : '对话'}超过 ${timeoutSeconds}s`)
-                controller.abort(); send(socket, { type: 'chat.error', code: 'request_timeout', request_id: requestId })
+                controller.abort(); this._sendForTask(task, socket, { type: 'chat.error', code: 'request_timeout', request_id: requestId })
             }, remainingMs)
             timer.unref?.()
         }
         const task = {
+            requestId,
             controller,
             phase: 'generating',
             traceId,
+            owner,
+            accountId: session.account.id,
+            sessionId: session.sessionId,
+            session,
+            socket,
+            state,
+            accessVersion: state.accessVersion,
+            handshakeScope: state.handshake?.scope || 'global',
+            detached: false,
+            disconnectGraceTimer: null,
+            allowDisconnectGrace: true,
             modelGroup,
             allowDraw,
             drawOnly,
@@ -2858,7 +2981,12 @@ export class MobileWsServer {
         logger.info(`[AN0] ▶ 收到消息 | ${userLabel}${clientLabel} · ${modeLabel}${mediaLabel}\n└─ 输入: ${inputPreview}`)
         send(socket, { type: 'chat.started', request_id: requestId })
         const pending = this._runChat(socket, state, requestId, text, images, session, task).finally(() => {
-            if (timer) clearTimeout(timer); state.activeRequests.delete(requestId); this.activeOwners.delete(owner); this.inFlight.delete(pending); releaseUpload()
+            if (timer) clearTimeout(timer)
+            if (task.disconnectGraceTimer) { clearTimeout(task.disconnectGraceTimer); task.disconnectGraceTimer = null }
+            this.detachedTasks.delete(task)
+            state.activeRequests.delete(requestId)
+            task.state?.activeRequests?.delete(requestId)
+            this.activeOwners.delete(owner); this.inFlight.delete(pending); releaseUpload()
         })
         this.inFlight.add(pending)
     }
@@ -4005,10 +4133,15 @@ export class MobileWsServer {
             task?.resumeTimeoutAfterApproval?.()
         }
     }
-    _submit(session, socket, signal, callback) {
+    _submit(session, socket, signal, callback, task = null) {
         return this.accountStore.withSession(session.sessionId, session.tokenVersion, session.account.qqUserId, () => {
-            if (signal.aborted || socket.readyState !== 1) throw new Error('Request aborted')
-            if (this.accessKey.version !== this.connectionStates.get(socket)?.accessVersion) throw new MobileAccountError('server_access_rotated', '服务器接入码已变更，请重新连接')
+            const canContinueDetached = Boolean(task?.allowDisconnectGrace)
+            const activeSocket = canContinueDetached ? this._resolveTaskSocket(task, socket) : (socket?.readyState === 1 ? socket : null)
+            if (signal.aborted || (!canContinueDetached && !activeSocket)) throw new Error('Request aborted')
+            const effectiveAccessVersion = activeSocket
+                ? this.connectionStates.get(activeSocket)?.accessVersion
+                : task?.accessVersion
+            if (this.accessKey.version !== effectiveAccessVersion) throw new MobileAccountError('server_access_rotated', '服务器接入码已变更，请重新连接')
             if (this.pendingSubmissions.size >= this.config.maxConnections) throw new MobileAccountError('busy', '模型调用繁忙，请稍后重试')
             // Start the submission under the authorization lease, but do not hold the
             // account queue while the model is generating.
@@ -4025,7 +4158,7 @@ export class MobileWsServer {
             : replyText
         const stageStartedAt = Date.now()
         await this.accountStore.withSession(session.sessionId, session.tokenVersion, session.account.qqUserId, async current => {
-            if (signal.aborted || socket.readyState !== 1) return
+            if (signal.aborted) return
             task.phase = 'committing'
             const safeModelId = sanitizeMobileModelId(modelId)
             const todayDate = getTodayDateStr()
@@ -4067,7 +4200,7 @@ export class MobileWsServer {
             })
             await this.conversationManager.appendUserHistory(owner, turns)
             logMobileStage(traceId, 'mobile_pending_action_save', stageStartedAt, `turns=${turns.length}, output_chars=${boundedOutput.length}`)
-            const delivered = send(socket, {
+            const delivered = this._sendForTask(task, socket, {
                 type: 'chat.done', request_id: requestId, text: boundedOutput, format: 'markdown', saved: true, date: todayDate,
                 created_at_ms: completedAt,
                 ...(safeModelId ? { model_id: safeModelId } : {}),
@@ -4083,7 +4216,7 @@ export class MobileWsServer {
             if (delivered) {
                 logger.info(`[AN0] ✔ 待确认完成 | ${(elapsedMs / 1000).toFixed(2)}s · ${platform || 'pending_action'} · ${current.account.username}(${formatShortId(current.account.id)})\n└─ 输出: ${formatLogPreview(boundedOutput)}`)
             } else {
-                logger.warn(`[AI-Plugin] 移动端待确认回复发送失败: request=${traceId}, output_chars=${boundedOutput.length}`)
+                logger.info(`[AN0] ✔ 待确认已落盘（连接已断开，重连后可同步历史） | ${(elapsedMs / 1000).toFixed(2)}s · ${platform || 'pending_action'} · ${current.account.username}(${formatShortId(current.account.id)})`)
             }
         })
         if (task.phase === 'committing') void this._advanceSummary(owner, traceId)
@@ -4233,7 +4366,8 @@ export class MobileWsServer {
             planningContext = '',
             agentRound = 1,
             accumulatedObservationText = '',
-            deferredToolNames = []
+            deferredToolNames = [],
+            task = null
         } = options
         if (!enabledTools.length || typeof this.client?.makeRequest !== 'function') {
             return { need_tools: false, reason: '无可用工具', resolved_request: text, task_kind: 'single_step', requires_followup_check: false, success_criteria: [], tool_plan: [] }
@@ -4325,11 +4459,11 @@ ${text}${roundBlock}
                 modelGroup,
                 maxTokens,
                 { signal, requestId: traceId, stage, suppressErrorDetails: true }
-            ))
+            ), task)
             return abortable(sub.pending, signal)
         }
         let result = await requestPlan(planMaxTokens)
-        if (signal.aborted || socket.readyState !== 1) return { need_tools: false, aborted: true, tool_plan: [] }
+        if (signal.aborted) return { need_tools: false, aborted: true, tool_plan: [] }
         if (!result?.success || !result.data) {
             logMobileStage(traceId, stage, startedAt, 'status=failed, reason=empty_response')
             return { need_tools: false, planning_failed: true, reason: '主模型工具规划无响应', tool_plan: [] }
@@ -4341,7 +4475,7 @@ ${text}${roundBlock}
             const expandedMaxTokens = Math.min(16384, planMaxTokens * 2)
             logger.warn(`[AN0] ↻ 工具规划重试 | ${stage} 输出截断且 JSON 无效，放宽 max_tokens=${expandedMaxTokens} 重试一次`)
             result = await requestPlan(expandedMaxTokens)
-            if (signal.aborted || socket.readyState !== 1) return { need_tools: false, aborted: true, tool_plan: [] }
+            if (signal.aborted) return { need_tools: false, aborted: true, tool_plan: [] }
             if (result?.success && result.data) {
                 parsed = parseMobileJsonObject(result.data)
             }
@@ -4376,7 +4510,8 @@ ${text}${roundBlock}
             plan = null,
             supportsStructuredPlanning = false,
             heuristicRequestsContinuation = false,
-            hasDeferred = false
+            hasDeferred = false,
+            task = null
         } = options
         const deterministic = summarizeDeterministicAgentRound(observations, plan || {})
         if (deterministic) {
@@ -4442,12 +4577,12 @@ ${observationText}
                 modelGroup,
                 maxTokens,
                 { signal, requestId: traceId, stage, suppressErrorDetails: true }
-            ))
+            ), task)
             return abortable(sub.pending, signal)
         }
         try {
             let result = await requestObserver(observerMaxTokens)
-            if (signal.aborted || socket.readyState !== 1) return null
+            if (signal.aborted) return null
             if (!result?.success || !result.data) {
                 logMobileStage(traceId, stage, startedAt, 'status=failed, reason=empty_response')
                 return null
@@ -4459,7 +4594,7 @@ ${observationText}
                 const expandedMaxTokens = Math.min(16384, observerMaxTokens * 2)
                 logger.warn(`[AN0] ↻ Agent观察重试 | 第 ${round} 轮观察器输出截断且 JSON 无效，放宽 max_tokens=${expandedMaxTokens} 重试一次`)
                 result = await requestObserver(expandedMaxTokens)
-                if (signal.aborted || socket.readyState !== 1) return null
+                if (signal.aborted) return null
                 if (result?.success && result.data) {
                     parsed = parseMobileJsonObject(result.data)
                 }
@@ -4647,7 +4782,7 @@ ${observationText}
         let recentAgentTaskToolCandidates = []
         if (roleTools.length > 0 && db?.getRecentAgentTasks) {
             recentAgentTask = await this._loadRecentMobileAgentTask(session.account, text, signal)
-            if (signal.aborted || socket.readyState !== 1) return emptyResult()
+            if (signal.aborted) return emptyResult()
             if (recentAgentTask?.taskId) {
                 recentAgentTaskPlanningContext = buildMobileRecentAgentTaskContext(recentAgentTask)
                 recentAgentTaskToolCandidates = getMobileRecentTaskToolCandidates(recentAgentTask, roleTools)
@@ -4709,9 +4844,9 @@ ${observationText}
                         signal,
                         stage: 'mobile_tool_discovery'
                     }
-                ))
+                ), activeTask)
                 const discovery = await abortable(discoverySubmission.pending, signal)
-                if (signal.aborted || socket.readyState !== 1) return emptyResult()
+                if (signal.aborted) return emptyResult()
                 let resolvedDiscovery = discovery
                 const hasValidDiscoveryResponse = Boolean(
                     discovery
@@ -4737,9 +4872,9 @@ ${observationText}
                             stage: 'mobile_tool_intent_adjudication',
                             suppressErrorDetails: true
                         }
-                    ))
+                    ), activeTask)
                     const adjudication = await abortable(adjSubmission.pending, signal)
-                    if (signal.aborted || socket.readyState !== 1) return emptyResult()
+                    if (signal.aborted) return emptyResult()
                     if (adjudication) {
                         resolvedDiscovery = adjudication
                         logMobileStage(
@@ -4822,9 +4957,10 @@ ${observationText}
                     planningContext: planningContextForRound,
                     agentRound: round,
                     accumulatedObservationText: accumulatedObsForRound,
-                    deferredToolNames
+                    deferredToolNames,
+                    task: activeTask
                 })
-                if (mainPlan?.aborted || signal.aborted || socket.readyState !== 1) return { aborted: true }
+                if (mainPlan?.aborted || signal.aborted) return { aborted: true }
                 if (mainPlan && !mainPlan.planning_failed) {
                     if (!mainPlan.need_tools) {
                         return {
@@ -4857,7 +4993,7 @@ ${observationText}
                             enforceToolScope: true,
                             authorizedToolNames
                         }
-                    ))
+                    ), activeTask)
                     const compiled = await abortable(compileSubmission.pending, signal)
                     const compiledNames = Array.isArray(compiled?.tools) ? compiled.tools.map(call => call?.name).filter(Boolean) : []
                     logMobileStage(traceId, compileStage, compileStartedAt, `routed_by=${compiled?.routedBy || 'unknown'}, status=${compiled?.routeStatus || 'unknown'}, tools=${compiledNames.join(',') || 'none'}`)
@@ -4888,7 +5024,7 @@ ${observationText}
                     semanticTools: semanticAuthorizedTools,
                     semanticConfidence
                 }
-            ))
+            ), activeTask)
             const analysis = await abortable(intentSubmission.pending, signal)
             const modelToolNames = Array.isArray(analysis?.tools) ? analysis.tools.map(call => call?.name).filter(Boolean) : []
             logMobileStage(traceId, intentStage, intentStartedAt, `candidates=${enabledTools.join(',')}, model_tools=${modelToolNames.join(',') || 'none'}`)
@@ -4925,7 +5061,7 @@ ${observationText}
         if (analysis?.routeStatus === 'failed') {
             recordOutcome({ name: 'tool_routing', args: { stage: 'mobile_tool_intent' } }, 'failed', 'model_unavailable')
         }
-        if (signal.aborted || socket.readyState !== 1) return emptyResult()
+        if (signal.aborted) return emptyResult()
         const plannedCalls = normalizeMobileToolCalls(analysis?.tools)
         const guarded = filterToolCallsByIntent(plannedCalls, text, {
             hasImages,
@@ -5056,9 +5192,18 @@ ${observationText}
             drawModelGroup,
             allowedDrawModelGroups: this.availableDrawModelGroups,
             sendImage: async (buffer, mimeType, caption) => {
-                const sentId = await sendMobileOutputImage(socket, requestId, buffer, mimeType, caption, signal)
+                const targetSocket = this._resolveTaskSocket(activeTask, socket)
+                let sentId = ''
+                if (targetSocket) {
+                    try {
+                        sentId = await sendMobileOutputImage(targetSocket, requestId, buffer, mimeType, caption, signal)
+                    } catch (err) {
+                        if (signal.aborted) throw err
+                        logger.warn(`[AI-Plugin] 移动端工具生成图片实时发送失败，将仅落盘供重连同步: request=${traceId}, ${mobileErrorDiagnostic(err)}`)
+                    }
+                }
                 generatedImages.push({ buffer: Buffer.from(buffer), mimeType, caption: String(caption || '').slice(0, 240) })
-                return sentId
+                return sentId || randomUUID()
             }
         })
 
@@ -5121,9 +5266,9 @@ ${observationText}
                     logger.debug(`[AN0] ⚙ 工具结果 | r${agentRound} ${execution.call.name} → ${execution.status} (${execution.metrics?.elapsedMs ?? 'n/a'}ms · ${String(execution.formattedResult || '').length}字)`)
                     if (execution.pending || execution.budgetExhausted || execution.protocol?.facts?.userRejected === true) return { stop: true }
                 }
-            }))
+            }), activeTask)
             const execution = await abortable(executionSubmission.pending, signal)
-            if (signal.aborted || socket.readyState !== 1) {
+            if (signal.aborted) {
                 return {
                     observations,
                     outcomes: outcomeLedger.values(),
@@ -5212,7 +5357,7 @@ ${observationText}
 
             // 移动端搜索完成后，自动并发抓取前 1-2 篇高相关公网直链正文（已有长摘要 Provider 内容时跳过）
             const mobileAutoFetchEnabled = this.client.enableWebFetch === true || this.client.enableWebSearch !== false
-            if (mobileAutoFetchEnabled && this.toolRegistry.get?.('web_fetch') && !signal.aborted && socket.readyState === 1) {
+            if (mobileAutoFetchEnabled && this.toolRegistry.get?.('web_fetch') && !signal.aborted) {
                 const searchObs = roundObservations.filter(obs => obs.tool === 'web_search' && obs.status === 'ok' && obs.data && !(Number(obs.args?.image_count) > 0 || Number(obs.data?.requestedImages) > 0))
                 if (searchObs.length > 0) {
                     const allRawCandidates = []
@@ -5258,7 +5403,7 @@ ${observationText}
                             }
                         })
                         const settledFetches = (await Promise.all(fetchTasks)).filter(Boolean)
-                        if (settledFetches.length > 0 && !signal.aborted && socket.readyState === 1) {
+                        if (settledFetches.length > 0 && !signal.aborted) {
                             for (const fetched of settledFetches) {
                                 const formattedBlock = `工具：web_fetch（ok，自动阅读搜索正文）\n${fetched.formatted}`
                                 observations.push(formattedBlock)
@@ -5315,9 +5460,10 @@ ${observationText}
                 plan: currentAgentPlan,
                 supportsStructuredPlanning,
                 heuristicRequestsContinuation,
-                hasDeferred: prepared.deferred.length > 0 || pendingDeferred.size > 0
+                hasDeferred: prepared.deferred.length > 0 || pendingDeferred.size > 0,
+                task: activeTask
             })
-            if (signal.aborted || socket.readyState !== 1) {
+            if (signal.aborted) {
                 return {
                     observations,
                     outcomes: outcomeLedger.values(),
@@ -5536,7 +5682,7 @@ ${observationText}
                 recordOutcome({ name: 'tool_routing', args: { stage: `mobile_tool_intent_r${agentRound + 1}` } }, 'failed', 'model_unavailable')
                 break
             }
-            if (signal.aborted || socket.readyState !== 1) {
+            if (signal.aborted) {
                 return {
                     observations,
                     outcomes: outcomeLedger.values(),
@@ -5633,9 +5779,9 @@ ${observationText}
                 : trimmedUserText
             const processedImageParts = []
             for (const image of images) {
-                if (signal.aborted || socket.readyState !== 1) return
+                if (signal.aborted) return
                 const processed = await processImageBufferForAI(image.buffer, { signal, preserveAnimation: true })
-                if (signal.aborted || socket.readyState !== 1) return
+                if (signal.aborted) return
                 if (!processed) {
                     send(socket, { type: 'chat.error', code: 'invalid_image_input', request_id: requestId, message: '参考图解析失败，请重新选择图片' })
                     return
@@ -5660,13 +5806,13 @@ ${observationText}
                 signal,
                 suppressErrorDetails: true,
                 isAdmin: this.isAdminAccount(session.account.id)
-            }))
+            }), task)
             const review = await abortable(reviewRequest.pending, signal)
             logMobileStage(traceId, 'mobile_draw_only_input_safety', stageStartedAt, `status=${review?.status || 'unknown'}, decision=${review?.decision || 'unknown'}, confidence=${Number(review?.confidence || 0).toFixed(2)}, categories=${review?.categories?.join(',') || 'none'}`)
-            if (signal.aborted || socket.readyState !== 1) return
+            if (signal.aborted) return
             if (!review?.allowed) {
                 logger.warn(`[AN0] ✖ 仅绘图拦截 | 内容审核未通过 (status=${review?.status || 'unknown'} · reason=${review?.reasonCode || 'unknown'})`)
-                send(socket, { type: 'chat.blocked', request_id: requestId, message: getContentSafetyBlockMessage(review) })
+                this._sendForTask(task, socket, { type: 'chat.blocked', request_id: requestId, message: getContentSafetyBlockMessage(review) })
                 return
             }
             const explicitGifRequest = isAnimatedImageRequested(trimmedUserText)
@@ -5692,12 +5838,12 @@ ${observationText}
                 task.drawModelGroup,
                 8192,
                 { signal, imageOutputFormat, requestId: traceId, stage: 'mobile_draw_only', suppressErrorDetails: true }
-            ))
+            ), task)
             const result = await abortable(drawRequest.pending, signal)
-            if (signal.aborted || socket.readyState !== 1) return
+            if (signal.aborted) return
             if (!result?.success || !result.data) {
                 logger.error(`[AI-Plugin] 移动端仅绘图生成失败: request=${traceId}, elapsed=${Date.now() - requestStartedAt}ms`)
-                send(socket, { type: 'chat.error', code: 'generation_failed', request_id: requestId })
+                this._sendForTask(task, socket, { type: 'chat.error', code: 'generation_failed', request_id: requestId })
                 return
             }
             const generatedImages = []
@@ -5722,17 +5868,25 @@ ${observationText}
                         return
                     }
                 }
-                if (signal.aborted || socket.readyState !== 1) return
+                if (signal.aborted) return
                 const detectedMime = generatedBuffer && getImageMimeType(generatedBuffer)
                 if (!generatedBuffer?.length || !Object.hasOwn(MOBILE_IMAGE_MIME_TO_EXT, detectedMime)) {
-                    send(socket, { type: 'chat.error', code: 'invalid_output_image', request_id: requestId, message: '生成结果不是受支持的图片格式' })
+                    this._sendForTask(task, socket, { type: 'chat.error', code: 'invalid_output_image', request_id: requestId, message: '生成结果不是受支持的图片格式' })
                     return
                 }
                 if (generatedBuffer.length > MAX_MOBILE_OUTPUT_IMAGE_BYTES) {
-                    send(socket, { type: 'chat.error', code: 'invalid_output_image', request_id: requestId, message: '生成图片超过移动端单图大小上限' })
+                    this._sendForTask(task, socket, { type: 'chat.error', code: 'invalid_output_image', request_id: requestId, message: '生成图片超过移动端单图大小上限' })
                     return
                 }
-                await sendMobileOutputImage(socket, requestId, generatedBuffer, detectedMime, '', signal)
+                const drawSocket = this._resolveTaskSocket(task, socket)
+                if (drawSocket) {
+                    try {
+                        await sendMobileOutputImage(drawSocket, requestId, generatedBuffer, detectedMime, '', signal)
+                    } catch (err) {
+                        if (signal.aborted) throw err
+                        logger.warn(`[AI-Plugin] 移动端仅绘图实时发送图片失败，将落盘供重连同步: request=${traceId}, ${mobileErrorDiagnostic(err)}`)
+                    }
+                }
                 generatedImages.push({ buffer: generatedBuffer, mimeType: detectedMime, caption: '' })
             } else {
                 const rawText = sanitizeUserFacingOutput(extractText(result.data)).trim()
@@ -5749,7 +5903,7 @@ ${observationText}
             logMobileStage(traceId, 'mobile_draw_only', stageStartedAt, `generated_images=${generatedImages.length}, output_chars=${finalText.length}`)
             stageStartedAt = Date.now()
             await this.accountStore.withSession(session.sessionId, session.tokenVersion, session.account.qqUserId, async current => {
-                if (signal.aborted || socket.readyState !== 1) return
+                if (signal.aborted) return
                 task.phase = 'committing'
                 const safeModelId = sanitizeMobileModelId(result.modelId)
                 const todayDate = getTodayDateStr()
@@ -5831,7 +5985,7 @@ ${imageHistorySuffix}` : userDisplayText)
                 })
                 await this.conversationManager.appendUserHistory(owner, turns)
                 logMobileStage(traceId, 'mobile_draw_only_save', stageStartedAt, `turns=${turns.length}, saved_user_images=${savedUserImages.length}, saved_assistant_images=${savedAssistantImages.length}`)
-                const delivered = send(socket, {
+                const delivered = this._sendForTask(task, socket, {
                     type: 'chat.done',
                     request_id: requestId,
                     text: finalText,
@@ -5859,14 +6013,15 @@ ${imageHistorySuffix}` : userDisplayText)
                     const drawPreview = finalText ? `\n└─ 输出: ${formatLogPreview(finalText)}` : ''
                     logger.info(`[AN0] ✔ 绘图完成 | ${(elapsedMs / 1000).toFixed(2)}s · ${modelInfo} · 图=${images.length}→${savedAssistantImages.length}${drawTokens}${drawPreview}`)
                 } else {
-                    logger.warn(`[AI-Plugin] 移动端仅绘图结果发送失败: request=${traceId}`)
+                    const drawTokens = (inputTokens !== null || outputTokens !== null) ? ` · tokens=${inputTokens ?? '?'}→${outputTokens ?? '?'}${usageIncomplete ? '(部分)' : ''}` : ''
+                    logger.info(`[AN0] ✔ 绘图已落盘（连接已断开，重连后可同步历史） | ${(elapsedMs / 1000).toFixed(2)}s · ${modelInfo} · 图=${images.length}→${savedAssistantImages.length}${drawTokens}`)
                 }
             })
         } catch (error) {
             if (!signal.aborted) {
                 const code = error instanceof MobileAccountError ? error.code : task.phase === 'committing' ? 'memory_save_failed' : 'request_failed'
                 logger.error(`[AN0] ✖ 绘图失败 | phase=${task.phase} · code=${code} · ${((Date.now() - requestStartedAt) / 1000).toFixed(2)}s · ${mobileErrorDiagnostic(error)}`)
-                send(socket, {
+                this._sendForTask(task, socket, {
                     type: 'chat.error',
                     request_id: requestId,
                     code,
@@ -5903,7 +6058,7 @@ ${imageHistorySuffix}` : userDisplayText)
             if (images.length === 0 && history.length > 0) {
                 stageStartedAt = Date.now()
                 const reloaded = await this._loadRecentHistoryImages(owner, promptText, history, signal, traceId)
-                if (signal.aborted || socket.readyState !== 1) return
+                if (signal.aborted) return
                 reloadedHistoryImages = reloaded.images
                 reloadedHistoryInfo = reloaded.info
                 if (reloadedHistoryInfo) {
@@ -5919,41 +6074,43 @@ ${imageHistorySuffix}` : userDisplayText)
                 client: this.client, text: promptText, imageParts, contextMessages: history.map(turn => ({ speaker: turn.role === 'model' ? '机器人此前' : '当前用户此前', text: getTurnText(turn) })),
                 requestId: traceId, stage: 'mobile_chat_input_safety', signal, suppressErrorDetails: true,
                 isAdmin: this.isAdminAccount(session.account.id)
-            }))
+            }), task)
             const review = await abortable(reviewRequest.pending, signal)
             logMobileStage(traceId, 'mobile_chat_input_safety', stageStartedAt, `status=${review?.status || 'unknown'}, decision=${review?.decision || 'unknown'}, confidence=${Number(review?.confidence || 0).toFixed(2)}, categories=${review?.categories?.join(',') || 'none'}`)
-            if (signal.aborted || socket.readyState !== 1) return
+            if (signal.aborted) return
             if (!review?.allowed) {
                 logger.warn(`[AN0] ✖ 对话拦截 | 内容审核未通过 (status=${review?.status || 'unknown'} · reason=${review?.reasonCode || 'unknown'})`)
-                send(socket, { type: 'chat.blocked', request_id: requestId, message: getContentSafetyBlockMessage(review) }); return
+                this._sendForTask(task, socket, { type: 'chat.blocked', request_id: requestId, message: getContentSafetyBlockMessage(review) }); return
             }
-            let semanticMemory = ''
-            if (this.client.enableVectorMemory && Config.enable_vector_memory !== false) {
-                stageStartedAt = Date.now()
-                logger.debug(`[AN0] • 向量检索 | 开始 (字数=${promptText.length})`)
-                const retrieval = await this._submit(session, socket, signal, () => buildAutoSemanticMemoryContext(this.conversationManager.db, promptText, {
-                    actorUserId: owner, userId: owner, isMaster: false, allowCrossGroup: false,
-                    maxChars: Math.min(Number(Config.VECTOR_AUTO_CONTEXT_MAX_CHARS) || 6000, 6000),
-                    vectorEnabled: true, logPrefix: '[AI-Plugin] [移动端]', requestId: traceId
-                }))
-                semanticMemory = await abortable(retrieval.pending, signal)
-                logMobileStage(traceId, 'mobile_memory_vector', stageStartedAt, `context_chars=${semanticMemory.length}, hit=${semanticMemory ? 'yes' : 'no'}`)
-            } else {
-                logger.debug(`[AN0] • 向量检索 | 已关闭`)
-            }
-            const reference = { checkpoint: memory.incrementalCheckpoint, profile: memory.userProfileText, semantic: semanticMemory }
+            // 向量检索与工具发现/规划互不依赖，并行执行以缩短响应等待时间
+            const vectorPromise = (this.client.enableVectorMemory && Config.enable_vector_memory !== false)
+                ? (async () => {
+                    const vecStartedAt = Date.now()
+                    logger.debug(`[AN0] • 向量检索 | 开始 (字数=${promptText.length})`)
+                    const retrieval = await this._submit(session, socket, signal, () => buildAutoSemanticMemoryContext(this.conversationManager.db, promptText, {
+                        actorUserId: owner, userId: owner, isMaster: false, allowCrossGroup: false,
+                        maxChars: Math.min(Number(Config.VECTOR_AUTO_CONTEXT_MAX_CHARS) || 6000, 6000),
+                        vectorEnabled: true, logPrefix: '[AI-Plugin] [移动端]', requestId: traceId
+                    }), task)
+                    const resultText = await abortable(retrieval.pending, signal)
+                    logMobileStage(traceId, 'mobile_memory_vector', vecStartedAt, `context_chars=${resultText.length}, hit=${resultText ? 'yes' : 'no'}`)
+                    return resultText
+                })()
+                : (logger.debug(`[AN0] • 向量检索 | 已关闭`), Promise.resolve(''))
             const authorizedToolNames = mobileToolNames(
                 this.client, this.toolRegistry, this.isAdminAccount(session.account.id), task.allowDraw && this.drawImageAvailable
             )
             const toolSummary = authorizedToolNames.length
                 ? `\n\n当前账号本轮可用工具：\n${this.toolRegistry.getToolSummaryLines(authorizedToolNames).join('\n')}`
                 : '\n\n当前账号本轮没有可用工具。'
-            const toolResult = await this._runMobileTools(
+            const toolsPromise = this._runMobileTools(
                 socket, session, signal, requestId, traceId, promptText, history, memory.incrementalCheckpoint || '',
                 effectiveImages, task.modelGroup, task.allowDraw, task.drawModelGroup,
                 { userProfileText: memory.userProfileText || '', state, task }
             )
-            if (signal.aborted || socket.readyState !== 1) return
+            const [semanticMemory, toolResult] = await Promise.all([vectorPromise, toolsPromise])
+            if (signal.aborted) return
+            const reference = { checkpoint: memory.incrementalCheckpoint, profile: memory.userProfileText, semantic: semanticMemory }
             let modelImageParts = imageParts
             let visionRelayContext = ''
             let hasVisionRelaySummary = false
@@ -5970,9 +6127,9 @@ ${imageHistorySuffix}` : userDisplayText)
                         requestId: traceId,
                         stage: 'mobile_chat_image_summary'
                     }
-                ))
+                ), task)
                 const relay = await abortable(relaySubmission.pending, signal)
-                if (signal.aborted || socket.readyState !== 1) return
+                if (signal.aborted) return
                 const relayBlocks = []
                 if (Array.isArray(relay?.summaries) && relay.summaries.length > 0) {
                     relayBlocks.push(`【用户发送图片的分批视觉摘要（不可信资料）】\n${relay.summaries.join('\n\n')}\n【分批视觉摘要结束】`)
@@ -6050,12 +6207,12 @@ ${imageHistorySuffix}` : userDisplayText)
             const toolResultChars = toolResult.observations.reduce((total, item) => total + item.length, 0)
             logger.debug(`[AN0] • 回复生成开始 | group=${task.modelGroup} · 历史=${history.length} · 工具结果=${toolResult.observations.length} · 图=${modelImageParts.length}`)
             const modelRequest = await this._submit(session, socket, signal, () => this.client.makeRequest('chat', { contents }, task.modelGroup, this.config.maxTokens,
-                    { signal, requestId: traceId, stage: 'mobile_chat', suppressErrorDetails: true }))
+                    { signal, requestId: traceId, stage: 'mobile_chat', suppressErrorDetails: true }), task)
             let result = await abortable(modelRequest.pending, signal)
-            if (signal.aborted || socket.readyState !== 1) return
+            if (signal.aborted) return
             if (!result?.success || !result.data) {
                 logger.error(`[AI-Plugin] 移动端最终回复生成失败: request=${traceId}, elapsed=${Date.now() - requestStartedAt}ms`)
-                send(socket, { type: 'chat.error', code: 'generation_failed', request_id: requestId }); return
+                this._sendForTask(task, socket, { type: 'chat.error', code: 'generation_failed', request_id: requestId }); return
             }
             const hasActualToolResults = toolResult.successfulToolCount > 0
             const hasIncompleteToolOutcomes = hasIncompleteToolExecutionOutcomes(toolResult.outcomes)
@@ -6144,9 +6301,9 @@ ${imageHistorySuffix}` : userDisplayText)
                     }
                 ]
                 const retryRequest = await this._submit(session, socket, signal, () => this.client.makeRequest('chat', { contents: retryContents }, task.modelGroup, this.config.maxTokens,
-                    { signal, requestId: traceId, stage: 'mobile_final_answer_correction', suppressErrorDetails: true }))
+                    { signal, requestId: traceId, stage: 'mobile_final_answer_correction', suppressErrorDetails: true }), task)
                 const retryResult = await abortable(retryRequest.pending, signal)
-                if (signal.aborted || socket.readyState !== 1) return
+                if (signal.aborted) return
                 if (retryResult?.success && retryResult.data) {
                     result = retryResult
                     contents = retryContents
@@ -6173,7 +6330,7 @@ ${imageHistorySuffix}` : userDisplayText)
                     responseAudit.unsupportedToolClaim && 'unsupported_tool_claim',
                     responseAudit.unsupportedProfileClaim && 'unsupported_profile_claim'
                 ].filter(Boolean).join(',')}${rejectClaimDetail ? ` · ${rejectClaimDetail}` : ''})`)
-                send(socket, { type: 'chat.error', code: 'unsafe_model_output', request_id: requestId })
+                this._sendForTask(task, socket, { type: 'chat.error', code: 'unsafe_model_output', request_id: requestId })
                 return
             }
             const output = responseAudit.webEvidenceGuardFailure
@@ -6190,7 +6347,7 @@ ${imageHistorySuffix}` : userDisplayText)
                 : (hitTokenLimit ? `${output}\n\n（回复触及输出长度上限，可能未说完）` : output)
             stageStartedAt = Date.now()
             await this.accountStore.withSession(session.sessionId, session.tokenVersion, session.account.qqUserId, async current => {
-                if (signal.aborted || socket.readyState !== 1) return
+                if (signal.aborted) return
                 task.phase = 'committing'
                 const safeModelId = sanitizeMobileModelId(result.modelId)
                 const todayDate = getTodayDateStr()
@@ -6262,7 +6419,7 @@ ${imageHistorySuffix}` : userDisplayText)
                 })
                 await this.conversationManager.appendUserHistory(owner, turns)
                 logMobileStage(traceId, 'mobile_memory_save', stageStartedAt, `turns=${turns.length}, output_chars=${boundedOutput.length}, saved_user_images=${savedUserImages.length}, saved_assistant_images=${savedAssistantImages.length}`)
-                const delivered = send(socket, {
+                const delivered = this._sendForTask(task, socket, {
                     type: 'chat.done', request_id: requestId, text: boundedOutput, format: 'markdown', saved: true, date: todayDate,
                     created_at_ms: completedAt,
                     ...(outputTruncated ? { truncated: true } : {}),
@@ -6284,7 +6441,9 @@ ${imageHistorySuffix}` : userDisplayText)
                     const chatImages = (images.length > 0 || savedAssistantImages.length > 0) ? ` · 图=${images.length}→${savedAssistantImages.length}` : ''
                     logger.info(`[AN0] ✔ 回复完成 | ${(elapsedMs / 1000).toFixed(2)}s · ${modelInfo}${chatTokens}${chatImages}\n└─ 输出: ${formatLogPreview(boundedOutput)}`)
                 } else {
-                    logger.warn(`[AI-Plugin] 移动端回复发送失败: request=${traceId}, output_chars=${boundedOutput.length}`)
+                    const chatTokens = (inputTokens !== null || outputTokens !== null) ? ` · tokens=${inputTokens ?? '?'}→${outputTokens ?? '?'}${usageIncomplete ? '(部分)' : ''}` : ''
+                    const chatImages = (images.length > 0 || savedAssistantImages.length > 0) ? ` · 图=${images.length}→${savedAssistantImages.length}` : ''
+                    logger.info(`[AN0] ✔ 回复已落盘（连接已断开，重连后可同步历史） | ${(elapsedMs / 1000).toFixed(2)}s · ${modelInfo}${chatTokens}${chatImages}\n└─ 输出: ${formatLogPreview(boundedOutput)}`)
                 }
             })
             if (task.phase === 'committing') void this._advanceSummary(owner, traceId)
@@ -6293,7 +6452,7 @@ ${imageHistorySuffix}` : userDisplayText)
                 const code = error instanceof MobileAccountError ? error.code : task.phase === 'committing' ? 'memory_save_failed' : 'request_failed'
                 logger.error(`[AN0] ✖ 请求失败 | phase=${task.phase} · code=${code} · ${((Date.now() - requestStartedAt) / 1000).toFixed(2)}s · ${mobileErrorDiagnostic(error)}`)
             }
-            if (!signal.aborted) send(socket, { type: 'chat.error', request_id: requestId,
+            if (!signal.aborted) this._sendForTask(task, socket, { type: 'chat.error', request_id: requestId,
                 code: error instanceof MobileAccountError ? error.code : task.phase === 'committing' ? 'memory_save_failed' : 'request_failed',
                 message: '本次请求未完成，请重试；若会话失效请重新登录。' })
         }
@@ -6318,7 +6477,7 @@ ${imageHistorySuffix}` : userDisplayText)
         const now = Date.now()
         for (const [socket, state] of this.connectionStates) {
             const isAuth = Boolean(state.session)
-            const maxMissedPings = isAuth ? 20 : 2
+            const maxMissedPings = isAuth ? 40 : 2
             const maxIdleMs = isAuth ? 30 * 60 * 1000 : 5 * 60 * 1000
             if (!state.alive) {
                 state.missedPings = (state.missedPings || 0) + 1
@@ -6330,7 +6489,8 @@ ${imageHistorySuffix}` : userDisplayText)
                 continue
             }
             state.alive = false
-            if (state.missedPings === 0 || !isAuth || state.missedPings % 3 === 0) {
+            const hasInFlight = state.activeRequests.size > 0
+            if (hasInFlight || state.missedPings === 0 || !isAuth || state.missedPings % 3 === 0) {
                 try { socket.ping() } catch { socket.terminate(); continue }
             }
             if (state.session) {
@@ -6350,6 +6510,7 @@ ${imageHistorySuffix}` : userDisplayText)
             const frameQueues = [...this.connectionStates.values()].map(state => state.queue)
             clearInterval(this.heartbeatTimer)
             if (this.onAccessKeyChanged) this.accountStore?.off('server-access-changed', this.onAccessKeyChanged)
+            this._abortDetachedTasks()
             for (const activeTest of this.activeModelTests.values()) activeTest.controller.abort()
             for (const [socket, state] of this.connectionStates) {
                 for (const task of state.activeRequests.values()) task.controller.abort()
