@@ -6,7 +6,7 @@ globalThis.logger = globalThis.logger || { info() {}, debug() {}, warn() {}, err
 
 const { AiClient } = await import('../client/AiClient.js')
 const { APPLICATION_SECURITY_INSTRUCTION } = await import('../utils/prompt_security.js')
-const { buildFinalAnswerRetryInstruction, hasLeakedInternalAnalysis, hasLeakedToolCallProtocol, hasUnsupportedUserProfileClaim, sanitizeUserFacingOutput } = await import('../utils/model_output.js')
+const { buildFinalAnswerRetryInstruction, formatUnsupportedProfileClaimLogDetail, hasLeakedInternalAnalysis, hasLeakedToolCallProtocol, hasUnsupportedUserProfileClaim, inspectUnsupportedUserProfileClaim, sanitizeUserFacingOutput } = await import('../utils/model_output.js')
 const { buildUserProfilePrompt } = await import('../utils/user_profile.js')
 const { Config } = await import('../utils/config.js')
 const previousPrompts = Config.Prompts
@@ -120,5 +120,16 @@ assert.equal(hasUnsupportedUserProfileClaim('我目前尚未把这条纠正写�
 assert.equal(hasUnsupportedUserProfileClaim('这是你当前个人档案里的内容：\n- 手机：小米13Pro', { hasSuccessfulProfileUpdate: false }), false)
 assert.equal(hasUnsupportedUserProfileClaim('如果你问我能不能更新个人档案，只要你明确告诉我需要修改什么，我就能调用工具帮你改。', { hasSuccessfulProfileUpdate: false }), false)
 assert.equal(hasUnsupportedUserProfileClaim('虽然前面还没来得及改，但我已经把你的偏好写入个人档案了。', { hasSuccessfulProfileUpdate: false }), true)
+assert.equal(hasUnsupportedUserProfileClaim('目前系统里已经记录的个人档案如下：\n- 手机：小米 13 Pro\n如果你发现哪里不对，随时告诉我，我帮你更新个人档案！', { hasSuccessfulProfileUpdate: false }), false)
+assert.equal(hasUnsupportedUserProfileClaim('你的个人档案里已经保存了这些信息：\n- 系统：澎湃OS 4\n如果觉得有需要补充或修改的地方，告诉我，我会帮你更新个人档案。', { hasSuccessfulProfileUpdate: false }), false)
+assert.equal(hasUnsupportedUserProfileClaim('这些信息目前已经归档在你的长期记忆里，需要调整的话直接告诉我，我帮你记录到个人档案里。', { hasSuccessfulProfileUpdate: false }), false)
+assert.equal(hasUnsupportedUserProfileClaim('你当前档案原本没写这个，不过我刚刚已经帮你补充进档案里了。', { hasSuccessfulProfileUpdate: false }), true)
+assert.equal(hasUnsupportedUserProfileClaim('如果哪里不对告诉我，但我已经替你把设备信息写入个人档案了。', { hasSuccessfulProfileUpdate: false }), true)
+const profileClaimDetail = inspectUnsupportedUserProfileClaim('已经替你把设备信息修正到个人档案里啦。', { hasSuccessfulProfileUpdate: false })
+assert.equal(profileClaimDetail.flagged, true)
+assert.equal(profileClaimDetail.rule, 'profileCompletedWrite')
+assert.match(formatUnsupportedProfileClaimLogDetail(profileClaimDetail), /profile_rule=profileCompletedWrite/)
+assert.match(buildFinalAnswerRetryInstruction({ unsupportedProfileClaim: true, shouldAuditProfileUpdate: false }), /直接展示当前上下文中已提供的档案内容/)
+assert.match(buildFinalAnswerRetryInstruction({ unsupportedProfileClaim: true, shouldAuditProfileUpdate: true }), /本轮尚未写入或更新数据库/)
 
 console.log('Prompt security eval: system boundary, channel persona, Markdown preservation and final-output leakage checks passed.')

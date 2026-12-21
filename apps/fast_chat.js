@@ -22,7 +22,7 @@ import { loadUserMemoryContext, compactConversationHistory, stripMediaPartsFromH
 import { detectToolIntentFamilies, extractUrlsFromText, filterToolCallsByIntent, hasExplicitDrawIntent, hasExplicitFileSendIntent, hasExplicitGroupChatDigestIntent, hasExplicitMemorySearchIntent, hasExplicitUserProfileUpdateIntent, inferAutonomousUserProfileUpdate, parseGroupChatDigestRequest, parseMemorySearchRequest, parseNamedGroupChatContextRequest, parseRecentGroupChatFollowupRequest, parseWebSearchRequest, parseWorkspaceSurveyRequest, selectToolCandidates, shouldSemanticallyValidateToolCandidates } from '../utils/tool_intent.js'
 import { resolveGroupOperatorRole, toolRegistry } from '../tools/index.js'
 import { relayImagesToVision } from '../tools/vision_relay.js'
-import { buildFinalAnswerRetryInstruction, formatUnsupportedToolClaimLogDetail, hasLeakedInternalAnalysis, hasLeakedToolCallProtocol, hasUnsupportedUserProfileClaim, inspectUnsupportedToolResultClaim, isPlanOnlyResponse, sanitizeUserFacingOutput, shouldAuditUnsupportedToolClaim } from '../utils/model_output.js'
+import { buildFinalAnswerRetryInstruction, formatUnsupportedProfileClaimLogDetail, formatUnsupportedToolClaimLogDetail, hasLeakedInternalAnalysis, hasLeakedToolCallProtocol, inspectUnsupportedToolResultClaim, inspectUnsupportedUserProfileClaim, isPlanOnlyResponse, sanitizeUserFacingOutput, shouldAuditUnsupportedToolClaim } from '../utils/model_output.js'
 import { formatToolProtocol } from '../utils/tool_result.js'
 import { buildAgentRoundFingerprint, createAgentBudget, createAgentTelemetry, getAgentBudgetSnapshot, getAgentTelemetrySnapshot, isUnfulfilledImageSearch, resolveAgentRoundCompletion, shouldContinueAgentRound, shouldStopRepeatedImageSearch, updateAgentStagnationState } from '../utils/agent_runtime.js'
 import { findPendingWorkspaceVerification, resolvePersistedAgentStatus } from '../utils/agent_completion.js'
@@ -2384,17 +2384,22 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
         let unsupportedToolClaim = unsupportedToolClaimDetail.flagged
         let leakedToolCallProtocol = hasLeakedToolCallProtocol(replyText)
         let leakedInternalAnalysis = hasLeakedInternalAnalysis(result.data)
-        let unsupportedProfileClaim = hasUnsupportedUserProfileClaim(replyText, {
+        const shouldAuditProfileUpdate = hasExplicitUserProfileUpdateIntent(toolRoutingText) || Boolean(autonomousProfile)
+        let unsupportedProfileClaimDetail = inspectUnsupportedUserProfileClaim(replyText, {
             hasSuccessfulProfileUpdate,
-            shouldAuditProfileUpdate: hasExplicitUserProfileUpdateIntent(toolRoutingText) || Boolean(autonomousProfile)
+            shouldAuditProfileUpdate
         })
+        let unsupportedProfileClaim = unsupportedProfileClaimDetail.flagged
         let webEvidenceGuard = webResearchUsed
             ? evaluateWebEvidenceReplyGuard(replyText, toolRoutingText, webEvidenceState, webResearchRequirements)
             : { failed: false }
         let webEvidenceGuardFailure = webEvidenceGuard.failed === true
         if (!replyText || isPlanOnlyResponse(replyText) || leakedToolCallProtocol || leakedInternalAnalysis || unsupportedToolClaim || unsupportedProfileClaim || webEvidenceGuardFailure) {
             const claimDetailLog = (!leakedToolCallProtocol && !leakedInternalAnalysis)
-                ? formatUnsupportedToolClaimLogDetail(unsupportedToolClaimDetail)
+                ? [
+                    formatUnsupportedToolClaimLogDetail(unsupportedToolClaimDetail),
+                    formatUnsupportedProfileClaimLogDetail(unsupportedProfileClaimDetail)
+                ].filter(Boolean).join(' · ')
                 : ''
             logger.warn(leakedInternalAnalysis
                 ? '[AI-Plugin] [畅聊] 最终回复检测到非面向用户的分析草稿，触发一次纠正重试'
@@ -2414,6 +2419,7 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
                                 unsupportedToolClaim,
                                 unsupportedToolClaimDetail,
                                 unsupportedProfileClaim,
+                                shouldAuditProfileUpdate,
                                 planOnlyResponse: isPlanOnlyResponse(replyText),
                                 emptyResponse: !replyText
                             }) + (webEvidenceGuardFailure ? `\n${buildWebEvidenceCorrectionHint(webEvidenceGuard)}` : '')
@@ -2435,10 +2441,11 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
                     })
                     : { flagged: false, rule: null, match: '' }
                 unsupportedToolClaim = unsupportedToolClaimDetail.flagged
-                unsupportedProfileClaim = hasUnsupportedUserProfileClaim(replyText, {
+                unsupportedProfileClaimDetail = inspectUnsupportedUserProfileClaim(replyText, {
                     hasSuccessfulProfileUpdate,
-                    shouldAuditProfileUpdate: hasExplicitUserProfileUpdateIntent(toolRoutingText) || Boolean(autonomousProfile)
+                    shouldAuditProfileUpdate
                 })
+                unsupportedProfileClaim = unsupportedProfileClaimDetail.flagged
                 webEvidenceGuard = webResearchUsed
                     ? evaluateWebEvidenceReplyGuard(replyText, toolRoutingText, webEvidenceState, webResearchRequirements)
                     : { failed: false }
@@ -2447,7 +2454,10 @@ ${normalized.nickname}(${normalized.userId}): ${triggerText}${normalized.aliasCa
         }
         if (!replyText || isPlanOnlyResponse(replyText) || leakedToolCallProtocol || leakedInternalAnalysis || unsupportedToolClaim || unsupportedProfileClaim || webEvidenceGuardFailure) {
             const finalClaimDetailLog = (!leakedToolCallProtocol && !leakedInternalAnalysis)
-                ? formatUnsupportedToolClaimLogDetail(unsupportedToolClaimDetail)
+                ? [
+                    formatUnsupportedToolClaimLogDetail(unsupportedToolClaimDetail),
+                    formatUnsupportedProfileClaimLogDetail(unsupportedProfileClaimDetail)
+                ].filter(Boolean).join(' · ')
                 : ''
             logger.warn(`[AI-Plugin] [畅聊] 最终回复纠正失败，使用安全提示替代无依据的完成声明${finalClaimDetailLog ? ` (${finalClaimDetailLog})` : ''}`)
             const internalAnalysisOnly = leakedInternalAnalysis && !leakedToolCallProtocol && !unsupportedToolClaim && !unsupportedProfileClaim && !webEvidenceGuardFailure && !isPlanOnlyResponse(replyText) && Boolean(replyText)

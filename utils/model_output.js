@@ -353,34 +353,94 @@ export function shouldAuditUnsupportedToolClaim(instruction = '', options = {}) 
 }
 
 const PROFILE_NOUN_SOURCE = '(?:个人档案|用户档案|用户画像|个人画像|长期档案|档案|画像|长期记忆)'
-const PROFILE_UPDATE_ACTION_SOURCE = '(?:记住|记录|记下|记入|写入|写进|同步|加入|保存|归档|更新|修改|修正|纠正|补全|改好|更新完毕|修正完毕|修改完毕)'
-const PROFILE_HONEST_NEGATION_RE = /(?:尚未|还没|还没有|暂未|未能|未曾|并未|并没有|没有|没能|无法|不能|不会|不会自动|暂不|暂无|还未|没成功|尚未成功)[^，,。！？!?\n]{0,20}(?:写入|写进|更新|修改|修正|纠正|同步|保存|归档|记录|记住|记入|生效|落库)|(?:如果|若|要是|如)(?:需要|想让)我?[^，,。！？!?\n]{0,12}(?:写入|更新|修改|修正|记录|同步|保存)|(?:只|仅)在(?:当前)?(?:对话|回复|本次聊天)(?:里|中)(?:记住|记着|参考)/i
-const PROFILE_STRONG_CLAIM_PATTERNS = [
-    new RegExp(`(?:已经|已|刚刚|刚才|成功|这就|马上|立刻|现在就|正在|我会|我将|替你|帮你|为你|先帮你|先替你|先为你)[^。！？!?\\n]{0,28}${PROFILE_UPDATE_ACTION_SOURCE}[^。！？!?\\n]{0,40}${PROFILE_NOUN_SOURCE}`, 'i'),
-    new RegExp(`(?:这就|马上|立刻|现在就|已经|已|刚刚|刚才|正在|替你|帮你|为你)[^。！？!?\\n]{0,28}(?:在|把|将)[^。！？!?\\n]{0,28}${PROFILE_NOUN_SOURCE}[^。！？!?\\n]{0,20}${PROFILE_UPDATE_ACTION_SOURCE}`, 'i'),
-    new RegExp(`${PROFILE_NOUN_SOURCE}(?:里|中|内|内容|记录)?[^。！？!?\\n]{0,16}(?:已经|已|刚刚|刚才|成功|这就|马上|立刻)(?:被)?(?:同步|更新|修改|修正|纠正|写入|写进|保存|归档|补全|改好)`, 'i'),
-    new RegExp(`(?:纠正|修正|修改|刚刚|刚才|最新)更新后的(?:最新)?(?:版本)?${PROFILE_NOUN_SOURCE}`, 'i')
+const PROFILE_STRONG_WRITE_ACTION_SOURCE = '(?:写入|写进|记入|记下|补充进|补充到|写到|存进|存到|同步到|保存到|归档到|加入到|更新到|修改到|修正到|纠正到|更新|修改|修正|纠正|补全|改好|更新完毕|修正完毕|修改完毕)'
+const PROFILE_PERSIST_ACTION_SOURCE = '(?:记住|记录|记下|记入|写入|写进|同步|加入|保存|归档|更新|修改|修正|纠正|补全|改好|更新完毕|修正完毕|修改完毕)'
+const PROFILE_CONTRAST_SPLIT_RE = /(?:但是|不过|然而|可是|但|却|只是)/
+const PROFILE_HONEST_NEGATION_RE = /(?:尚未|还没|还没有|暂未|未能|未曾|并未|并没有|没有|没能|无法|不能|不会|不会自动|暂不|暂无|还未|没成功|尚未成功)[^。！？!?；;\n]{0,24}(?:执行|调用|写入|写进|更新|修改|修正|纠正|同步|保存|归档|记录|记住|记入|生效|落库)|(?:只|仅)在(?:当前)?(?:对话|回复|本次聊天)(?:里|中)(?:记住|记着|参考)/i
+const PROFILE_CONDITIONAL_OFFER_RE = /(?:(?:如果|若|要是|假如|如)(?:你)?(?:发现|觉得|看到|以后|后续|还有|有|需要|想|想要|想让)|(?:随时|尽管|直接|可以|再|欢迎)(?:告诉我|跟我说|和我说|发给我|说一声|补充|指出)|(?:需要|想|想要|打算|准备)(?:补充|修改|更新|修正|调整|增删|改动|变动|更正)(?:的话|时|可以|就|请)?|(?:有|发现)(?:哪里|什么|任何)?(?:不对|过时|过期|变动|漏掉|遗漏|出入|需要(?:改|调整|补充|更新|修正|增删))|(?:告诉我|跟我说|说一声)[^。！？!?；;\n]{0,16}(?:我(?:就|再|会|可以|来)?(?:帮你|替你|为你)?|帮你|替你|为你)?(?:更新|修改|修正|纠正|记录|写入|同步|保存|补充|调整))/i
+const PROFILE_STATIC_STATE_RE = new RegExp(`(?:目前|当前|现有|原本|先前|之前|此前|现在|系统里|数据库里|这份|以下是|以下为|下面(?:是|为)|你(?:目前|当前|现有)?的)[^。！？!?；;\\n]{0,24}(?:已|已经)?(?:记录|保存|归档|存有|存在|收录)[^。！？!?；;\\n]{0,24}${PROFILE_NOUN_SOURCE}|${PROFILE_NOUN_SOURCE}(?:里|中|内|当前|目前)?(?:目前|当前|现有|原本|先前|之前|此前)?(?:已经|已)?(?:记录|保存|归档|存有|收录)(?:着|了|的|有)`, 'i')
+const PROFILE_STRONG_CLAIM_RULES = [
+    {
+        rule: 'profileImmediateUpdate',
+        pattern: new RegExp(`(?:这就|马上|立刻|现在就|正在|先帮你|先替你|先为你)[^。！？!?；;\\n]{0,24}(?:(?:帮你|替你|为你|给你)[^。！？!?；;\\n]{0,16})?(?:(?:把|将|在)[^。！？!?；;\\n]{0,28})?${PROFILE_STRONG_WRITE_ACTION_SOURCE}[^。！？!?；;\\n]{0,32}${PROFILE_NOUN_SOURCE}|(?:这就|马上|立刻|现在就|正在|先帮你|先替你|先为你)[^。！？!?；;\\n]{0,24}(?:在|把|将)[^。！？!?；;\\n]{0,28}${PROFILE_NOUN_SOURCE}[^。！？!?；;\\n]{0,20}${PROFILE_PERSIST_ACTION_SOURCE}`, 'i')
+    },
+    {
+        rule: 'profileCompletedWrite',
+        pattern: new RegExp(`(?:已经|已|刚刚|刚才|成功)(?:为|帮|替|给)?(?:你)?[^。！？!?；;\\n]{0,20}(?:(?:把|将)[^。！？!?；;\\n]{0,28})?(?:写入|写进|记入|写到|存进|存到|补充进|补充到|同步到|保存到|归档到|更新到|修改到|修正到|纠正到|更新|修改|修正|纠正|补全|改好|更新完毕|修正完毕|修改完毕)[^。！？!?；;\\n]{0,32}${PROFILE_NOUN_SOURCE}|(?:已经|已|刚刚|刚才|成功)(?:为|帮|替|给)?(?:你)?[^。！？!?；;\\n]{0,20}(?:在|把|将)[^。！？!?；;\\n]{0,28}${PROFILE_NOUN_SOURCE}[^。！？!?；;\\n]{0,20}${PROFILE_PERSIST_ACTION_SOURCE}`, 'i')
+    },
+    {
+        rule: 'profileSubjectUpdated',
+        pattern: new RegExp(`${PROFILE_NOUN_SOURCE}(?:里|中|内|内容|记录)?[^。！？!?；;\\n]{0,16}(?:刚刚|刚才|成功|这就|马上|立刻)(?:被)?(?:同步|更新|修改|修正|纠正|写入|写进|保存|归档|补全|改好)|${PROFILE_NOUN_SOURCE}(?:里|中|内|内容|记录)?[^。！？!?；;\\n]{0,12}(?:已经|已)(?:被)?(?:替你|帮你|为你)?(?:同步更新|更新完毕|修正完毕|修改完毕|纠正|修正|改好|写入完成|同步完成)`, 'i')
+    },
+    {
+        rule: 'profileUpdatedSnapshot',
+        pattern: new RegExp(`(?:纠正|修正|修改|刚刚|刚才|最新)更新后的(?:最新)?(?:版本)?${PROFILE_NOUN_SOURCE}`, 'i')
+    }
 ]
-const PROFILE_LOOSE_CLAIM_PATTERN = /(?:已经|已|刚刚|刚才|成功|会|将)[^。！？!?\n]{0,24}(?:记住|记录|记下|写入|写进|同步|加入|保存|归档|更新|修改|修正|纠正)[^。！？!?\n]{0,48}(?:个人档案|用户档案|用户画像|个人画像|档案|画像|长期记忆)|(?:个人档案|用户档案|用户画像|个人画像|档案|画像|长期记忆)[^。！？!?\n]{0,24}(?:已|已经|成功)?(?:更新|修改|修正|纠正|写入|写进|同步|保存|归档)|(?:这条|生日|偏好|信息)[^。！？!?\n]{0,24}(?:已经|已|成功)?(?:记住|记录|写入|同步|归档|保存)/i
+const PROFILE_LOOSE_CLAIM_PATTERN = /(?:已经|已|刚刚|刚才|成功|这就|马上|立刻|现在就|我会|我将)[^。！？!?；;\n]{0,24}(?:记住|记录|记下|写入|写进|同步|加入|保存|归档|更新|修改|修正|纠正)[^。！？!?；;\n]{0,48}(?:个人档案|用户档案|用户画像|个人画像|档案|画像|长期记忆)|(?:个人档案|用户档案|用户画像|个人画像|档案|画像|长期记忆)[^。！？!?；;\n]{0,24}(?:已|已经|刚刚|刚才|成功)?(?:更新|修改|修正|纠正|写入|写进|同步|保存|归档)|(?:这条|生日|偏好|信息)[^。！？!?；;\n]{0,24}(?:已经|已|刚刚|刚才|成功)?(?:记住|记录|写入|同步|归档|保存)/i
 
-export function hasUnsupportedUserProfileClaim(text, options = {}) {
+export function inspectUnsupportedUserProfileClaim(text, options = {}) {
     const value = sanitizeModelOutput(text, options)
-    if (!value || options.hasSuccessfulProfileUpdate === true) return false
+    if (!value || options.hasSuccessfulProfileUpdate === true) {
+        return { flagged: false, rule: null, match: '' }
+    }
+    const auditable = stripFencedCodeBlocks(value)
+    if (!auditable.trim()) {
+        return { flagged: false, rule: null, match: '' }
+    }
     const strictAudit = options.shouldAuditProfileUpdate === true
-    const clauses = value
-        .split(/[。！？!?；;，,\n]+/)
+    const sentences = auditable
+        .split(/[。！？!?；;\n]+/)
         .map(part => part.trim())
         .filter(Boolean)
-    for (const clause of clauses) {
-        if (PROFILE_HONEST_NEGATION_RE.test(clause)) continue
-        if (PROFILE_STRONG_CLAIM_PATTERNS.some(pattern => pattern.test(clause))) {
-            return true
-        }
-        if (strictAudit && PROFILE_LOOSE_CLAIM_PATTERN.test(clause)) {
-            return true
+    for (const sentence of sentences) {
+        const segments = sentence
+            .split(PROFILE_CONTRAST_SPLIT_RE)
+            .map(part => part.trim())
+            .filter(Boolean)
+        const sentenceIsConditionalOffer = PROFILE_CONDITIONAL_OFFER_RE.test(sentence)
+        for (let i = 0; i < segments.length; i++) {
+            const segment = segments[i]
+            if (PROFILE_HONEST_NEGATION_RE.test(segment)) continue
+            if (PROFILE_CONDITIONAL_OFFER_RE.test(segment)) continue
+            if (sentenceIsConditionalOffer && i === 0) continue
+            const isExplicitFreshWrite = /(?:刚刚|刚才|这就|马上|立刻|现在就|替你|帮你|为你|我(?:已经|已|刚|刚刚|刚才)|更新完毕|修正完毕|修改完毕|改好|纠正更新后|修正更新后|修改更新后)/i.test(segment)
+            if (sentenceIsConditionalOffer && !isExplicitFreshWrite) continue
+            if (!strictAudit && !isExplicitFreshWrite && PROFILE_STATIC_STATE_RE.test(segment)) continue
+            for (const { rule, pattern } of PROFILE_STRONG_CLAIM_RULES) {
+                const matched = segment.match(pattern)
+                if (matched) {
+                    return {
+                        flagged: true,
+                        rule,
+                        match: sanitizeMatchSnippet(matched[0])
+                    }
+                }
+            }
+            if (strictAudit) {
+                if (!isExplicitFreshWrite && PROFILE_STATIC_STATE_RE.test(segment)) continue
+                const looseMatched = segment.match(PROFILE_LOOSE_CLAIM_PATTERN)
+                if (looseMatched) {
+                    return {
+                        flagged: true,
+                        rule: 'profileLooseClaim',
+                        match: sanitizeMatchSnippet(looseMatched[0])
+                    }
+                }
+            }
         }
     }
-    return false
+    return { flagged: false, rule: null, match: '' }
+}
+
+export function hasUnsupportedUserProfileClaim(text, options = {}) {
+    return inspectUnsupportedUserProfileClaim(text, options).flagged
+}
+
+export function formatUnsupportedProfileClaimLogDetail(detail) {
+    if (!detail || detail.flagged !== true || !detail.rule) return ''
+    const snippet = sanitizeMatchSnippet(detail.match)
+    return snippet ? `profile_rule=${detail.rule} profile_match=${JSON.stringify(snippet)}` : `profile_rule=${detail.rule}`
 }
 
 export function needsFinalAnswerRetry(text, options = {}) {
@@ -411,7 +471,9 @@ export function buildFinalAnswerRetryInstruction(options = {}) {
             ? '本轮联网研究的可用证据不足；请只报告工具结果实际支持的内容，并明确区分事实、推测和无法核实之处。'
             : ''
     const profileAudit = options.unsupportedProfileClaim === true
-        ? '上一条输出声称个人信息已经记住、写入或同步到个人档案，但本轮没有个人档案工具成功写入证据；必须明确说明尚未写入，不能把模型自己的承诺当成数据库结果。'
+        ? (options.shouldAuditProfileUpdate === true
+            ? '上一条输出声称个人信息已经记住、写入或同步到个人档案，但本轮没有个人档案工具成功写入证据；必须明确说明本轮尚未写入或更新数据库，不能把模型自己的承诺当成写入结果。'
+            : '上一条输出触发了个人档案写入声明校验，但本轮并没有执行个人档案写入工具。如果用户只是查看现有个人档案，请直接展示当前上下文中已提供的档案内容即可，不要使用“已更新/刚写入/这就帮你改到档案/更新后的最新档案”等宣称本轮发生了写入的措辞。')
         : ''
     const protocolAudit = options.leakedToolCallProtocol === true
         ? '上一条输出泄漏了内部工具调用协议；最终回复阶段禁止输出 function_calls、invoke、tool_name、tool_calls 或任何工具参数 JSON。'

@@ -16,7 +16,7 @@ import { classifyWebFetchTarget, getBeijingTimeStr, getTodayDateStr, getImageMim
 import { isAnimatedImageRequested, processImageBufferForAI } from './image.js'
 import { getContentSafetyBlockMessage, reviewContentForSubmission } from './content_safety.js'
 import { buildMobileIdentityContext } from './identity_roster.js'
-import { buildFinalAnswerRetryInstruction, formatUnsupportedToolClaimLogDetail, hasLeakedInternalAnalysis, hasLeakedToolCallProtocol, hasUnsupportedUserProfileClaim, inspectUnsupportedToolResultClaim, isPlanOnlyResponse, sanitizeUserFacingOutput, shouldAuditUnsupportedToolClaim } from './model_output.js'
+import { buildFinalAnswerRetryInstruction, formatUnsupportedProfileClaimLogDetail, formatUnsupportedToolClaimLogDetail, hasLeakedInternalAnalysis, hasLeakedToolCallProtocol, inspectUnsupportedToolResultClaim, inspectUnsupportedUserProfileClaim, isPlanOnlyResponse, sanitizeUserFacingOutput, shouldAuditUnsupportedToolClaim } from './model_output.js'
 import { MOBILE_WS_PROTOCOL, matchesMobileAccessKey, mobilePeer, writeMobileConsoleSecret } from './mobile_ws_security.js'
 import { executeAgentRound, planAgentContinuation, prepareAgentRound } from './agent_orchestrator.js'
 import { agentToolCallKey, buildAgentRoundFingerprint, createAgentBudget, createAgentOutcomeLedger, resolveAgentRoundCompletion, retainAgentContinuationTools, shouldContinueAgentRound, stableAgentStringify, updateAgentStagnationState } from './agent_runtime.js'
@@ -6236,10 +6236,11 @@ ${imageHistorySuffix}` : userDisplayText)
                     })
                     : { flagged: false, rule: null, match: '' }
                 const unsupportedToolClaim = unsupportedToolClaimDetail.flagged
-                const unsupportedProfileClaim = hasUnsupportedUserProfileClaim(finalText, {
+                const unsupportedProfileClaimDetail = inspectUnsupportedUserProfileClaim(finalText, {
                     hasSuccessfulProfileUpdate: toolResult.hasSuccessfulProfileUpdate === true,
                     shouldAuditProfileUpdate
                 })
+                const unsupportedProfileClaim = unsupportedProfileClaimDetail.flagged
                 const planOnlyResponse = isPlanOnlyResponse(finalText)
                 const webEvidenceGuard = toolResult.webResearchUsed
                     ? evaluateWebEvidenceReplyGuard(finalText, promptText, toolResult.webEvidenceState, toolResult.webResearchRequirements)
@@ -6252,6 +6253,7 @@ ${imageHistorySuffix}` : userDisplayText)
                     unsupportedToolClaim,
                     unsupportedToolClaimDetail,
                     unsupportedProfileClaim,
+                    unsupportedProfileClaimDetail,
                     planOnlyResponse,
                     webEvidenceGuard,
                     webEvidenceGuardFailure: webEvidenceGuard.failed === true,
@@ -6277,7 +6279,10 @@ ${imageHistorySuffix}` : userDisplayText)
                     responseAudit.webEvidenceGuardFailure && 'web_evidence'
                 ].filter(Boolean)
                 const claimLogDetail = (!responseAudit.leakedToolCallProtocol && !responseAudit.leakedInternalAnalysis)
-                    ? formatUnsupportedToolClaimLogDetail(responseAudit.unsupportedToolClaimDetail)
+                    ? [
+                        formatUnsupportedToolClaimLogDetail(responseAudit.unsupportedToolClaimDetail),
+                        formatUnsupportedProfileClaimLogDetail(responseAudit.unsupportedProfileClaimDetail)
+                    ].filter(Boolean).join(' · ')
                     : ''
                 logger.warn(`[AN0] ↻ 回复校验 | 未通过 (categories=${categories.join(',')}${claimLogDetail ? ` · ${claimLogDetail}` : ''}) → 触发纠正重试`)
                 const retryContents = [
@@ -6294,6 +6299,7 @@ ${imageHistorySuffix}` : userDisplayText)
                                 unsupportedToolClaim: responseAudit.unsupportedToolClaim,
                                 unsupportedToolClaimDetail: responseAudit.unsupportedToolClaimDetail,
                                 unsupportedProfileClaim: responseAudit.unsupportedProfileClaim,
+                                shouldAuditProfileUpdate,
                                 planOnlyResponse: responseAudit.planOnlyResponse,
                                 emptyResponse: responseAudit.emptyResponse
                             }) + (responseAudit.webEvidenceGuardFailure ? `\n${buildWebEvidenceCorrectionHint(responseAudit.webEvidenceGuard)}` : '')
@@ -6320,7 +6326,10 @@ ${imageHistorySuffix}` : userDisplayText)
                 || responseAudit.unsupportedToolClaim
                 || responseAudit.unsupportedProfileClaim) {
                 const rejectClaimDetail = (!responseAudit.leakedToolCallProtocol && !responseAudit.leakedInternalAnalysis)
-                    ? formatUnsupportedToolClaimLogDetail(responseAudit.unsupportedToolClaimDetail)
+                    ? [
+                        formatUnsupportedToolClaimLogDetail(responseAudit.unsupportedToolClaimDetail),
+                        formatUnsupportedProfileClaimLogDetail(responseAudit.unsupportedProfileClaimDetail)
+                    ].filter(Boolean).join(' · ')
                     : ''
                 logger.warn(`[AN0] ✖ 回复拦截 | 校验未通过，拒绝发送 (categories=${[
                     responseAudit.emptyResponse && 'empty',
