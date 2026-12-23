@@ -53,6 +53,7 @@ function qqOf(value) {
 }
 const deviceOf = value => typeof value === 'string' ? value.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 80) : ''
 const inviteNoteOf = value => typeof value === 'string' ? value.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 40) : ''
+const clientVersionOf = value => typeof value === 'string' ? value.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 64) : ''
 const validToken = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value)
 function generateInviteCode() {
     const bytes = randomBytes(12)
@@ -122,7 +123,7 @@ export class MobileAccountStore extends EventEmitter {
                 account_id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 password_salt TEXT NOT NULL, password_hash TEXT NOT NULL,
                 password_kdf TEXT NOT NULL DEFAULT 'scrypt-v2',
-                created_at INTEGER NOT NULL, last_seen_at INTEGER, disabled_at INTEGER
+                created_at INTEGER NOT NULL, last_seen_at INTEGER, last_client_version TEXT NOT NULL DEFAULT '', disabled_at INTEGER
             );
             CREATE TABLE IF NOT EXISTS mobile_account_sessions (
                 session_id TEXT PRIMARY KEY,
@@ -222,6 +223,9 @@ export class MobileAccountStore extends EventEmitter {
         }
         if (!accountColumns.some(row => row.name === 'last_seen_at')) {
             await this._exec('ALTER TABLE mobile_accounts ADD COLUMN last_seen_at INTEGER')
+        }
+        if (!accountColumns.some(row => row.name === 'last_client_version')) {
+            await this._exec("ALTER TABLE mobile_accounts ADD COLUMN last_client_version TEXT NOT NULL DEFAULT ''")
         }
         const inviteColumns = await this._all('PRAGMA table_info(mobile_registration_invites)')
         if (!inviteColumns.some(row => row.name === 'bound_qq_user_id')) {
@@ -419,15 +423,21 @@ export class MobileAccountStore extends EventEmitter {
             })
         })
     }
-    touchAccountLastSeen(accountId, timestamp = this.clock()) {
+    touchAccountLastSeen(accountId, timestamp = this.clock(), clientVersion = '') {
         const id = String(accountId ?? '').trim().toLowerCase()
         if (!/^[0-9a-f-]{36}$/i.test(id)) return Promise.resolve(false)
         const ts = Number.isFinite(timestamp) && timestamp > 0 ? Math.floor(timestamp) : this.clock()
+        const version = clientVersionOf(clientVersion)
         return this._op(async () => {
-            const res = await this._run(
-                'UPDATE mobile_accounts SET last_seen_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < ? THEN ? ELSE last_seen_at END WHERE account_id = ?',
-                [ts, ts, id]
-            )
+            const res = version
+                ? await this._run(
+                    'UPDATE mobile_accounts SET last_seen_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < ? THEN ? ELSE last_seen_at END, last_client_version = ? WHERE account_id = ?',
+                    [ts, ts, version, id]
+                )
+                : await this._run(
+                    'UPDATE mobile_accounts SET last_seen_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < ? THEN ? ELSE last_seen_at END WHERE account_id = ?',
+                    [ts, ts, id]
+                )
             return res.changes > 0
         })
     }
@@ -765,6 +775,7 @@ export class MobileAccountStore extends EventEmitter {
         return this._op(async () => {
             const rows = await this._all(`SELECT a.account_id, a.username, a.created_at,
                     COALESCE(a.last_seen_at, (SELECT MAX(s.created_at) FROM mobile_account_sessions s WHERE s.account_id = a.account_id)) AS last_seen_at,
+                    a.last_client_version,
                     l.qq_user_id, l.created_at AS bound_at
                 FROM mobile_accounts a
                 LEFT JOIN mobile_qq_links l ON l.account_id = a.account_id
@@ -777,6 +788,7 @@ export class MobileAccountStore extends EventEmitter {
                 qqUserId: row.qq_user_id || '',
                 createdAt: row.created_at,
                 lastSeenAt: row.last_seen_at || null,
+                lastClientVersion: row.last_client_version || '',
                 boundAt: row.bound_at || null
             }))
         })
@@ -788,6 +800,7 @@ export class MobileAccountStore extends EventEmitter {
             const normalized = usernameOf(newUsername)
             const row = await this._get(`SELECT a.account_id, a.username, a.created_at,
                     COALESCE(a.last_seen_at, (SELECT MAX(s.created_at) FROM mobile_account_sessions s WHERE s.account_id = a.account_id)) AS last_seen_at,
+                    a.last_client_version,
                     l.qq_user_id, l.created_at AS bound_at
                 FROM mobile_accounts a
                 LEFT JOIN mobile_qq_links l ON l.account_id = a.account_id
@@ -808,6 +821,7 @@ export class MobileAccountStore extends EventEmitter {
                 qqUserId: row.qq_user_id || '',
                 createdAt: row.created_at,
                 lastSeenAt: row.last_seen_at || null,
+                lastClientVersion: row.last_client_version || '',
                 boundAt: row.bound_at || null
             }
         }))

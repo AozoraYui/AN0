@@ -1637,7 +1637,7 @@ export class MobileWsServer {
             const closedSession = state.session
             if (closedSession) {
                 const accountId = closedSession.account.id
-                this._touchLastSeen(accountId, { force: true })
+                this._touchLastSeen(accountId, { force: true, clientVersion: state.clientInfo?.label || '' })
                 const challenge = this.adminChallenges.get(accountId)
                 if (challenge?.sessionId === closedSession.sessionId) this.adminChallenges.delete(accountId)
             }
@@ -1916,10 +1916,11 @@ export class MobileWsServer {
         state.deviceName = sanitizeMobileLogField(result.deviceName || message?.device_name || '', 80)
         state.authenticatedAt = Date.now()
         clearTimeout(state.authTimer)
+        this._touchLastSeen(result.account.id, { force: true, clientVersion: state.clientInfo?.label || '' })
         this._reattachDetachedTasks(socket, state, state.session)
         return true
     }
-    _touchLastSeen(accountId, { force = false } = {}) {
+    _touchLastSeen(accountId, { force = false, clientVersion = '' } = {}) {
         if (!accountId || this.stopping || typeof this.accountStore?.touchAccountLastSeen !== 'function') return
         const now = Date.now()
         const prev = this.lastSeenWrittenAt.get(accountId) || 0
@@ -1928,7 +1929,7 @@ export class MobileWsServer {
         if (this.lastSeenWrittenAt.size > 2048) {
             for (const [k, t] of this.lastSeenWrittenAt) if (now - t > 10 * 60_000) this.lastSeenWrittenAt.delete(k)
         }
-        void this.accountStore.touchAccountLastSeen(accountId, now).catch(() => {})
+        void this.accountStore.touchAccountLastSeen(accountId, now, clientVersion).catch(() => {})
     }
     _authReply(socket, message, result) {
         send(socket, { type: 'account.authenticated', protocol: MOBILE_WS_PROTOCOL, ...(message.request_id ? { request_id: message.request_id } : {}),
@@ -2092,7 +2093,7 @@ export class MobileWsServer {
             if (message.type === 'chat.cancel') { this._cancelRequest(socket, state, message); return }
             const session = await this._authorized(socket, state)
             if (!session || socket.readyState !== 1) return
-            this._touchLastSeen(session.account.id)
+            this._touchLastSeen(session.account.id, { clientVersion: state.clientInfo?.label || '' })
             const reply = payload => send(socket, { ...payload, ...(message.request_id ? { request_id: message.request_id } : {}) })
             switch (message.type) {
                 case 'chat.image_upload.start': this._startImageUpload(socket, state, session, message); return
@@ -2453,6 +2454,20 @@ export class MobileWsServer {
         }
         return online
     }
+    _onlineAccountClientVersions() {
+        const versions = new Map()
+        for (const current of this.connectionStates.values()) {
+            const id = current.session?.account?.id
+            const label = current.clientInfo?.label || ''
+            if (!id || !label) continue
+            const authAt = Number(current.authenticatedAt || current.connectedAt || 0)
+            const prev = versions.get(id)
+            if (!prev || authAt >= prev.authAt) {
+                versions.set(id, { label, authAt })
+            }
+        }
+        return versions
+    }
     async _handleAdminAccountList(socket, state, session, message) {
         if (!this._requireAdminMessage(socket, session, message)) return
         if (!this._limit('admin-account-list', session.account.id, 30)) {
@@ -2460,6 +2475,7 @@ export class MobileWsServer {
         }
         const accounts = await this.accountStore.listAccountsForAdmin(200)
         const onlineIds = this._onlineAccountIds()
+        const onlineVersions = this._onlineAccountClientVersions()
         send(socket, {
             type: 'admin.account.list',
             request_id: message.request_id,
@@ -2471,6 +2487,7 @@ export class MobileWsServer {
                 online: onlineIds.has(item.id),
                 created_at: item.createdAt,
                 last_seen_at: item.lastSeenAt || null,
+                last_client_version: onlineVersions.get(item.id)?.label || item.lastClientVersion || null,
                 bound_at: item.boundAt
             }))
         })
@@ -2570,6 +2587,7 @@ export class MobileWsServer {
         this._audit('admin_account_renamed', state.peer)
         logger.info(`[AN0] • 管理员改名 | ${session.account.username}(${formatShortId(session.account.id)}) 将 ${updated.previousUsername} 修改为 ${updated.username}(${formatShortId(updated.id)})`)
         const onlineIds = this._onlineAccountIds()
+        const onlineVersions = this._onlineAccountClientVersions()
         send(socket, {
             type: 'admin.account.renamed',
             request_id: message.request_id,
@@ -2582,6 +2600,7 @@ export class MobileWsServer {
                 online: onlineIds.has(updated.id),
                 created_at: updated.createdAt,
                 last_seen_at: updated.lastSeenAt || null,
+                last_client_version: onlineVersions.get(updated.id)?.label || updated.lastClientVersion || null,
                 bound_at: updated.boundAt
             }
         })

@@ -2718,7 +2718,7 @@ try {
         assert.equal(reuseErr.code, 'invalid_invite_code')
 
         // Friend reconnects later using their issued persistent client_access_code
-        const friendReconnect = await inviteFixture.connect({ headers: { Authorization: `Bearer ${friendAuth.client_access_code}` } })
+        const friendReconnect = await inviteFixture.connect({ headers: { Authorization: `Bearer ${friendAuth.client_access_code}`, 'User-Agent': 'AN0/0.8.11 (Build 68; Android)' } })
         const reconnectHello = await friendReconnect.wait('server.hello')
         assert.equal(reconnectHello.registration_enabled, false)
         assert.equal(reconnectHello.onboarding_only, false)
@@ -2903,12 +2903,18 @@ try {
         assert.equal(listAfterPrune.invites.some(item => item.id === activeInvForCheck.id), true)
         assert.equal(listAfterPrune.invites.some(item => item.id === inv.id), true)
 
-        // Admin user management: list includes last_seen_at; delete enforces self/admin protection and kicks target
+        // Admin user management: list includes last_seen_at & last_client_version; delete enforces self/admin protection and kicks target
         const acctList = await adminWire.request({ type: 'admin.account.list', request_id: 'a-acct-list' }, 'admin.account.list')
         const friendEntry = acctList.accounts.find(a => a.id === friendAuth.account.id)
         assert.ok(friendEntry)
         assert.equal(typeof friendEntry.last_seen_at, 'number')
         assert.ok(friendEntry.last_seen_at > 0)
+        assert.equal(friendEntry.last_client_version, 'AN0 0.8.11 (Build 68)')
+        // Verify persisted last_client_version survives disconnect
+        const friendAccountId = friendAuth.account.id
+        const persistedBeforeClose = await inviteFixture.store.listAccountsForAdmin(200)
+        const persistedFriend = persistedBeforeClose.find(a => a.id === friendAccountId)
+        assert.equal(persistedFriend?.lastClientVersion, 'AN0 0.8.11 (Build 68)')
         // Non-admin forbidden
         assert.equal((await friendReconnect.request({ type: 'admin.account.delete', account_id: preboundAuth.account.id, request_id: 'u-del-deny' }, 'error')).code, 'forbidden')
         // Admin cannot delete self
