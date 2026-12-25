@@ -8,9 +8,14 @@ const MAX_ARGS_PREVIEW_CHARS = 600
 const MAX_RESULT_PREVIEW_CHARS = 320
 
 const ALLOWED_KINDS = new Set([
+    'memory',
+    'vision',
     'plan',
     'tool',
     'observer',
+    'generation',
+    'correction',
+    'draw',
     'failover',
     'notice'
 ])
@@ -251,6 +256,48 @@ export function buildMobileFailoverStep(event = {}) {
         ),
         elapsed_ms: sanitizeNonNegativeInt(event.elapsedMs)
     }
+}
+
+
+export function formatMobileMemoryHitsDetail(hits = []) {
+    if (!Array.isArray(hits) || hits.length === 0) return ''
+    const lines = []
+    for (let i = 0; i < hits.length && lines.length < 6; i++) {
+        const hit = hits[i]
+        if (!hit || typeof hit !== 'object') continue
+        const label = cleanSingleLine(hit.label || hit.metadata?.source || '记忆', 36)
+        const rawTime = String(hit.metadata?.date_str || hit.metadata?.created_at || '').trim()
+        const dateTag = rawTime ? rawTime.slice(0, 16) : ''
+        const snippet = cleanSingleLine(hit.text || '', 96)
+        const head = [label, dateTag].filter(Boolean).join(' · ')
+        lines.push(`${lines.length + 1}. [${head}] ${snippet}`)
+    }
+    return cleanText(lines.join('\n'), MAX_DETAIL_CHARS)
+}
+
+export function formatCorrectionCategoriesLabel(categories = []) {
+    const labelMap = {
+        empty: '空回复',
+        plan_only: '仅返回行动计划',
+        tool_protocol: '内部工具协议泄露',
+        internal_analysis: '内部思考草稿泄露',
+        unsupported_tool_claim: '未经工具佐证的执行宣称',
+        unsupported_profile_claim: '未写入个人档案却声称已更新',
+        web_evidence: '联网证据核验不充分'
+    }
+    const labels = (Array.isArray(categories) ? categories : [])
+        .map(cat => labelMap[cat] || String(cat || '').trim())
+        .filter(Boolean)
+    return labels.join('、') || '输出校验未通过'
+}
+
+export function formatMobileModelGroupLabel(group = '') {
+    const raw = String(group || '').trim().toLowerCase()
+    if (!raw) return '默认模型组'
+    if (raw === 'flash') return 'Flash'
+    if (raw === 'pro') return 'Pro'
+    if (raw === 'ultra') return 'Ultra'
+    return raw.slice(0, 32)
 }
 
 export function sanitizeMobileProcessSteps(rawSteps = []) {

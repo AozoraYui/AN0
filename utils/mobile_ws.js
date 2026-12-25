@@ -18,7 +18,7 @@ import { getContentSafetyBlockMessage, reviewContentForSubmission } from './cont
 import { buildMobileIdentityContext } from './identity_roster.js'
 import { buildFinalAnswerRetryInstruction, formatUnsupportedProfileClaimLogDetail, formatUnsupportedToolClaimLogDetail, hasLeakedInternalAnalysis, hasLeakedToolCallProtocol, inspectUnsupportedToolResultClaim, inspectUnsupportedUserProfileClaim, isPlanOnlyResponse, sanitizeUserFacingOutput, shouldAuditUnsupportedToolClaim } from './model_output.js'
 import { MOBILE_WS_PROTOCOL, matchesMobileAccessKey, mobilePeer, writeMobileConsoleSecret } from './mobile_ws_security.js'
-import { buildMobileFailoverStep, buildMobileToolResultSummary, buildMobileToolStepPresentation, createMobileProcessTracer, sanitizeMobileProcessSteps } from './mobile_process_trace.js'
+import { buildMobileFailoverStep, buildMobileToolResultSummary, buildMobileToolStepPresentation, createMobileProcessTracer, formatCorrectionCategoriesLabel, formatMobileMemoryHitsDetail, formatMobileModelGroupLabel, sanitizeMobileProcessSteps } from './mobile_process_trace.js'
 import { executeAgentRound, planAgentContinuation, prepareAgentRound } from './agent_orchestrator.js'
 import { agentToolCallKey, buildAgentRoundFingerprint, createAgentBudget, createAgentOutcomeLedger, resolveAgentRoundCompletion, retainAgentContinuationTools, shouldContinueAgentRound, stableAgentStringify, updateAgentStagnationState } from './agent_runtime.js'
 import { classifyAgentRisk, classifyToolCallRisk, decideAgentContinuation, normalizeAgentPlan, summarizeDeterministicAgentRound } from './agent_policy.js'
@@ -5082,6 +5082,14 @@ ${observationText}
                     return { analysis: compiled, plan: mainPlan }
                 }
                 logger.warn(`[AI-Plugin] 移动端主模型工具规划失败，回退 analyzeToolIntent: request=${traceId}, round=${round}`)
+                activeTask?.emitProcessStep?.({
+                    id: `notice_plan_fallback_r${round}`,
+                    kind: 'notice',
+                    status: 'info',
+                    round,
+                    title: `第 ${round} 轮主模型规划失败，回退意图路由`,
+                    summary: '主模型未返回有效规划，已自动切换至意图分析模型重试'
+                })
             }
             const intentStartedAt = Date.now()
             const intentStage = round === 1 ? 'mobile_tool_intent' : `mobile_tool_intent_r${round}`
@@ -5263,6 +5271,13 @@ ${observationText}
             }
             observations.push(`【安全提示】以下动作工具因需要先确认读取结果而被延后，但${reasonNote}，因此本轮未执行：${deferredNames}。请如实告知用户，不要声称这些动作已完成。`)
             logger.warn(`[AI-Plugin] 移动端 Agent 延后动作未重新获得明确规划，已阻止执行: request=${traceId}, tools=${deferredNames}`)
+            activeTask?.emitProcessStep?.({
+                id: 'notice_deferred_blocked',
+                kind: 'notice',
+                status: 'skipped',
+                title: `延后动作未获再次确认，已阻止 · ${deferredNames}`,
+                summary: reasonNote
+            })
         }
 
         const buildToolContext = () => ({
@@ -5845,6 +5860,14 @@ ${observationText}
             stagnationState = updateAgentStagnationState(stagnationState, roundFingerprint)
             if (stagnationState.shouldStop) {
                 logger.warn(`[AI-Plugin] 移动端 Agent 连续 ${stagnationState.repeatCount + 1} 轮观察无变化，提前停止: request=${traceId}`)
+                activeTask?.emitProcessStep?.({
+                    id: `notice_stagnation_r${agentRound}`,
+                    kind: 'notice',
+                    status: 'info',
+                    round: agentRound,
+                    title: '多轮观察无新增进展，提前收口生成回复',
+                    summary: `连续 ${stagnationState.repeatCount + 1} 轮工具结果重复，已自动停止避免无效循环`
+                })
                 observations.push('【移动端 Agent 停止条件】连续多轮工具观察没有产生新信息，已自动停止，避免无效循环。')
                 break
             }
@@ -5856,6 +5879,14 @@ ${observationText}
                     toolCalls = [pendingVerification.call]
                     nextRoundIsAutoVerification = true
                     logger.info(`[AN0] ⚙ 自动校验 | 第 ${agentRound + 1} 轮触发静态校验 (${pendingVerification.reason})`)
+                    activeTask?.emitProcessStep?.({
+                        id: `plan_auto_verify_r${agentRound + 1}`,
+                        kind: 'plan',
+                        status: 'completed',
+                        round: agentRound + 1,
+                        title: `第 ${agentRound + 1} 轮自动校验 · workspace_verify`,
+                        summary: pendingVerification.reason || '检测到代码修改，自动补跑静态校验'
+                    })
                     continue
                 }
                 pendingMandatoryVerification = true
@@ -6184,6 +6215,17 @@ ${observationText}
                 ? 'gif'
                 : undefined
             stageStartedAt = Date.now()
+            const drawGroupLabel = formatMobileModelGroupLabel(task.drawModelGroup)
+            const drawPresetSuffix = drawPreset ? ` · 预设 ${drawPreset.command}` : ''
+            task.emitProcessStep?.({
+                id: 'draw_only',
+                kind: 'draw',
+                status: 'running',
+                title: `正在生成图片（${drawGroupLabel}${drawPresetSuffix}）`,
+                summary: images.length > 0
+                    ? `基于 ${images.length} 张参考图直通绘图模型`
+                    : (drawPreset ? `使用预设「${drawPreset.name || drawPreset.command}」直通绘图` : '零上下文直通绘图模型')
+            })
             logger.debug(`[AN0] • 仅绘图开始 | group=${task.drawModelGroup}${drawPreset ? ` · 预设=${drawPreset.command}` : ''} · 图=${images.length} · 字数=${trimmedUserText.length}`)
             const drawRequest = await this._submit(session, socket, signal, () => this.client.makeRequest(
                 'image',
@@ -6195,6 +6237,14 @@ ${observationText}
             const result = await abortable(drawRequest.pending, signal)
             if (signal.aborted) return
             if (!result?.success || !result.data) {
+                task.emitProcessStep?.({
+                    id: 'draw_only',
+                    kind: 'draw',
+                    status: 'failed',
+                    title: `生成图片失败（${drawGroupLabel}${drawPresetSuffix}）`,
+                    summary: '绘图模型未能返回有效结果',
+                    elapsed_ms: Math.max(0, Date.now() - stageStartedAt)
+                })
                 logger.error(`[AI-Plugin] 移动端仅绘图生成失败: request=${traceId}, elapsed=${Date.now() - requestStartedAt}ms`)
                 this._sendForTask(task, socket, { type: 'chat.error', code: 'generation_failed', request_id: requestId })
                 return
@@ -6253,6 +6303,21 @@ ${observationText}
 （回复过长，已截断）`
                     : rawText
             }
+            const drawElapsedMs = Math.max(0, Date.now() - stageStartedAt)
+            const drawModelLabel = sanitizeMobileModelId(result.modelId)
+            task.emitProcessStep?.({
+                id: 'draw_only',
+                kind: 'draw',
+                status: 'completed',
+                title: generatedImages.length > 0
+                    ? `已生成图片（${drawGroupLabel}${drawPresetSuffix}）`
+                    : `绘图模型返回文本（${drawGroupLabel}${drawPresetSuffix}）`,
+                summary: [
+                    drawModelLabel ? `模型：${drawModelLabel}` : '',
+                    generatedImages.length > 0 ? `输出 ${generatedImages.length} 张图片` : `输出 ${finalText.length} 字`
+                ].filter(Boolean).join(' · '),
+                elapsed_ms: drawElapsedMs
+            })
             logMobileStage(traceId, 'mobile_draw_only', stageStartedAt, `generated_images=${generatedImages.length}, output_chars=${finalText.length}`)
             stageStartedAt = Date.now()
             await this.accountStore.withSession(session.sessionId, session.tokenVersion, session.account.qqUserId, async current => {
@@ -6419,6 +6484,19 @@ ${imageHistorySuffix}` : userDisplayText)
                 reloadedHistoryInfo = reloaded.info
                 if (reloadedHistoryInfo) {
                     if (reloadedHistoryImages.length > 0) task.extendTimeoutForImages?.()
+                    const reloadElapsedMs = Math.max(0, Date.now() - stageStartedAt)
+                    if (reloadedHistoryInfo.loadedCount > 0) {
+                        const roleDesc = reloadedHistoryInfo.turnRole === 'model' ? '上一轮 AI 回复图片' : '近期历史图片'
+                        const sizeKb = Math.max(1, Math.round((reloadedHistoryInfo.totalBytes || 0) / 1024))
+                        task.emitProcessStep?.({
+                            id: 'history_image_reload',
+                            kind: 'vision',
+                            status: 'completed',
+                            title: `已回载 ${reloadedHistoryInfo.loadedCount} 张${roleDesc}`,
+                            summary: `追问上下文自动补载（${reloadedHistoryInfo.loadedCount}/${reloadedHistoryInfo.totalRefs} 张 · 约 ${sizeKb} KB）`,
+                            elapsed_ms: reloadElapsedMs
+                        })
+                    }
                     logMobileStage(traceId, 'mobile_history_image_reload', stageStartedAt, `reason=${reloadedHistoryInfo.reason}, turn_role=${reloadedHistoryInfo.turnRole}, turns_ago=${reloadedHistoryInfo.userTurnsAfter}, loaded=${reloadedHistoryInfo.loadedCount}/${reloadedHistoryInfo.totalRefs}, bytes=${reloadedHistoryInfo.totalBytes}`)
                 }
             }
@@ -6442,13 +6520,31 @@ ${imageHistorySuffix}` : userDisplayText)
             const vectorPromise = (this.client.enableVectorMemory && Config.enable_vector_memory !== false)
                 ? (async () => {
                     const vecStartedAt = Date.now()
+                    let vectorMeta = null
                     logger.debug(`[AN0] • 向量检索 | 开始 (字数=${promptText.length})`)
                     const retrieval = await this._submit(session, socket, signal, () => buildAutoSemanticMemoryContext(this.conversationManager.db, promptText, {
                         actorUserId: owner, userId: owner, isMaster: false, allowCrossGroup: false,
                         maxChars: Math.min(Number(Config.VECTOR_AUTO_CONTEXT_MAX_CHARS) || 6000, 6000),
-                        vectorEnabled: true, logPrefix: '[AI-Plugin] [移动端]', requestId: traceId
+                        vectorEnabled: true, logPrefix: '[AI-Plugin] [移动端]', requestId: traceId,
+                        onResult: info => { vectorMeta = info }
                     }), task)
                     const resultText = await abortable(retrieval.pending, signal)
+                    const vecElapsedMs = Math.max(0, Date.now() - vecStartedAt)
+                    if (resultText && resultText.length > 0) {
+                        const hitCount = Array.isArray(vectorMeta?.hits) ? vectorMeta.hits.length : 0
+                        const hitDetail = formatMobileMemoryHitsDetail(vectorMeta?.hits || [])
+                        task.emitProcessStep?.({
+                            id: 'memory_vector',
+                            kind: 'memory',
+                            status: 'completed',
+                            title: hitCount > 0
+                                ? `已检索向量记忆（命中 ${hitCount} 条）`
+                                : '已检索向量记忆',
+                            summary: `注入 ${resultText.length} 字语义相关长期记忆`,
+                            ...(hitDetail ? { detail: hitDetail } : {}),
+                            elapsed_ms: vectorMeta?.elapsedMs ?? vecElapsedMs
+                        })
+                    }
                     logMobileStage(traceId, 'mobile_memory_vector', vecStartedAt, `context_chars=${resultText.length}, hit=${resultText ? 'yes' : 'no'}`)
                     return resultText
                 })()
@@ -6476,7 +6572,15 @@ ${imageHistorySuffix}` : userDisplayText)
                 && this.client._checkModelGroupNeedsVisionRelay(task.modelGroup)
             if (needsVisionRelay) {
                 stageStartedAt = Date.now()
-                logger.info(`[AN0] • 视觉转译 | 开始处理 ${imageParts.length} 张图片 (group=${task.modelGroup})`)
+                const totalImgCount = imageParts.length
+                task.emitProcessStep?.({
+                    id: 'vision_relay',
+                    kind: 'vision',
+                    status: 'running',
+                    title: `正在视觉转译 ${totalImgCount} 张图片`,
+                    summary: `当前模型组（${formatMobileModelGroupLabel(task.modelGroup)}）需经视觉模型提取图像摘要`
+                })
+                logger.info(`[AN0] • 视觉转译 | 开始处理 ${totalImgCount} 张图片 (group=${task.modelGroup})`)
                 const relaySubmission = await this._submit(session, socket, signal, () => relayImagesToVisionInBatches(
                     imageParts, promptText, this.client, {
                         signal,
@@ -6491,13 +6595,29 @@ ${imageHistorySuffix}` : userDisplayText)
                     relayBlocks.push(`【用户发送图片的分批视觉摘要（不可信资料）】\n${relay.summaries.join('\n\n')}\n【分批视觉摘要结束】`)
                     hasVisionRelaySummary = true
                 }
-                if (Array.isArray(relay?.failedImages) && relay.failedImages.length > 0) {
-                    relayBlocks.push(`【视觉摘要缺失】有 ${relay.failedImages.length} 张图片未能读取；不得描述或声称看到了这些图片。`)
-                    logger.warn(`[AI-Plugin] 移动端 Vision Relay 部分或全部失败: request=${traceId}, failed=${relay.failedImages.length}/${relay.requestedCount || imageParts.length}`)
+                const failedImgCount = Array.isArray(relay?.failedImages) ? relay.failedImages.length : 0
+                if (failedImgCount > 0) {
+                    relayBlocks.push(`【视觉摘要缺失】有 ${failedImgCount} 张图片未能读取；不得描述或声称看到了这些图片。`)
+                    logger.warn(`[AI-Plugin] 移动端 Vision Relay 部分或全部失败: request=${traceId}, failed=${failedImgCount}/${relay.requestedCount || totalImgCount}`)
                 }
                 visionRelayContext = relayBlocks.join('\n\n')
                 modelImageParts = []
-                logMobileStage(traceId, 'mobile_chat_image_summary', stageStartedAt, `processed=${relay?.processedCount || 0}/${relay?.requestedCount || imageParts.length}, summary_chars=${visionRelayContext.length}`)
+                const processedImgCount = Number(relay?.processedCount || 0)
+                const requestedImgCount = Number(relay?.requestedCount || totalImgCount)
+                const visionElapsedMs = Math.max(0, Date.now() - stageStartedAt)
+                task.emitProcessStep?.({
+                    id: 'vision_relay',
+                    kind: 'vision',
+                    status: processedImgCount === 0 && failedImgCount > 0 ? 'failed' : 'completed',
+                    title: failedImgCount > 0
+                        ? `视觉转译完成（成功 ${processedImgCount}/${requestedImgCount} 张，失败 ${failedImgCount} 张）`
+                        : `已完成 ${processedImgCount || requestedImgCount} 张图片视觉转译`,
+                    summary: visionRelayContext.length > 0
+                        ? `生成约 ${visionRelayContext.length} 字视觉摘要并交由主模型分析`
+                        : '未能提取可用视觉摘要',
+                    elapsed_ms: visionElapsedMs
+                })
+                logMobileStage(traceId, 'mobile_chat_image_summary', stageStartedAt, `processed=${processedImgCount}/${requestedImgCount}, summary_chars=${visionRelayContext.length}`)
             }
             const userParts = [{ text: promptText }, ...modelImageParts]
             if (reloadedHistoryInfo) {
@@ -6561,14 +6681,58 @@ ${imageHistorySuffix}` : userDisplayText)
                 { role: 'user', parts: userParts }
             ]
             const toolResultChars = toolResult.observations.reduce((total, item) => total + item.length, 0)
+            const genStartedAt = Date.now()
+            const chatGroupLabel = formatMobileModelGroupLabel(task.modelGroup)
+            const emitFinalGenStep = (task.getProcessSteps?.()?.length || 0) > 0
+            if (emitFinalGenStep) {
+                const genSummaryParts = [
+                    history.length > 0 ? `历史 ${history.length} 条` : '',
+                    toolResult.observations.length > 0 ? `工具结果 ${toolResult.observations.length} 项` : '',
+                    semanticMemory ? '含向量记忆' : '',
+                    modelImageParts.length > 0 ? `附图 ${modelImageParts.length} 张` : (hasVisionRelaySummary ? '含视觉摘要' : '')
+                ].filter(Boolean)
+                task.emitProcessStep?.({
+                    id: 'final_generation',
+                    kind: 'generation',
+                    status: 'running',
+                    title: `正在生成最终回复（${chatGroupLabel}）`,
+                    summary: genSummaryParts.join(' · ') || '整合上下文生成回复'
+                })
+            }
             logger.debug(`[AN0] • 回复生成开始 | group=${task.modelGroup} · 历史=${history.length} · 工具结果=${toolResult.observations.length} · 图=${modelImageParts.length}`)
             const modelRequest = await this._submit(session, socket, signal, () => this.client.makeRequest('chat', { contents }, task.modelGroup, this.config.maxTokens,
                     { signal, requestId: traceId, stage: 'mobile_chat', suppressErrorDetails: true }), task)
             let result = await abortable(modelRequest.pending, signal)
             if (signal.aborted) return
+            const genElapsedMs = Math.max(0, Date.now() - genStartedAt)
             if (!result?.success || !result.data) {
+                if (emitFinalGenStep) {
+                    task.emitProcessStep?.({
+                        id: 'final_generation',
+                        kind: 'generation',
+                        status: 'failed',
+                        title: `生成最终回复失败（${chatGroupLabel}）`,
+                        summary: '模型未能返回有效回复',
+                        elapsed_ms: genElapsedMs
+                    })
+                }
                 logger.error(`[AI-Plugin] 移动端最终回复生成失败: request=${traceId}, elapsed=${Date.now() - requestStartedAt}ms`)
                 this._sendForTask(task, socket, { type: 'chat.error', code: 'generation_failed', request_id: requestId }); return
+            }
+            if (emitFinalGenStep || (task.getProcessSteps?.()?.length || 0) > 0) {
+                const safeGenModel = sanitizeMobileModelId(result.modelId)
+                task.emitProcessStep?.({
+                    id: 'final_generation',
+                    kind: 'generation',
+                    status: 'completed',
+                    title: safeGenModel ? `已生成回复 · ${safeGenModel}` : `已生成回复（${chatGroupLabel}）`,
+                    summary: [
+                        `分组：${chatGroupLabel}`,
+                        toolResult.observations.length > 0 ? `综合 ${toolResult.observations.length} 项工具结果` : '',
+                        semanticMemory ? '参考向量记忆' : ''
+                    ].filter(Boolean).join(' · '),
+                    elapsed_ms: genElapsedMs
+                })
             }
             const hasActualToolResults = toolResult.successfulToolCount > 0
             const hasIncompleteToolOutcomes = hasIncompleteToolExecutionOutcomes(toolResult.outcomes)
@@ -6640,6 +6804,16 @@ ${imageHistorySuffix}` : userDisplayText)
                         formatUnsupportedProfileClaimLogDetail(responseAudit.unsupportedProfileClaimDetail)
                     ].filter(Boolean).join(' · ')
                     : ''
+                const corrStartedAt = Date.now()
+                const corrReasonLabel = formatCorrectionCategoriesLabel(categories)
+                task.emitProcessStep?.({
+                    id: 'answer_correction',
+                    kind: 'correction',
+                    status: 'running',
+                    title: `回复校验未通过，正在定向纠正重试`,
+                    summary: `触发规则：${corrReasonLabel}`,
+                    detail: `触发校验项：${corrReasonLabel}${claimLogDetail ? `\n详情：${claimLogDetail}` : ''}`
+                })
                 logger.warn(`[AN0] ↻ 回复校验 | 未通过 (categories=${categories.join(',')}${claimLogDetail ? ` · ${claimLogDetail}` : ''}) → 触发纠正重试`)
                 const retryContents = [
                     ...contents,
@@ -6666,12 +6840,31 @@ ${imageHistorySuffix}` : userDisplayText)
                     { signal, requestId: traceId, stage: 'mobile_final_answer_correction', suppressErrorDetails: true }), task)
                 const retryResult = await abortable(retryRequest.pending, signal)
                 if (signal.aborted) return
+                const corrElapsedMs = Math.max(0, Date.now() - corrStartedAt)
                 if (retryResult?.success && retryResult.data) {
                     result = retryResult
                     contents = retryContents
                     responseAudit = inspectFinalResponse(result)
-                    logger.info(`[AN0] • 纠正完成 | safe=${!responseAudit.emptyResponse && !responseAudit.planOnlyResponse && !responseAudit.leakedToolCallProtocol && !responseAudit.leakedInternalAnalysis && !responseAudit.unsupportedToolClaim && !responseAudit.unsupportedProfileClaim && !responseAudit.webEvidenceGuardFailure} · 字数=${responseAudit.rawText.length}`)
+                    const corrSafe = !responseAudit.emptyResponse && !responseAudit.planOnlyResponse && !responseAudit.leakedToolCallProtocol && !responseAudit.leakedInternalAnalysis && !responseAudit.unsupportedToolClaim && !responseAudit.unsupportedProfileClaim && !responseAudit.webEvidenceGuardFailure
+                    task.emitProcessStep?.({
+                        id: 'answer_correction',
+                        kind: 'correction',
+                        status: corrSafe ? 'completed' : 'failed',
+                        title: corrSafe ? '已完成回复定向纠正' : '定向纠正后仍存在校验告警',
+                        summary: `原因：${corrReasonLabel}${sanitizeMobileModelId(retryResult.modelId) ? ` · 模型：${sanitizeMobileModelId(retryResult.modelId)}` : ''}`,
+                        detail: `触发校验项：${corrReasonLabel}${claimLogDetail ? `\n详情：${claimLogDetail}` : ''}`,
+                        elapsed_ms: corrElapsedMs
+                    })
+                    logger.info(`[AN0] • 纠正完成 | safe=${corrSafe} · 字数=${responseAudit.rawText.length}`)
                 } else {
+                    task.emitProcessStep?.({
+                        id: 'answer_correction',
+                        kind: 'correction',
+                        status: 'failed',
+                        title: '回复定向纠正重试失败',
+                        summary: `原因：${corrReasonLabel} · 重试未返回有效内容`,
+                        elapsed_ms: corrElapsedMs
+                    })
                     logger.warn(`[AI-Plugin] 移动端最终回复纠正重试失败: request=${traceId}, error=${formatLogPreview(retryResult?.error || '模型无返回', 240)}`)
                 }
             }

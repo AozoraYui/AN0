@@ -704,12 +704,18 @@ export async function buildSemanticMemoryContext(db, query, options = {}) {
     const reqTag = requestId ? ` [request=${requestId}]` : ''
     if (hits.length === 0) {
         logger.debug(`[AN0] • 向量检索 | 未命中 (${elapsedMs}ms)${reqTag}`)
+        if (typeof options.onResult === 'function') {
+            try { options.onResult({ hits: [], formattedLength: 0, elapsedMs }) } catch {}
+        }
         return ''
     }
     const formatted = formatSemanticMemoryContext(hits, {
         maxChars: options.maxChars || Config.VECTOR_AUTO_CONTEXT_MAX_CHARS || AUTO_CONTEXT_MAX_CHARS
     })
     logger.info(`[AN0] • 向量检索 | 命中 ${hits.length} 条 (${formatted.length}字 · ${elapsedMs}ms)${reqTag}`)
+    if (typeof options.onResult === 'function') {
+        try { options.onResult({ hits, formattedLength: formatted.length, elapsedMs }) } catch {}
+    }
     return formatted
 }
 

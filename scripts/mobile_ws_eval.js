@@ -4050,7 +4050,7 @@ try {
         } finally { await earlyWrapFixture.cleanup() }
 
         // 9. Process trace (chat.progress live stream, approval ask mode lifecycle, failover, persistence in chat.done & chat.history, sanitization)
-        const traceFixture = await fixture({ draw_image_enabled: false })
+        const traceFixture = await fixture({ draw_image_enabled: true })
         try {
             traceFixture.toolRegistry.getToolDetailedLines = names => names.map(name => `工具 ${name}：模拟能力`)
             traceFixture.toolRegistry.compileToolPlan = async (plan) => ({
@@ -4179,11 +4179,65 @@ try {
             assert.ok(progressFrames.some(f => f.step?.status === 'waiting_approval' && f.step?.approval_status === 'pending'), 'live stream should emit waiting_approval step')
             assert.ok(progressFrames.some(f => f.step?.status === 'running' && f.step?.approval_status === 'approved'), 'live stream should update step to running after approval')
 
-            const hist = await w.request({ type: 'chat.history', limit: 4, request_id: 'trace-hist-1' }, 'chat.history')
+            const genStep = done.process_steps.find(s => s.kind === 'generation')
+            assert.ok(genStep, 'should include final generation step when prior process steps exist')
+            assert.equal(genStep.status, 'completed')
+            assert.match(genStep.title, /gemini-4-hydrogen-c/)
+
+            // Verify correction retry step is recorded when output guard triggers
+            let corrAttempt = 0
+            traceFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+                if (options.stage === 'mobile_tool_plan') {
+                    return { success: true, data: JSON.stringify({ need_tools: false, reason: '纯文本回答' }), usage, modelId: 'gemini-4-hydrogen-c' }
+                }
+                if (options.stage === 'mobile_chat') {
+                    corrAttempt += 1
+                    return { success: true, data: '我已经把你的个人档案更新好了。', usage, modelId: 'gemini-4-hydrogen-c' }
+                }
+                if (options.stage === 'mobile_final_answer_correction') {
+                    return { success: true, data: '目前还没有调用档案写入工具，如果你希望我记录下来可以告诉我。', usage, modelId: 'gemini-4-hydrogen-c' }
+                }
+                return undefined
+            }
+            w.send({
+                type: 'chat.send',
+                request_id: 'trace-corr-1',
+                text: '帮我记住我喜欢猫，更新一下我的个人档案'
+            })
+            await w.wait('chat.started', 'trace-corr-1')
+            const corrDone = await w.wait('chat.done', 'trace-corr-1')
+            assert.ok(corrAttempt >= 1)
+            const corrStep = corrDone.process_steps?.find(s => s.kind === 'correction')
+            assert.ok(corrStep, 'should include correction step when answer audit triggers retry')
+            assert.equal(corrStep.status, 'completed')
+            assert.match(corrStep.summary || '', /个人档案/)
+
+            // Verify draw_only emits a draw process step
+            traceFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+                if (options.stage === 'mobile_draw_only') {
+                    return { success: true, data: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=', usage, modelId: 'nano-banana' }
+                }
+                return undefined
+            }
+            w.send({
+                type: 'chat.send',
+                request_id: 'trace-draw-1',
+                text: '画一只星空猫',
+                draw_only: true
+            })
+            await w.wait('chat.started', 'trace-draw-1')
+            const drawDone = await w.wait('chat.done', 'trace-draw-1')
+            const drawStep = drawDone.process_steps?.find(s => s.kind === 'draw')
+            assert.ok(drawStep, 'draw_only should emit draw process step')
+            assert.equal(drawStep.status, 'completed')
+            assert.match(drawStep.summary || '', /nano-banana/)
+
+            const hist = await w.request({ type: 'chat.history', limit: 8, request_id: 'trace-hist-1' }, 'chat.history')
             const savedAssistant = hist.items.find(item => item.role === 'assistant' && item.text.includes('公开通报'))
             assert.ok(savedAssistant, 'history should include saved assistant reply')
-            assert.ok(Array.isArray(savedAssistant.process_steps) && savedAssistant.process_steps.length >= 4, 'persisted history should include process_steps')
+            assert.ok(Array.isArray(savedAssistant.process_steps) && savedAssistant.process_steps.length >= 5, 'persisted history should include process_steps')
             assert.equal(savedAssistant.process_steps.find(s => s.tool === 'web_search')?.approval_status, 'approved')
+            assert.equal(savedAssistant.process_steps.find(s => s.kind === 'generation')?.status, 'completed')
         } finally { await traceFixture.cleanup() }
 
         console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, 5m invite/onboarding access codes, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
