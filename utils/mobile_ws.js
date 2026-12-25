@@ -18,6 +18,7 @@ import { getContentSafetyBlockMessage, reviewContentForSubmission } from './cont
 import { buildMobileIdentityContext } from './identity_roster.js'
 import { buildFinalAnswerRetryInstruction, formatUnsupportedProfileClaimLogDetail, formatUnsupportedToolClaimLogDetail, hasLeakedInternalAnalysis, hasLeakedToolCallProtocol, inspectUnsupportedToolResultClaim, inspectUnsupportedUserProfileClaim, isPlanOnlyResponse, sanitizeUserFacingOutput, shouldAuditUnsupportedToolClaim } from './model_output.js'
 import { MOBILE_WS_PROTOCOL, matchesMobileAccessKey, mobilePeer, writeMobileConsoleSecret } from './mobile_ws_security.js'
+import { buildMobileFailoverStep, buildMobileToolResultSummary, buildMobileToolStepPresentation, createMobileProcessTracer, sanitizeMobileProcessSteps } from './mobile_process_trace.js'
 import { executeAgentRound, planAgentContinuation, prepareAgentRound } from './agent_orchestrator.js'
 import { agentToolCallKey, buildAgentRoundFingerprint, createAgentBudget, createAgentOutcomeLedger, resolveAgentRoundCompletion, retainAgentContinuationTools, shouldContinueAgentRound, stableAgentStringify, updateAgentStagnationState } from './agent_runtime.js'
 import { classifyAgentRisk, classifyToolCallRisk, decideAgentContinuation, normalizeAgentPlan, summarizeDeterministicAgentRound } from './agent_policy.js'
@@ -674,6 +675,7 @@ function formatMobileHistoryRow(row, maxChars = 24000, createdAtOffset = 'Z') {
     const usageIncomplete = isAssistant && meta.usage_incomplete === true
     const hasUsage = inputTokens !== null || outputTokens !== null || usageIncomplete
     const createdAtMs = parseHistoryTimestampMs(meta, row?.created_at, createdAtOffset)
+    const processSteps = isAssistant ? sanitizeMobileProcessSteps(meta.process_steps) : []
     return {
         id,
         role: isAssistant ? 'assistant' : 'user',
@@ -685,6 +687,7 @@ function formatMobileHistoryRow(row, maxChars = 24000, createdAtOffset = 'Z') {
         source: mobileHistorySourceCode(meta),
         ...(meta.draw_only === true ? { draw_only: true } : {}),
         ...(images.length > 0 ? { images } : {}),
+        ...(processSteps.length > 0 ? { process_steps: processSteps } : {}),
         ...(modelId ? { model_id: modelId } : {}),
         ...(elapsedMs !== null ? { elapsed_ms: elapsedMs } : {}),
         ...(hasUsage ? {
@@ -1700,7 +1703,7 @@ export class MobileWsServer {
                 draw_available: this.availableDrawModelGroups
             },
             limits: { max_text_chars: this.config.maxTextChars, auth_timeout_seconds: this.config.authTimeoutSeconds, request_timeout_seconds: this.config.requestTimeoutSeconds, max_message_bytes: this.config.maxMessageBytes, max_frame_bytes: MAX_MOBILE_WS_FRAME_BYTES, max_image_chunk_bytes: MAX_MOBILE_IMAGE_CHUNK_BYTES, max_output_image_bytes: MAX_MOBILE_OUTPUT_IMAGE_BYTES },
-            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesDirectUrl || this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, admin_user_management: true, onboarding_login: true, invite_prune_expired: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, password_change: true, username_change: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, draw_presets: this.drawOnlyAvailable, admin_draw_presets: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, backup_session: true, backup_session_ttl: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, admin_model_test: typeof this.client?.testModel === 'function', request_id_required: true } })
+            features: { text_chat: true, markdown: true, app_update: Boolean(this.config.appReleasesDirectUrl || this.config.appReleasesUrl), qq_binding: true, qq_self_bind: true, invite_prebind_qq: true, admin_user_qq_binding: true, admin_user_management: true, onboarding_login: true, invite_prune_expired: true, image_input: true, chunked_image_upload: true, tool_calling: true, role_scoped_tools: true, chat_options: true, password_reset: !onboardingOnly, password_change: true, username_change: true, draw_image: this.drawImageAvailable, draw_only: this.drawOnlyAvailable, draw_presets: this.drawOnlyAvailable, admin_draw_presets: this.drawOnlyAvailable, output_images: this.drawImageAvailable || this.drawOnlyAvailable, admin_enrollment: true, admin_tools: true, approval_modes: true, interactive_approval: true, chat_process_trace: true, backup_session: true, backup_session_ttl: true, invite_codes: true, streaming: false, history_pagination: typeof this.conversationManager?.getUserHistoryPage === 'function' || typeof this.conversationManager?.db?.getConversationHistoryPage === 'function', history_search: typeof this.conversationManager?.searchUserHistory === 'function' || typeof this.conversationManager?.db?.searchConversationHistory === 'function', history_around: typeof this.conversationManager?.getUserHistoryAround === 'function' || typeof this.conversationManager?.db?.getConversationHistoryAround === 'function', history_images: true, history_sync: typeof this.conversationManager?.forEachUserHistoryBatch === 'function' || typeof this.conversationManager?.db?.forEachConversationHistoryBatch === 'function', model_group_status: true, admin_model_test: typeof this.client?.testModel === 'function', request_id_required: true } })
     }
     _resolveTaskSocket(task, fallbackSocket) {
         if (task?.socket && task.socket.readyState === 1) return task.socket
@@ -1758,6 +1761,15 @@ export class MobileWsServer {
                 task.session.expiresAt = session.expiresAt
             }
             state.activeRequests.set(task.requestId, task)
+            const stepsSnapshot = typeof task.getProcessSteps === 'function' ? task.getProcessSteps() : []
+            if (stepsSnapshot.length > 0) {
+                send(socket, {
+                    type: 'chat.progress',
+                    request_id: task.requestId,
+                    action: 'snapshot',
+                    steps: stepsSnapshot
+                })
+            }
             count += 1
         }
         if (count > 0) {
@@ -2944,6 +2956,7 @@ export class MobileWsServer {
             }, remainingMs)
             timer.unref?.()
         }
+        let processTracer = null
         const task = {
             requestId,
             controller,
@@ -2994,8 +3007,23 @@ export class MobileWsServer {
                     armRequestTimer(currentTimeoutSeconds)
                     logger.debug(`[AN0] • 超时延长 | 追问回载历史图片，本轮超时延长至 ${currentTimeoutSeconds === 0 ? '不限' : `${currentTimeoutSeconds}s`}`)
                 }
-            }
+            },
+            emitProcessStep: stepInput => {
+                if (!processTracer || task.phase !== 'generating' || controller.signal.aborted) return null
+                return processTracer.upsert(stepInput)
+            },
+            getProcessSteps: () => processTracer ? processTracer.snapshot() : []
         }
+        processTracer = createMobileProcessTracer({
+            onStep: (step, action) => {
+                this._sendForTask(task, socket, {
+                    type: 'chat.progress',
+                    request_id: requestId,
+                    action,
+                    step
+                })
+            }
+        })
         if (upload) { upload.status = 'consumed'; clearTimeout(upload.timer) }
         state.activeRequests.set(requestId, task); this.activeOwners.add(owner)
         try {
@@ -4099,15 +4127,18 @@ export class MobileWsServer {
             decision
         })
     }
-    async _requestInteractiveApproval(socket, state, session, task, requestId, traceId, call, evalResult, userMessage, signal) {
+    async _requestInteractiveApproval(socket, state, session, task, requestId, traceId, call, evalResult, userMessage, signal, hooks = null) {
+        const activeSocket = this._resolveTaskSocket(task, socket) || socket
+        const activeState = (activeSocket && this.connectionStates.get(activeSocket)) || task?.state || state
         if (!this.isAdminAccount(session.account.id)) {
             return { approved: false, decision: 'reject', error: '当前账号已不再具有管理员权限，已阻止操作执行' }
         }
-        if (signal.aborted || socket.readyState !== 1) {
+        if (signal.aborted || !activeSocket || activeSocket.readyState !== 1) {
             return { approved: false, decision: 'cancelled', error: '请求已取消' }
         }
         const approvalId = randomUUID()
-        const expiresAt = Date.now() + MOBILE_APPROVAL_TIMEOUT_MS
+        const approvalRequestedAt = Date.now()
+        const expiresAt = approvalRequestedAt + MOBILE_APPROVAL_TIMEOUT_MS
         const { title, preview, cwd } = buildMobileApprovalPreview(call.name, call.args || {}, userMessage)
         const rawFirstLine = String(preview || '').split(/\r?\n/)[0] || ''
         const safeFirstLine = call.name === 'web_fetch' && /^https?:\/\//i.test(rawFirstLine.trim())
@@ -4124,19 +4155,17 @@ export class MobileWsServer {
                     settled = true
                     clearTimeout(approvalTimer)
                     signal.removeEventListener('abort', onAbort)
-                    state.pendingApprovals.delete(approvalId)
+                    activeState.pendingApprovals.delete(approvalId)
                     resolve(result)
                 }
                 const onAbort = () => finish({ decision: 'cancelled' })
                 const approvalTimer = setTimeout(() => {
-                    if (socket.readyState === 1) {
-                        send(socket, { type: 'chat.approval.resolved', request_id: requestId, approval_id: approvalId, decision: 'timeout' })
-                    }
+                    this._sendForTask(task, activeSocket, { type: 'chat.approval.resolved', request_id: requestId, approval_id: approvalId, decision: 'timeout' })
                     finish({ decision: 'timeout' })
                 }, MOBILE_APPROVAL_TIMEOUT_MS)
                 approvalTimer.unref?.()
                 signal.addEventListener('abort', onAbort, { once: true })
-                state.pendingApprovals.set(approvalId, {
+                activeState.pendingApprovals.set(approvalId, {
                     requestId,
                     accountId: session.account.id,
                     toolName: call.name,
@@ -4144,7 +4173,10 @@ export class MobileWsServer {
                     decide: decision => finish({ decision }),
                     cancel: reason => finish({ decision: reason || 'cancelled' })
                 })
-                send(socket, {
+                try {
+                    hooks?.onPending?.({ approvalId, risk: evalResult.risk || 'high', reason: evalResult.reason || '此操作需要管理员批准' })
+                } catch { /* ignore hook errors */ }
+                send(activeSocket, {
                     type: 'chat.approval.required',
                     request_id: requestId,
                     approval_id: approvalId,
@@ -4158,21 +4190,23 @@ export class MobileWsServer {
                     timeout_ms: MOBILE_APPROVAL_TIMEOUT_MS
                 })
             })
-            if (signal.aborted || socket.readyState !== 1) {
+            const postSocket = this._resolveTaskSocket(task, activeSocket)
+            if (signal.aborted || !postSocket || postSocket.readyState !== 1) {
                 return { approved: false, decision: 'cancelled', error: '请求已取消' }
             }
             if (!this.isAdminAccount(session.account.id)) {
                 logger.warn(`[AI-Plugin] 移动端交互审批完成时管理员权限已撤销，拒绝执行: request=${traceId}, approval_id=${approvalId}`)
                 return { approved: false, decision: 'reject', error: '管理员权限已撤销，已阻止操作执行' }
             }
+            const approvalWaitMs = Math.max(0, Date.now() - approvalRequestedAt)
             logger.info(`[AN0] • 审批结果 | ${call.name} → ${outcome.decision} (id=${formatShortId(approvalId)})`)
             if (outcome.decision === 'approve') {
-                return { approved: true, decision: 'approve', contextPatch: { confirmedPendingAction: true } }
+                return { approved: true, decision: 'approve', approvalId, approvalWaitMs, contextPatch: { confirmedPendingAction: true } }
             }
             const errorText = outcome.decision === 'timeout'
                 ? '管理员审批已超时（180 秒未响应），操作未执行。'
                 : '管理员已拒绝执行该操作。'
-            return { approved: false, decision: outcome.decision, error: errorText }
+            return { approved: false, decision: outcome.decision, approvalId, approvalWaitMs, error: errorText }
         } finally {
             task?.resumeTimeoutAfterApproval?.()
         }
@@ -4217,6 +4251,7 @@ export class MobileWsServer {
             const usageIncomplete = Number(usageTracker?.missingUsageCalls || 0) > 0
             const persistedInputTokens = sanitizeNonNegativeInt(inputTokens)
             const persistedOutputTokens = sanitizeNonNegativeInt(outputTokens)
+            const pendingProcessSteps = sanitizeMobileProcessSteps(task.getProcessSteps?.() || [])
             const turns = [
                 {
                     role: 'user',
@@ -4232,6 +4267,7 @@ export class MobileWsServer {
                     meta: {
                         ...buildSpeakerMeta({ nickname: Config.AI_NAME, isBot: true, scope: 'private', source: 'mobile_chat' }),
                         created_at_ms: completedAt,
+                        ...(pendingProcessSteps.length > 0 ? { process_steps: pendingProcessSteps } : {}),
                         ...(safeModelId ? { model_id: safeModelId } : {}),
                         elapsed_ms: elapsedMs,
                         ...(persistedInputTokens !== null ? { input_tokens: persistedInputTokens } : {}),
@@ -4247,6 +4283,7 @@ export class MobileWsServer {
             const delivered = this._sendForTask(task, socket, {
                 type: 'chat.done', request_id: requestId, text: boundedOutput, format: 'markdown', saved: true, date: todayDate,
                 created_at_ms: completedAt,
+                ...(pendingProcessSteps.length > 0 ? { process_steps: pendingProcessSteps } : {}),
                 ...(safeModelId ? { model_id: safeModelId } : {}),
                 elapsed_ms: elapsedMs,
                 usage: {
@@ -5138,6 +5175,22 @@ ${observationText}
             const plannedList = plannedCalls.map(call => call?.name).filter(Boolean).join(', ')
             const authorizedList = toolCalls.map(call => call.name).join(', ')
             logger.info(`[AN0] ⚙ 工具规划 | ${authorizedList}${plannedList && plannedList !== authorizedList ? ` (原计划=${plannedList})` : ''}`)
+            const planReason = String(currentAgentPlan?.reason || analysis?.intent || '').trim()
+            const resolvedGoal = String(currentAgentPlan?.resolved_request || '').trim()
+            const criteriaList = Array.isArray(currentAgentPlan?.success_criteria) ? currentAgentPlan.success_criteria.filter(Boolean) : []
+            activeTask?.emitProcessStep?.({
+                id: 'plan_r1',
+                kind: 'plan',
+                status: 'completed',
+                round: 1,
+                title: `第 1 轮规划 · ${toolCalls.map(c => c.name).join(', ')}`,
+                summary: planReason || resolvedGoal || `准备调用 ${toolCalls.length} 个工具`,
+                detail: [
+                    planReason ? `规划理由：${planReason}` : '',
+                    resolvedGoal && resolvedGoal !== planReason ? `解析目标：${resolvedGoal}` : '',
+                    criteriaList.length ? `完成标准：${criteriaList.join('；')}` : ''
+                ].filter(Boolean).join('\n')
+            })
         } else {
             const planReason = String(analysis?.intent || currentAgentPlan?.reason || '').trim()
             logger.info(`[AN0] ⚙ 工具规划 | 无需调用工具${planReason ? ` (${formatLogPreview(planReason, 100)})` : ''}`)
@@ -5276,16 +5329,30 @@ ${observationText}
                 seenToolCalls.add(agentToolCallKey(call))
             }
             const executionStartedAt = Date.now()
+            const roundToolMetaByIndex = new Map()
             const executionSubmission = await this._submit(session, socket, signal, () => executeAgentRound({
                 registry: this.toolRegistry,
                 toolCalls: roundToolCalls,
                 isMaster: false,
                 budget: agentBudget,
                 context: buildToolContext(),
-                beforeExecute: (interactiveApproval || mobileFullAccess)
-                    ? async (call) => {
+                beforeExecute: async (call, _context, callIndex) => {
+                    const stepId = `tool_r${agentRound}_${callIndex}`
+                    const meta = { stepId, approvalStatus: '', approvalRisk: '', approvalWaitMs: null, approvalId: '' }
+                    roundToolMetaByIndex.set(callIndex, meta)
+                    if (interactiveApproval || mobileFullAccess) {
                         const evalResult = evaluateMobileToolApproval(call.name, call.args || {}, approvalMode, text, turnApprovedPrivateOrigins)
                         if (!evalResult.needsApproval) {
+                            const pres = buildMobileToolStepPresentation(call.name, call.args || {}, 'running')
+                            activeTask?.emitProcessStep?.({
+                                id: stepId,
+                                kind: 'tool',
+                                status: 'running',
+                                round: agentRound,
+                                tool: call.name,
+                                title: pres.title,
+                                args_preview: pres.argsPreview
+                            })
                             if (evalResult.approvedPrivateOrigin) {
                                 turnApprovedPrivateOrigins.add(evalResult.approvedPrivateOrigin)
                                 return { approved: true, contextPatch: { approvedPrivateOrigins: [evalResult.approvedPrivateOrigin] } }
@@ -5293,24 +5360,136 @@ ${observationText}
                             return { approved: true }
                         }
                         if (!interactiveApproval) {
+                            meta.approvalStatus = 'rejected'
+                            meta.approvalRisk = evalResult.risk || 'high'
+                            const pres = buildMobileToolStepPresentation(call.name, call.args || {}, 'rejected')
+                            activeTask?.emitProcessStep?.({
+                                id: stepId,
+                                kind: 'tool',
+                                status: 'rejected',
+                                round: agentRound,
+                                tool: call.name,
+                                title: pres.title,
+                                summary: '当前连接不支持交互审批，已阻止执行',
+                                args_preview: pres.argsPreview,
+                                approval_status: 'rejected',
+                                approval_risk: meta.approvalRisk
+                            })
                             return { approved: false, decision: 'reject', error: '当前连接不支持交互审批，已阻止执行该高风险操作' }
                         }
+                        meta.approvalRisk = evalResult.risk || 'high'
                         const outcome = await this._requestInteractiveApproval(
-                            socket, socketState, session, activeTask, requestId, traceId, call, evalResult, text, signal
-                        )
-                        if (outcome?.approved && evalResult.approvedPrivateOrigin) {
-                            turnApprovedPrivateOrigins.add(evalResult.approvedPrivateOrigin)
-                            return {
-                                ...outcome,
-                                contextPatch: { ...(outcome.contextPatch || {}), approvedPrivateOrigins: [evalResult.approvedPrivateOrigin] }
+                            socket, socketState, session, activeTask, requestId, traceId, call, evalResult, text, signal,
+                            {
+                                onPending: ({ approvalId: pendingApprovalId, risk, reason }) => {
+                                    meta.approvalStatus = 'pending'
+                                    meta.approvalRisk = risk || meta.approvalRisk
+                                    meta.approvalId = pendingApprovalId || ''
+                                    const pres = buildMobileToolStepPresentation(call.name, call.args || {}, 'waiting_approval')
+                                    activeTask?.emitProcessStep?.({
+                                        id: stepId,
+                                        kind: 'tool',
+                                        status: 'waiting_approval',
+                                        round: agentRound,
+                                        tool: call.name,
+                                        title: pres.title,
+                                        summary: reason || '等待管理员批准',
+                                        args_preview: pres.argsPreview,
+                                        approval_status: 'pending',
+                                        approval_risk: meta.approvalRisk,
+                                        approval_id: meta.approvalId
+                                    })
+                                }
                             }
+                        )
+                        meta.approvalWaitMs = outcome?.approvalWaitMs ?? null
+                        meta.approvalId = outcome?.approvalId || meta.approvalId
+                        if (outcome?.approved) {
+                            meta.approvalStatus = 'approved'
+                            const pres = buildMobileToolStepPresentation(call.name, call.args || {}, 'running')
+                            activeTask?.emitProcessStep?.({
+                                id: stepId,
+                                kind: 'tool',
+                                status: 'running',
+                                round: agentRound,
+                                tool: call.name,
+                                title: pres.title,
+                                summary: '管理员已批准，正在执行',
+                                args_preview: pres.argsPreview,
+                                approval_status: 'approved',
+                                approval_risk: meta.approvalRisk,
+                                approval_wait_ms: meta.approvalWaitMs,
+                                approval_id: meta.approvalId
+                            })
+                            if (evalResult.approvedPrivateOrigin) {
+                                turnApprovedPrivateOrigins.add(evalResult.approvedPrivateOrigin)
+                                return {
+                                    ...outcome,
+                                    contextPatch: { ...(outcome.contextPatch || {}), approvedPrivateOrigins: [evalResult.approvedPrivateOrigin] }
+                                }
+                            }
+                            return outcome
                         }
+                        const dec = outcome?.decision === 'timeout' ? 'timeout' : (outcome?.decision === 'cancelled' ? 'cancelled' : 'rejected')
+                        meta.approvalStatus = dec
+                        const stepStatus = dec === 'timeout' ? 'timeout' : 'rejected'
+                        const pres = buildMobileToolStepPresentation(call.name, call.args || {}, stepStatus)
+                        activeTask?.emitProcessStep?.({
+                            id: stepId,
+                            kind: 'tool',
+                            status: stepStatus,
+                            round: agentRound,
+                            tool: call.name,
+                            title: pres.title,
+                            summary: outcome?.error || (dec === 'timeout' ? '管理员审批超时' : '管理员已拒绝'),
+                            args_preview: pres.argsPreview,
+                            approval_status: dec,
+                            approval_risk: meta.approvalRisk,
+                            approval_wait_ms: meta.approvalWaitMs,
+                            approval_id: meta.approvalId
+                        })
                         return outcome
                     }
-                    : undefined,
+                    const pres = buildMobileToolStepPresentation(call.name, call.args || {}, 'running')
+                    activeTask?.emitProcessStep?.({
+                        id: stepId,
+                        kind: 'tool',
+                        status: 'running',
+                        round: agentRound,
+                        tool: call.name,
+                        title: pres.title,
+                        args_preview: pres.argsPreview
+                    })
+                    return { approved: true }
+                },
                 onExecution: execution => {
                     logger.debug(`[AN0] ⚙ 工具结果 | r${agentRound} ${execution.call.name} → ${execution.status} (${execution.metrics?.elapsedMs ?? 'n/a'}ms · ${String(execution.formattedResult || '').length}字)`)
-                    if (execution.pending || execution.budgetExhausted || execution.protocol?.facts?.userRejected === true) return { stop: true }
+                    const meta = roundToolMetaByIndex.get(execution.index) || { stepId: `tool_r${agentRound}_${execution.index}`, approvalStatus: '', approvalRisk: '', approvalWaitMs: null, approvalId: '' }
+                    const userRejected = execution.protocol?.facts?.userRejected === true
+                    const approvalDec = execution.protocol?.facts?.approvalDecision
+                    const finalStatus = userRejected
+                        ? (approvalDec === 'timeout' ? 'timeout' : 'rejected')
+                        : (execution.status === 'ok' && execution.protocol?.ok === true && !execution.pending ? 'completed' : (execution.pending ? 'waiting_approval' : 'failed'))
+                    const pres = buildMobileToolStepPresentation(execution.call.name, execution.call.args || {}, finalStatus)
+                    const resultSummary = buildMobileToolResultSummary(execution.call.name, execution)
+                    const resultPreview = String(execution.formattedResult || execution.result?.error || '').trim().slice(0, 320)
+                    activeTask?.emitProcessStep?.({
+                        id: meta.stepId,
+                        kind: 'tool',
+                        status: finalStatus,
+                        round: agentRound,
+                        tool: execution.call.name,
+                        title: pres.title,
+                        summary: resultSummary,
+                        args_preview: pres.argsPreview,
+                        result_preview: resultPreview,
+                        elapsed_ms: userRejected ? 0 : (execution.metrics?.elapsedMs ?? null),
+                        ...(meta.approvalStatus ? { approval_status: meta.approvalStatus } : {}),
+                        ...(meta.approvalRisk ? { approval_risk: meta.approvalRisk } : {}),
+                        ...(meta.approvalWaitMs !== null ? { approval_wait_ms: meta.approvalWaitMs } : {}),
+                        ...(meta.approvalId ? { approval_id: meta.approvalId } : {})
+                    })
+                    if (execution.pending || execution.budgetExhausted || userRejected) return { stop: true }
                 }
             }), activeTask)
             const execution = await abortable(executionSubmission.pending, signal)
@@ -5430,20 +5609,72 @@ ${observationText}
                         for (const item of candidateUrls) autoFetchedMobileWebUrls.add(item.key)
                         const fetchStartedAt = Date.now()
                         const fetchTasks = candidateUrls.map(async (candidate, idx) => {
+                            const autoStepId = `autofetch_r${agentRound}_${idx + 1}`
+                            const autoArgs = { url: candidate.url, max_chars: MOBILE_WEB_FETCH_BODY_CHARS }
+                            const autoStartedAt = Date.now()
+                            const startPres = buildMobileToolStepPresentation('web_fetch', autoArgs, 'running', { autoFetch: true })
+                            activeTask?.emitProcessStep?.({
+                                id: autoStepId,
+                                kind: 'tool',
+                                status: 'running',
+                                round: agentRound,
+                                tool: 'web_fetch',
+                                title: startPres.title,
+                                args_preview: startPres.argsPreview
+                            })
                             try {
-                                const fetchArgs = { url: candidate.url, max_chars: MOBILE_WEB_FETCH_BODY_CHARS }
                                 // 使用严格公网策略（allowConfiguredPrivateNetwork=false），避免非管理员借助搜索结果触发内网白名单抓取
-                                const fetchResult = await this.toolRegistry.execute('web_fetch', fetchArgs, true, {
+                                const fetchResult = await this.toolRegistry.execute('web_fetch', autoArgs, true, {
                                     ...buildToolContext(),
                                     allowConfiguredPrivateNetwork: false,
                                     timeoutMs: MOBILE_SEARCH_AUTO_FETCH_TIMEOUT_MS,
                                     enforceToolScope: false
                                 })
-                                if (!fetchResult?.success || fetchResult.data?.usableEvidence !== true) return null
+                                const fetchElapsed = Math.max(0, Date.now() - autoStartedAt)
+                                if (!fetchResult?.success || fetchResult.data?.usableEvidence !== true) {
+                                    const failPres = buildMobileToolStepPresentation('web_fetch', autoArgs, 'failed', { autoFetch: true })
+                                    activeTask?.emitProcessStep?.({
+                                        id: autoStepId,
+                                        kind: 'tool',
+                                        status: 'failed',
+                                        round: agentRound,
+                                        tool: 'web_fetch',
+                                        title: failPres.title,
+                                        summary: fetchResult?.error || '正文不可用或过短，已跳过',
+                                        args_preview: failPres.argsPreview,
+                                        elapsed_ms: fetchElapsed
+                                    })
+                                    return null
+                                }
                                 const formatted = truncateMobilePromptText(this.toolRegistry.formatToolResult('web_fetch', fetchResult.data), MAX_MOBILE_TOOL_RESULT_CHARS)
                                 if (!formatted) return null
-                                return { idx, candidate, fetchArgs, fetchResult, formatted }
+                                const okPres = buildMobileToolStepPresentation('web_fetch', autoArgs, 'completed', { autoFetch: true })
+                                activeTask?.emitProcessStep?.({
+                                    id: autoStepId,
+                                    kind: 'tool',
+                                    status: 'completed',
+                                    round: agentRound,
+                                    tool: 'web_fetch',
+                                    title: okPres.title,
+                                    summary: buildMobileToolResultSummary('web_fetch', { result: fetchResult, formattedResult: formatted, protocol: { ok: true } }),
+                                    args_preview: okPres.argsPreview,
+                                    result_preview: formatted.slice(0, 320),
+                                    elapsed_ms: fetchElapsed
+                                })
+                                return { idx, candidate, fetchArgs: autoArgs, fetchResult, formatted }
                             } catch (err) {
+                                const failPres = buildMobileToolStepPresentation('web_fetch', autoArgs, 'failed', { autoFetch: true })
+                                activeTask?.emitProcessStep?.({
+                                    id: autoStepId,
+                                    kind: 'tool',
+                                    status: 'failed',
+                                    round: agentRound,
+                                    tool: 'web_fetch',
+                                    title: failPres.title,
+                                    summary: '自动阅读超时或失败，已跳过',
+                                    args_preview: failPres.argsPreview,
+                                    elapsed_ms: Math.max(0, Date.now() - autoStartedAt)
+                                })
                                 logger.debug(`[AN0] ⚙ 移动端搜索自动抓取跳过 | ${formatLogUrl(candidate.url)} · ${mobileErrorDiagnostic(err)}`)
                                 return null
                             }
@@ -5538,6 +5769,25 @@ ${observationText}
                                 ? 'blocked'
                                 : (roundSummary.allFailed && roundSummary.retryableFailures === 0 ? 'blocked' : '')
                     )
+            if (roundObserver?.fromModel === true && (roundObserver.lastObservation || roundObserver.nextHint || roundCompletionStatus)) {
+                const statusLabel = roundCompletionStatus === 'ready'
+                    ? '信息充分，准备回复'
+                    : (roundCompletionStatus === 'continue'
+                        ? '继续补充检索'
+                        : (roundCompletionStatus === 'waiting' ? '等待进一步确认' : '无法继续，准备收口'))
+                activeTask?.emitProcessStep?.({
+                    id: `observer_r${agentRound}`,
+                    kind: 'observer',
+                    status: roundCompletionStatus === 'blocked' ? 'failed' : 'completed',
+                    round: agentRound,
+                    title: `第 ${agentRound} 轮观察 → ${statusLabel}`,
+                    summary: roundObserver.lastObservation || roundObserver.nextHint || statusLabel,
+                    detail: [
+                        roundObserver.lastObservation ? `本轮观察：${roundObserver.lastObservation}` : '',
+                        roundObserver.nextHint ? `下一步建议：${roundObserver.nextHint}` : ''
+                    ].filter(Boolean).join('\n')
+                })
+            }
             if (roundObserver?.lastObservation || roundObserver?.nextHint) {
                 const observerBlock = `【Agent观察 第${agentRound}轮】${roundObserver.lastObservation || ''}${roundObserver.nextHint ? `\n下一步建议：${roundObserver.nextHint}` : ''}`.trim()
                 accumulatedObservationText = `${accumulatedObservationText}\n\n${observerBlock}`.trim().slice(-MAX_MOBILE_TOTAL_OBSERVATION_CHARS)
@@ -5574,6 +5824,14 @@ ${observationText}
                 webEvidenceStagnationState = updateAgentStagnationState(webEvidenceStagnationState, webFingerprint)
                 if (webEvidenceStagnationState.shouldStop) {
                     logger.warn(`[AN0] ⚠ 联网证据停滞 | 连续 ${webEvidenceStagnationState.repeatCount + 1} 轮无新增独立来源或可用正文，提前收口进入最终回复`)
+                    activeTask?.emitProcessStep?.({
+                        id: `notice_web_stagnation_r${agentRound}`,
+                        kind: 'notice',
+                        status: 'info',
+                        round: agentRound,
+                        title: '联网证据无新增，提前收口生成回复',
+                        summary: `连续 ${webEvidenceStagnationState.repeatCount + 1} 轮未新增独立来源或可用正文`
+                    })
                     observations.push('【联网检索停止条件】连续多轮检索没有新增独立直接来源或可用正文，已停止继续搜索，请基于当前已获取的真实资料直接整理回答并如实说明未核实部分。')
                     break
                 }
@@ -5629,6 +5887,14 @@ ${observationText}
             if (finalReplyReserveMs > 0 && remainingTimeoutMs <= finalReplyReserveMs) {
                 const remainSec = Math.max(0, Math.round(remainingTimeoutMs / 1000))
                 logger.warn(`[AN0] ⚠ Agent提前收口 | 剩余请求时间仅约 ${remainSec}s（预留最终回复预算 ${Math.round(finalReplyReserveMs / 1000)}s），第 ${agentRound} 轮后停止续跑`)
+                activeTask?.emitProcessStep?.({
+                    id: `notice_time_wrap_r${agentRound}`,
+                    kind: 'notice',
+                    status: 'info',
+                    round: agentRound,
+                    title: `剩余时间约 ${remainSec}s，提前收口生成回复`,
+                    summary: `已为最终回复预留约 ${Math.round(finalReplyReserveMs / 1000)}s 预算`
+                })
                 observations.push('【时间预算提示】本轮请求剩余时间不足，已提前结束后续工具检索并进入最终回复；请基于目前已获取的真实资料直接整理回答，未核实细节请如实说明。')
                 break
             }
@@ -5788,6 +6054,16 @@ ${observationText}
             if (nextDrawIndex >= 0) nextToolCalls.splice(nextDrawIndex + 1, nextToolCalls.length)
             if (nextToolCalls.length > 0) {
                 logger.info(`[AN0] ⚙ 工具规划 | 第 ${agentRound + 1} 轮 → ${nextToolCalls.map(call => call.name).join(', ')}`)
+                const nextReason = String(currentAgentPlan?.reason || continuationPlan.analysis?.intent || '').trim()
+                activeTask?.emitProcessStep?.({
+                    id: `plan_r${agentRound + 1}`,
+                    kind: 'plan',
+                    status: 'completed',
+                    round: agentRound + 1,
+                    title: `第 ${agentRound + 1} 轮规划 · ${nextToolCalls.map(c => c.name).join(', ')}`,
+                    summary: nextReason || `继续调用 ${nextToolCalls.length} 个工具补充信息`,
+                    detail: nextReason ? `规划理由：${nextReason}` : ''
+                })
             } else {
                 const nextReason = String(continuationPlan.analysis?.intent || currentAgentPlan?.reason || '').trim()
                 logger.info(`[AN0] ⚙ 工具规划 | 第 ${agentRound + 1} 轮无需继续调用工具${nextReason ? ` (${formatLogPreview(nextReason, 100)})` : ''}`)
@@ -5830,9 +6106,17 @@ ${observationText}
         }
     }
     async _runChat(socket, state, requestId, text, images, session, task) {
+        let failoverSeq = 0
+        const onModelFailover = event => {
+            const step = buildMobileFailoverStep(event)
+            task?.emitProcessStep?.({
+                id: `failover_${++failoverSeq}`,
+                ...step
+            })
+        }
         const execute = usage => this._runChatWithUsage(socket, state, requestId, text, images, session, task, usage)
         if (typeof this.client?.withUsageTracking === 'function') {
-            return this.client.withUsageTracking(execute)
+            return this.client.withUsageTracking(execute, { onModelFailover })
         }
         return execute(null)
     }
@@ -6017,6 +6301,7 @@ ${observationText}
                     ? (imageHistorySuffix ? `${userDisplayText}
 ${imageHistorySuffix}` : userDisplayText)
                     : (imageHistorySuffix || '[图片]')
+                const drawProcessSteps = sanitizeMobileProcessSteps(task.getProcessSteps?.() || [])
                 const isImageOnlyAssistantTurn = !finalText && savedAssistantImages.length > 0
                 const assistantHistoryText = finalText || '[仅绘图结果]'
                 const turns = [
@@ -6042,6 +6327,7 @@ ${imageHistorySuffix}` : userDisplayText)
                             ...(drawPreset ? { draw_preset: drawPreset.command } : {}),
                             ...(isImageOnlyAssistantTurn ? { image_only: true } : {}),
                             ...(savedAssistantImages.length > 0 ? { images: savedAssistantImages } : {}),
+                            ...(drawProcessSteps.length > 0 ? { process_steps: drawProcessSteps } : {}),
                             ...(safeModelId ? { model_id: safeModelId } : {}),
                             elapsed_ms: elapsedMs,
                             ...(persistedInputTokens !== null ? { input_tokens: persistedInputTokens } : {}),
@@ -6066,6 +6352,7 @@ ${imageHistorySuffix}` : userDisplayText)
                     created_at_ms: completedAt,
                     ...(savedUserImages.length > 0 ? { user_images: savedUserImages } : {}),
                     ...(savedAssistantImages.length > 0 ? { assistant_images: savedAssistantImages } : {}),
+                    ...(drawProcessSteps.length > 0 ? { process_steps: drawProcessSteps } : {}),
                     ...(safeModelId ? { model_id: safeModelId } : {}),
                     elapsed_ms: elapsedMs,
                     usage: {
@@ -6440,6 +6727,7 @@ ${imageHistorySuffix}` : userDisplayText)
                 const usageIncomplete = Number(usageTracker?.missingUsageCalls || 0) > 0
                 const persistedInputTokens = sanitizeNonNegativeInt(inputTokens)
                 const persistedOutputTokens = sanitizeNonNegativeInt(outputTokens)
+                const persistedProcessSteps = sanitizeMobileProcessSteps(task.getProcessSteps?.() || [])
                 const savedUserImages = []
                 for (const image of images) {
                     try {
@@ -6484,6 +6772,7 @@ ${imageHistorySuffix}` : userDisplayText)
                             ...buildSpeakerMeta({ nickname: Config.AI_NAME, isBot: true, scope: 'private', source: 'mobile_chat' }),
                             created_at_ms: completedAt,
                             ...(savedAssistantImages.length > 0 ? { images: savedAssistantImages } : {}),
+                            ...(persistedProcessSteps.length > 0 ? { process_steps: persistedProcessSteps } : {}),
                             ...(safeModelId ? { model_id: safeModelId } : {}),
                             elapsed_ms: elapsedMs,
                             ...(persistedInputTokens !== null ? { input_tokens: persistedInputTokens } : {}),
@@ -6503,6 +6792,7 @@ ${imageHistorySuffix}` : userDisplayText)
                     ...(outputTruncated ? { truncated: true } : {}),
                     ...(savedUserImages.length > 0 ? { user_images: savedUserImages } : {}),
                     ...(savedAssistantImages.length > 0 ? { assistant_images: savedAssistantImages } : {}),
+                    ...(persistedProcessSteps.length > 0 ? { process_steps: persistedProcessSteps } : {}),
                     ...(safeModelId ? { model_id: safeModelId } : {}),
                     elapsed_ms: elapsedMs,
                     usage: {

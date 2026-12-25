@@ -360,7 +360,7 @@ export async function* executeAgentToolCalls(options = {}) {
         }
         const args = call?.args && typeof call.args === 'object' ? call.args : {}
         const toolName = String(call?.name || 'unknown')
-        const startedAt = Date.now()
+        let startedAt = Date.now()
         let result
         try {
             const baseContext = typeof options.contextFactory === 'function'
@@ -389,6 +389,7 @@ export async function* executeAgentToolCalls(options = {}) {
                 if (gate && gate.contextPatch && typeof gate.contextPatch === 'object') {
                     Object.assign(context, gate.contextPatch)
                 }
+                startedAt = Date.now()
                 result = await registry.execute(toolName, args, options.isMaster === true, context)
             }
             throwIfAgentExecutionCancelled(executionSignal)

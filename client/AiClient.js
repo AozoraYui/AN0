@@ -152,7 +152,7 @@ export class AiClient {
         this._buildActiveModelPools()
     }
 
-    async withUsageTracking(callback) {
+    async withUsageTracking(callback, options = {}) {
         const tracker = {
             prompt_tokens: 0,
             completion_tokens: 0,
@@ -160,9 +160,16 @@ export class AiClient {
             promptReportedCalls: 0,
             completionReportedCalls: 0,
             calls: 0,
-            missingUsageCalls: 0
+            missingUsageCalls: 0,
+            onModelFailover: typeof options?.onModelFailover === 'function' ? options.onModelFailover : null
         }
         return usageTrackingStorage.run(tracker, () => callback(tracker))
+    }
+
+    _notifyModelFailover(event) {
+        const tracker = usageTrackingStorage.getStore()
+        if (typeof tracker?.onModelFailover !== 'function') return
+        try { tracker.onModelFailover(event) } catch { /* ignore observer errors */ }
     }
 
     getCurrentUsageSnapshot() {
@@ -2037,10 +2044,37 @@ export class AiClient {
 
                 const failure = this._classifyRequestError(result.internalError || result.error)
                 if (failure.scope === 'provider' && this._prioritizeProviderFallback(poolToTry, provider.id)) {
+                    const nextCandidate = poolToTry[0]
                     logger.warn(`[AN0] ↻ 模型切换${traceSuffix} | ${provider.name}/${modelId} (${failure.reason || '供应商级失败'}) → 优先切换其他供应商`)
+                    this._notifyModelFailover({
+                        stage: requestOptions.stage || type,
+                        modelGroup: modelGroupKey,
+                        fromProvider: provider.name,
+                        fromModel: modelId,
+                        toProvider: nextCandidate?.provider?.name || '',
+                        toModel: nextCandidate?.modelId || '',
+                        reason: failure.reason || '供应商级失败',
+                        scope: failure.scope || 'provider',
+                        httpStatus: failure.httpStatus ?? null,
+                        attempt,
+                        elapsedMs
+                    })
                 } else if (poolToTry.length > 0 && attempt < maxAttempts) {
                     const nextCandidate = poolToTry[0]
                     logger.warn(`[AN0] ↻ 模型切换${traceSuffix} | ${provider.name}/${modelId} (${failure.reason || '模型调用失败'}) → 下一候选 ${nextCandidate.provider.name}/${nextCandidate.modelId}`)
+                    this._notifyModelFailover({
+                        stage: requestOptions.stage || type,
+                        modelGroup: modelGroupKey,
+                        fromProvider: provider.name,
+                        fromModel: modelId,
+                        toProvider: nextCandidate?.provider?.name || '',
+                        toModel: nextCandidate?.modelId || '',
+                        reason: failure.reason || '模型调用失败',
+                        scope: failure.scope || 'model',
+                        httpStatus: failure.httpStatus ?? null,
+                        attempt,
+                        elapsedMs
+                    })
                 }
                 this._recordModelFail(statusKey)
                 this._recordProviderFail(provider.id, failure)

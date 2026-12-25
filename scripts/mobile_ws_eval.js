@@ -4049,6 +4049,143 @@ try {
             assert.match(done.text, /阶段性分析/)
         } finally { await earlyWrapFixture.cleanup() }
 
+        // 9. Process trace (chat.progress live stream, approval ask mode lifecycle, failover, persistence in chat.done & chat.history, sanitization)
+        const traceFixture = await fixture({ draw_image_enabled: false })
+        try {
+            traceFixture.toolRegistry.getToolDetailedLines = names => names.map(name => `工具 ${name}：模拟能力`)
+            traceFixture.toolRegistry.compileToolPlan = async (plan) => ({
+                intent: plan?.resolved_request || '检索并核实信息',
+                tools: (plan?.tool_plan || []).map(item => ({ name: item.tool, args: item.params || {} })),
+                blockedTools: []
+            })
+            traceFixture.ai.toolDiscovery = { mode: 'task', tools: ['web_search'], confidence: 0.96, reason: '检索最新进展' }
+            const origWithUsage = traceFixture.ai.client.withUsageTracking?.bind(traceFixture.ai.client)
+            traceFixture.ai.client.withUsageTracking = async (cb, opts) => {
+                traceFixture.ai._onModelFailover = opts?.onModelFailover || null
+                return origWithUsage ? origWithUsage(cb, opts) : cb(null)
+            }
+            traceFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+                if (options.stage === 'mobile_tool_plan') {
+                    traceFixture.ai._onModelFailover?.({
+                        stage: 'mobile_tool_plan',
+                        modelGroup: 'pro',
+                        fromProvider: 'qianye',
+                        fromModel: 'gemini-4-carbon-c',
+                        toProvider: 'qianye',
+                        toModel: 'gemini-4-hydrogen-c',
+                        reason: '单模型上游容量不足或过载',
+                        scope: 'model',
+                        httpStatus: 503,
+                        attempt: 1,
+                        elapsedMs: 620
+                    })
+                    return {
+                        success: true,
+                        data: JSON.stringify({
+                            need_tools: true,
+                            reason: '需要检索 MH370 最新进展并核实细节',
+                            resolved_request: '检索并分析 MH370 最新进展',
+                            task_kind: 'multi_step',
+                            requires_followup_check: true,
+                            success_criteria: ['获取最新进展'],
+                            tool_plan: [{ tool: 'web_search', purpose: '检索最新搜寻动态', params: { query: 'MH370 update sk-1234567890abcdef1234567890abcdef' } }]
+                        }),
+                        usage,
+                        modelId: 'gemini-4-hydrogen-c'
+                    }
+                }
+                if (options.stage === 'mobile_agent_observer_r1') {
+                    return {
+                        success: true,
+                        data: JSON.stringify({
+                            summary: '已获取最新公开进展',
+                            last_observation: '搜索结果已包含最新通报要点，足以回答',
+                            completion_status: 'ready',
+                            next_hint: ''
+                        }),
+                        usage,
+                        modelId: 'gemini-4-hydrogen-c'
+                    }
+                }
+                if (options.stage === 'mobile_chat') {
+                    return { success: true, data: '已基于检索到的公开通报完成整理分析。', usage, modelId: 'gemini-4-hydrogen-c' }
+                }
+                return undefined
+            }
+            traceFixture.ai.toolExecutor = async name => {
+                if (name === 'web_search') {
+                    return {
+                        success: true,
+                        data: {
+                            ok: true,
+                            summary: '返回 3 条通报',
+                            results: [{ title: 'MH370 最新通报', url: 'https://example.org/mh370-news', snippet: '官方通报摘要' }]
+                        },
+                        protocol: { ok: true }
+                    }
+                }
+                return undefined
+            }
+            const w = await traceFixture.connect()
+            const hello = await w.wait('server.hello')
+            assert.equal(hello.features.chat_process_trace, true)
+            const reg = await register(w, 'traceadmin')
+            traceFixture.server.adminAccountIds.add(reg.account.id.toLowerCase())
+
+            const progressFrames = []
+            const origOnMessage = w.socket.listeners('message')[0]
+            w.socket.on('message', raw => {
+                const msg = JSON.parse(raw.toString())
+                if (msg.type === 'chat.progress' && msg.request_id === 'trace-ask-1') {
+                    progressFrames.push(msg)
+                }
+            })
+            assert.ok(origOnMessage)
+
+            w.send({
+                type: 'chat.send',
+                request_id: 'trace-ask-1',
+                text: '你检索一下马航370最新进展分析一下',
+                approval_mode: 'ask'
+            })
+            await w.wait('chat.started', 'trace-ask-1')
+            const approvalReq = await w.wait('chat.approval.required', 'trace-ask-1')
+            assert.equal(approvalReq.tool, 'web_search')
+            w.send({
+                type: 'chat.approval.decision',
+                request_id: 'trace-ask-1',
+                approval_id: approvalReq.approval_id,
+                decision: 'approve'
+            })
+            await w.wait('chat.approval.resolved', 'trace-ask-1')
+            const done = await w.wait('chat.done', 'trace-ask-1')
+
+            assert.ok(Array.isArray(done.process_steps) && done.process_steps.length >= 4, `expected >=4 process_steps, got ${done.process_steps?.length}`)
+            const failoverStep = done.process_steps.find(s => s.kind === 'failover')
+            const planStep = done.process_steps.find(s => s.kind === 'plan')
+            const toolStep = done.process_steps.find(s => s.kind === 'tool' && s.tool === 'web_search')
+            const observerStep = done.process_steps.find(s => s.kind === 'observer')
+            assert.ok(failoverStep, 'should include failover step')
+            assert.match(failoverStep.title, /gemini-4-carbon-c.*gemini-4-hydrogen-c/)
+            assert.ok(planStep, 'should include plan step with reason')
+            assert.match(planStep.summary, /最新进展/)
+            assert.ok(toolStep, 'should include web_search tool step')
+            assert.equal(toolStep.status, 'completed')
+            assert.equal(toolStep.approval_status, 'approved')
+            assert.equal(toolStep.approval_risk, 'low')
+            assert.ok(typeof toolStep.approval_wait_ms === 'number')
+            assert.doesNotMatch(JSON.stringify(done.process_steps), /sk-1234567890abcdef/, 'process_steps must redact API keys')
+            assert.ok(observerStep, 'should include observer step')
+            assert.ok(progressFrames.some(f => f.step?.status === 'waiting_approval' && f.step?.approval_status === 'pending'), 'live stream should emit waiting_approval step')
+            assert.ok(progressFrames.some(f => f.step?.status === 'running' && f.step?.approval_status === 'approved'), 'live stream should update step to running after approval')
+
+            const hist = await w.request({ type: 'chat.history', limit: 4, request_id: 'trace-hist-1' }, 'chat.history')
+            const savedAssistant = hist.items.find(item => item.role === 'assistant' && item.text.includes('公开通报'))
+            assert.ok(savedAssistant, 'history should include saved assistant reply')
+            assert.ok(Array.isArray(savedAssistant.process_steps) && savedAssistant.process_steps.length >= 4, 'persisted history should include process_steps')
+            assert.equal(savedAssistant.process_steps.find(s => s.tool === 'web_search')?.approval_status, 'approved')
+        } finally { await traceFixture.cleanup() }
+
         console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, 5m invite/onboarding access codes, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {
     process.chdir(cwd)
