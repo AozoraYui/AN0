@@ -82,7 +82,7 @@ const FAST_CHAT_TASK_CONTEXT_CONTINUATION_TOOLS = [
     'group_member_resolve',
     'group_file_list'
 ]
-const FAST_CHAT_AGENT_MAX_ROUNDS = Config.AGENT_LOOP_MAX_ROUNDS
+const getFastChatAgentMaxRounds = () => Config.AGENT_LOOP_MAX_ROUNDS
 const FAST_CHAT_AGENT_STOP_TOOLS = [
     'draw_image',
     'file_send',
@@ -1731,7 +1731,8 @@ export class FastChatHandler extends plugin {
                 let workspaceSurveyEntries = []
                 const workspaceSurveyAttemptedPaths = new Set()
                 const workspaceSurveyReadPaths = new Set()
-                for (let agentRound = 1; agentRound <= FAST_CHAT_AGENT_MAX_ROUNDS; agentRound++) {
+                const fastChatAgentMaxRounds = getFastChatAgentMaxRounds()
+                for (let agentRound = 1; (fastChatAgentMaxRounds <= 0 || agentRound <= fastChatAgentMaxRounds); agentRound++) {
                     if (hasLocalImageInput) {
                         const attachedPaths = new Set(localImageInput.paths.flatMap(item => [item.requestedPath, item.realPath]).filter(Boolean))
                         toolCalls = toolCalls.filter(call => {
@@ -2066,7 +2067,7 @@ export class FastChatHandler extends plugin {
                             toolContextText + `\n\n【代码修改完成门槛】${pendingWorkspaceVerification.instruction}`,
                             FAST_CHAT_TOOL_CONTEXT_MAX_CHARS
                         )
-                        if (agentRound < FAST_CHAT_AGENT_MAX_ROUNDS) {
+                        if (fastChatAgentMaxRounds <= 0 || agentRound < fastChatAgentMaxRounds) {
                             toolCalls = [pendingWorkspaceVerification.call]
                             logger.info(`[AI-Plugin] [畅聊] Agent 强制静态校验: ${pendingWorkspaceVerification.reason}`)
                             continue
@@ -2077,7 +2078,7 @@ export class FastChatHandler extends plugin {
                         fastAgentCompletionStatus = 'continue'
                         fastAgentLatestObservation = `${fastAgentLatestObservation}\n代码已修改，但轮次预算耗尽，必需的静态校验尚未执行。`.trim()
                     }
-                    if (agentRound >= FAST_CHAT_AGENT_MAX_ROUNDS) break
+                    if (fastChatAgentMaxRounds > 0 && agentRound >= fastChatAgentMaxRounds) break
                     const budgetSnapshot = getAgentBudgetSnapshot(agentBudget)
                     logger.info(`[AI-Plugin] [畅聊] Agent资源预算: 工具调用=${budgetSnapshot.toolCalls}/${budgetSnapshot.maxToolCalls}, 已耗时=${budgetSnapshot.elapsedMs}ms, exhausted=${budgetSnapshot.exhausted}`)
                     const telemetrySnapshot = getAgentTelemetrySnapshot(agentTelemetry)

@@ -96,7 +96,7 @@ const RECENT_IMAGE_CACHE_LIMIT = 6
 const AUTO_FAST_CHAT_CONTEXT_GROUP_MAX_LOGS = 120
 const AUTO_FAST_CHAT_CONTEXT_PRIVATE_MAX_LOGS = 160
 const AUTO_FAST_CHAT_CONTEXT_MAX_CHARS = 36000
-const AGENT_LOOP_MAX_ROUNDS = Config.AGENT_LOOP_MAX_ROUNDS
+const getAgentLoopMaxRounds = () => Config.AGENT_LOOP_MAX_ROUNDS
 const CONTINUATION_ALLOWED_TOOLS = [
     'weather',
     'web_search',
@@ -809,6 +809,7 @@ async function summarizeAgentRound(client, modelGroupKey, task, round, observati
 - 如果工具结果显示待确认、权限不足、需要用户补充目标/范围/参数，completion_status 用 "waiting"。
 - 如果已经足够回答用户当前目标，completion_status 用 "ready"。
 - 如果成功标准还没满足，或工具失败但可以通过修正参数、换只读工具、缩小范围继续恢复，completion_status 用 "continue" 并写出具体 next_hint。
+- 对宽泛/开放式的联网调研或综合分析任务，若已获取到多个核心事实与最新进展、足以给出有依据且结构完整的分析回答，应主动收口返回 "ready"，不要为了追逐边角细节、同一事实的额外出处或反复抓取受限页面而无休止续跑；未查到的细枝末节可在最终回复中如实说明。
 - 只有现有可用工具无法恢复、权限或必要信息缺失时，completion_status 才用 "blocked"。
 - 不要因为某个工具返回了内容就自动判定 ready；必须对照成功标准检查结果是否足以完成目标。
 - summary 控制在 ${AGENT_TASK_SUMMARY_MAX_CHARS} 字内，last_observation 控制在 ${AGENT_TASK_OBSERVATION_MAX_CHARS} 字内。
@@ -2935,7 +2936,8 @@ ${visualDescription}`
                 let groupChatContextToolUsed = false
                 let memorySearchToolUsed = false
                 let shellFollowupConsideredByAgent = false
-                for (let agentRound = 1; agentRound <= AGENT_LOOP_MAX_ROUNDS; agentRound++) {
+                const maxAgentRounds = getAgentLoopMaxRounds()
+                for (let agentRound = 1; (maxAgentRounds <= 0 || agentRound <= maxAgentRounds); agentRound++) {
                     throwIfExecutionCancelled()
                     if (toolCalls.length === 0) {
                         logger.info(agentRound === 1 ? '[AI-Plugin] 工具执行队列为空，本轮直接进入最终回复' : `[AI-Plugin] Agent 第 ${agentRound} 轮无后续工具，停止循环`)
@@ -3471,7 +3473,7 @@ ${visualDescription}`
                     const pendingWorkspaceVerification = findPendingWorkspaceVerification(agentObservationHistory, seenToolCalls)
                     if (pendingWorkspaceVerification) {
                         userMessage += `\n\n【代码修改完成门槛】${pendingWorkspaceVerification.instruction}`
-                        if (agentRound < AGENT_LOOP_MAX_ROUNDS) {
+                        if (maxAgentRounds <= 0 || agentRound < maxAgentRounds) {
                             toolCalls = [pendingWorkspaceVerification.call]
                             currentToolIntent = pendingWorkspaceVerification.instruction
                             logger.info(`[AI-Plugin] Agent 强制静态校验: ${pendingWorkspaceVerification.reason}`)
@@ -3486,7 +3488,7 @@ ${visualDescription}`
                     logger.info(`[AI-Plugin] Agent资源预算: 工具调用=${budgetSnapshot.toolCalls}/${budgetSnapshot.maxToolCalls}, 已耗时=${budgetSnapshot.elapsedMs}ms, exhausted=${budgetSnapshot.exhausted}`)
                     const telemetrySnapshot = getAgentTelemetrySnapshot(agentTelemetry)
                     logger.info(`[AI-Plugin] Agent执行指标: 调用=${telemetrySnapshot.calls}, 成功=${telemetrySnapshot.successes}, 失败=${telemetrySnapshot.failures}, 已验证=${telemetrySnapshot.verified}, 待确认=${telemetrySnapshot.pending}, 部分结果=${telemetrySnapshot.partial}, 工具耗时=${telemetrySnapshot.elapsedMs}ms`)
-                    if (agentRound >= AGENT_LOOP_MAX_ROUNDS) {
+                    if (maxAgentRounds > 0 && agentRound >= maxAgentRounds) {
                         if (agentTaskFinalStatus !== 'ready' && agentTaskFinalStatus !== 'waiting') {
                             agentTaskFinalStatus = 'blocked'
                             agentTaskLatestObservation = `${agentTaskLatestObservation}\n已达到最大规划轮数，但任务仍未形成可验证的完成证据。`.trim()
@@ -3498,7 +3500,7 @@ ${visualDescription}`
                                 }, { logger, logPrefix: '[AI-Plugin] Agent任务' })
                             }
                         }
-                        logger.info(`[AI-Plugin] Agent 达到最大轮数 ${AGENT_LOOP_MAX_ROUNDS}，以 ${agentTaskFinalStatus || 'blocked'} 状态停止循环`)
+                        logger.info(`[AI-Plugin] Agent 达到最大轮数 ${maxAgentRounds}，以 ${agentTaskFinalStatus || 'blocked'} 状态停止循环`)
                         break
                     }
                     if (shouldStopAgentLoop(roundToolCalls)) {

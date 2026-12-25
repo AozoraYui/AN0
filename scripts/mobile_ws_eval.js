@@ -1020,8 +1020,22 @@ try {
 
     const clampedTimeoutFixture = await fixture({ request_timeout_seconds: 9999 })
     try {
-        assert.equal(clampedTimeoutFixture.server.config.requestTimeoutSeconds, 600)
+        assert.equal(clampedTimeoutFixture.server.config.requestTimeoutSeconds, 3600)
     } finally { await clampedTimeoutFixture.cleanup() }
+
+    const unlimitedTimeoutFixture = await fixture({ draw_image_enabled: true, request_timeout_seconds: 0 })
+    try {
+        assert.equal(unlimitedTimeoutFixture.server.config.requestTimeoutSeconds, 0)
+        assert.equal(unlimitedTimeoutFixture.server._resolveRequestTimeoutSeconds('flash', false, false), 0)
+        assert.equal(unlimitedTimeoutFixture.server._resolveRequestTimeoutSeconds('pro', true, false), 0)
+        assert.equal(unlimitedTimeoutFixture.server._resolveRequestTimeoutSeconds('ultra', false, true, true), 0)
+        const w = await unlimitedTimeoutFixture.connect()
+        const h = await w.wait('server.hello')
+        assert.equal(h.limits.request_timeout_seconds, 0)
+        await register(w, 'unlimiteduser')
+        const reply = await chat(w, '测试无总超时对话', 'unlimited-chat-1')
+        assert.equal(reply.type, 'chat.done')
+    } finally { await unlimitedTimeoutFixture.cleanup() }
 
     const drawOnlyFixture = await fixture({ draw_image_enabled: true, request_timeout_seconds: 120 })
     try {
@@ -3959,6 +3973,81 @@ try {
             assert.equal(savedOffline.length, 4)
             assert.equal(savedOffline.at(-1).parts[0].text, '断连期间已完成并落盘的回复')
         } finally { await graceFixture.cleanup() }
+
+        // 8. Time-budget early wrap-up in mobile Agent loop: when remaining time falls inside reserve, stop looping and produce final answer
+        const earlyWrapFixture = await fixture({ request_timeout_seconds: 5 })
+        try {
+            let planCount = 0
+            let observerCount = 0
+            earlyWrapFixture.toolRegistry.getToolDetailedLines = names => names.map(name => `工具 ${name}：模拟能力`)
+            earlyWrapFixture.toolRegistry.compileToolPlan = async (plan) => ({
+                intent: plan?.resolved_request || '检索马航370进展',
+                tools: (plan?.tool_plan || []).map(item => ({ name: item.tool, args: item.params || {} })),
+                blockedTools: []
+            })
+            earlyWrapFixture.ai.toolDiscovery = { mode: 'task', tools: ['web_search'], confidence: 0.95, reason: '检索马航370进展' }
+            earlyWrapFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+                if (options.stage === 'mobile_tool_plan' || options.stage?.startsWith('mobile_tool_plan_r')) {
+                    planCount++
+                    return {
+                        success: true,
+                        data: JSON.stringify({
+                            need_tools: true,
+                            reason: '需要检索最新动态',
+                            resolved_request: '检索马航370进展',
+                            task_kind: 'multi_step',
+                            requires_followup_check: true,
+                            success_criteria: ['获取最新动态', '核对官方细节'],
+                            tool_plan: [{ tool: 'web_search', purpose: `第${planCount}轮搜索`, params: { query: `MH370 update round ${planCount}` } }]
+                        }),
+                        usage,
+                        modelId: 'gemini-4-pro-c'
+                    }
+                }
+                if (options.stage?.startsWith('mobile_agent_observer_r')) {
+                    observerCount++
+                    return {
+                        success: true,
+                        data: JSON.stringify({
+                            summary: `已完成第${observerCount}轮搜索`,
+                            last_observation: '拿到初步进展',
+                            completion_status: 'continue',
+                            next_hint: '继续搜更多细节'
+                        }),
+                        usage,
+                        modelId: 'gemini-4-pro-c'
+                    }
+                }
+                if (options.stage === 'mobile_chat') {
+                    return { success: true, data: '已根据检索到的公开资料为你整理完成马航370阶段性分析，未核实细节已说明。', usage, modelId: 'gemini-4-pro-c' }
+                }
+                return undefined
+            }
+            earlyWrapFixture.ai.toolExecutor = async name => {
+                if (name === 'web_search') {
+                    // Spend ~3.9s inside round 1 so remaining budget (<1.25s = 25% of 5s) triggers early wrap-up before round 2
+                    await new Promise(r => setTimeout(r, 3900))
+                    return {
+                        success: true,
+                        data: {
+                            ok: true,
+                            summary: '搜索返回公开进展',
+                            results: [{ title: 'MH370 最新进展', url: 'https://example.org/mh370-1', snippet: '公开报道摘要' }]
+                        },
+                        protocol: { ok: true }
+                    }
+                }
+                return undefined
+            }
+            const w = await earlyWrapFixture.connect()
+            await w.wait('server.hello')
+            await register(w, 'earlywrapuser')
+            const done = await chat(w, '你检索一下现有的马航370信息分析一下', 'early-wrap-1')
+            assert.equal(done.type, 'chat.done')
+            assert.equal(planCount, 1, 'should wrap up before round 2 when remaining time is within reserve')
+            assert.equal(observerCount, 1, 'observer ran for round 1 before early wrap-up triggered')
+            assert.match(done.text, /阶段性分析/)
+        } finally { await earlyWrapFixture.cleanup() }
 
         console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, 5m invite/onboarding access codes, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')
 } finally {

@@ -272,9 +272,14 @@ export function resolveAgentRoundCompletion(options = {}) {
 }
 
 export function createAgentBudget(options = {}) {
+    const rawMax = options.maxToolCalls
+    const parsedMax = rawMax === undefined || rawMax === null ? 32 : Number(rawMax)
+    const maxToolCalls = Number.isFinite(parsedMax) && parsedMax >= 0
+        ? (Math.floor(parsedMax) === 0 ? 0 : Math.max(1, Math.floor(parsedMax)))
+        : 32
     return {
         startedAt: Number(options.startedAt) || Date.now(),
-        maxToolCalls: Math.max(1, Number(options.maxToolCalls) || 32),
+        maxToolCalls,
         toolCalls: 0,
         byTool: {},
         exhausted: false
@@ -294,8 +299,12 @@ export function getAgentBudgetSnapshot(budget = null) {
 
 function reserveAgentBudget(budget, toolName) {
     if (!budget) return { allowed: true, used: 0, max: 0 }
-    const maxToolCalls = Math.max(1, Number(budget.maxToolCalls) || 32)
-    if (Number(budget.toolCalls) >= maxToolCalls) {
+    const rawMax = budget.maxToolCalls
+    const parsedMax = rawMax === undefined || rawMax === null ? 32 : Number(rawMax)
+    const maxToolCalls = Number.isFinite(parsedMax) && parsedMax >= 0
+        ? (Math.floor(parsedMax) === 0 ? 0 : Math.max(1, Math.floor(parsedMax)))
+        : 32
+    if (maxToolCalls > 0 && Number(budget.toolCalls) >= maxToolCalls) {
         budget.exhausted = true
         return { allowed: false, used: budget.toolCalls, max: maxToolCalls }
     }

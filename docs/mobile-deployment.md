@@ -339,7 +339,7 @@ server {
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto https;
 
-        # 关闭缓冲并放宽读写超时（须大于 mobile_ws.yaml 的 request_timeout_seconds: 600）
+        # 关闭缓冲并放宽读写超时（须大于 mobile_ws.yaml 的 request_timeout_seconds；若设为 0 不限总超时，建议调至 3600s 或更高）
         proxy_buffering off;
         proxy_read_timeout 660s;
         proxy_send_timeout 660s;

@@ -9,6 +9,8 @@ const originalProfileMaxChars = Config.USER_PROFILE_MAX_CHARS
 const originalProfileOutputTokens = Config.USER_PROFILE_OUTPUT_MAX_TOKENS
 const originalContentSafetyMaxTokens = Config.content_safety_max_tokens
 const originalIntentMaxTokens = Config.intent_max_tokens
+const originalAgentLoopMaxRounds = Config.AGENT_LOOP_MAX_ROUNDS
+const originalAgentMaxToolCalls = Config.AGENT_MAX_TOOL_CALLS
 
 try {
     Config.GROUP_DIGEST_MAX_LOGS = undefined
@@ -97,11 +99,41 @@ try {
     Config.intent_max_tokens = 3072
     assert.equal(Config.intent_max_tokens, 3072)
 
-    console.log('配置评估通过：GROUP_DIGEST_MAX_LOGS、USER_PROFILE_*、content_safety_max_tokens 与 intent_max_tokens 校验均正常。')
+    // AGENT_LOOP_MAX_ROUNDS: default 8, 0 means unlimited, positive clamped to [1, 64]
+    Config.AGENT_LOOP_MAX_ROUNDS = undefined
+    assert.equal(Config.AGENT_LOOP_MAX_ROUNDS, 8)
+    Config.AGENT_LOOP_MAX_ROUNDS = 0
+    assert.equal(Config.AGENT_LOOP_MAX_ROUNDS, 0)
+    Config.AGENT_LOOP_MAX_ROUNDS = 16
+    assert.equal(Config.AGENT_LOOP_MAX_ROUNDS, 16)
+    Config.AGENT_LOOP_MAX_ROUNDS = 999
+    assert.equal(Config.AGENT_LOOP_MAX_ROUNDS, 64)
+    Config.AGENT_LOOP_MAX_ROUNDS = -5
+    assert.equal(Config.AGENT_LOOP_MAX_ROUNDS, 8)
+    Config.AGENT_LOOP_MAX_ROUNDS = 'bad'
+    assert.equal(Config.AGENT_LOOP_MAX_ROUNDS, 8)
+
+    // AGENT_MAX_TOOL_CALLS: default 32, 0 means unlimited, positive clamped to [1, 512]
+    Config.AGENT_MAX_TOOL_CALLS = undefined
+    assert.equal(Config.AGENT_MAX_TOOL_CALLS, 32)
+    Config.AGENT_MAX_TOOL_CALLS = 0
+    assert.equal(Config.AGENT_MAX_TOOL_CALLS, 0)
+    Config.AGENT_MAX_TOOL_CALLS = 100
+    assert.equal(Config.AGENT_MAX_TOOL_CALLS, 100)
+    Config.AGENT_MAX_TOOL_CALLS = 9999
+    assert.equal(Config.AGENT_MAX_TOOL_CALLS, 512)
+    Config.AGENT_MAX_TOOL_CALLS = -1
+    assert.equal(Config.AGENT_MAX_TOOL_CALLS, 32)
+    Config.AGENT_MAX_TOOL_CALLS = 'bad'
+    assert.equal(Config.AGENT_MAX_TOOL_CALLS, 32)
+
+    console.log('配置评估通过：GROUP_DIGEST_MAX_LOGS、USER_PROFILE_*、content_safety_max_tokens、intent_max_tokens 与 AGENT_* 校验均正常。')
 } finally {
     Config.GROUP_DIGEST_MAX_LOGS = originalGroupDigest
     Config.USER_PROFILE_MAX_CHARS = originalProfileMaxChars
     Config.USER_PROFILE_OUTPUT_MAX_TOKENS = originalProfileOutputTokens
     Config.content_safety_max_tokens = originalContentSafetyMaxTokens
     Config.intent_max_tokens = originalIntentMaxTokens
+    Config.AGENT_LOOP_MAX_ROUNDS = originalAgentLoopMaxRounds
+    Config.AGENT_MAX_TOOL_CALLS = originalAgentMaxToolCalls
 }

@@ -319,9 +319,32 @@ function testSharedRoundCompletionStateMachine() {
     }), 'continue')
 }
 
+async function testUnlimitedBudget() {
+    const budget = createAgentBudget({ maxToolCalls: 0 })
+    const registry = {
+        async execute(name) {
+            return { success: true, data: { ok: true, verified: true, summary: `${name}完成` } }
+        },
+        formatToolResult(name, data) { return `${name}:${data.summary}` }
+    }
+    const executions = []
+    for await (const execution of executeAgentToolCalls({
+        registry,
+        budget,
+        toolCalls: Array.from({ length: 5 }, (_, idx) => ({ name: `tool_${idx}`, args: {} }))
+    })) executions.push(execution)
+    assert.equal(executions.length, 5)
+    assert.ok(executions.every(item => item.status === 'ok' && !item.budgetExhausted))
+    const snapshot = getAgentBudgetSnapshot(budget)
+    assert.equal(snapshot.toolCalls, 5)
+    assert.equal(snapshot.maxToolCalls, 0)
+    assert.equal(snapshot.exhausted, false)
+}
+
 testUnifiedProtocol()
 testAgentOutcomeLedger()
 await testBudgetAndMetrics()
+await testUnlimitedBudget()
 await testExecutionErrorsBecomeStructuredFailures()
 await testMalformedToolResultsBecomeStructuredFailures()
 await testAgentExecutionContextAndCancellation()

@@ -120,9 +120,9 @@ const defaultConfig = {
     SHELL_EXEC_MAX_OUTPUT_CHARS: 24000,
     // Shell 补查最大轮数（含翻页续读，留足空间给大数据分页读取）
     SHELL_EXEC_FOLLOWUP_MAX_ROUNDS: 5,
-    // 通用 Agent 工具循环最大轮数；硬上限 8，防止失控循环
+    // 通用 Agent 工具循环最大轮数（默认 8，上限 64；0 表示不设硬上限，由停滞检测与人工取消兜底）
     AGENT_LOOP_MAX_ROUNDS: 8,
-    // 单个 Agent 任务最多执行的工具调用次数，防止多轮规划失控
+    // 单个 Agent 任务最多执行的工具调用次数（默认 32，上限 512；0 表示不设硬上限）
     AGENT_MAX_TOOL_CALLS: 32,
     // Shell 补查决策上下文最大字符数
     SHELL_EXEC_FOLLOWUP_CONTEXT_CHARS: 24000,
@@ -594,16 +594,38 @@ export const Config = {
     get SHELL_EXEC_FOLLOWUP_MAX_ROUNDS() { return config.SHELL_EXEC_FOLLOWUP_MAX_ROUNDS ?? defaultConfig.SHELL_EXEC_FOLLOWUP_MAX_ROUNDS },
     set SHELL_EXEC_FOLLOWUP_MAX_ROUNDS(val) { config.SHELL_EXEC_FOLLOWUP_MAX_ROUNDS = Number(val) || defaultConfig.SHELL_EXEC_FOLLOWUP_MAX_ROUNDS },
     get AGENT_LOOP_MAX_ROUNDS() {
-        return Math.max(1, Math.min(8, Math.floor(Number(config.AGENT_LOOP_MAX_ROUNDS ?? defaultConfig.AGENT_LOOP_MAX_ROUNDS) || defaultConfig.AGENT_LOOP_MAX_ROUNDS)))
+        const raw = config.AGENT_LOOP_MAX_ROUNDS ?? defaultConfig.AGENT_LOOP_MAX_ROUNDS
+        const num = Number(raw)
+        if (!Number.isFinite(num) || num < 0) return defaultConfig.AGENT_LOOP_MAX_ROUNDS
+        const floor = Math.floor(num)
+        if (floor === 0) return 0
+        return Math.max(1, Math.min(64, floor))
     },
     set AGENT_LOOP_MAX_ROUNDS(val) {
-        config.AGENT_LOOP_MAX_ROUNDS = Math.max(1, Math.min(8, Math.floor(Number(val) || defaultConfig.AGENT_LOOP_MAX_ROUNDS)))
+        const num = Number(val)
+        if (!Number.isFinite(num) || num < 0) {
+            config.AGENT_LOOP_MAX_ROUNDS = defaultConfig.AGENT_LOOP_MAX_ROUNDS
+            return
+        }
+        const floor = Math.floor(num)
+        config.AGENT_LOOP_MAX_ROUNDS = floor === 0 ? 0 : Math.max(1, Math.min(64, floor))
     },
     get AGENT_MAX_TOOL_CALLS() {
-        return Math.max(1, Math.min(128, Math.floor(Number(config.AGENT_MAX_TOOL_CALLS ?? defaultConfig.AGENT_MAX_TOOL_CALLS) || defaultConfig.AGENT_MAX_TOOL_CALLS)))
+        const raw = config.AGENT_MAX_TOOL_CALLS ?? defaultConfig.AGENT_MAX_TOOL_CALLS
+        const num = Number(raw)
+        if (!Number.isFinite(num) || num < 0) return defaultConfig.AGENT_MAX_TOOL_CALLS
+        const floor = Math.floor(num)
+        if (floor === 0) return 0
+        return Math.max(1, Math.min(512, floor))
     },
     set AGENT_MAX_TOOL_CALLS(val) {
-        config.AGENT_MAX_TOOL_CALLS = Math.max(1, Math.min(128, Math.floor(Number(val) || defaultConfig.AGENT_MAX_TOOL_CALLS)))
+        const num = Number(val)
+        if (!Number.isFinite(num) || num < 0) {
+            config.AGENT_MAX_TOOL_CALLS = defaultConfig.AGENT_MAX_TOOL_CALLS
+            return
+        }
+        const floor = Math.floor(num)
+        config.AGENT_MAX_TOOL_CALLS = floor === 0 ? 0 : Math.max(1, Math.min(512, floor))
     },
     get SHELL_EXEC_FOLLOWUP_CONTEXT_CHARS() { return config.SHELL_EXEC_FOLLOWUP_CONTEXT_CHARS ?? defaultConfig.SHELL_EXEC_FOLLOWUP_CONTEXT_CHARS },
     set SHELL_EXEC_FOLLOWUP_CONTEXT_CHARS(val) { config.SHELL_EXEC_FOLLOWUP_CONTEXT_CHARS = Number(val) || defaultConfig.SHELL_EXEC_FOLLOWUP_CONTEXT_CHARS },

@@ -28,7 +28,7 @@ import { hasImplicitRecentTaskReference } from './agent_reference.js'
 import { AGENT_TASK_OBSERVATION_MAX_CHARS, AGENT_TASK_STEP_MAX_CHARS, AGENT_TASK_SUMMARY_MAX_CHARS, createOrResumeAgentTask, finalizeAgentTask, recordAgentTaskStep, updateAgentTaskProgress } from './agent_task_runtime.js'
 import { extractUrlsFromText, filterToolCallsByIntent, formatToolExecutionStatusContext, hasExplicitImageSearchIntent, hasExplicitUserProfileUpdateIntent, hasNegatedDrawIntent, hasIncompleteToolExecutionOutcomes, inferAutonomousUserProfileUpdate, isContinuationToolInstruction, isExplicitWebFetchOrigin, isExplicitWebFetchUrl, isSemanticValidationTool, selectToolCandidates, shouldSemanticallyValidateToolCandidates } from './tool_intent.js'
 import { MOBILE_ADMIN_DELEGATED_TOOLS } from './tool_scope.js'
-import { applyWebEvidenceFallback, buildWebEvidenceCorrectionHint, buildWebResearchRequirements, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, selectDiverseAutoFetchCandidates, updateWebEvidenceState } from './web_evidence.js'
+import { applyWebEvidenceFallback, buildWebEvidenceCorrectionHint, buildWebEvidenceFingerprint, buildWebResearchRequirements, evaluateWebEvidenceReplyGuard, formatWebEvidenceLedgerText, selectDiverseAutoFetchCandidates, updateWebEvidenceState } from './web_evidence.js'
 import { claimPendingAction, clearPendingAction, loadPendingAction, parseStrictPendingDecision, releasePendingActionClaim } from './pending_actions.js'
 import { sanitizeTerminalOutput } from './shell_session.js'
 import { executePendingShellExec } from '../tools/shell_exec.js'
@@ -54,8 +54,9 @@ function defaultMobileAiPicturesDir(picturesDir) {
     return path.join(PLUGIN_MOBILE_CLIENT_DIR, 'ai_pictures')
 }
 const DEFAULT_MOBILE_REQUEST_TIMEOUT_SECONDS = 600
-const MAX_MOBILE_REQUEST_TIMEOUT_SECONDS = 600
+const MAX_MOBILE_REQUEST_TIMEOUT_SECONDS = 3600
 const DEFAULT_MOBILE_EXTENDED_TIMEOUT_SECONDS = 600
+const MOBILE_AGENT_FINAL_REPLY_RESERVE_MS = 120 * 1000
 const MOBILE_IMAGE_UPLOAD_TTL_MS = 5 * 60 * 1000
 const MAX_MOBILE_IMAGES_PER_REQUEST = 20
 const DEFAULT_MOBILE_MAX_TOKENS = 16384
@@ -85,9 +86,9 @@ const MOBILE_HISTORY_RELOAD_UNRELATED_TOOLS = [
 ]
 const MAX_MOBILE_TOOL_CALLS = 5
 const DEFAULT_MOBILE_AGENT_ROUNDS = 8
-const MAX_MOBILE_AGENT_ROUNDS_CAP = 8
+const MAX_MOBILE_AGENT_ROUNDS_CAP = 64
 const DEFAULT_MOBILE_AGENT_TOTAL_CALLS = 32
-const MAX_MOBILE_AGENT_TOTAL_CALLS_CAP = 64
+const MAX_MOBILE_AGENT_TOTAL_CALLS_CAP = 512
 const MOBILE_AGENT_TASK_CONTEXT_MAX_CHARS = 9000
 const MOBILE_AGENT_RECENT_CONTEXT_MAX_AGE_MS = 20 * 60 * 1000
 const MOBILE_TASK_CONTEXT_CONTINUATION_TOOLS = new Set([
@@ -231,6 +232,14 @@ function integer(value, fallback, min, max) {
     const n = Number(value)
     return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.floor(n))) : fallback
 }
+function normalizeRequestTimeoutSeconds(value, fallback = DEFAULT_MOBILE_REQUEST_TIMEOUT_SECONDS) {
+    if (value === undefined || value === null || value === '') return fallback
+    const n = Number(value)
+    if (!Number.isFinite(n) || n < 0) return fallback
+    const floor = Math.floor(n)
+    if (floor === 0) return 0
+    return Math.min(MAX_MOBILE_REQUEST_TIMEOUT_SECONDS, Math.max(5, floor))
+}
 export function normalizeAppReleasesUrl(rawValue, fieldName = 'app_releases_url') {
     if (rawValue === undefined || rawValue === null) return ''
     if (typeof rawValue !== 'string') throw new Error(`${fieldName} 必须是字符串`)
@@ -302,7 +311,7 @@ function normalizeConfig(raw = {}) {
         maxRequestsPerDay: integer(raw.max_requests_per_day ?? raw.maxRequestsPerDay, 200, 1, 100000),
         maxServerRequestsPerDay: integer(raw.max_server_requests_per_day ?? raw.maxServerRequestsPerDay, 2000, 1, 1000000),
         authTimeoutSeconds: integer(raw.auth_timeout_seconds ?? raw.authTimeoutSeconds, 180, 5, 600),
-        requestTimeoutSeconds: integer(raw.request_timeout_seconds ?? raw.requestTimeoutSeconds, DEFAULT_MOBILE_REQUEST_TIMEOUT_SECONDS, 5, MAX_MOBILE_REQUEST_TIMEOUT_SECONDS),
+        requestTimeoutSeconds: normalizeRequestTimeoutSeconds(raw.request_timeout_seconds ?? raw.requestTimeoutSeconds, DEFAULT_MOBILE_REQUEST_TIMEOUT_SECONDS),
         maxTokens: integer(raw.max_tokens ?? raw.maxTokens, DEFAULT_MOBILE_MAX_TOKENS, 128, MAX_MOBILE_MAX_TOKENS),
         allowedOrigins: Array.isArray(raw.allowed_origins ?? raw.allowedOrigins)
             ? (raw.allowed_origins ?? raw.allowedOrigins).filter(origin => typeof origin === 'string' && origin.length <= 300) : [],
@@ -407,12 +416,18 @@ function mobileAgentTaskUserId(account) {
     return `mobile_agent:${String(account?.id || '').trim()}`
 }
 function getMobileAgentMaxRounds() {
-    const raw = Math.floor(Number(Config.AGENT_LOOP_MAX_ROUNDS) || DEFAULT_MOBILE_AGENT_ROUNDS)
-    return Math.max(1, Math.min(MAX_MOBILE_AGENT_ROUNDS_CAP, raw))
+    const raw = Number(Config.AGENT_LOOP_MAX_ROUNDS)
+    if (!Number.isFinite(raw) || raw < 0) return DEFAULT_MOBILE_AGENT_ROUNDS
+    const floor = Math.floor(raw)
+    if (floor === 0) return 0
+    return Math.max(1, Math.min(MAX_MOBILE_AGENT_ROUNDS_CAP, floor))
 }
 function getMobileAgentMaxTotalCalls() {
-    const raw = Math.floor(Number(Config.AGENT_MAX_TOOL_CALLS) || DEFAULT_MOBILE_AGENT_TOTAL_CALLS)
-    return Math.max(1, Math.min(MAX_MOBILE_AGENT_TOTAL_CALLS_CAP, raw))
+    const raw = Number(Config.AGENT_MAX_TOOL_CALLS)
+    if (!Number.isFinite(raw) || raw < 0) return DEFAULT_MOBILE_AGENT_TOTAL_CALLS
+    const floor = Math.floor(raw)
+    if (floor === 0) return 0
+    return Math.max(1, Math.min(MAX_MOBILE_AGENT_TOTAL_CALLS_CAP, floor))
 }
 function truncateMobilePromptText(text, maxChars) {
     const value = String(text || '')
@@ -2912,11 +2927,15 @@ export class MobileWsServer {
         let timeoutStartedAt = 0
         let timeoutPaused = false
         let pausedElapsedMs = 0
+        const getActiveElapsedMs = () => {
+            if (timeoutPaused) return pausedElapsedMs
+            return timeoutStartedAt > 0 ? Math.max(0, Date.now() - timeoutStartedAt) : 0
+        }
         const armRequestTimer = timeoutSeconds => {
             if (timer) clearTimeout(timer)
             timer = null
-            if (timeoutPaused) return
-            const elapsedMs = timeoutStartedAt > 0 ? (Date.now() - timeoutStartedAt) : 0
+            if (timeoutPaused || !(timeoutSeconds > 0)) return
+            const elapsedMs = getActiveElapsedMs()
             const remainingMs = Math.max(1000, timeoutSeconds * 1000 - elapsedMs)
             timer = setTimeout(() => {
                 if (task.phase !== 'generating') return
@@ -2948,6 +2967,11 @@ export class MobileWsServer {
             drawModelGroup,
             approvalMode,
             interactiveApproval,
+            getTimeoutBudgetMs: () => currentTimeoutSeconds > 0 ? currentTimeoutSeconds * 1000 : 0,
+            getRemainingTimeoutMs: () => {
+                if (!(currentTimeoutSeconds > 0)) return Infinity
+                return Math.max(0, currentTimeoutSeconds * 1000 - getActiveElapsedMs())
+            },
             pauseTimeoutForApproval: () => {
                 if (timeoutPaused) return
                 timeoutPaused = true
@@ -2963,12 +2987,12 @@ export class MobileWsServer {
                 }
             },
             extendTimeoutForImages: () => {
-                if (task.phase !== 'generating' || controller.signal.aborted) return
+                if (task.phase !== 'generating' || controller.signal.aborted || !(currentTimeoutSeconds > 0)) return
                 const nextSeconds = this._resolveRequestTimeoutSeconds(modelGroup, allowDraw, drawOnly, true)
-                if (nextSeconds > currentTimeoutSeconds) {
+                if (nextSeconds === 0 || nextSeconds > currentTimeoutSeconds) {
                     currentTimeoutSeconds = nextSeconds
                     armRequestTimer(currentTimeoutSeconds)
-                    logger.debug(`[AN0] • 超时延长 | 追问回载历史图片，本轮超时延长至 ${currentTimeoutSeconds}s`)
+                    logger.debug(`[AN0] • 超时延长 | 追问回载历史图片，本轮超时延长至 ${currentTimeoutSeconds === 0 ? '不限' : `${currentTimeoutSeconds}s`}`)
                 }
             }
         }
@@ -3933,6 +3957,7 @@ export class MobileWsServer {
     }
     _resolveRequestTimeoutSeconds(modelGroup, allowDraw, drawOnly, hasImages = false) {
         const base = this.config.requestTimeoutSeconds
+        if (base === 0) return 0
         if (!drawOnly && !allowDraw && !hasImages && modelGroup !== 'ultra') return base
         const imageFloorSeconds = Math.ceil((Number(Config.MODEL_IMAGE_REQUEST_TIMEOUT_MS) || 600000) / 1000)
         const extendedFloor = Math.min(
@@ -4565,6 +4590,7 @@ ${text}${roundBlock}
 - 若工具结果表示待确认、权限不足或需要用户补充信息，completion_status 用 "waiting"。
 - 若所有目标与成功标准都已拿到足够真实证据回答用户，completion_status 用 "ready"。
 - 若还有未查到的目标项（例如只拿到了基础系统信息还没拿到硬盘 SMART），或工具失败但可调整参数/命令继续，completion_status 用 "continue" 并写明 next_hint。
+- 对宽泛/开放式的联网调研或综合分析任务，若已获取到多个核心事实与最新进展、足以给出有依据且结构完整的分析回答，应主动收口返回 "ready"，不要为了追逐边角细节、同一事实的额外出处或反复抓取受限页面而无休止续跑；未查到的细枝末节可在最终回复中如实说明。
 - 只有现有工具无法恢复时，completion_status 才用 "blocked"。
 - summary 控制在 ${AGENT_TASK_SUMMARY_MAX_CHARS} 字内，last_observation 控制在 ${AGENT_TASK_OBSERVATION_MAX_CHARS} 字内。
 
@@ -5128,6 +5154,7 @@ ${observationText}
         const pendingDeferred = new Map()
         const agentBudget = createAgentBudget({ maxToolCalls: maxAgentTotalCalls })
         let stagnationState = { fingerprint: '', repeatCount: 0, shouldStop: false }
+        let webEvidenceStagnationState = { fingerprint: '', repeatCount: 0, shouldStop: false }
         let successfulToolCount = 0
         let hasSuccessfulProfileUpdate = false
         let pendingMandatoryVerification = false
@@ -5227,7 +5254,7 @@ ${observationText}
         })
 
         const turnApprovedPrivateOrigins = new Set()
-        for (let agentRound = 1; agentRound <= maxAgentRounds && toolCalls.length > 0; agentRound++) {
+        for (let agentRound = 1; (maxAgentRounds <= 0 || agentRound <= maxAgentRounds) && toolCalls.length > 0; agentRound++) {
             const roundWasAutoVerification = nextRoundIsAutoVerification
             nextRoundIsAutoVerification = false
             const prepared = prepareAgentRound(toolCalls, {
@@ -5542,6 +5569,16 @@ ${observationText}
                 break
             }
 
+            if (roundToolCalls.some(call => call.name === 'web_search' || call.name === 'web_fetch')) {
+                const webFingerprint = buildWebEvidenceFingerprint(webEvidenceState)
+                webEvidenceStagnationState = updateAgentStagnationState(webEvidenceStagnationState, webFingerprint)
+                if (webEvidenceStagnationState.shouldStop) {
+                    logger.warn(`[AN0] ⚠ 联网证据停滞 | 连续 ${webEvidenceStagnationState.repeatCount + 1} 轮无新增独立来源或可用正文，提前收口进入最终回复`)
+                    observations.push('【联网检索停止条件】连续多轮检索没有新增独立直接来源或可用正文，已停止继续搜索，请基于当前已获取的真实资料直接整理回答并如实说明未核实部分。')
+                    break
+                }
+            }
+
             const roundFingerprint = buildAgentRoundFingerprint(roundObservations, {
                 completionStatus: roundCompletionStatus,
                 lastObservation: roundObserver?.lastObservation || '',
@@ -5557,7 +5594,7 @@ ${observationText}
             const pendingVerification = findPendingWorkspaceVerification(agentObservationHistory, seenToolCalls)
             if (pendingVerification) {
                 if (isAdmin && roleTools.includes('workspace_verify') && authorizedToolNames.includes('workspace_verify')
-                    && agentRound < maxAgentRounds && !agentBudget.exhausted) {
+                    && (maxAgentRounds <= 0 || agentRound < maxAgentRounds) && !agentBudget.exhausted) {
                     toolCalls = [pendingVerification.call]
                     nextRoundIsAutoVerification = true
                     logger.info(`[AN0] ⚙ 自动校验 | 第 ${agentRound + 1} 轮触发静态校验 (${pendingVerification.reason})`)
@@ -5578,8 +5615,21 @@ ${observationText}
                 logger.debug(`[AN0] ⚙ Agent循环 | 确定性校验通过，结束循环`)
                 break
             }
-            if (agentRound >= maxAgentRounds || agentBudget.exhausted) {
-                logger.warn(`[AN0] ⚠ Agent达上限 | 第 ${agentRound}/${maxAgentRounds} 轮 · 工具预算=${agentBudget.toolCalls}/${agentBudget.maxToolCalls}`)
+            if ((maxAgentRounds > 0 && agentRound >= maxAgentRounds) || agentBudget.exhausted) {
+                const roundsLabel = maxAgentRounds > 0 ? `${agentRound}/${maxAgentRounds}` : `${agentRound}/不限`
+                const budgetLabel = agentBudget.maxToolCalls > 0 ? `${agentBudget.toolCalls}/${agentBudget.maxToolCalls}` : `${agentBudget.toolCalls}/不限`
+                logger.warn(`[AN0] ⚠ Agent达上限 | 第 ${roundsLabel} 轮 · 工具预算=${budgetLabel}`)
+                break
+            }
+            const totalTimeoutBudgetMs = typeof activeTask?.getTimeoutBudgetMs === 'function' ? activeTask.getTimeoutBudgetMs() : 0
+            const remainingTimeoutMs = typeof activeTask?.getRemainingTimeoutMs === 'function' ? activeTask.getRemainingTimeoutMs() : Infinity
+            const finalReplyReserveMs = totalTimeoutBudgetMs > 0
+                ? Math.min(MOBILE_AGENT_FINAL_REPLY_RESERVE_MS, Math.floor(totalTimeoutBudgetMs * 0.25))
+                : 0
+            if (finalReplyReserveMs > 0 && remainingTimeoutMs <= finalReplyReserveMs) {
+                const remainSec = Math.max(0, Math.round(remainingTimeoutMs / 1000))
+                logger.warn(`[AN0] ⚠ Agent提前收口 | 剩余请求时间仅约 ${remainSec}s（预留最终回复预算 ${Math.round(finalReplyReserveMs / 1000)}s），第 ${agentRound} 轮后停止续跑`)
+                observations.push('【时间预算提示】本轮请求剩余时间不足，已提前结束后续工具检索并进入最终回复；请基于目前已获取的真实资料直接整理回答，未核实细节请如实说明。')
                 break
             }
             if (roundToolCalls.some(call => MOBILE_AGENT_STOP_TOOLS.includes(call.name))) {
