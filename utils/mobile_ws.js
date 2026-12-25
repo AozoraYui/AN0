@@ -18,7 +18,7 @@ import { getContentSafetyBlockMessage, reviewContentForSubmission } from './cont
 import { buildMobileIdentityContext } from './identity_roster.js'
 import { buildFinalAnswerRetryInstruction, formatUnsupportedProfileClaimLogDetail, formatUnsupportedToolClaimLogDetail, hasLeakedInternalAnalysis, hasLeakedToolCallProtocol, inspectUnsupportedToolResultClaim, inspectUnsupportedUserProfileClaim, isPlanOnlyResponse, sanitizeUserFacingOutput, shouldAuditUnsupportedToolClaim } from './model_output.js'
 import { MOBILE_WS_PROTOCOL, matchesMobileAccessKey, mobilePeer, writeMobileConsoleSecret } from './mobile_ws_security.js'
-import { buildMobileFailoverStep, buildMobileToolResultSummary, buildMobileToolStepPresentation, createMobileProcessTracer, formatCorrectionCategoriesLabel, formatMobileMemoryHitsDetail, formatMobileModelGroupLabel, sanitizeMobileProcessSteps } from './mobile_process_trace.js'
+import { buildMobileFailoverStep, buildMobileMemoryHitEntries, buildMobileToolResultSummary, buildMobileToolStepPresentation, createMobileProcessTracer, estimateMobileProcessStepsChars, formatCorrectionCategoriesLabel, formatMobileMemoryHitsDetail, formatMobileModelGroupLabel, sanitizeMobileProcessSteps } from './mobile_process_trace.js'
 import { executeAgentRound, planAgentContinuation, prepareAgentRound } from './agent_orchestrator.js'
 import { agentToolCallKey, buildAgentRoundFingerprint, createAgentBudget, createAgentOutcomeLedger, resolveAgentRoundCompletion, retainAgentContinuationTools, shouldContinueAgentRound, stableAgentStringify, updateAgentStagnationState } from './agent_runtime.js'
 import { classifyAgentRisk, classifyToolCallRisk, decideAgentContinuation, normalizeAgentPlan, summarizeDeterministicAgentRound } from './agent_policy.js'
@@ -328,9 +328,13 @@ function loadConfig() {
     if (raw !== undefined && (!raw || typeof raw !== 'object' || Array.isArray(raw))) throw new Error('移动端配置格式无效')
     return normalizeConfig(raw || {})
 }
+function estimateMobileHistoryItemBudgetChars(item) {
+    if (!item || typeof item !== 'object') return 0
+    return String(item.text || '').length + estimateMobileProcessStepsChars(item.process_steps)
+}
 function send(socket, payload) {
     if (socket.readyState !== 1) return false
-    if (socket.bufferedAmount > 256 * 1024) { socket.terminate(); return false }
+    if (socket.bufferedAmount > 2 * 1024 * 1024) { socket.terminate(); return false }
     try { socket.send(JSON.stringify(payload)); return true } catch { return false }
 }
 async function sendMobileOutputImage(socket, requestId, buffer, mimeType, caption, signal) {
@@ -3101,12 +3105,13 @@ export class MobileWsServer {
             let budgetTrimmed = false
             for (let i = 0; i < formattedAll.length; i++) {
                 const item = formattedAll[i]
-                if (boundedAsc.length > 0 && totalChars + item.text.length > MAX_MOBILE_HISTORY_PAGE_CHARS) {
+                const itemChars = estimateMobileHistoryItemBudgetChars(item)
+                if (boundedAsc.length > 0 && totalChars + itemChars > MAX_MOBILE_HISTORY_PAGE_CHARS) {
                     budgetTrimmed = true
                     break
                 }
                 boundedAsc.push(item)
-                totalChars += item.text.length
+                totalChars += itemChars
             }
             const hasMore = Boolean(page?.hasMore || budgetTrimmed)
             const nextAfterId = hasMore
@@ -3129,12 +3134,13 @@ export class MobileWsServer {
         let budgetTrimmed = false
         for (let i = formattedAll.length - 1; i >= 0; i--) {
             const item = formattedAll[i]
-            if (boundedDesc.length > 0 && totalChars + item.text.length > MAX_MOBILE_HISTORY_PAGE_CHARS) {
+            const itemChars = estimateMobileHistoryItemBudgetChars(item)
+            if (boundedDesc.length > 0 && totalChars + itemChars > MAX_MOBILE_HISTORY_PAGE_CHARS) {
                 budgetTrimmed = true
                 break
             }
             boundedDesc.push(item)
-            totalChars += item.text.length
+            totalChars += itemChars
         }
         const items = boundedDesc.reverse()
         const hasMore = Boolean(page?.hasMore || budgetTrimmed)
@@ -3293,24 +3299,26 @@ export class MobileWsServer {
         }
         let left = targetIndex
         let right = targetIndex
-        let totalChars = formattedAll[targetIndex].text.length
+        let totalChars = estimateMobileHistoryItemBudgetChars(formattedAll[targetIndex])
         let leftBlocked = false
         let rightBlocked = false
         while ((left > 0 && !leftBlocked) || (right < formattedAll.length - 1 && !rightBlocked)) {
             if (left > 0 && !leftBlocked) {
                 const candidate = formattedAll[left - 1]
-                if (totalChars + candidate.text.length <= MAX_MOBILE_HISTORY_PAGE_CHARS) {
+                const candidateChars = estimateMobileHistoryItemBudgetChars(candidate)
+                if (totalChars + candidateChars <= MAX_MOBILE_HISTORY_PAGE_CHARS) {
                     left--
-                    totalChars += candidate.text.length
+                    totalChars += candidateChars
                 } else {
                     leftBlocked = true
                 }
             }
             if (right < formattedAll.length - 1 && !rightBlocked) {
                 const candidate = formattedAll[right + 1]
-                if (totalChars + candidate.text.length <= MAX_MOBILE_HISTORY_PAGE_CHARS) {
+                const candidateChars = estimateMobileHistoryItemBudgetChars(candidate)
+                if (totalChars + candidateChars <= MAX_MOBILE_HISTORY_PAGE_CHARS) {
                     right++
-                    totalChars += candidate.text.length
+                    totalChars += candidateChars
                 } else {
                     rightBlocked = true
                 }
@@ -3961,12 +3969,13 @@ export class MobileWsServer {
         let totalChars = 0
         let budgetTrimmed = false
         for (const item of formattedAll) {
-            if (bounded.length > 0 && totalChars + item.text.length > MAX_MOBILE_SYNC_RANGE_CHARS) {
+            const itemChars = estimateMobileHistoryItemBudgetChars(item)
+            if (bounded.length > 0 && totalChars + itemChars > MAX_MOBILE_SYNC_RANGE_CHARS) {
                 budgetTrimmed = true
                 break
             }
             bounded.push(item)
-            totalChars += item.text.length
+            totalChars += itemChars
         }
         const hasMore = Boolean(range?.hasMore || budgetTrimmed)
         const nextAfterId = hasMore
@@ -5186,6 +5195,16 @@ ${observationText}
             const planReason = String(currentAgentPlan?.reason || analysis?.intent || '').trim()
             const resolvedGoal = String(currentAgentPlan?.resolved_request || '').trim()
             const criteriaList = Array.isArray(currentAgentPlan?.success_criteria) ? currentAgentPlan.success_criteria.filter(Boolean) : []
+            const planEntries = [
+                ...(planReason ? [{ label: '规划理由', content: planReason }] : []),
+                ...(resolvedGoal && resolvedGoal !== planReason ? [{ label: '解析目标', content: resolvedGoal }] : []),
+                ...(criteriaList.length ? [{ label: '完成标准', content: criteriaList.join('\n') }] : [])
+            ]
+            const planDetail = [
+                planReason ? `规划理由：${planReason}` : '',
+                resolvedGoal && resolvedGoal !== planReason ? `解析目标：${resolvedGoal}` : '',
+                criteriaList.length ? `完成标准：${criteriaList.join('；')}` : ''
+            ].filter(Boolean).join('\n')
             activeTask?.emitProcessStep?.({
                 id: 'plan_r1',
                 kind: 'plan',
@@ -5193,11 +5212,8 @@ ${observationText}
                 round: 1,
                 title: `第 1 轮规划 · ${toolCalls.map(c => c.name).join(', ')}`,
                 summary: planReason || resolvedGoal || `准备调用 ${toolCalls.length} 个工具`,
-                detail: [
-                    planReason ? `规划理由：${planReason}` : '',
-                    resolvedGoal && resolvedGoal !== planReason ? `解析目标：${resolvedGoal}` : '',
-                    criteriaList.length ? `完成标准：${criteriaList.join('；')}` : ''
-                ].filter(Boolean).join('\n')
+                ...(planDetail ? { detail: planDetail } : {}),
+                ...(planEntries.length > 0 ? { entries: planEntries } : {})
             })
         } else {
             const planReason = String(analysis?.intent || currentAgentPlan?.reason || '').trim()
@@ -5487,7 +5503,7 @@ ${observationText}
                         : (execution.status === 'ok' && execution.protocol?.ok === true && !execution.pending ? 'completed' : (execution.pending ? 'waiting_approval' : 'failed'))
                     const pres = buildMobileToolStepPresentation(execution.call.name, execution.call.args || {}, finalStatus)
                     const resultSummary = buildMobileToolResultSummary(execution.call.name, execution)
-                    const resultPreview = String(execution.formattedResult || execution.result?.error || '').trim().slice(0, 320)
+                    const resultPreview = String(execution.formattedResult || execution.result?.error || '').trim()
                     activeTask?.emitProcessStep?.({
                         id: meta.stepId,
                         kind: 'tool',
@@ -5673,7 +5689,7 @@ ${observationText}
                                     title: okPres.title,
                                     summary: buildMobileToolResultSummary('web_fetch', { result: fetchResult, formattedResult: formatted, protocol: { ok: true } }),
                                     args_preview: okPres.argsPreview,
-                                    result_preview: formatted.slice(0, 320),
+                                    result_preview: formatted,
                                     elapsed_ms: fetchElapsed
                                 })
                                 return { idx, candidate, fetchArgs: autoArgs, fetchResult, formatted }
@@ -5790,6 +5806,14 @@ ${observationText}
                     : (roundCompletionStatus === 'continue'
                         ? '继续补充检索'
                         : (roundCompletionStatus === 'waiting' ? '等待进一步确认' : '无法继续，准备收口'))
+                const observerEntries = [
+                    ...(roundObserver.lastObservation ? [{ label: '本轮观察', content: roundObserver.lastObservation }] : []),
+                    ...(roundObserver.nextHint ? [{ label: '下一步建议', content: roundObserver.nextHint }] : [])
+                ]
+                const observerDetail = [
+                    roundObserver.lastObservation ? `本轮观察：${roundObserver.lastObservation}` : '',
+                    roundObserver.nextHint ? `下一步建议：${roundObserver.nextHint}` : ''
+                ].filter(Boolean).join('\n')
                 activeTask?.emitProcessStep?.({
                     id: `observer_r${agentRound}`,
                     kind: 'observer',
@@ -5797,10 +5821,8 @@ ${observationText}
                     round: agentRound,
                     title: `第 ${agentRound} 轮观察 → ${statusLabel}`,
                     summary: roundObserver.lastObservation || roundObserver.nextHint || statusLabel,
-                    detail: [
-                        roundObserver.lastObservation ? `本轮观察：${roundObserver.lastObservation}` : '',
-                        roundObserver.nextHint ? `下一步建议：${roundObserver.nextHint}` : ''
-                    ].filter(Boolean).join('\n')
+                    ...(observerDetail ? { detail: observerDetail } : {}),
+                    ...(observerEntries.length > 0 ? { entries: observerEntries } : {})
                 })
             }
             if (roundObserver?.lastObservation || roundObserver?.nextHint) {
@@ -6093,7 +6115,7 @@ ${observationText}
                     round: agentRound + 1,
                     title: `第 ${agentRound + 1} 轮规划 · ${nextToolCalls.map(c => c.name).join(', ')}`,
                     summary: nextReason || `继续调用 ${nextToolCalls.length} 个工具补充信息`,
-                    detail: nextReason ? `规划理由：${nextReason}` : ''
+                    ...(nextReason ? { detail: `规划理由：${nextReason}`, entries: [{ label: '规划理由', content: nextReason }] } : {})
                 })
             } else {
                 const nextReason = String(continuationPlan.analysis?.intent || currentAgentPlan?.reason || '').trim()
@@ -6532,7 +6554,8 @@ ${imageHistorySuffix}` : userDisplayText)
                     const vecElapsedMs = Math.max(0, Date.now() - vecStartedAt)
                     if (resultText && resultText.length > 0) {
                         const hitCount = Array.isArray(vectorMeta?.hits) ? vectorMeta.hits.length : 0
-                        const hitDetail = formatMobileMemoryHitsDetail(vectorMeta?.hits || [])
+                        const hitEntries = buildMobileMemoryHitEntries(vectorMeta?.hits || [])
+                        const hitDetailFallback = formatMobileMemoryHitsDetail(vectorMeta?.hits || [], { maxChars: 1200 })
                         task.emitProcessStep?.({
                             id: 'memory_vector',
                             kind: 'memory',
@@ -6541,7 +6564,8 @@ ${imageHistorySuffix}` : userDisplayText)
                                 ? `已检索向量记忆（命中 ${hitCount} 条）`
                                 : '已检索向量记忆',
                             summary: `注入 ${resultText.length} 字语义相关长期记忆`,
-                            ...(hitDetail ? { detail: hitDetail } : {}),
+                            ...(hitDetailFallback ? { detail: hitDetailFallback } : {}),
+                            ...(hitEntries.length > 0 ? { entries: hitEntries } : {}),
                             elapsed_ms: vectorMeta?.elapsedMs ?? vecElapsedMs
                         })
                     }
@@ -6605,6 +6629,14 @@ ${imageHistorySuffix}` : userDisplayText)
                 const processedImgCount = Number(relay?.processedCount || 0)
                 const requestedImgCount = Number(relay?.requestedCount || totalImgCount)
                 const visionElapsedMs = Math.max(0, Date.now() - stageStartedAt)
+                const visionEntries = Array.isArray(relay?.summaries)
+                    ? relay.summaries
+                        .map((textItem, idx) => ({
+                            label: relay.summaries.length > 1 ? `视觉摘要 ${idx + 1}` : '视觉摘要',
+                            content: String(textItem || '').trim()
+                        }))
+                        .filter(entry => entry.content)
+                    : []
                 task.emitProcessStep?.({
                     id: 'vision_relay',
                     kind: 'vision',
@@ -6615,6 +6647,7 @@ ${imageHistorySuffix}` : userDisplayText)
                     summary: visionRelayContext.length > 0
                         ? `生成约 ${visionRelayContext.length} 字视觉摘要并交由主模型分析`
                         : '未能提取可用视觉摘要',
+                    ...(visionEntries.length > 0 ? { entries: visionEntries } : {}),
                     elapsed_ms: visionElapsedMs
                 })
                 logMobileStage(traceId, 'mobile_chat_image_summary', stageStartedAt, `processed=${processedImgCount}/${requestedImgCount}, summary_chars=${visionRelayContext.length}`)
@@ -6806,13 +6839,19 @@ ${imageHistorySuffix}` : userDisplayText)
                     : ''
                 const corrStartedAt = Date.now()
                 const corrReasonLabel = formatCorrectionCategoriesLabel(categories)
+                const corrEntries = [
+                    { label: '触发校验项', content: corrReasonLabel },
+                    ...(claimLogDetail ? [{ label: '校验详情', content: claimLogDetail }] : [])
+                ]
+                const corrDetail = `触发校验项：${corrReasonLabel}${claimLogDetail ? `\n详情：${claimLogDetail}` : ''}`
                 task.emitProcessStep?.({
                     id: 'answer_correction',
                     kind: 'correction',
                     status: 'running',
                     title: `回复校验未通过，正在定向纠正重试`,
                     summary: `触发规则：${corrReasonLabel}`,
-                    detail: `触发校验项：${corrReasonLabel}${claimLogDetail ? `\n详情：${claimLogDetail}` : ''}`
+                    detail: corrDetail,
+                    entries: corrEntries
                 })
                 logger.warn(`[AN0] ↻ 回复校验 | 未通过 (categories=${categories.join(',')}${claimLogDetail ? ` · ${claimLogDetail}` : ''}) → 触发纠正重试`)
                 const retryContents = [
@@ -6852,7 +6891,8 @@ ${imageHistorySuffix}` : userDisplayText)
                         status: corrSafe ? 'completed' : 'failed',
                         title: corrSafe ? '已完成回复定向纠正' : '定向纠正后仍存在校验告警',
                         summary: `原因：${corrReasonLabel}${sanitizeMobileModelId(retryResult.modelId) ? ` · 模型：${sanitizeMobileModelId(retryResult.modelId)}` : ''}`,
-                        detail: `触发校验项：${corrReasonLabel}${claimLogDetail ? `\n详情：${claimLogDetail}` : ''}`,
+                        detail: corrDetail,
+                        entries: corrEntries,
                         elapsed_ms: corrElapsedMs
                     })
                     logger.info(`[AN0] • 纠正完成 | safe=${corrSafe} · 字数=${responseAudit.rawText.length}`)

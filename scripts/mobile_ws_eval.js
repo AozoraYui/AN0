@@ -4232,12 +4232,65 @@ try {
             assert.equal(drawStep.status, 'completed')
             assert.match(drawStep.summary || '', /nano-banana/)
 
-            const hist = await w.request({ type: 'chat.history', limit: 8, request_id: 'trace-hist-1' }, 'chat.history')
+            // Verify long tool result (> 1200 chars) is NOT truncated to 320 chars and structured entries preserve full raw data
+            const longSnippet = '完整检索正文段落-'.repeat(140) + 'TAIL_MARKER_END'
+            traceFixture.ai.makeRequestHandler = async ({ options, usage }) => {
+                if (options.stage === 'mobile_tool_plan') {
+                    return {
+                        success: true,
+                        data: JSON.stringify({
+                            need_tools: true,
+                            reason: '测试完整工具结果与规划条目展示',
+                            resolved_request: '检索长正文',
+                            task_kind: 'single_step',
+                            tool_plan: [{ tool: 'web_search', purpose: '测试完整返回', params: { query: 'AN0_FULL_TRACE_TEST' } }]
+                        }),
+                        usage,
+                        modelId: 'gemini-4-hydrogen-c'
+                    }
+                }
+                if (options.stage === 'mobile_chat') {
+                    return { success: true, data: '已收到完整检索正文。', usage, modelId: 'gemini-4-hydrogen-c' }
+                }
+                return undefined
+            }
+            traceFixture.ai.toolExecutor = async name => {
+                if (name === 'web_search') {
+                    return {
+                        success: true,
+                        data: {
+                            ok: true,
+                            summary: '返回 1 条超长结果',
+                            result: longSnippet,
+                            results: [{ title: '超长结果测试', url: 'https://example.org/full-trace', snippet: longSnippet }]
+                        },
+                        protocol: { ok: true }
+                    }
+                }
+                return undefined
+            }
+            w.send({
+                type: 'chat.send',
+                request_id: 'trace-full-1',
+                text: '测试完整链路展示',
+                approval_mode: 'auto'
+            })
+            await w.wait('chat.started', 'trace-full-1')
+            const fullDone = await w.wait('chat.done', 'trace-full-1')
+            const fullPlan = fullDone.process_steps?.find(s => s.kind === 'plan')
+            const fullTool = fullDone.process_steps?.find(s => s.kind === 'tool' && s.tool === 'web_search')
+            assert.ok(Array.isArray(fullPlan?.entries) && fullPlan.entries.length >= 1, 'plan step should include structured entries')
+            assert.ok(fullTool?.result_preview?.includes('TAIL_MARKER_END'), 'tool result_preview should not be truncated at 320 chars')
+            assert.ok((fullTool?.result_preview?.length || 0) > 1000, 'tool result_preview should retain full length')
+
+            const hist = await w.request({ type: 'chat.history', limit: 12, request_id: 'trace-hist-1' }, 'chat.history')
             const savedAssistant = hist.items.find(item => item.role === 'assistant' && item.text.includes('公开通报'))
             assert.ok(savedAssistant, 'history should include saved assistant reply')
             assert.ok(Array.isArray(savedAssistant.process_steps) && savedAssistant.process_steps.length >= 5, 'persisted history should include process_steps')
             assert.equal(savedAssistant.process_steps.find(s => s.tool === 'web_search')?.approval_status, 'approved')
             assert.equal(savedAssistant.process_steps.find(s => s.kind === 'generation')?.status, 'completed')
+            const savedFull = hist.items.find(item => item.role === 'assistant' && item.text.includes('完整检索正文'))
+            assert.ok(savedFull?.process_steps?.find(s => s.tool === 'web_search')?.result_preview?.includes('TAIL_MARKER_END'), 'persisted history should keep full untruncated tool result_preview')
         } finally { await traceFixture.cleanup() }
 
         console.log('mobile_ws_eval: passed (accounts, admin enrollment/revoke, 5m invite/onboarding access codes, Markdown output/storage, shared QQ memory/profile/summary, isolation, rotation, cancel, rate limits, transport)')

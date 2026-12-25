@@ -1,11 +1,10 @@
 import { formatLogUrl, sanitizeLogText } from './plugin_logger.js'
 
 export const MAX_MOBILE_PROCESS_STEPS = 48
-const MAX_TITLE_CHARS = 180
-const MAX_SUMMARY_CHARS = 320
-const MAX_DETAIL_CHARS = 800
-const MAX_ARGS_PREVIEW_CHARS = 600
-const MAX_RESULT_PREVIEW_CHARS = 320
+const MAX_TITLE_CHARS = 240
+const MAX_SUMMARY_CHARS = 400
+const MAX_ENTRY_LABEL_CHARS = 160
+const MAX_STEP_ENTRIES = 48
 
 const ALLOWED_KINDS = new Set([
     'memory',
@@ -41,16 +40,16 @@ const ALLOWED_APPROVAL_STATUSES = new Set([
 
 const ALLOWED_RISKS = new Set(['low', 'medium', 'high'])
 
-function cleanText(value, maxChars) {
+function cleanText(value, maxChars = Infinity) {
     if (value === null || value === undefined) return ''
     const raw = String(value).replace(/\r\n/g, '\n').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim()
     if (!raw) return ''
     const sanitized = sanitizeLogText(raw)
-    if (sanitized.length <= maxChars) return sanitized
+    if (!Number.isFinite(maxChars) || maxChars <= 0 || sanitized.length <= maxChars) return sanitized
     return `${sanitized.slice(0, Math.max(1, maxChars - 1))}…`
 }
 
-function cleanSingleLine(value, maxChars) {
+function cleanSingleLine(value, maxChars = Infinity) {
     return cleanText(String(value ?? '').replace(/\s+/g, ' '), maxChars)
 }
 
@@ -88,24 +87,40 @@ function extractShortHostPath(rawUrl = '') {
     return formatted.replace(/^https?:\/\//i, '')
 }
 
+function sanitizeArgValue(value, key = '', depth = 0) {
+    if (value === undefined || value === null) return undefined
+    if (typeof value === 'string') {
+        if (!value) return undefined
+        if (key === 'url') {
+            return cleanText(value)
+        }
+        return cleanText(value)
+    }
+    if (typeof value === 'number' || typeof value === 'boolean') return value
+    if (depth >= 4) return cleanText(String(value))
+    if (Array.isArray(value)) {
+        const mapped = value
+            .map(item => sanitizeArgValue(item, '', depth + 1))
+            .filter(item => item !== undefined)
+        return mapped.length > 0 ? mapped : undefined
+    }
+    if (typeof value === 'object') {
+        const out = {}
+        for (const [k, v] of Object.entries(value)) {
+            const sanitized = sanitizeArgValue(v, k, depth + 1)
+            if (sanitized !== undefined) out[k] = sanitized
+        }
+        return Object.keys(out).length > 0 ? out : undefined
+    }
+    return cleanText(String(value))
+}
+
 function formatArgsPreview(toolName, args = {}) {
     if (!args || typeof args !== 'object') return ''
-    const safeObj = {}
-    for (const [k, v] of Object.entries(args)) {
-        if (v === undefined || v === null || v === '') continue
-        if (k === 'url' && typeof v === 'string') {
-            safeObj[k] = formatLogUrl(v)
-        } else if (typeof v === 'string') {
-            safeObj[k] = cleanText(v, 300)
-        } else if (Array.isArray(v)) {
-            safeObj[k] = v.slice(0, 8).map(item => (typeof item === 'string' ? cleanText(item, 180) : item))
-        } else {
-            safeObj[k] = v
-        }
-    }
-    if (Object.keys(safeObj).length === 0) return ''
+    const safeObj = sanitizeArgValue(args, '', 0)
+    if (!safeObj || typeof safeObj !== 'object' || Object.keys(safeObj).length === 0) return ''
     try {
-        return cleanText(JSON.stringify(safeObj, null, 2), MAX_ARGS_PREVIEW_CHARS)
+        return cleanText(JSON.stringify(safeObj, null, 2))
     } catch {
         return ''
     }
@@ -158,32 +173,32 @@ export function buildMobileToolStepPresentation(toolName = '', args = {}, status
     } else if (name === 'system_info') {
         title = `${verb('读取服务器信息', '读取服务器信息')}`
     } else if (name === 'shell_exec') {
-        const cmd = cleanSingleLine(args?.command || '', 96)
+        const cmd = cleanSingleLine(args?.command || '', 120)
         title = `${verb('运行命令', '运行')} ${cmd || 'shell_exec'}`
     } else if (name === 'shell_session') {
         const action = cleanSingleLine(args?.action || 'status', 24)
-        const input = cleanSingleLine(args?.input || '', 72)
+        const input = cleanSingleLine(args?.input || '', 96)
         title = `${verb('操作终端会话', '操作终端会话')} [${action}]${input ? ` ${input}` : ''}`
     } else if (name === 'workspace_list' || name === 'workspace_survey') {
-        const target = cleanSingleLine(args?.path || '.', 80)
+        const target = cleanSingleLine(args?.path || '.', 100)
         title = `${verb('浏览目录', '浏览目录')} ${target}`
     } else if (name === 'workspace_search') {
         const q = cleanSingleLine(args?.query || args?.pattern || '', 72)
-        const target = cleanSingleLine(args?.path || '', 48)
+        const target = cleanSingleLine(args?.path || '', 64)
         title = `${verb('搜索代码', '在工作区搜索')}${target ? ` ${target}` : ''}${q ? ` “${q}”` : ''}`
     } else if (name === 'workspace_read') {
-        const target = cleanSingleLine(args?.path || '', 88)
+        const target = cleanSingleLine(args?.path || '', 110)
         const range = Number(args?.start_line) > 0 ? `:${Math.floor(Number(args.start_line))}` : ''
         title = `${verb('读取文件', '读取')} ${target || '工作区文件'}${range}`
     } else if (name === 'workspace_patch') {
-        const target = cleanSingleLine(args?.path || '', 88)
+        const target = cleanSingleLine(args?.path || '', 110)
         title = `${verb('修改文件', '修改')} ${target || '工作区文件'}`
     } else if (name === 'workspace_verify') {
-        const target = cleanSingleLine(args?.path || args?.command || '.', 88)
+        const target = cleanSingleLine(args?.path || args?.command || '.', 110)
         title = `${verb('校验代码', '校验')} ${target}`
     } else if (name === 'config_manage') {
         const action = cleanSingleLine(args?.action || args?.operation || 'read', 24)
-        const target = cleanSingleLine(args?.path || args?.key_path || '', 72)
+        const target = cleanSingleLine(args?.path || args?.key_path || '', 88)
         title = `${verb('管理配置', '管理配置')} [${action}]${target ? ` ${target}` : ''}`
     }
 
@@ -196,20 +211,17 @@ export function buildMobileToolStepPresentation(toolName = '', args = {}, status
 export function buildMobileToolResultSummary(toolName = '', execution = {}) {
     const name = String(toolName || '')
     const result = execution?.result || {}
-    const data = result?.data && typeof result.data === 'object' ? result.data : {}
     const protocol = execution?.protocol || {}
-
+    const data = result?.data && typeof result.data === 'object' ? result.data : {}
     if (protocol?.facts?.userRejected === true) {
-        const decision = protocol.facts.approvalDecision
-        if (decision === 'timeout') return '管理员 180s 未响应，操作未执行'
-        return '管理员已拒绝该操作'
+        return protocol?.facts?.approvalDecision === 'timeout' ? '管理员审批超时，已取消执行' : '管理员已拒绝本次调用'
     }
-    if (result?.success === false || protocol?.ok === false) {
-        const err = cleanSingleLine(result?.error || protocol?.error || '执行失败', 160)
-        return err || '执行失败'
+    if (execution?.status !== 'ok' || protocol?.ok === false) {
+        const errText = cleanSingleLine(result?.error || protocol?.summary || execution?.formattedResult || '工具执行失败', 160)
+        return errText || '工具执行失败'
     }
     if (name === 'web_search') {
-        const list = Array.isArray(data) ? data : (Array.isArray(data.results) ? data.results : [])
+        const list = Array.isArray(data.results) ? data.results : (Array.isArray(data.items) ? data.items : [])
         const targets = Array.isArray(data.targets) ? data.targets : []
         const total = list.length || targets.reduce((sum, t) => sum + (Array.isArray(t?.results) ? t.results.length : 0), 0)
         return total > 0 ? `返回 ${total} 条结果` : '未命中直接结果'
@@ -242,37 +254,59 @@ export function buildMobileFailoverStep(event = {}) {
     const stageLabel = formatStageLabel(event.stage)
     const fromLabel = [event.fromProvider, event.fromModel].filter(Boolean).join('/') || '当前模型'
     const toLabel = [event.toProvider, event.toModel].filter(Boolean).join('/') || '下一候选'
-    const reason = cleanSingleLine(event.reason || (event.httpStatus ? `HTTP ${event.httpStatus}` : '模型切换'), 100)
+    const rawReason = cleanText(event.reason || (event.httpStatus ? `HTTP ${event.httpStatus}` : '模型切换'))
+    const reason = cleanSingleLine(rawReason, 240)
     const statusTag = event.httpStatus ? `HTTP ${event.httpStatus}` : ''
     const reasonSummary = statusTag && !reason.includes(statusTag) ? `${statusTag} · ${reason}` : reason
+    const fullReason = statusTag && !rawReason.includes(statusTag) ? `${statusTag} · ${rawReason}` : rawReason
+    const entries = [
+        { label: '阶段', content: stageLabel },
+        { label: '切换路径', content: `${fromLabel} → ${toLabel}` },
+        { label: '切换原因', content: fullReason },
+        ...(event.scope === 'provider' ? [{ label: '容灾策略', content: '供应商级异常，优先跨供应商降级' }] : [])
+    ]
+    const detailText = cleanText(
+        `阶段：${stageLabel}\n原候选：${fromLabel}\n目标候选：${toLabel}\n原因：${fullReason}${event.scope === 'provider' ? '\n策略：供应商级异常，优先跨供应商降级' : ''}`
+    )
     return {
         kind: 'failover',
         status: 'info',
         title: `模型切换（${stageLabel}）· ${fromLabel} → ${toLabel}`,
         summary: reasonSummary,
-        detail: cleanText(
-            `阶段：${stageLabel}\n原候选：${fromLabel}\n目标候选：${toLabel}\n原因：${reasonSummary}${event.scope === 'provider' ? '\n策略：供应商级异常，优先跨供应商降级' : ''}`,
-            MAX_DETAIL_CHARS
-        ),
+        detail: detailText,
+        entries,
         elapsed_ms: sanitizeNonNegativeInt(event.elapsedMs)
     }
 }
 
-
-export function formatMobileMemoryHitsDetail(hits = []) {
-    if (!Array.isArray(hits) || hits.length === 0) return ''
-    const lines = []
-    for (let i = 0; i < hits.length && lines.length < 6; i++) {
+export function buildMobileMemoryHitEntries(hits = []) {
+    if (!Array.isArray(hits) || hits.length === 0) return []
+    const entries = []
+    for (let i = 0; i < hits.length && entries.length < MAX_STEP_ENTRIES; i++) {
         const hit = hits[i]
         if (!hit || typeof hit !== 'object') continue
-        const label = cleanSingleLine(hit.label || hit.metadata?.source || '记忆', 36)
+        const label = cleanSingleLine(hit.label || hit.metadata?.source || '记忆', 48)
         const rawTime = String(hit.metadata?.date_str || hit.metadata?.created_at || '').trim()
         const dateTag = rawTime ? rawTime.slice(0, 16) : ''
-        const snippet = cleanSingleLine(hit.text || '', 96)
+        const text = cleanText(hit.text || '')
+        if (!text) continue
         const head = [label, dateTag].filter(Boolean).join(' · ')
-        lines.push(`${lines.length + 1}. [${head}] ${snippet}`)
+        const index = entries.length + 1
+        entries.push({
+            label: head ? `${index}. [${head}]` : `${index}.`,
+            content: text
+        })
     }
-    return cleanText(lines.join('\n'), MAX_DETAIL_CHARS)
+    return entries
+}
+
+export function formatMobileMemoryHitsDetail(hits = [], { maxChars = Infinity } = {}) {
+    const entries = buildMobileMemoryHitEntries(hits)
+    if (entries.length === 0) return ''
+    const text = entries
+        .map(entry => `${entry.label} ${entry.content}`.trim())
+        .join('\n')
+    return cleanText(text, maxChars)
 }
 
 export function formatCorrectionCategoriesLabel(categories = []) {
@@ -300,6 +334,46 @@ export function formatMobileModelGroupLabel(group = '') {
     return raw.slice(0, 32)
 }
 
+function sanitizeStepEntries(rawEntries = []) {
+    if (!Array.isArray(rawEntries) || rawEntries.length === 0) return []
+    const cleaned = []
+    for (let i = 0; i < rawEntries.length && cleaned.length < MAX_STEP_ENTRIES; i++) {
+        const entry = rawEntries[i]
+        if (!entry || typeof entry !== 'object') continue
+        const content = cleanText(entry.content ?? entry.text ?? '')
+        if (!content) continue
+        const label = cleanSingleLine(entry.label ?? entry.title ?? '', MAX_ENTRY_LABEL_CHARS)
+        const mono = entry.mono === true
+        cleaned.push({
+            ...(label ? { label } : {}),
+            content,
+            ...(mono ? { mono: true } : {})
+        })
+    }
+    return cleaned
+}
+
+export function estimateMobileProcessStepsChars(steps = []) {
+    if (!Array.isArray(steps) || steps.length === 0) return 0
+    let total = 0
+    for (const step of steps) {
+        if (!step || typeof step !== 'object') continue
+        total += String(step.title || '').length
+        total += String(step.summary || '').length
+        total += String(step.detail || '').length
+        total += String(step.args_preview || '').length
+        total += String(step.result_preview || '').length
+        if (Array.isArray(step.entries)) {
+            for (const entry of step.entries) {
+                if (!entry || typeof entry !== 'object') continue
+                total += String(entry.label || '').length + String(entry.content || '').length + 24
+            }
+        }
+        total += 64
+    }
+    return total
+}
+
 export function sanitizeMobileProcessSteps(rawSteps = []) {
     if (!Array.isArray(rawSteps) || rawSteps.length === 0) return []
     const cleaned = []
@@ -316,9 +390,10 @@ export function sanitizeMobileProcessSteps(rawSteps = []) {
             ? cleanSingleLine(item.tool.trim(), 48)
             : ''
         const summary = cleanSingleLine(item.summary || '', MAX_SUMMARY_CHARS)
-        const detail = cleanText(item.detail || '', MAX_DETAIL_CHARS)
-        const argsPreview = cleanText(item.args_preview ?? item.argsPreview ?? '', MAX_ARGS_PREVIEW_CHARS)
-        const resultPreview = cleanText(item.result_preview ?? item.resultPreview ?? '', MAX_RESULT_PREVIEW_CHARS)
+        const detail = cleanText(item.detail || '')
+        const entries = sanitizeStepEntries(item.entries)
+        const argsPreview = cleanText(item.args_preview ?? item.argsPreview ?? '')
+        const resultPreview = cleanText(item.result_preview ?? item.resultPreview ?? '')
         const elapsedMs = sanitizeNonNegativeInt(item.elapsed_ms ?? item.elapsedMs)
         const approvalStatusRaw = String(item.approval_status ?? item.approvalStatus ?? '').trim().toLowerCase()
         const approvalStatus = ALLOWED_APPROVAL_STATUSES.has(approvalStatusRaw) ? approvalStatusRaw : ''
@@ -339,6 +414,7 @@ export function sanitizeMobileProcessSteps(rawSteps = []) {
             title,
             ...(summary ? { summary } : {}),
             ...(detail ? { detail } : {}),
+            ...(entries.length > 0 ? { entries } : {}),
             ...(argsPreview ? { args_preview: argsPreview } : {}),
             ...(resultPreview ? { result_preview: resultPreview } : {}),
             ...(elapsedMs !== null ? { elapsed_ms: elapsedMs } : {}),
