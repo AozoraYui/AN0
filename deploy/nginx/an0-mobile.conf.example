@@ -1,0 +1,76 @@
+# AN0 Mobile WebSocket v3/v4 Reverse Proxy (Nginx + FRP PROXY Protocol v2)
+# Copy to /etc/nginx/conf.d/an0-mobile.conf and adjust domain, paths, and ports.
+#
+# Topology:
+#   AN0-APP (wss://an0.example.com:8700/an0/mobile-client)
+#     -> Public frps (TCP :8700)
+#     -> Local frpc (PROXY Protocol v2 -> 127.0.0.1:8743)
+#     -> This Nginx server block (terminates TLS + unwraps real client IP)
+#     -> an0-server (127.0.0.1:8700, trust_proxy: true)
+#
+# CRITICAL:
+# 1. `ssl_certificate` MUST point to `fullchain.pem` (Android strictly verifies intermediate chain).
+# 2. `X-Forwarded-For` MUST be overwritten to single IP `$remote_addr` (never `$proxy_add_x_forwarded_for`).
+# 3. `proxy_read_timeout` MUST be >= 3600s to keep long-running Agent / Mobile WS connections alive.
+
+map $http_upgrade $an0_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    # Use `listen 127.0.0.1:8743 ssl proxy_protocol;` when behind FRP PROXY Protocol v2.
+    # For direct public-server deployment (without FRP), use `listen 0.0.0.0:8443 ssl;`.
+    listen 127.0.0.1:8743 ssl proxy_protocol;
+    http2 on;
+    server_name an0.example.com;
+
+    # Trust only loopback frpc to supply PROXY Protocol v2 client IP
+    set_real_ip_from 127.0.0.1;
+    real_ip_header proxy_protocol;
+
+    ssl_certificate     /etc/letsencrypt/live/an0.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/an0.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_timeout 1d;
+    ssl_session_cache shared:AN0_SSL:10m;
+    ssl_session_tickets off;
+
+    # Match `max_frame_bytes` (8 MiB) + overhead for chunked image / workspace file uploads
+    client_max_body_size 16m;
+
+    # Exact Mobile WS v3/v4 endpoint (MUST match `path` in config/mobile_ws.yaml)
+    location = /an0/mobile-client {
+        proxy_pass http://127.0.0.1:8700/an0/mobile-client;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $an0_connection_upgrade;
+        proxy_set_header Host $host;
+
+        # Single canonical client IP & HTTPS marker required by `trust_proxy: true`
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+        proxy_request_buffering off;
+    }
+
+    # Optional: read-only reverse proxy for Gitea Releases (`app_releases_direct_url`)
+    # Allows AN0-APP to check & download APK updates over the same fast HTTPS port
+    location ~ ^/AozoraYui/AN0-APP/(releases|attachments)/ {
+        limit_except GET HEAD { deny all; }
+        proxy_pass http://127.0.0.1:3001;
+        proxy_http_version 1.1;
+        proxy_set_header Host 127.0.0.1:3001;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 300s;
+        proxy_buffering off;
+    }
+
+    # Keep /healthz and /readyz local-only (never expose on public vhost)
+    location / {
+        return 404;
+    }
+}

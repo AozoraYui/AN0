@@ -1,10 +1,22 @@
 /// Mobile WebSocket wire protocol version (compatible with AN0-APP v0.8.14+).
 pub const MOBILE_WS_PROTOCOL: u32 = 3;
+/// Progressive v4 extension identifiers advertised alongside v3 compatibility.
+pub const MOBILE_WS_EXTENSIONS: &[&str] = &["task_hub_v4", "workspace_file_io_v1"];
 
 /// Max inbound WS text frame size (8 MiB).
 pub const MAX_MOBILE_WS_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// Max decoded bytes per uploaded image chunk (4 MiB).
 pub const MAX_MOBILE_IMAGE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Max decoded bytes per uploaded workspace file chunk (4 MiB).
+pub const MAX_MOBILE_WORKSPACE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Max size of a single file uploaded/downloaded via mobile workspace I/O (64 MiB).
+pub const MAX_MOBILE_WORKSPACE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Raw chunk size for streaming workspace file downloads (64 KiB).
+pub const MOBILE_WORKSPACE_DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
+/// Inactivity TTL for chunked workspace file uploads (5 min).
+pub const MOBILE_WORKSPACE_UPLOAD_TTL_MS: u64 = 5 * 60 * 1000;
+/// Max characters allowed in a cross-device synced draft payload.
+pub const MAX_SYNC_DRAFT_TEXT_CHARS: usize = 32_768;
 /// Max AI-generated output image size (code-verified 16 MiB).
 pub const MAX_MOBILE_OUTPUT_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Max images per single mobile chat/draw request.

@@ -1,0 +1,32 @@
+[Unit]
+Description=AN0 QQ Official Bot OpenAPI v2 Channel Plugin Daemon
+After=network-online.target an0-server.service
+Wants=an0-server.service
+
+[Service]
+Type=simple
+User=an0
+Group=an0
+WorkingDirectory=/opt/an0
+EnvironmentFile=-/etc/an0/an0.env
+ExecStart=/opt/an0/bin/an0-plugin-qq-official \
+  --config /opt/an0/config/channels.yaml \
+  --gateway-uds /run/an0/plugins.sock
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=15
+UMask=0077
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadOnlyPaths=/opt/an0/config
+ReadWritePaths=/run/an0
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=an0-plugin-qq-official
+
+[Install]
+WantedBy=multi-user.target

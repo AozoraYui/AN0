@@ -325,7 +325,7 @@ async fn upgrade_security_enforces_401_403_and_trust_proxy() {
     assert_eq!(hello["type"], "server.hello");
     assert_eq!(hello["protocol"], 3);
     assert_eq!(hello["limits"]["max_output_image_bytes"], 16_777_216);
-    assert_eq!(hello["features"].as_object().unwrap().len(), 40);
+    assert_eq!(hello["features"].as_object().unwrap().len(), 44);
 
     h.server.shutdown().await;
 }
@@ -1128,6 +1128,608 @@ vector_memory:
             .is_some_and(|steps| steps.iter().any(|s| s["tool"] == "shell_exec" && s["status"] == "rejected")),
         "expected rejected shell_exec step in process_steps: {reject_done}"
     );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn m4_multi_device_task_hub_cross_device_approval_draft_sync_and_workspace_file_io() {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct M4HubLlm {
+        saw_workspace_attachment: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl LlmBackend for M4HubLlm {
+        async fn make_request(
+            &self,
+            turns: &[ChatTurn],
+            opts: &LlmRequestOptions,
+        ) -> Result<LlmResponse, LlmError> {
+            let joined: String = turns
+                .iter()
+                .flat_map(|t| t.parts.iter())
+                .filter_map(|p| match p {
+                    an0_llm::ContentPart::Text(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let data = if opts.stage.contains("safety") {
+                r#"{"decision":"allow","confidence":0.99,"categories":[]}"#.to_string()
+            } else if opts.stage.starts_with("tool_discovery") {
+                if joined.contains("需要审批") {
+                    r#"{"mode":"task","tools":["shell_exec"],"confidence":0.95,"should_ask_user":false,"reason":"need shell"}"#.to_string()
+                } else {
+                    r#"{"mode":"chat","tools":[],"confidence":0.95,"should_ask_user":false,"reason":"chat"}"#.to_string()
+                }
+            } else if opts.stage.starts_with("mobile_tool_plan") {
+                if joined.contains("需要审批") {
+                    r#"{"need_tools":true,"task_kind":"single_step","requires_followup_check":false,"tool_plan":[{"tool":"shell_exec","params":{"command":"echo m4_cross_device_ok"}}]}"#.to_string()
+                } else {
+                    r#"{"need_tools":false,"task_kind":"chat","requires_followup_check":false,"tool_plan":[]}"#.to_string()
+                }
+            } else if opts.stage.contains("observer") || opts.stage.contains("verify") {
+                r#"{"completion_status":"ready","summary":"done","last_observation":"m4_cross_device_ok"}"#.to_string()
+            } else {
+                if joined.contains(".an0_mobile_io/") && joined.contains("reports/metrics.csv") {
+                    self.saw_workspace_attachment.store(true, Ordering::Release);
+                }
+                "M4 协同与文件 I/O 执行完成。".to_string()
+            };
+            Ok(LlmResponse {
+                data,
+                model_id: "m4-mock".into(),
+                provider_id: "mock".into(),
+                finish_reason: Some("stop".into()),
+                usage: None,
+                elapsed_ms: 2,
+            })
+        }
+
+        async fn quick_intent_request(
+            &self,
+            _turns: &[ChatTurn],
+            _opts: &QuickIntentOptions,
+            _validator: Option<&(dyn Fn(&LlmResponse) -> bool + Send + Sync)>,
+        ) -> Result<Option<LlmResponse>, LlmError> {
+            Ok(None)
+        }
+
+        fn has_intent_models(&self) -> bool {
+            false
+        }
+        fn has_multimodal_intent_model(&self) -> bool {
+            false
+        }
+        fn model_pool_view(&self) -> ModelPoolView {
+            ModelPoolView {
+                default_group: ModelGroup::Flash,
+                available_chat: vec![ModelGroup::Flash, ModelGroup::Pro],
+                available_draw: vec![],
+                supports_gif_output: BTreeMap::new(),
+            }
+        }
+        fn model_group_status_snapshot(&self) -> Value {
+            json!({})
+        }
+        fn list_model_test_targets(&self) -> Vec<ModelTestTarget> {
+            Vec::new()
+        }
+        async fn test_model(
+            &self,
+            reference: &str,
+            _request_type: Option<LlmRequestType>,
+            _prompt: Option<&str>,
+            _timeout_ms: Option<u64>,
+            _cancel: CancellationToken,
+            _persist_now: bool,
+        ) -> ModelTestOutcome {
+            DeterministicLlm { delay_ms: 0 }
+                .test_model(reference, None, None, None, CancellationToken::new(), false)
+                .await
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut paths = RuntimePaths::from_root(tmp.path());
+    paths.config_template_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("config_template");
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    std::fs::write(
+        paths.config_file("models_config.yaml"),
+        r#"providers:
+  - id: p1
+    name: Mock
+    base_url: "http://127.0.0.1:1/v1"
+    api_key: "sk-test"
+models:
+  - id: m1
+    provider: p1
+model_groups:
+  flash:
+    chat_models: [m1]
+---
+enable_shell_exec: true
+"#,
+    )
+    .unwrap();
+    let config_store = Arc::new(ConfigStore::load(paths).unwrap());
+    let db = Arc::new(An0Db::open(tmp.path().join("an0.db")).unwrap());
+    let account_store = Arc::new(AccountStore::open(tmp.path().join("account.db")).unwrap());
+    let media_store = Arc::new(HistoryMediaStore::new(
+        tmp.path().join("pictures"),
+        tmp.path().join("ai_pictures"),
+    ));
+    let saw_ws_attach = Arc::new(AtomicBool::new(false));
+    let llm: Arc<dyn LlmBackend> = Arc::new(M4HubLlm {
+        saw_workspace_attachment: Arc::clone(&saw_ws_attach),
+    });
+
+    let secrets: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let secrets_c = Arc::clone(&secrets);
+    let ws_cfg = MobileWsConfig {
+        enabled: true,
+        port: 0,
+        registration_mode: RegistrationMode::Open,
+        registration_enabled: true,
+        max_connections_per_account: 4,
+        ..Default::default()
+    };
+
+    let server = MobileWsServer::start(
+        Arc::clone(&config_store),
+        llm,
+        Arc::clone(&account_store),
+        Arc::clone(&db),
+        media_store,
+        MobileWsOptions {
+            config_override: Some(ws_cfg),
+            mobile_ws_config_file: Some(tmp.path().join("mobile_ws.yaml")),
+            secret_writer: Some(Arc::new(move |label, secret| {
+                secrets_c
+                    .lock()
+                    .unwrap()
+                    .push((label.to_string(), secret.to_string()));
+            })),
+            enable_agent_tools: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let access_key = server
+        .initial_access_key()
+        .created_token
+        .clone()
+        .unwrap();
+
+    // Connect Device A (admin), Device B (same admin), and Device C (regular non-admin user)
+    let mut ws_a = ws_connect(&server.ws_url(), Some(&access_key), &[]).await.unwrap();
+    let hello_a = recv_json(&mut ws_a).await;
+    assert_eq!(hello_a["protocol"], 3);
+    assert_eq!(hello_a["features"]["multi_device_sync"], true);
+    assert_eq!(hello_a["features"]["cross_device_approval"], true);
+    assert_eq!(hello_a["features"]["draft_sync"], true);
+    assert_eq!(hello_a["features"]["workspace_file_io"], true);
+
+    ws_a.send(Message::Text(
+        json!({
+            "type": "account.register",
+            "request_id": "m4-reg-a",
+            "username": "m4_admin",
+            "password": "AdminPassword#2027",
+            "device_name": "Phone-A"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_json(&mut ws_a).await;
+
+    // Enroll m4_admin as admin
+    ws_a.send(Message::Text(
+        json!({ "type": "admin.enrollment.request", "request_id": "m4-enr-1" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_json(&mut ws_a).await;
+    let enr_code = secrets.lock().unwrap().last().unwrap().1.clone();
+    ws_a.send(Message::Text(
+        json!({ "type": "admin.enrollment.confirm", "request_id": "m4-enr-2", "code": enr_code })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_json(&mut ws_a).await;
+    let _ = recv_json(&mut ws_a).await;
+
+    // Device B logs into the SAME admin account and subscribes to TaskHub
+    let mut ws_b = ws_connect(&server.ws_url(), Some(&access_key), &[]).await.unwrap();
+    let _ = recv_json(&mut ws_b).await;
+    ws_b.send(Message::Text(
+        json!({
+            "type": "account.login",
+            "request_id": "m4-login-b",
+            "username": "m4_admin",
+            "password": "AdminPassword#2027",
+            "device_name": "Tablet-B"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_json(&mut ws_b).await;
+    ws_b.send(Message::Text(
+        json!({ "type": "sync.task.subscribe", "request_id": "m4-sub-b" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let sub_b = recv_json(&mut ws_b).await;
+    assert_eq!(sub_b["type"], "sync.task.subscribed");
+
+    // Device C registers as a NON-admin separate account and also subscribes (must NEVER see Account A!)
+    let mut ws_c = ws_connect(&server.ws_url(), Some(&access_key), &[]).await.unwrap();
+    let _ = recv_json(&mut ws_c).await;
+    ws_c.send(Message::Text(
+        json!({
+            "type": "account.register",
+            "request_id": "m4-reg-c",
+            "username": "m4_regular",
+            "password": "UserPassword#2027",
+            "device_name": "Other-C"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_json(&mut ws_c).await;
+    ws_c.send(Message::Text(
+        json!({ "type": "sync.task.subscribe", "request_id": "m4-sub-c" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_json(&mut ws_c).await;
+
+    // 1. Cross-Device Draft Sync (Device A updates -> Device B receives sync.draft.changed)
+    ws_a.send(Message::Text(
+        json!({
+            "type": "sync.draft.update",
+            "request_id": "m4-dr-1",
+            "text": "待发送的长草稿内容",
+            "model_group": "pro",
+            "cursor_pos": 9
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let dr_a = recv_json(&mut ws_a).await;
+    assert_eq!(dr_a["type"], "sync.draft.state");
+    assert_eq!(dr_a["draft"]["revision"], 1);
+    let dr_b = recv_json(&mut ws_b).await;
+    assert_eq!(dr_b["type"], "sync.draft.changed");
+    assert_eq!(dr_b["draft"]["text"], "待发送的长草稿内容");
+    assert_eq!(dr_b["draft"]["updated_by_device"], "Phone-A");
+
+    // 2. Cross-Device Live Task Progress & Interactive Approval (Device A starts -> Device B approves!)
+    ws_a.send(Message::Text(
+        json!({
+            "type": "chat.send",
+            "request_id": "m4-task-1",
+            "text": "请帮我执行 shell 命令，需要审批",
+            "approval_mode": "ask"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    // Device B waits for `chat.approval.required` and approves from Device B!
+    let mut b_saw_started = false;
+    let mut b_approval_id = String::new();
+    let mut b_saw_resolved = false;
+    let mut b_done = Value::Null;
+    for _ in 0..30 {
+        let f = recv_json(&mut ws_b).await;
+        match f["type"].as_str().unwrap_or("") {
+            "chat.started" => {
+                assert_eq!(f["request_id"], "m4-task-1");
+                b_saw_started = true;
+            }
+            "chat.approval.required" => {
+                assert_eq!(f["tool"], "shell_exec");
+                b_approval_id = f["approval_id"].as_str().unwrap().to_string();
+                ws_b.send(Message::Text(
+                    json!({
+                        "type": "chat.approval.decision",
+                        "request_id": "m4-task-1",
+                        "approval_id": b_approval_id,
+                        "decision": "approve"
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            }
+            "chat.approval.resolved" => {
+                assert_eq!(f["approval_id"], b_approval_id);
+                assert_eq!(f["decision"], "approve");
+                b_saw_resolved = true;
+            }
+            "chat.done" => {
+                b_done = f;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(b_saw_started, "Device B must receive mirrored chat.started");
+    assert!(!b_approval_id.is_empty(), "Device B must receive chat.approval.required");
+    assert!(b_saw_resolved, "Device B must receive chat.approval.resolved");
+    assert_eq!(b_done["type"], "chat.done");
+
+    // Device A MUST also have received `chat.approval.resolved` and `chat.done`!
+    let mut a_saw_resolved = false;
+    let mut a_done = Value::Null;
+    for _ in 0..30 {
+        let f = recv_json(&mut ws_a).await;
+        match f["type"].as_str().unwrap_or("") {
+            "chat.approval.resolved" => a_saw_resolved = true,
+            "chat.done" => {
+                a_done = f;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(a_saw_resolved, "Originating Device A must see cross-device approval resolution");
+    assert_eq!(a_done["type"], "chat.done");
+    assert!(
+        a_done["process_steps"]
+            .as_array()
+            .is_some_and(|steps| steps.iter().any(|s| {
+                s["tool"] == "shell_exec"
+                    && s["status"] == "completed"
+                    && s["result_preview"].as_str().unwrap_or("").contains("m4_cross_device_ok")
+            })),
+        "shell_exec approved from Device B must execute and reflect in process_steps: {a_done}"
+    );
+
+    // 3. Non-admin Device C MUST be rejected from workspace file I/O (and received ZERO leaked frames from Account A!)
+    ws_c.send(Message::Text(
+        json!({
+            "type": "workspace.file.list",
+            "request_id": "m4-c-forbid"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let c_resp = recv_json(&mut ws_c).await;
+    assert_eq!(c_resp["type"], "error");
+    assert_eq!(c_resp["request_id"], "m4-c-forbid");
+    assert_eq!(c_resp["code"], "forbidden");
+
+    // 4. Admin Mobile Workspace File I/O: chunked upload -> list -> traversal/sensitive rejection -> chat attach -> download -> delete
+    // Security checks: traversal & sensitive config files MUST fail on both upload and workspace download
+    for (idx, bad_path) in ["../escape.txt", ".env", "models_config.yaml", "channels.yaml"]
+        .iter()
+        .enumerate()
+    {
+        ws_a.send(Message::Text(
+            json!({
+                "type": "workspace.file.upload.start",
+                "request_id": format!("bad-path-{idx}"),
+                "path": bad_path,
+                "size_bytes": 10
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let err_f = recv_json(&mut ws_a).await;
+        assert_eq!(err_f["type"], "error");
+        assert_eq!(err_f["code"], "invalid_workspace_path", "must block {bad_path}");
+    }
+    ws_a.send(Message::Text(
+        json!({
+            "type": "workspace.file.download",
+            "request_id": "bad-dl-cfg",
+            "path": "config/models_config.yaml",
+            "scope": "workspace"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let bad_dl = recv_json(&mut ws_a).await;
+    assert_eq!(bad_dl["type"], "error");
+    assert_eq!(bad_dl["code"], "invalid_workspace_path");
+
+    // Chunked upload of `reports/metrics.csv` in 2 chunks
+    let payload = b"node,cpu_pct,mem_mb\ntokyo-1,42.5,2048\nosaka-2,18.0,1024\n";
+    let expected_sha = hex::encode(Sha256::digest(payload));
+    let split = 20usize;
+
+    ws_a.send(Message::Text(
+        json!({
+            "type": "workspace.file.upload.start",
+            "request_id": "m4-up-1",
+            "path": "reports/metrics.csv",
+            "size_bytes": payload.len() as u64,
+            "overwrite": true
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let up_ready = recv_json(&mut ws_a).await;
+    assert_eq!(up_ready["type"], "workspace.file.upload.ready");
+    let up_id = up_ready["upload_id"].as_str().unwrap().to_string();
+
+    ws_a.send(Message::Text(
+        json!({
+            "type": "workspace.file.upload.chunk",
+            "request_id": "m4-up-c1",
+            "upload_id": up_id,
+            "offset": 0,
+            "data": BASE64_STD.encode(&payload[..split])
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let acc1 = recv_json(&mut ws_a).await;
+    assert_eq!(acc1["type"], "workspace.file.upload.chunk_accepted");
+    assert_eq!(acc1["next_offset"], split as u64);
+
+    ws_a.send(Message::Text(
+        json!({
+            "type": "workspace.file.upload.chunk",
+            "request_id": "m4-up-c2",
+            "upload_id": up_id,
+            "offset": split as u64,
+            "data": BASE64_STD.encode(&payload[split..])
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let comp = recv_json(&mut ws_a).await;
+    assert_eq!(comp["type"], "workspace.file.upload.completed");
+    assert_eq!(comp["sha256"], expected_sha);
+
+    // Uploading again to the same path with overwrite=false MUST return workspace_file_exists
+    ws_a.send(Message::Text(
+        json!({
+            "type": "workspace.file.upload.start",
+            "request_id": "m4-up-dup",
+            "path": "reports/metrics.csv",
+            "size_bytes": 10,
+            "overwrite": false
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let dup_err = recv_json(&mut ws_a).await;
+    assert_eq!(dup_err["type"], "error");
+    assert_eq!(dup_err["code"], "workspace_file_exists");
+
+    // List sandbox subdirectory
+    ws_a.send(Message::Text(
+        json!({
+            "type": "workspace.file.list",
+            "request_id": "m4-ls-1",
+            "dir": "reports"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ls = recv_json(&mut ws_a).await;
+    assert_eq!(ls["type"], "workspace.file.list");
+    assert_eq!(ls["files"].as_array().unwrap().len(), 1);
+    assert_eq!(ls["files"][0]["path"], "reports/metrics.csv");
+
+    // Attach uploaded file to `chat.send` -> model prompt sees authorized workspace path
+    ws_a.send(Message::Text(
+        json!({
+            "type": "chat.send",
+            "request_id": "m4-chat-file",
+            "text": "请分析我上传的指标文件",
+            "workspace_files": ["reports/metrics.csv"]
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let f = recv_json(&mut ws_a).await;
+        if f["type"] == "chat.done" {
+            break;
+        }
+    }
+    assert!(
+        saw_ws_attach.load(Ordering::Acquire),
+        "chat turn must include authorized sandbox workspace file reference"
+    );
+
+    // Download the file back via chunked streaming and verify exact bytes & SHA-256
+    ws_a.send(Message::Text(
+        json!({
+            "type": "workspace.file.download",
+            "request_id": "m4-dl-1",
+            "path": "reports/metrics.csv"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let mut dl_bytes = Vec::new();
+    let mut dl_sha = String::new();
+    loop {
+        let f = recv_json(&mut ws_a).await;
+        match f["type"].as_str().unwrap_or("") {
+            "workspace.file.download.start" => {
+                assert_eq!(f["size_bytes"], payload.len() as u64);
+                dl_sha = f["sha256"].as_str().unwrap().to_string();
+            }
+            "workspace.file.download.chunk" => {
+                let raw = BASE64_STD.decode(f["data"].as_str().unwrap()).unwrap();
+                dl_bytes.extend_from_slice(&raw);
+            }
+            "workspace.file.download.end" => {
+                assert_eq!(f["sha256"], expected_sha);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(dl_bytes, payload);
+    assert_eq!(dl_sha, expected_sha);
+
+    // Delete file cleanly
+    ws_a.send(Message::Text(
+        json!({
+            "type": "workspace.file.delete",
+            "request_id": "m4-del-1",
+            "path": "reports/metrics.csv"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let del = recv_json(&mut ws_a).await;
+    assert_eq!(del["type"], "workspace.file.deleted");
 
     server.shutdown().await;
 }

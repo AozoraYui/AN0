@@ -51,11 +51,12 @@ const SENSITIVE_PLUGIN_DATA_DIRS: &[&str] = &[
     "chroma_db",
 ];
 
-static SENSITIVE_PLUGIN_CONFIG_RES: LazyLock<[Regex; 3]> = LazyLock::new(|| {
+static SENSITIVE_PLUGIN_CONFIG_RES: LazyLock<[Regex; 4]> = LazyLock::new(|| {
     [
         re(r"(?i)^models_config\.(?:ya?ml|json)(?:\..+)?$"),
         re(r"(?i)^mobile_ws(?:_config)?\.ya?ml(?:\..+)?$"),
         re(r"(?i)^access_control\.ya?ml(?:\..+)?$"),
+        re(r"(?i)^channels\.ya?ml(?:\..+)?$"),
     ]
 });
 

@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::rate_limit::{AuthConcurrencyGate, RateLimiter};
+use crate::task_hub::TaskHub;
 
 const MAX_RECENT_REQUESTS: usize = 4096;
 const RECENT_REQUEST_TTL_MS: i64 = 30 * 60 * 1000;
@@ -148,6 +149,21 @@ pub struct ImageUploadSession {
     pub timer_cancel: CancellationToken,
 }
 
+pub struct WorkspaceFileUploadSession {
+    pub id: String,
+    pub request_id: String,
+    pub session_id: String,
+    pub account_id: String,
+    pub rel_path: String,
+    pub target_path: PathBuf,
+    pub temp_path: PathBuf,
+    pub total_bytes: u64,
+    pub received: u64,
+    pub overwrite: bool,
+    pub hasher: Sha256,
+    pub timer_cancel: CancellationToken,
+}
+
 pub struct PendingApproval {
     pub request_id: String,
     pub account_id: String,
@@ -233,6 +249,8 @@ pub struct ActiveTask {
     pub owner: String,
     pub account_id: String,
     pub session_id: String,
+    pub origin_device: String,
+    pub workspace_files: Vec<(String, u64)>,
     pub session: Mutex<ConnSession>,
     pub cancel: CancellationToken,
     pub phase: Mutex<TaskPhase>,
@@ -376,6 +394,7 @@ pub struct ConnState {
     pub pending_approvals: Mutex<HashMap<String, PendingApproval>>,
     pub active_media_transfers: Mutex<HashMap<String, CancellationToken>>,
     pub image_uploads: Mutex<HashMap<String, ImageUploadSession>>,
+    pub workspace_uploads: Mutex<HashMap<String, WorkspaceFileUploadSession>>,
 }
 
 impl ConnState {
@@ -439,6 +458,8 @@ pub struct ServerInner {
     pub recent_requests: Mutex<HashMap<String, i64>>,
     pub last_seen_written_at: Mutex<HashMap<String, i64>>,
     pub reserved_upload_bytes: Mutex<(usize, HashMap<String, usize>)>,
+    pub reserved_workspace_upload_bytes: Mutex<(u64, HashMap<String, u64>)>,
+    pub task_hub: TaskHub,
     pub in_flight_count: AtomicUsize,
     pub pending_submissions: AtomicUsize,
 
@@ -558,25 +579,78 @@ impl ServerInner {
     }
 
     pub fn send_for_task(&self, task: &ActiveTask, frame: &ServerFrame) -> bool {
+        let mut primary_conn_id = task.conn_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut delivered = false;
         if let Some(h) = task.handle.lock().unwrap_or_else(|e| e.into_inner()).clone()
             && h.is_open()
         {
-            return h.send_frame(frame);
-        }
-        // Fallback: locate active socket holding the same session_id
-        for entry in self.connections.iter() {
-            let st = entry.value();
-            if st.handle.is_open()
-                && st
-                    .session_snapshot()
-                    .is_some_and(|s| s.session_id == task.session_id)
-            {
-                *task.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(st.handle.clone());
-                *task.conn_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(st.conn_id.clone());
-                return st.handle.send_frame(frame);
+            delivered = h.send_frame(frame);
+        } else {
+            // Fallback: locate active socket holding the same session_id
+            for entry in self.connections.iter() {
+                let st = entry.value();
+                if st.handle.is_open()
+                    && st
+                        .session_snapshot()
+                        .is_some_and(|s| s.session_id == task.session_id)
+                {
+                    *task.handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(st.handle.clone());
+                    *task.conn_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(st.conn_id.clone());
+                    primary_conn_id = Some(st.conn_id.clone());
+                    delivered = st.handle.send_frame(frame);
+                    break;
+                }
             }
         }
-        false
+        // WS v4 progressive TaskHub fanout: mirror live updates to other subscribed devices of the SAME account
+        for sub_cid in self.task_hub.subscriber_conn_ids(
+            &task.account_id,
+            &task.request_id,
+            primary_conn_id.as_deref(),
+        ) {
+            if let Some(entry) = self.connections.get(&sub_cid) {
+                let st = entry.value();
+                if st.handle.is_open()
+                    && st
+                        .session_snapshot()
+                        .is_some_and(|s| s.account.id == task.account_id)
+                {
+                    delivered |= st.handle.send_frame(frame);
+                }
+            }
+        }
+        delivered
+    }
+
+    pub fn resolve_task_handles(&self, task: &ActiveTask) -> Vec<ConnHandle> {
+        let mut handles = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(primary) = self.resolve_task_handle(task) {
+            seen.insert(primary.conn_id.clone());
+            handles.push(primary);
+        }
+        let primary_cid = task.conn_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for sub_cid in self.task_hub.subscriber_conn_ids(
+            &task.account_id,
+            &task.request_id,
+            primary_cid.as_deref(),
+        ) {
+            if seen.contains(&sub_cid) {
+                continue;
+            }
+            if let Some(entry) = self.connections.get(&sub_cid) {
+                let st = entry.value();
+                if st.handle.is_open()
+                    && st
+                        .session_snapshot()
+                        .is_some_and(|s| s.account.id == task.account_id)
+                {
+                    seen.insert(sub_cid);
+                    handles.push(st.handle.clone());
+                }
+            }
+        }
+        handles
     }
 
     pub fn resolve_task_handle(&self, task: &ActiveTask) -> Option<ConnHandle> {
@@ -602,6 +676,7 @@ impl ServerInner {
 
     pub fn invalidate_conn(&self, conn: &ConnState, code: InvalidateCode) {
         conn.invalidated.store(true, Ordering::Release);
+        self.task_hub.remove_connection(&conn.conn_id);
         {
             let mut approvals = conn.pending_approvals.lock().unwrap_or_else(|e| e.into_inner());
             for (_, mut p) in approvals.drain() {
@@ -609,6 +684,28 @@ impl ServerInner {
                     let _ = tx.send("invalidated".to_string());
                 }
             }
+        }
+        self.task_hub.cancel_orphaned_approvals(
+            &conn.conn_id,
+            "invalidated",
+            |cid, acct_id| {
+                self.connections.get(cid).is_some_and(|e| {
+                    e.value().handle.is_open()
+                        && e.value()
+                            .session_snapshot()
+                            .is_some_and(|s| s.account.id == acct_id)
+                })
+            },
+        );
+        let ws_upload_ids: Vec<String> = conn
+            .workspace_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        for uid in ws_upload_ids {
+            self.release_workspace_upload(conn, &uid);
         }
         {
             let tasks = conn.active_requests.lock().unwrap_or_else(|e| e.into_inner());
@@ -670,6 +767,9 @@ impl ServerInner {
     ) {
         if !preserve_detached {
             self.abort_detached_tasks(account_id, session_id);
+            if let Some(acct) = account_id {
+                self.task_hub.clear_account_state(acct);
+            }
         }
         if let Some(acct) = account_id {
             let lower = acct.to_ascii_lowercase();
@@ -954,6 +1054,35 @@ impl ServerInner {
         };
         upload.timer_cancel.cancel();
         let mut res = self.reserved_upload_bytes.lock().unwrap_or_else(|e| e.into_inner());
+        res.0 = res.0.saturating_sub(upload.total_bytes);
+        let next_acct = res
+            .1
+            .get(&upload.account_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(upload.total_bytes);
+        if next_acct > 0 {
+            res.1.insert(upload.account_id, next_acct);
+        } else {
+            res.1.remove(&upload.account_id);
+        }
+    }
+
+    pub fn release_workspace_upload(&self, conn: &ConnState, upload_id: &str) {
+        let removed = conn
+            .workspace_uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(upload_id);
+        let Some(upload) = removed else {
+            return;
+        };
+        upload.timer_cancel.cancel();
+        let _ = std::fs::remove_file(&upload.temp_path);
+        let mut res = self
+            .reserved_workspace_upload_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         res.0 = res.0.saturating_sub(upload.total_bytes);
         let next_acct = res
             .1

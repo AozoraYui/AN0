@@ -1,0 +1,35 @@
+[Unit]
+Description=AN0 NapCat OneBot 11 Channel Plugin Daemon
+After=network-online.target an0-server.service
+Wants=an0-server.service
+
+[Service]
+Type=simple
+User=an0
+Group=an0
+WorkingDirectory=/opt/an0
+EnvironmentFile=-/etc/an0/an0.env
+# Defaults to Unix Domain Socket `/run/an0/plugins.sock` (mode 0600, same user as an0-server).
+# Override `--gateway-uds` / `--gateway-ws` / `--gateway-token` / `--config` as needed.
+ExecStart=/opt/an0/bin/an0-plugin-napcat \
+  --config /opt/an0/config/channels.yaml \
+  --faces /opt/an0/data/qq_face_map.json \
+  --gateway-uds /run/an0/plugins.sock
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=15
+UMask=0077
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadOnlyPaths=/opt/an0/config /opt/an0/data/qq_face_map.json
+ReadWritePaths=/run/an0
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=an0-plugin-napcat
+
+[Install]
+WantedBy=multi-user.target

@@ -137,6 +137,10 @@ fn build_server_hello(server: &ServerInner, handshake: &HandshakeAuth) -> Server
             model_group_status: true,
             admin_model_test: true,
             request_id_required: true,
+            multi_device_sync: true,
+            cross_device_approval: true,
+            draft_sync: true,
+            workspace_file_io: true,
         },
     }
 }
@@ -199,6 +203,7 @@ pub async fn accept_connection(server: Arc<ServerInner>, ws: WebSocket, meta: Co
         pending_approvals: Mutex::new(HashMap::new()),
         active_media_transfers: Mutex::new(HashMap::new()),
         image_uploads: Mutex::new(HashMap::new()),
+        workspace_uploads: Mutex::new(HashMap::new()),
     });
 
     server.connections.insert(conn_id.clone(), Arc::clone(&conn));
@@ -376,6 +381,7 @@ pub async fn accept_connection(server: Arc<ServerInner>, ws: WebSocket, meta: Co
 
 fn cleanup_connection(server: &Arc<ServerInner>, conn: &ConnState) {
     conn.auth_timer_cancel.cancel();
+    server.task_hub.remove_connection(&conn.conn_id);
 
     // Cancel pending interactive approvals bound to this socket
     {
@@ -386,6 +392,18 @@ fn cleanup_connection(server: &Arc<ServerInner>, conn: &ConnState) {
             }
         }
     }
+    server.task_hub.cancel_orphaned_approvals(
+        &conn.conn_id,
+        "disconnected",
+        |cid, acct_id| {
+            server.connections.get(cid).is_some_and(|e| {
+                e.value().handle.is_open()
+                    && e.value()
+                        .session_snapshot()
+                        .is_some_and(|s| s.account.id == acct_id)
+            })
+        },
+    );
 
     let allow_detach = !server.stopping.load(Ordering::Acquire)
         && !conn.invalidated.load(Ordering::Acquire)
@@ -449,7 +467,7 @@ fn cleanup_connection(server: &Arc<ServerInner>, conn: &ConnState) {
         }
     }
 
-    // Release reserved image uploads
+    // Release reserved image uploads & workspace file uploads
     let upload_ids: Vec<String> = conn
         .image_uploads
         .lock()
@@ -459,6 +477,16 @@ fn cleanup_connection(server: &Arc<ServerInner>, conn: &ConnState) {
         .collect();
     for uid in upload_ids {
         server.release_image_upload(conn, &uid);
+    }
+    let ws_upload_ids: Vec<String> = conn
+        .workspace_uploads
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    for uid in ws_upload_ids {
+        server.release_workspace_upload(conn, &uid);
     }
 
     // Abort active model tests running on this socket

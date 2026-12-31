@@ -12,12 +12,13 @@ pub use channel::{
 };
 pub use constants::*;
 pub use frames::{
-    AccountSummary, AdminAccountItem, ApprovalDecision, ApprovalMode, ClientFrame,
-    ClientFrameEnvelope, DrawPresetItem, ErrorCode, FrameParseError, HistoryScope,
+    AccountSummary, ActiveTaskSummary, AdminAccountItem, ApprovalDecision, ApprovalMode,
+    ClientFrame, ClientFrameEnvelope, DrawPresetItem, ErrorCode, FrameParseError, HistoryScope,
     HistorySearchItem, HistorySearchRole, InvalidateCode, InviteStatusItem, MemorySummary,
-    ModelGroupsHello, ModelStatusEntry, ModelTestCategory, ModelTestTarget, ProgressAction,
-    RejectReason, ServerFeatures, ServerFrame, ServerHello, ServerLimits, SessionInfo,
-    SessionKind, UploadImageDecl, parse_client_frame,
+    ModelGroupsHello, ModelStatusEntry, ModelTestCategory, ModelTestTarget,
+    PendingApprovalSnapshot, ProgressAction, RejectReason, ServerFeatures, ServerFrame,
+    ServerHello, ServerLimits, SessionInfo, SessionKind, SyncDraftState, UploadImageDecl,
+    WorkspaceFileEntry, parse_client_frame,
 };
 pub use process_trace::{
     ApprovalRisk, ApprovalStatus, ProcessStep, ProcessStepEntry, ProcessStepKind,

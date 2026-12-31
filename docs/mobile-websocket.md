@@ -428,14 +428,43 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
 | `rate_limited`、`server_busy`、`busy` | 触发限流或当前有进行中请求，稍后重试 |
 | `request_timeout`、`generation_failed`、`unsafe_model_output`、`memory_save_failed` | 模型超时、生成失败、安全拦截或落库异常 |
 
+## WS v4 渐进增强扩展（完全兼容 v3 `AN0-APP v0.8.14`）
+
+Rust 独立后端保持 `server.hello.protocol = 3`（确保既有 `v0.8.14` 客户端零改动直连、零额外噪声帧），同时在 `server.hello.features` 中通告 4 个渐进能力位：
+
+- `multi_device_sync`: 同账号多设备实时任务进度镜像（`TaskHub`）
+- `cross_device_approval`: 管理员跨设备响应交互式工具审批
+- `draft_sync`: 同账号多终端输入草稿与选项实时同步
+- `workspace_file_io`: 管理员移动端分块文件上传/列出/下载/删除与受限工作区联动
+
+### 多终端实时协同（`sync.*`）
+
+| 方向 | 帧类型 | 说明 |
+| --- | --- | --- |
+| C → S | `sync.tasks.list` | 查询当前账号所有进行中/断连宽限期任务及挂起审批快照 |
+| S → C | `sync.tasks.snapshot` | 返回 `ActiveTaskSummary[]`（含来源设备、阶段、步骤与审批列表） |
+| C → S | `sync.task.subscribe` | 订阅指定 `target_request_id` 或缺省订阅整个账号的所有实时任务、审批与草稿变更；订阅成功立即回放当前进度与未决审批 |
+| C → S | `sync.task.unsubscribe` | 取消订阅 |
+| C → S | `sync.draft.get` / `sync.draft.update` | 获取或更新账号输入草稿（含单调 `revision` 与 `text <= 32768` 字符限制），并向同账号其他已订阅设备推送 `sync.draft.changed` |
+| C → S | `chat.approval.decision` / `chat.cancel` | 同账号任意已登录管理员连接均可跨设备审批或取消进行中任务；审批采用先到先胜原子裁决并向全部订阅端广播 `chat.approval.resolved` |
+
+### 移动端受限工作区文件 I/O（`workspace.file.*`，仅管理员）
+
+上传与删除严格隔离在 `<workspace_dir>/.an0_mobile_io/<account_owner_key>/` 沙箱内，且全部读写路径强制经过 12 跳符号链接校验与敏感路径黑名单（阻止 `.env`、`*.key`、`models_config.yaml`、`mobile_ws.yaml`、`channels.yaml`、`access_control.yaml`、`../` 遍历等）：
+
+| 方向 | 帧类型 | 说明 |
+| --- | --- | --- |
+| C → S | `workspace.file.upload.start` / `workspace.file.upload.chunk` | 单文件最大 64 MiB、每片最大 4 MiB 规范 Base64 流式落盘（`.tmp/*.part` 完成后原子重命名并回传 SHA-256）；支持 `overwrite` 保护 |
+| C → S | `workspace.file.list` | 列出 `scope = "sandbox"`（默认）或 `scope = "workspace"` 下的安全文件与子目录 |
+| C → S | `workspace.file.download` | 64 KiB 分块流式回传 AI 生成产物或上传文件（含 128 KiB 背压让出与 SHA-256 校验） |
+| C → S | `workspace.file.delete` | 删除沙箱内单个普通文件（禁止跨出沙箱或删除符号链接） |
+| C → S | `chat.send`（可选字段 `workspace_files: string[]`） | 管理员可在发消息时附带最多 16 个已校验受限工作区文件路径，模型可通过 `workspace_read` / `workspace_patch` 读取分析并产出文件（不污染持久化对话历史） |
+
 ## 回归测试
 
 ```sh
-node scripts/mobile_account_eval.js
-node scripts/mobile_memory_eval.js
-node scripts/mobile_ws_eval.js
-node scripts/mobile_ws_security_eval.js
-npm test
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 所有回归测试均使用临时 SQLite 数据库与本地模拟模型，不触碰线上记忆与真实 API。

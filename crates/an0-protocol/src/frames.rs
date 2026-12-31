@@ -147,6 +147,15 @@ pub enum ErrorCode {
     ModelNotFound,
     ModelDisabled,
     NoTestableModels,
+    WorkspaceFileInProgress,
+    WorkspaceFileNotFound,
+    WorkspaceFileTooLarge,
+    WorkspaceFileCapacity,
+    WorkspaceFileTimeout,
+    InvalidWorkspacePath,
+    InvalidWorkspaceChunk,
+    WorkspaceFileExists,
+    WorkspaceFileIoFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,6 +375,8 @@ pub enum ClientFrame {
         draw_preset: Option<String>,
         #[serde(default)]
         approval_mode: Option<String>,
+        #[serde(default)]
+        workspace_files: Option<Vec<String>>,
     },
     #[serde(rename = "chat.cancel")]
     ChatCancel {},
@@ -457,6 +468,71 @@ pub enum ClientFrame {
         #[serde(default)]
         test_id: Option<String>,
     },
+    // Progressive WS v4 extensions: Multi-device TaskHub & Draft Sync
+    #[serde(rename = "sync.tasks.list")]
+    SyncTasksList {},
+    #[serde(rename = "sync.task.subscribe")]
+    SyncTaskSubscribe {
+        #[serde(default)]
+        target_request_id: Option<String>,
+    },
+    #[serde(rename = "sync.task.unsubscribe")]
+    SyncTaskUnsubscribe {
+        #[serde(default)]
+        target_request_id: Option<String>,
+    },
+    #[serde(rename = "sync.draft.get")]
+    SyncDraftGet {},
+    #[serde(rename = "sync.draft.update")]
+    SyncDraftUpdate {
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        cursor_pos: Option<u64>,
+        #[serde(default)]
+        model_group: Option<String>,
+        #[serde(default)]
+        allow_draw: Option<bool>,
+        #[serde(default)]
+        draw_only: Option<bool>,
+        #[serde(default)]
+        draw_preset: Option<String>,
+        #[serde(default)]
+        clear: Option<bool>,
+    },
+    // Progressive WS v4 extensions: Admin Mobile Workspace File I/O
+    #[serde(rename = "workspace.file.upload.start")]
+    WorkspaceFileUploadStart {
+        path: String,
+        size_bytes: u64,
+        #[serde(default)]
+        mime_type: Option<String>,
+        #[serde(default)]
+        overwrite: Option<bool>,
+    },
+    #[serde(rename = "workspace.file.upload.chunk")]
+    WorkspaceFileUploadChunk {
+        upload_id: String,
+        offset: u64,
+        data: String,
+    },
+    #[serde(rename = "workspace.file.list")]
+    WorkspaceFileList {
+        #[serde(default)]
+        dir: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
+    },
+    #[serde(rename = "workspace.file.download")]
+    WorkspaceFileDownload {
+        path: String,
+        #[serde(default)]
+        scope: Option<String>,
+    },
+    #[serde(rename = "workspace.file.delete")]
+    WorkspaceFileDelete {
+        path: String,
+    },
 }
 
 impl ClientFrame {
@@ -539,7 +615,7 @@ fn known_client_type_fields(ty: &str) -> Option<&'static [&'static str]> {
         "account.info" | "account.sessions" | "account.revoke_backup_sessions"
         | "account.logout" | "admin.enrollment.request" | "admin.invite.list"
         | "admin.invite.prune_expired" | "admin.account.list" | "chat.cancel"
-        | "draw.presets" => &[],
+        | "draw.presets" | "sync.tasks.list" | "sync.draft.get" => &[],
         "account.bind_qq" => &["qq", "token"],
         "account.qq_bind_challenge" => &["qq"],
         "account.revoke_session" => &["session_id"],
@@ -565,6 +641,7 @@ fn known_client_type_fields(ty: &str) -> Option<&'static [&'static str]> {
             "draw_only",
             "draw_preset",
             "approval_mode",
+            "workspace_files",
         ],
         "chat.approval.decision" => &["approval_id", "decision"],
         "chat.history" => &["before_id", "after_id", "limit", "scope"],
@@ -578,6 +655,21 @@ fn known_client_type_fields(ty: &str) -> Option<&'static [&'static str]> {
         "models.group_status" => &["category", "group"],
         "admin.models.test" => &["category", "group", "provider_id", "model_key"],
         "admin.models.test.cancel" => &["test_id"],
+        "sync.task.subscribe" | "sync.task.unsubscribe" => &["target_request_id"],
+        "sync.draft.update" => &[
+            "text",
+            "cursor_pos",
+            "model_group",
+            "allow_draw",
+            "draw_only",
+            "draw_preset",
+            "clear",
+        ],
+        "workspace.file.upload.start" => &["path", "size_bytes", "mime_type", "overwrite"],
+        "workspace.file.upload.chunk" => &["upload_id", "offset", "data"],
+        "workspace.file.list" => &["dir", "scope"],
+        "workspace.file.download" => &["path", "scope"],
+        "workspace.file.delete" => &["path"],
         _ => return None,
     })
 }
@@ -684,6 +776,14 @@ pub struct ServerFeatures {
     pub model_group_status: bool,
     pub admin_model_test: bool,
     pub request_id_required: bool,
+    #[serde(default)]
+    pub multi_device_sync: bool,
+    #[serde(default)]
+    pub cross_device_approval: bool,
+    #[serde(default)]
+    pub draft_sync: bool,
+    #[serde(default)]
+    pub workspace_file_io: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -816,6 +916,60 @@ pub struct InviteStatusItem {
     pub revoked_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApprovalSnapshot {
+    pub approval_id: String,
+    pub request_id: String,
+    pub tool: String,
+    pub title: String,
+    pub risk: String,
+    pub reason: String,
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    pub expires_at: i64,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveTaskSummary {
+    pub request_id: String,
+    pub origin_device: String,
+    pub phase: String,
+    pub model_group: String,
+    pub draw_only: bool,
+    pub detached: bool,
+    pub step_count: usize,
+    pub steps: Vec<ProcessStep>,
+    pub pending_approvals: Vec<PendingApprovalSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncDraftState {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_pos: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_draw: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draw_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draw_preset: Option<String>,
+    pub updated_by_device: String,
+    pub updated_at: i64,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFileEntry {
+    pub path: String,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+    pub modified_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1264,6 +1418,97 @@ pub enum ServerFrame {
         test_id: Option<String>,
         cancelled: bool,
     },
+    // Progressive WS v4 Server -> Client frames: TaskHub & Draft Sync
+    #[serde(rename = "sync.tasks.snapshot")]
+    SyncTasksSnapshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        tasks: Vec<ActiveTaskSummary>,
+    },
+    #[serde(rename = "sync.task.subscribed")]
+    SyncTaskSubscribed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_request_id: Option<String>,
+        tasks: Vec<ActiveTaskSummary>,
+    },
+    #[serde(rename = "sync.task.unsubscribed")]
+    SyncTaskUnsubscribed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_request_id: Option<String>,
+    },
+    #[serde(rename = "sync.draft.state")]
+    SyncDraftState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft: Option<SyncDraftState>,
+    },
+    #[serde(rename = "sync.draft.changed")]
+    SyncDraftChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft: Option<SyncDraftState>,
+    },
+    // Progressive WS v4 Server -> Client frames: Admin Workspace File I/O
+    #[serde(rename = "workspace.file.upload.ready")]
+    WorkspaceFileUploadReady {
+        request_id: String,
+        upload_id: String,
+        path: String,
+        next_offset: u64,
+        max_chunk_bytes: usize,
+    },
+    #[serde(rename = "workspace.file.upload.chunk_accepted")]
+    WorkspaceFileUploadChunkAccepted {
+        request_id: String,
+        upload_id: String,
+        next_offset: u64,
+    },
+    #[serde(rename = "workspace.file.upload.completed")]
+    WorkspaceFileUploadCompleted {
+        request_id: String,
+        upload_id: String,
+        path: String,
+        size_bytes: u64,
+        sha256: String,
+    },
+    #[serde(rename = "workspace.file.list")]
+    WorkspaceFileList {
+        request_id: String,
+        scope: String,
+        dir: String,
+        root_rel: String,
+        files: Vec<WorkspaceFileEntry>,
+    },
+    #[serde(rename = "workspace.file.download.start")]
+    WorkspaceFileDownloadStart {
+        request_id: String,
+        path: String,
+        size_bytes: u64,
+        sha256: String,
+    },
+    #[serde(rename = "workspace.file.download.chunk")]
+    WorkspaceFileDownloadChunk {
+        request_id: String,
+        path: String,
+        offset: u64,
+        data: String,
+    },
+    #[serde(rename = "workspace.file.download.end")]
+    WorkspaceFileDownloadEnd {
+        request_id: String,
+        path: String,
+        size_bytes: u64,
+        sha256: String,
+    },
+    #[serde(rename = "workspace.file.deleted")]
+    WorkspaceFileDeleted {
+        request_id: String,
+        path: String,
+    },
 }
 
 #[cfg(test)]
@@ -1311,5 +1556,25 @@ mod tests {
         // Unknown type
         let bad_ty = parse_client_frame(r#"{"type":"evil.op","request_id":"r1"}"#).unwrap_err();
         assert_eq!(bad_ty.error_code(), ErrorCode::UnsupportedMessage);
+
+        // Progressive WS v4 frames parse cleanly and still reject unknown fields / explicit nulls
+        let sub = parse_client_frame(
+            r#"{"type":"sync.task.subscribe","request_id":"sub-1","target_request_id":"chat-99"}"#,
+        )
+        .unwrap();
+        assert_eq!(sub.request_id.as_deref(), Some("sub-1"));
+        assert!(matches!(
+            sub.frame,
+            ClientFrame::SyncTaskSubscribe { target_request_id: Some(ref t) } if t == "chat-99"
+        ));
+
+        let ws_up = parse_client_frame(
+            r#"{"type":"workspace.file.upload.start","request_id":"up-1","path":"reports/a.csv","size_bytes":128,"overwrite":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            ws_up.frame,
+            ClientFrame::WorkspaceFileUploadStart { size_bytes: 128, overwrite: Some(true), .. }
+        ));
     }
 }

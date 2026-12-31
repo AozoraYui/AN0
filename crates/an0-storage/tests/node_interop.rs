@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 
 use an0_protocol::{
@@ -14,10 +14,11 @@ use an0_storage::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-/// M0 Golden Interop Proof:
-/// 1. Executes the REAL Node.js `MobileAccountStore`, `AIDatabase`, and `mobile_ws.js` sync hasher
-///    against fresh SQLite files in a TempDir.
-/// 2. Opens those exact Node-generated SQLite databases in Rust (`AccountStore`, `An0Db`).
+/// M0/M4 Golden Interop Proof (pure-Rust, zero runtime Node.js dependency):
+/// 1. Loads frozen SQLite databases (`node_account.db`, `node_an0.db`) and expected sync hashes
+///    (`node_golden.json`) generated directly by the legacy Node.js `MobileAccountStore`,
+///    `AIDatabase`, and `mobile_ws.js` sync hasher before legacy JS removal.
+/// 2. Copies them into a clean TempDir and opens them with Rust (`AccountStore`, `An0Db`).
 /// 3. Proves byte-for-byte compatibility across:
 ///    - `scrypt-v2` password hashes & constant-time verification
 ///    - Server access keys, session token rotation, backup sessions, and UTC daily quotas
@@ -25,88 +26,15 @@ use tempfile::TempDir;
 ///    - 13-field `\u001f` canonical sync string + 200-row `\u001e` SHA-256 bucket digests
 #[tokio::test]
 async fn rust_opens_node_generated_databases_and_matches_sync_hashes_byte_for_byte() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let tmp = TempDir::new().unwrap();
     let account_db_path = tmp.path().join("account.db");
     let an0_db_path = tmp.path().join("an0.db");
+    fs::copy(fixtures_dir.join("node_account.db"), &account_db_path).unwrap();
+    fs::copy(fixtures_dir.join("node_an0.db"), &an0_db_path).unwrap();
 
-    let node_script = r#"
-import { MobileAccountStore } from './utils/mobile_account_store.js'
-import { AIDatabase } from './utils/database.js'
-import { computeMobileHistorySyncCanonical } from './utils/mobile_ws.js'
-import { createHash } from 'node:crypto'
-
-globalThis.logger = { debug() {}, info() {}, warn() {}, error() {} }
-const accountPath = process.argv[1]
-const an0Path = process.argv[2]
-const now = 1798718400000
-
-const store = new MobileAccountStore({ dbPath: accountPath, clock: () => now })
-await store.waitForReady()
-const access = await store.ensureServerAccessKey()
-const reg = await store.register('interop_user', 'NodeToRust#2026!', 'NodePhone')
-const pairing = await store.createPairingToken('956753394')
-await store.bindQq(reg.sessionId, pairing.token, '956753394', reg.tokenVersion)
-await store.reserveChatQuota(reg.sessionId, reg.tokenVersion, '956753394', { accountLimit: 100, serverLimit: 1000 })
-const backup = await store.issueBackupSession(reg.sessionId, reg.tokenVersion, 'NodeBak', { ttlDays: 14 })
-await store.close()
-
-const db = new AIDatabase({ dbPath: an0Path })
-await db.waitForReady()
-await db.appendConversationTurns('956753394', [
-  { role: 'user', parts: [{ text: '你好 AN0' }], meta: { source: 'mobile_chat', created_at_ms: now }, dateStr: '2026-12-31' },
-  { role: 'model', parts: [{ text: '## 你好\n\n来自 **Node** 的回复' }], meta: { source: 'mobile_chat', created_at_ms: now + 1000, model_id: 'flash-1', elapsed_ms: 420, input_tokens: 15, output_tokens: 28 }, dateStr: '2026-12-31' },
-  { role: 'model', parts: [{ text: '[仅绘图结果]' }], meta: { source: 'mobile_chat', draw_only: true, created_at_ms: now + 2000 }, dateStr: '2026-12-31' }
-])
-await new Promise(resolve => db.db.close(() => resolve()))
-
-const sampleItems = [
-  {
-    id: 1, role: 'user', source: 'mobile', date: '2026-12-31', created_at_ms: now,
-    draw_only: false, text: '你好 AN0', images: []
-  },
-  {
-    id: 2, role: 'assistant', source: 'mobile', date: '2026-12-31', created_at_ms: now + 1000,
-    draw_only: false, model_id: 'flash-1', elapsed_ms: 420,
-    usage: { input_tokens: 15, output_tokens: 28, incomplete: false },
-    images: [{ id: '550e8400-e29b-41d4-a716-446655440000', mime_type: 'image/png', size_bytes: 2048, caption: '图1' }],
-    text: '## 你好\n\n来自 **Node** 的回复'
-  }
-]
-const c0 = computeMobileHistorySyncCanonical(sampleItems[0])
-const c1 = computeMobileHistorySyncCanonical(sampleItems[1])
-const h = createHash('sha256')
-h.update(c0, 'utf8')
-h.update('\u001e', 'utf8')
-h.update(c1, 'utf8')
-const bucketHash = h.digest('hex').slice(0, 16)
-const ownerKey = createHash('sha256').update('956753394').digest('hex').slice(0, 16)
-
-process.stdout.write(JSON.stringify({
-  accessToken: access.token,
-  sessionToken: reg.token,
-  backupToken: backup.token,
-  accountId: reg.account.id,
-  c0, c1, bucketHash, ownerKey
-}))
-"#;
-
-    let output = Command::new("node")
-        .current_dir(&repo_root)
-        .arg("--input-type=module")
-        .arg("-e")
-        .arg(node_script)
-        .arg(&account_db_path)
-        .arg(&an0_db_path)
-        .output()
-        .expect("node must be available in workspace");
-
-    assert!(
-        output.status.success(),
-        "Node interop seed failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let node_data: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let golden_raw = fs::read_to_string(fixtures_dir.join("node_golden.json")).unwrap();
+    let node_data: Value = serde_json::from_str(&golden_raw).unwrap();
     let now = 1_798_718_400_000_i64;
 
     // 1. Open Node-generated account.db in Rust and verify EVERY cryptographic & DB contract

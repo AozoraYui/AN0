@@ -618,8 +618,7 @@ mod tests {
 
     fn read_fixture_gif(name: &str) -> Vec<u8> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join("scripts/fixtures")
+            .join("tests/fixtures")
             .join(name);
         let b64 = std::fs::read_to_string(path).unwrap();
         BASE64_STD.decode(b64.trim()).unwrap()

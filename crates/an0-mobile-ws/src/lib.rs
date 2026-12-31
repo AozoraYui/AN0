@@ -2,6 +2,7 @@ pub mod conn;
 pub mod handlers;
 pub mod rate_limit;
 pub mod state;
+pub mod task_hub;
 pub mod upgrade;
 
 use std::net::SocketAddr;
@@ -204,6 +205,8 @@ impl MobileWsServer {
             recent_requests: Mutex::new(std::collections::HashMap::new()),
             last_seen_written_at: Mutex::new(std::collections::HashMap::new()),
             reserved_upload_bytes: Mutex::new((0, std::collections::HashMap::new())),
+            reserved_workspace_upload_bytes: Mutex::new((0, std::collections::HashMap::new())),
+            task_hub: crate::task_hub::TaskHub::new(),
             in_flight_count: AtomicUsize::new(0),
             pending_submissions: AtomicUsize::new(0),
             rate_limiter: RateLimiter::new(),

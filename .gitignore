@@ -13,4 +13,5 @@ logs/*
 !logs/.gitkeep
 ano/
 /target/
+.an0_mobile_io/
 

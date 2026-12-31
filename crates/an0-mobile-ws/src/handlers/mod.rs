@@ -2,7 +2,9 @@ pub mod admin;
 pub mod auth;
 pub mod chat;
 pub mod history;
+pub mod sync;
 pub mod upload;
+pub mod workspace_io;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -274,6 +276,22 @@ pub async fn dispatch_text_frame(server: &Arc<ServerInner>, conn: &Arc<ConnState
         | ClientFrame::AdminAccountRename { .. }
         | ClientFrame::AdminAccountDelete { .. } => {
             admin::handle_admin_frame(server, conn, &session, req_id, env.frame).await
+        }
+        ClientFrame::SyncTasksList {}
+        | ClientFrame::SyncTaskSubscribe { .. }
+        | ClientFrame::SyncTaskUnsubscribe { .. }
+        | ClientFrame::SyncDraftGet {}
+        | ClientFrame::SyncDraftUpdate { .. } => {
+            sync::handle_sync_frame(server, conn, &session, req_id, env.frame);
+            Ok(())
+        }
+        ClientFrame::WorkspaceFileUploadStart { .. }
+        | ClientFrame::WorkspaceFileUploadChunk { .. }
+        | ClientFrame::WorkspaceFileList { .. }
+        | ClientFrame::WorkspaceFileDownload { .. }
+        | ClientFrame::WorkspaceFileDelete { .. } => {
+            workspace_io::handle_workspace_io_frame(server, conn, &session, req_id, env.frame).await;
+            Ok(())
         }
         ClientFrame::Ping { .. }
         | ClientFrame::AccountRegister { .. }

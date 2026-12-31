@@ -1,0 +1,18 @@
+# AN0 FRP Client Configuration Example (frp v0.52+ TOML format)
+# Forwards public relay TCP port -> local Nginx TLS + PROXY Protocol v2 listener (127.0.0.1:8743).
+# Replace serverAddr and auth.token with your own values; NEVER commit real tokens.
+
+serverAddr = "203.0.113.10"
+serverPort = 7000
+
+auth.method = "token"
+auth.token = "REPLACE_WITH_YOUR_FRP_TOKEN"
+
+[[proxies]]
+name = "an0-mobile-wss"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8743
+remotePort = 8700
+# Required so local Nginx receives the real mobile client IP for per-IP rate limiting
+transport.proxyProtocolVersion = "v2"
