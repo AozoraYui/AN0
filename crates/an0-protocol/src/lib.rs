@@ -1,0 +1,34 @@
+pub mod channel;
+pub mod constants;
+pub mod frames;
+pub mod process_trace;
+pub mod security;
+pub mod sync;
+
+pub use channel::{
+    ChannelCapabilities, ChannelEvent, ChannelRegistration, DeliveryErrorKind, MessageSegment,
+    OutboundMessage, PlatformSource, PluginRpcError, PluginRpcNotification, PluginRpcRequest,
+    PluginRpcResponse,
+};
+pub use constants::*;
+pub use frames::{
+    AccountSummary, AdminAccountItem, ApprovalDecision, ApprovalMode, ClientFrame,
+    ClientFrameEnvelope, DrawPresetItem, ErrorCode, FrameParseError, HistoryScope,
+    HistorySearchItem, HistorySearchRole, InvalidateCode, InviteStatusItem, MemorySummary,
+    ModelGroupsHello, ModelStatusEntry, ModelTestCategory, ModelTestTarget, ProgressAction,
+    RejectReason, ServerFeatures, ServerFrame, ServerHello, ServerLimits, SessionInfo,
+    SessionKind, UploadImageDecl, parse_client_frame,
+};
+pub use process_trace::{
+    ApprovalRisk, ApprovalStatus, ProcessStep, ProcessStepEntry, ProcessStepKind,
+    ProcessStepStatus, ProcessTracer, estimate_process_steps_chars, sanitize_process_steps,
+};
+pub use security::{
+    ParsedClientAgent, canonical_ip, extract_mobile_peer, parse_mobile_client_agent,
+    validate_request_id,
+};
+pub use sync::{
+    HistoryImageRef, HistorySyncBucket, HistoryUsage, MobileHistoryItem,
+    compute_history_sync_buckets, compute_mobile_history_sync_canonical, compute_owner_key,
+    estimate_history_item_budget_chars, mobile_history_source_code,
+};

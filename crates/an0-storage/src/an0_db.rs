@@ -1,0 +1,1490 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use chrono_tz::Asia::Shanghai;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+
+const LEGACY_DB_FILES: &[&str] = &["ai_plugin.db", "ai_assistant.db"];
+const MAX_APPEND_TURNS_PER_CALL: usize = 32;
+
+const SQL_EXCLUDE_DRAW_ONLY: &str = "(CASE WHEN json_valid(meta) = 1 THEN CASE WHEN json_type(meta, '$.draw_only') = 'true' THEN 0 ELSE 1 END ELSE 1 END = 1)";
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("storage I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("task join error: {0}")]
+    Join(String),
+    #[error("validation error: {0}")]
+    Validation(String),
+    #[error("optimistic lock conflict on agent_task {task_id}")]
+    OptimisticLockConflict { task_id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreatedAtOffset {
+    Utc,
+    Plus08,
+}
+
+impl CreatedAtOffset {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Utc => "Z",
+            Self::Plus08 => "+08:00",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyMigrationOutcome {
+    pub migrated: bool,
+    pub from: Option<PathBuf>,
+    pub target: PathBuf,
+}
+
+/// Escape `%`, `_`, and `\` for SQLite `LIKE ... ESCAPE '\'`.
+pub fn escape_like_pattern(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn move_file_cross_device(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(18) => {
+            fs::copy(from, to)?;
+            fs::remove_file(from)?;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Lossless migration from `ai_plugin.db` / `ai_assistant.db` (including `-wal` and `-shm`) to `an0.db`.
+/// NEVER overwrites an existing target `an0.db`.
+pub fn migrate_legacy_database(
+    target_db_file: &Path,
+    legacy_dirs: &[PathBuf],
+) -> Result<LegacyMigrationOutcome, StorageError> {
+    if let Some(parent) = target_db_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if target_db_file.exists() {
+        return Ok(LegacyMigrationOutcome {
+            migrated: false,
+            from: None,
+            target: target_db_file.to_path_buf(),
+        });
+    }
+    for dir in legacy_dirs {
+        for legacy_name in LEGACY_DB_FILES {
+            let candidate = dir.join(legacy_name);
+            if candidate == target_db_file || !candidate.exists() {
+                continue;
+            }
+            for suffix in ["", "-wal", "-shm"] {
+                let from = PathBuf::from(format!("{}{suffix}", candidate.display()));
+                if !from.exists() {
+                    continue;
+                }
+                let to = PathBuf::from(format!("{}{suffix}", target_db_file.display()));
+                move_file_cross_device(&from, &to)?;
+            }
+            return Ok(LegacyMigrationOutcome {
+                migrated: true,
+                from: Some(candidate),
+                target: target_db_file.to_path_buf(),
+            });
+        }
+    }
+    Ok(LegacyMigrationOutcome {
+        migrated: false,
+        from: None,
+        target: target_db_file.to_path_buf(),
+    })
+}
+
+pub fn beijing_today_str() -> String {
+    Utc::now().with_timezone(&Shanghai).format("%Y-%m-%d").to_string()
+}
+
+pub fn db_utc_timestamp() -> String {
+    Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistoryTurnInput {
+    pub role: String,
+    pub parts: Value,
+    pub meta: Value,
+    pub date_str: Option<String>,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistoryTurnRow {
+    pub id: i64,
+    pub user_id: String,
+    pub role: String,
+    pub parts: Value,
+    pub meta: Value,
+    pub created_at: String,
+    pub date_str: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryStateRow {
+    pub delivery_key: String,
+    pub status: String,
+    pub result_json: String,
+    pub error: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewAgentTask<'a> {
+    pub task_id: &'a str,
+    pub user_id: &'a str,
+    pub group_id: Option<&'a str>,
+    pub objective: &'a str,
+    pub risk_level: &'a str,
+    pub plan_json: Option<&'a str>,
+    pub scene_id: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentTaskUpdate<'a> {
+    pub task_id: &'a str,
+    pub expected_version: i64,
+    pub status: &'a str,
+    pub risk_level: &'a str,
+    pub summary: Option<&'a str>,
+    pub last_observation: Option<&'a str>,
+    pub plan_json: Option<&'a str>,
+    pub current_step_id: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTaskRow {
+    pub task_id: String,
+    pub user_id: String,
+    pub group_id: Option<String>,
+    pub objective: String,
+    pub status: String,
+    pub risk_level: String,
+    pub summary: Option<String>,
+    pub last_observation: Option<String>,
+    pub plan_json: Option<String>,
+    pub current_step_id: Option<String>,
+    pub version: i64,
+    pub scene_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStepRow {
+    pub id: i64,
+    pub task_id: String,
+    pub step_index: i64,
+    pub step_type: String,
+    pub tool_name: Option<String>,
+    pub tool_args: String,
+    pub status: String,
+    pub content: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingActionRow {
+    pub pending_id: String,
+    pub user_id: String,
+    pub group_id: Option<String>,
+    pub action_type: String,
+    pub risk_level: String,
+    pub payload_json: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub claimed_until: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupJoinRequestRow {
+    pub group_id: String,
+    pub user_id: String,
+    pub flag: String,
+    pub sub_type: String,
+    pub source: String,
+    pub comment: String,
+    pub nickname: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMemberJoinRow {
+    pub group_id: String,
+    pub user_id: String,
+    pub operator_id: Option<String>,
+    pub nickname: Option<String>,
+    pub join_time_ms: i64,
+    pub expires_at: i64,
+}
+
+pub struct An0Db {
+    conn: Arc<Mutex<Connection>>,
+    db_path: PathBuf,
+    created_at_offset: CreatedAtOffset,
+}
+
+impl An0Db {
+    pub fn open(db_path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let db_path = db_path.as_ref().to_path_buf();
+        if let Some(parent) = db_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut conn = Connection::open(&db_path)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA wal_autocheckpoint = 1000;",
+        )?;
+        init_an0_tables(&mut conn)?;
+        let created_at_offset = detect_user_histories_created_at_offset(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            db_path,
+            created_at_offset,
+        })
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn created_at_offset(&self) -> CreatedAtOffset {
+        self.created_at_offset
+    }
+
+    async fn with_conn<F, R>(&self, f: F) -> Result<R, StorageError>
+    where
+        F: FnOnce(&mut Connection) -> Result<R, StorageError> + Send + 'static,
+        R: Send + 'static,
+    {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut guard)
+        })
+        .await
+        .map_err(|e| StorageError::Join(e.to_string()))?
+    }
+
+    /// Atomically append 1..=32 conversation turns inside `BEGIN IMMEDIATE`.
+    pub async fn append_conversation_turns(
+        &self,
+        user_id: &str,
+        turns: Vec<HistoryTurnInput>,
+    ) -> Result<Vec<i64>, StorageError> {
+        if turns.is_empty() {
+            return Ok(Vec::new());
+        }
+        if turns.len() > MAX_APPEND_TURNS_PER_CALL {
+            return Err(StorageError::Validation(format!(
+                "append_conversation_turns max {MAX_APPEND_TURNS_PER_CALL} turns per call"
+            )));
+        }
+        let user_id = user_id.to_string();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut ids = Vec::with_capacity(turns.len());
+            for turn in turns {
+                if turn.role.trim().is_empty() {
+                    return Err(StorageError::Validation("turn role must not be empty".into()));
+                }
+                let parts_json = serde_json::to_string(&strip_inline_data(&turn.parts))?;
+                let meta_json = serde_json::to_string(&turn.meta)?;
+                let date_str = turn.date_str.unwrap_or_else(beijing_today_str);
+                let created_at = turn.created_at.unwrap_or_else(db_utc_timestamp);
+                tx.execute(
+                    "INSERT INTO user_histories (user_id, role, parts, meta, created_at, date_str)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![user_id, turn.role, parts_json, meta_json, created_at, date_str],
+                )?;
+                ids.push(tx.last_insert_rowid());
+            }
+            tx.commit()?;
+            Ok(ids)
+        })
+        .await
+    }
+
+    /// Atomically replace a date's history for `user_id`.
+    /// Preserves existing `draw_only: true` rows when `turns` contains no `draw_only` entries.
+    pub async fn save_conversation_for_date(
+        &self,
+        user_id: &str,
+        date_str: &str,
+        turns: Vec<HistoryTurnInput>,
+    ) -> Result<(), StorageError> {
+        let user_id = user_id.to_string();
+        let date_str = date_str.to_string();
+        self.with_conn(move |conn| {
+            let has_draw_only = turns.iter().any(|t| {
+                t.meta.get("draw_only").and_then(Value::as_bool) == Some(true)
+            });
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if has_draw_only {
+                tx.execute(
+                    "DELETE FROM user_histories WHERE user_id = ?1 AND date_str = ?2",
+                    params![user_id, date_str],
+                )?;
+            } else {
+                let sql = format!(
+                    "DELETE FROM user_histories WHERE user_id = ?1 AND date_str = ?2 AND {SQL_EXCLUDE_DRAW_ONLY}"
+                );
+                tx.execute(&sql, params![user_id, date_str])?;
+            }
+            for turn in turns {
+                if turn.role.trim().is_empty() {
+                    return Err(StorageError::Validation("turn role must not be empty".into()));
+                }
+                let parts_json = serde_json::to_string(&strip_inline_data(&turn.parts))?;
+                let meta_json = serde_json::to_string(&turn.meta)?;
+                let created_at = turn.created_at.unwrap_or_else(db_utc_timestamp);
+                tx.execute(
+                    "INSERT INTO user_histories (user_id, role, parts, meta, created_at, date_str)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![user_id, turn.role, parts_json, meta_json, created_at, date_str],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Context-eligible conversation history (excludes `meta.draw_only == true`).
+    pub async fn get_conversation_history(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<HistoryTurnRow>, StorageError> {
+        let user_id = user_id.to_string();
+        self.with_conn(move |conn| {
+            let sql = format!(
+                "SELECT id, user_id, role, parts, meta, created_at, date_str
+                 FROM user_histories
+                 WHERE user_id = ?1 AND {SQL_EXCLUDE_DRAW_ONLY}
+                 ORDER BY id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![user_id], map_history_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_user_message_count(&self, user_id: &str) -> Result<i64, StorageError> {
+        let user_id = user_id.to_string();
+        self.with_conn(move |conn| {
+            let sql = format!(
+                "SELECT COUNT(*) FROM user_histories WHERE user_id = ?1 AND {SQL_EXCLUDE_DRAW_ONLY}"
+            );
+            let count: i64 = conn.query_row(&sql, params![user_id], |r| r.get(0))?;
+            Ok(count)
+        })
+        .await
+    }
+
+    /// Mobile history rows (INCLUDES `draw_only: true` rows; optional `mobile_only` filter).
+    pub async fn get_mobile_history_rows(
+        &self,
+        user_id: &str,
+        mobile_only: bool,
+        before_id: Option<i64>,
+        after_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<HistoryTurnRow>, StorageError> {
+        let user_id = user_id.to_string();
+        self.with_conn(move |conn| {
+            let source_clause = if mobile_only {
+                " AND json_valid(meta) = 1 AND json_extract(meta, '$.source') = 'mobile_chat'"
+            } else {
+                ""
+            };
+            let rows = if let Some(after) = after_id {
+                let sql = format!(
+                    "SELECT id, user_id, role, parts, meta, created_at, date_str
+                     FROM user_histories
+                     WHERE user_id = ?1 AND id > ?2{source_clause}
+                     ORDER BY id ASC LIMIT ?3"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                stmt.query_map(params![user_id, after, limit as i64], map_history_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else if let Some(before) = before_id {
+                let sql = format!(
+                    "SELECT id, user_id, role, parts, meta, created_at, date_str
+                     FROM user_histories
+                     WHERE user_id = ?1 AND id < ?2{source_clause}
+                     ORDER BY id DESC LIMIT ?3"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let mut desc = stmt
+                    .query_map(params![user_id, before, limit as i64], map_history_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                desc.reverse();
+                desc
+            } else {
+                let sql = format!(
+                    "SELECT id, user_id, role, parts, meta, created_at, date_str
+                     FROM user_histories
+                     WHERE user_id = ?1{source_clause}
+                     ORDER BY id DESC LIMIT ?2"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let mut desc = stmt
+                    .query_map(params![user_id, limit as i64], map_history_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                desc.reverse();
+                desc
+            };
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn search_history_like(
+        &self,
+        user_id: &str,
+        needle: &str,
+        limit: usize,
+    ) -> Result<Vec<HistoryTurnRow>, StorageError> {
+        let user_id = user_id.to_string();
+        let pattern = format!("%{}%", escape_like_pattern(needle));
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, user_id, role, parts, meta, created_at, date_str
+                 FROM user_histories
+                 WHERE user_id = ?1 AND parts LIKE ?2 ESCAPE '\\'
+                 ORDER BY id DESC LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map(params![user_id, pattern, limit as i64], map_history_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn upsert_user_profile(&self, user_id: &str, info: &str) -> Result<(), StorageError> {
+        let user_id = user_id.to_string();
+        let info = info.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO user_profiles (user_id, info, last_updated)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(user_id) DO UPDATE SET info = excluded.info, last_updated = excluded.last_updated",
+                params![user_id, info, db_utc_timestamp()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_user_profile(&self, user_id: &str) -> Result<Option<String>, StorageError> {
+        let user_id = user_id.to_string();
+        self.with_conn(move |conn| {
+            let res = conn
+                .query_row(
+                    "SELECT info FROM user_profiles WHERE user_id = ?1",
+                    params![user_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(res)
+        })
+        .await
+    }
+
+    pub async fn save_checkpoint(
+        &self,
+        user_id: &str,
+        content: &str,
+        date_str: &str,
+        message_count: i64,
+        checkpoint_type: &str,
+    ) -> Result<(), StorageError> {
+        let uid = user_id.to_string();
+        let body = content.to_string();
+        let date = date_str.to_string();
+        let kind = checkpoint_type.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO memory_checkpoints (user_id, content, date_str, message_count, checkpoint_type, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(user_id, date_str) DO UPDATE SET
+                   content = excluded.content,
+                   message_count = excluded.message_count,
+                   checkpoint_type = excluded.checkpoint_type,
+                   created_at = excluded.created_at",
+                params![uid, body, date, message_count, kind, db_utc_timestamp()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_latest_checkpoint(
+        &self,
+        user_id: &str,
+        checkpoint_type: Option<&str>,
+    ) -> Result<Option<(String, String)>, StorageError> {
+        let uid = user_id.to_string();
+        let kind = checkpoint_type.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            let row = if let Some(k) = kind {
+                conn.query_row(
+                    "SELECT date_str, content FROM memory_checkpoints
+                     WHERE user_id = ?1 AND checkpoint_type = ?2
+                     ORDER BY date_str DESC, id DESC LIMIT 1",
+                    params![uid, k],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?
+            } else {
+                conn.query_row(
+                    "SELECT date_str, content FROM memory_checkpoints
+                     WHERE user_id = ?1
+                     ORDER BY date_str DESC, id DESC LIMIT 1",
+                    params![uid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?
+            };
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn save_summary_cache(
+        &self,
+        user_id: &str,
+        content: &str,
+        date_str: &str,
+        base_checkpoint_date: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let uid = user_id.to_string();
+        let body = content.to_string();
+        let date = date_str.to_string();
+        let base = base_checkpoint_date.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO summary_cache (user_id, content, date_str, base_checkpoint_date, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(user_id, date_str) DO UPDATE SET
+                   content = excluded.content,
+                   base_checkpoint_date = excluded.base_checkpoint_date,
+                   created_at = excluded.created_at",
+                params![uid, body, date, base, db_utc_timestamp()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_mobile_history_sync_range(
+        &self,
+        user_id: &str,
+        mobile_only: bool,
+        start_id: i64,
+        end_id: i64,
+        after_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<HistoryTurnRow>, StorageError> {
+        let uid = user_id.to_string();
+        let lower = after_id.map(|a| a.max(start_id - 1)).unwrap_or(start_id - 1);
+        self.with_conn(move |conn| {
+            let source_clause = if mobile_only {
+                " AND json_valid(meta) = 1 AND json_extract(meta, '$.source') = 'mobile_chat'"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "SELECT id, user_id, role, parts, meta, created_at, date_str
+                 FROM user_histories
+                 WHERE user_id = ?1 AND id > ?2 AND id <= ?3{source_clause}
+                 ORDER BY id ASC LIMIT ?4"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![uid, lower, end_id, limit as i64], map_history_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    // ---- Zero-Redis Auto-Summary Counters ----
+
+    pub async fn advance_auto_summary_counter(
+        &self,
+        user_id: &str,
+        increment: i64,
+        ttl_ms: i64,
+        now_ms: i64,
+    ) -> Result<i64, StorageError> {
+        let user_id = user_id.to_string();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT count, expires_at FROM auto_summary_counters WHERE user_id = ?1",
+                    params![user_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let next_count = match current {
+                Some((cnt, exp)) if exp > now_ms => cnt + increment,
+                _ => increment,
+            };
+            let next_exp = now_ms + ttl_ms.max(1000);
+            tx.execute(
+                "INSERT INTO auto_summary_counters (user_id, count, expires_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(user_id) DO UPDATE SET count = excluded.count, expires_at = excluded.expires_at",
+                params![user_id, next_count, next_exp],
+            )?;
+            tx.commit()?;
+            Ok(next_count)
+        })
+        .await
+    }
+
+    pub async fn reset_auto_summary_counter(
+        &self,
+        user_id: &str,
+        ttl_ms: i64,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let user_id = user_id.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO auto_summary_counters (user_id, count, expires_at)
+                 VALUES (?1, 0, ?2)
+                 ON CONFLICT(user_id) DO UPDATE SET count = 0, expires_at = excluded.expires_at",
+                params![user_id, now_ms + ttl_ms.max(1000)],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    // ---- Zero-Redis Pending Actions ----
+
+    pub async fn save_pending_action(&self, row: PendingActionRow) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM pending_actions WHERE expires_at <= ?1",
+                params![row.created_at],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO pending_actions
+                 (pending_id, user_id, group_id, action_type, risk_level, payload_json, created_at, expires_at, claimed_until)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    row.pending_id,
+                    row.user_id,
+                    row.group_id,
+                    row.action_type,
+                    row.risk_level,
+                    row.payload_json,
+                    row.created_at,
+                    row.expires_at,
+                    row.claimed_until
+                ],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_latest_pending_action(
+        &self,
+        user_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<PendingActionRow>, StorageError> {
+        let user_id = user_id.to_string();
+        self.with_conn(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT pending_id, user_id, group_id, action_type, risk_level, payload_json, created_at, expires_at, claimed_until
+                     FROM pending_actions
+                     WHERE user_id = ?1 AND expires_at > ?2
+                     ORDER BY created_at DESC LIMIT 1",
+                    params![user_id, now_ms],
+                    |r| {
+                        Ok(PendingActionRow {
+                            pending_id: r.get(0)?,
+                            user_id: r.get(1)?,
+                            group_id: r.get(2)?,
+                            action_type: r.get(3)?,
+                            risk_level: r.get(4)?,
+                            payload_json: r.get(5)?,
+                            created_at: r.get(6)?,
+                            expires_at: r.get(7)?,
+                            claimed_until: r.get(8)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    /// Atomic compare-and-set claim replacing Redis `SET ... NX EX`.
+    pub async fn claim_pending_action(
+        &self,
+        pending_id: &str,
+        now_ms: i64,
+        claim_ttl_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let pending_id = pending_id.to_string();
+        self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "UPDATE pending_actions
+                 SET claimed_until = ?1
+                 WHERE pending_id = ?2 AND expires_at > ?3 AND (claimed_until IS NULL OR claimed_until <= ?3)",
+                params![now_ms + claim_ttl_ms, pending_id, now_ms],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    pub async fn clear_pending_action(&self, pending_id: &str) -> Result<(), StorageError> {
+        let pending_id = pending_id.to_string();
+        self.with_conn(move |conn| {
+            conn.execute("DELETE FROM pending_actions WHERE pending_id = ?1", params![pending_id])?;
+            Ok(())
+        })
+        .await
+    }
+
+    // ---- Optimistic-Locked Agent Tasks ----
+
+    pub async fn create_agent_task(&self, input: NewAgentTask<'_>) -> Result<(), StorageError> {
+        let task_id = input.task_id.to_string();
+        let user_id = input.user_id.to_string();
+        let group_id = input.group_id.map(ToString::to_string);
+        let objective = input.objective.to_string();
+        let risk_level = input.risk_level.to_string();
+        let plan_json = input.plan_json.map(ToString::to_string);
+        let scene_id = input.scene_id.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            let now = db_utc_timestamp();
+            conn.execute(
+                "INSERT INTO agent_tasks
+                 (task_id, user_id, group_id, objective, status, risk_level, plan_json, version, scene_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, 1, ?7, ?8, ?8)",
+                params![task_id, user_id, group_id, objective, risk_level, plan_json, scene_id, now],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn update_agent_task_optimistic(
+        &self,
+        input: AgentTaskUpdate<'_>,
+    ) -> Result<i64, StorageError> {
+        let task_id = input.task_id.to_string();
+        let expected_version = input.expected_version;
+        let status = input.status.to_string();
+        let risk_level = input.risk_level.to_string();
+        let summary = input.summary.map(ToString::to_string);
+        let last_observation = input.last_observation.map(ToString::to_string);
+        let plan_json = input.plan_json.map(ToString::to_string);
+        let current_step_id = input.current_step_id.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            let now = db_utc_timestamp();
+            let completed_at = matches!(status.as_str(), "completed" | "blocked" | "cancelled")
+                .then(|| now.clone());
+            // Enforce optimistic version check AND refuse overwriting terminal states with a different status
+            let changed = conn.execute(
+                "UPDATE agent_tasks
+                 SET status = ?1, risk_level = ?2, summary = ?3, last_observation = ?4,
+                     plan_json = ?5, current_step_id = ?6, version = version + 1,
+                     updated_at = ?7, completed_at = COALESCE(?8, completed_at)
+                 WHERE task_id = ?9 AND version = ?10
+                   AND (status NOT IN ('completed', 'blocked', 'cancelled') OR status = ?1)",
+                params![
+                    status,
+                    risk_level,
+                    summary,
+                    last_observation,
+                    plan_json,
+                    current_step_id,
+                    now,
+                    completed_at,
+                    task_id,
+                    expected_version
+                ],
+            )?;
+            if changed == 0 {
+                return Err(StorageError::OptimisticLockConflict { task_id });
+            }
+            Ok(expected_version + 1)
+        })
+        .await
+    }
+
+    // ---- Outbound Delivery States (Idempotency) ----
+
+    pub async fn upsert_delivery_state(&self, row: DeliveryStateRow) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            let result_json = if row.result_json.len() > 20_000 {
+                String::new()
+            } else {
+                row.result_json
+            };
+            let error: String = row.error.chars().take(2000).collect();
+            conn.execute(
+                "INSERT INTO outbound_delivery_states
+                 (delivery_key, status, result_json, error, created_at, updated_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(delivery_key) DO UPDATE SET
+                   status = excluded.status,
+                   result_json = excluded.result_json,
+                   error = excluded.error,
+                   updated_at = excluded.updated_at,
+                   expires_at = excluded.expires_at",
+                params![
+                    row.delivery_key,
+                    row.status,
+                    result_json,
+                    error,
+                    row.created_at,
+                    row.updated_at,
+                    row.expires_at
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_delivery_state(
+        &self,
+        delivery_key: &str,
+    ) -> Result<Option<DeliveryStateRow>, StorageError> {
+        let key = delivery_key.to_string();
+        self.with_conn(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT delivery_key, status, result_json, error, created_at, updated_at, expires_at
+                     FROM outbound_delivery_states WHERE delivery_key = ?1",
+                    params![key],
+                    |r| {
+                        Ok(DeliveryStateRow {
+                            delivery_key: r.get(0)?,
+                            status: r.get(1)?,
+                            result_json: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                            error: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                            created_at: r.get(4)?,
+                            updated_at: r.get(5)?,
+                            expires_at: r.get(6)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    // ---- Zero-Redis Group Join Requests & Member Joins ----
+
+    pub async fn save_group_join_request(
+        &self,
+        row: GroupJoinRequestRow,
+    ) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO group_join_requests
+                 (group_id, user_id, flag, sub_type, source, comment, nickname, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    row.group_id,
+                    row.user_id,
+                    row.flag,
+                    row.sub_type,
+                    row.source,
+                    row.comment,
+                    row.nickname,
+                    row.created_at,
+                    row.expires_at
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn record_group_member_join(
+        &self,
+        row: GroupMemberJoinRow,
+    ) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO group_member_joins
+                 (group_id, user_id, operator_id, nickname, join_time_ms, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    row.group_id,
+                    row.user_id,
+                    row.operator_id,
+                    row.nickname,
+                    row.join_time_ms,
+                    row.expires_at
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+fn strip_inline_data(parts: &Value) -> Value {
+    match parts {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .filter_map(|p| {
+                    if let Some(obj) = p.as_object()
+                        && (obj.contains_key("inline_data") || obj.contains_key("inlineData"))
+                    {
+                        return None;
+                    }
+                    Some(p.clone())
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn map_history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryTurnRow> {
+    let parts_raw: String = row.get(3)?;
+    let meta_raw: String = row.get(4)?;
+    Ok(HistoryTurnRow {
+        id: row.get(0)?,
+        user_id: row.get(1)?,
+        role: row.get(2)?,
+        parts: serde_json::from_str(&parts_raw).unwrap_or_else(|_| Value::Array(Vec::new())),
+        meta: serde_json::from_str(&meta_raw).unwrap_or_else(|_| Value::Object(Default::default())),
+        created_at: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+        date_str: row.get(6)?,
+    })
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool, rusqlite::Error> {
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+    definition: &str,
+) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == col) {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {definition}"), [])?;
+    }
+    Ok(())
+}
+
+fn detect_user_histories_created_at_offset(
+    conn: &Connection,
+) -> Result<CreatedAtOffset, rusqlite::Error> {
+    let mut stmt = conn.prepare("PRAGMA table_info(user_histories)")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == "created_at" {
+            let dflt: String = row.get::<_, Option<String>>(4)?.unwrap_or_default();
+            let lower = dflt.to_ascii_lowercase();
+            if lower.contains("+8 hours") || lower.contains("+ 8 hours") {
+                return Ok(CreatedAtOffset::Plus08);
+            }
+        }
+    }
+    Ok(CreatedAtOffset::Utc)
+}
+
+fn init_an0_tables(conn: &mut Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS memory_checkpoints (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            content TEXT NOT NULL,
+            date_str TEXT NOT NULL,
+            message_count INTEGER DEFAULT 0,
+            checkpoint_type TEXT DEFAULT 'incremental',
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(user_id, date_str)
+        );
+        CREATE INDEX IF NOT EXISTS idx_checkpoints_user_date ON memory_checkpoints(user_id, date_str);
+
+        CREATE TABLE IF NOT EXISTS summary_cache (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            content TEXT NOT NULL,
+            date_str TEXT NOT NULL,
+            base_checkpoint_date TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(user_id, date_str)
+        );
+        CREATE INDEX IF NOT EXISTS idx_summary_user_date ON summary_cache(user_id, date_str);
+
+        CREATE TABLE IF NOT EXISTS group_message_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_id TEXT NOT NULL,
+            message_id TEXT,
+            seq TEXT,
+            user_id TEXT NOT NULL,
+            nickname TEXT,
+            normalized_text TEXT NOT NULL,
+            image_meta TEXT,
+            image_summary TEXT,
+            is_command BOOLEAN DEFAULT 0,
+            is_bot BOOLEAN DEFAULT 0,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(group_id, message_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_group_logs_group_created ON group_message_logs(group_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_group_logs_group_user    ON group_message_logs(group_id, user_id);
+        CREATE INDEX IF NOT EXISTS idx_group_logs_user_created  ON group_message_logs(user_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_group_logs_created       ON group_message_logs(created_at);
+        CREATE INDEX IF NOT EXISTS idx_group_logs_user_recent   ON group_message_logs(user_id, id);
+        CREATE INDEX IF NOT EXISTS idx_group_logs_group_recent  ON group_message_logs(group_id, id);
+
+        CREATE TABLE IF NOT EXISTS direct_message_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL,
+            group_id TEXT,
+            scope_type TEXT NOT NULL DEFAULT 'friend',
+            message_id TEXT NOT NULL,
+            seq TEXT,
+            nickname TEXT,
+            normalized_text TEXT NOT NULL,
+            image_meta TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(scope_type, user_id, message_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_direct_logs_user_created ON direct_message_logs(user_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_direct_logs_scope_group  ON direct_message_logs(scope_type, group_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS outbound_forward_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            nodes_json TEXT NOT NULL,
+            normalized_text TEXT,
+            image_meta TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(group_id, message_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_outbound_forward_group_message ON outbound_forward_messages(group_id, message_id);
+        CREATE INDEX IF NOT EXISTS idx_outbound_forward_created       ON outbound_forward_messages(created_at);
+
+        CREATE TABLE IF NOT EXISTS outbound_delivery_states (
+            delivery_key TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            result_json TEXT,
+            error TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_outbound_delivery_expires        ON outbound_delivery_states(expires_at);
+        CREATE INDEX IF NOT EXISTS idx_outbound_delivery_status_updated ON outbound_delivery_states(status, updated_at);
+
+        CREATE TABLE IF NOT EXISTS group_member_aliases (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_id TEXT NOT NULL,
+            target_user_id TEXT NOT NULL,
+            alias TEXT NOT NULL,
+            source_user_id TEXT,
+            source_nickname TEXT,
+            note TEXT,
+            is_joke BOOLEAN DEFAULT 1,
+            confidence REAL DEFAULT 0.6,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(group_id, target_user_id, alias)
+        );
+        CREATE INDEX IF NOT EXISTS idx_group_aliases_group_target ON group_member_aliases(group_id, target_user_id);
+        CREATE INDEX IF NOT EXISTS idx_group_aliases_group_alias  ON group_member_aliases(group_id, alias);
+
+        CREATE TABLE IF NOT EXISTS user_profiles (
+            user_id TEXT PRIMARY KEY,
+            info TEXT NOT NULL,
+            last_updated DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS agent_tasks (
+            task_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            group_id TEXT,
+            objective TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            risk_level TEXT DEFAULT 'low',
+            summary TEXT,
+            last_observation TEXT,
+            plan_json TEXT,
+            current_step_id TEXT,
+            version INTEGER NOT NULL DEFAULT 1,
+            scene_id TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            completed_at DATETIME
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_tasks_user_status  ON agent_tasks(user_id, status, updated_at);
+        CREATE INDEX IF NOT EXISTS idx_agent_tasks_group_status ON agent_tasks(group_id, status, updated_at);
+
+        CREATE TABLE IF NOT EXISTS agent_steps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            step_index INTEGER NOT NULL,
+            step_type TEXT NOT NULL,
+            tool_name TEXT,
+            tool_args TEXT,
+            status TEXT NOT NULL DEFAULT 'ok',
+            content TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(task_id) REFERENCES agent_tasks(task_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_steps_task ON agent_steps(task_id, step_index, id);
+
+        CREATE TABLE IF NOT EXISTS migration_status (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            json_migrated BOOLEAN DEFAULT 0,
+            checkpoints_migrated BOOLEAN DEFAULT 0,
+            summary_migrated BOOLEAN DEFAULT 0,
+            migration_time DATETIME
+        );
+
+        -- 4 lightweight zero-Redis state tables
+        CREATE TABLE IF NOT EXISTS auto_summary_counters (
+            user_id TEXT PRIMARY KEY,
+            count INTEGER NOT NULL DEFAULT 0,
+            expires_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS pending_actions (
+            pending_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            group_id TEXT,
+            action_type TEXT NOT NULL,
+            risk_level TEXT NOT NULL DEFAULT 'low',
+            payload_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            claimed_until INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_pending_actions_user_exp ON pending_actions(user_id, expires_at);
+
+        CREATE TABLE IF NOT EXISTS group_join_requests (
+            group_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            flag TEXT NOT NULL,
+            sub_type TEXT NOT NULL DEFAULT 'add',
+            source TEXT NOT NULL DEFAULT 'qq',
+            comment TEXT NOT NULL DEFAULT '',
+            nickname TEXT,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            PRIMARY KEY(group_id, user_id, flag)
+        );
+        CREATE INDEX IF NOT EXISTS idx_group_join_req_exp ON group_join_requests(group_id, expires_at);
+
+        CREATE TABLE IF NOT EXISTS group_member_joins (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            operator_id TEXT,
+            nickname TEXT,
+            join_time_ms INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_group_member_joins_group ON group_member_joins(group_id, join_time_ms DESC);",
+    )?;
+
+    // Legacy table/column upgrades matching utils/database.js
+    add_column_if_missing(conn, "memory_checkpoints", "checkpoint_type", "TEXT DEFAULT 'incremental'")?;
+    conn.execute("UPDATE memory_checkpoints SET checkpoint_type = 'incremental' WHERE checkpoint_type IS NULL", [])?;
+    add_column_if_missing(conn, "memory_checkpoints", "message_count", "INTEGER DEFAULT 0")?;
+    add_column_if_missing(conn, "summary_cache", "base_checkpoint_date", "TEXT")?;
+    add_column_if_missing(conn, "group_message_logs", "image_summary", "TEXT")?;
+    add_column_if_missing(conn, "agent_tasks", "plan_json", "TEXT")?;
+    add_column_if_missing(conn, "agent_tasks", "current_step_id", "TEXT")?;
+    add_column_if_missing(conn, "agent_tasks", "version", "INTEGER NOT NULL DEFAULT 1")?;
+    add_column_if_missing(conn, "agent_tasks", "scene_id", "TEXT")?;
+
+    let has_histories = table_exists(conn, "user_histories")?;
+    let has_conversations = table_exists(conn, "conversations")?;
+    if !has_histories && has_conversations {
+        conn.execute("ALTER TABLE conversations RENAME TO user_histories", [])?;
+    } else if !has_histories {
+        conn.execute_batch(
+            "CREATE TABLE user_histories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                parts TEXT NOT NULL,
+                meta TEXT NOT NULL DEFAULT '{}',
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                date_str TEXT NOT NULL
+            );",
+        )?;
+    }
+    add_column_if_missing(conn, "user_histories", "meta", "TEXT NOT NULL DEFAULT '{}'")?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_user_histories_user_date ON user_histories(user_id, date_str);
+         CREATE INDEX IF NOT EXISTS idx_user_histories_user_id   ON user_histories(user_id);",
+    )?;
+
+    let had_migration_row: bool = conn
+        .query_row("SELECT 1 FROM migration_status WHERE id = 1", [], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false);
+    if !had_migration_row {
+        conn.execute(
+            "INSERT INTO migration_status (id, json_migrated, checkpoints_migrated, summary_migrated) VALUES (1, 0, 0, 0)",
+            [],
+        )?;
+    } else {
+        // Safe repair preserving valid post-midnight Beijing UTC timestamps (e.g. 16:30Z on next CST date_str)
+        conn.execute(
+            "UPDATE user_histories
+             SET created_at = date_str || ' 12:00:00'
+             WHERE created_at IS NULL
+                OR (strftime('%Y-%m-%d', created_at) != date_str
+                    AND strftime('%Y-%m-%d', datetime(created_at, '+8 hours')) != date_str)",
+            [],
+        )?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn excludes_draw_only_from_context_and_preserves_on_save_and_detects_plus8_offset() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("an0.db");
+
+        // Pre-create a legacy +8 hours table to verify offset detection
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE user_histories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    parts TEXT NOT NULL,
+                    created_at DATETIME DEFAULT (datetime('now', '+8 hours')),
+                    date_str TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+        }
+
+        let db = An0Db::open(&db_path).unwrap();
+        assert_eq!(db.created_at_offset(), CreatedAtOffset::Plus08);
+
+        db.append_conversation_turns(
+            "u1",
+            vec![
+                HistoryTurnInput {
+                    role: "user".into(),
+                    parts: json!([{"text": "hi"}]),
+                    meta: json!({"source": "mobile_chat"}),
+                    date_str: Some("2026-12-31".into()),
+                    created_at: None,
+                },
+                HistoryTurnInput {
+                    role: "model".into(),
+                    parts: json!([{"text": "[仅绘图结果]"}]),
+                    meta: json!({"source": "mobile_chat", "draw_only": true}),
+                    date_str: Some("2026-12-31".into()),
+                    created_at: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        // Context excludes draw_only; mobile pagination includes draw_only
+        assert_eq!(db.get_conversation_history("u1").await.unwrap().len(), 1);
+        assert_eq!(db.get_user_message_count("u1").await.unwrap(), 1);
+        assert_eq!(db.get_mobile_history_rows("u1", true, None, None, 10).await.unwrap().len(), 2);
+
+        // save_conversation_for_date without draw_only MUST preserve existing draw_only turn
+        db.save_conversation_for_date(
+            "u1",
+            "2026-12-31",
+            vec![HistoryTurnInput {
+                role: "user".into(),
+                parts: json!([{"text": "replaced"}]),
+                meta: json!({"source": "mobile_chat"}),
+                date_str: Some("2026-12-31".into()),
+                created_at: None,
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.get_mobile_history_rows("u1", true, None, None, 10).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn atomic_pending_action_claim_and_optimistic_agent_task_lock() {
+        let dir = TempDir::new().unwrap();
+        let db = An0Db::open(dir.path().join("an0.db")).unwrap();
+
+        db.save_pending_action(PendingActionRow {
+            pending_id: "p1".into(),
+            user_id: "u1".into(),
+            group_id: None,
+            action_type: "shell_exec".into(),
+            risk_level: "high".into(),
+            payload_json: "{}".into(),
+            created_at: 1000,
+            expires_at: 181_000,
+            claimed_until: None,
+        })
+        .await
+        .unwrap();
+        assert!(db.claim_pending_action("p1", 2000, 900_000).await.unwrap());
+        assert!(!db.claim_pending_action("p1", 2001, 900_000).await.unwrap());
+
+        db.create_agent_task(NewAgentTask {
+            task_id: "t1",
+            user_id: "u1",
+            group_id: None,
+            objective: "obj",
+            risk_level: "low",
+            plan_json: None,
+            scene_id: None,
+        })
+        .await
+        .unwrap();
+        let v2 = db
+            .update_agent_task_optimistic(AgentTaskUpdate {
+                task_id: "t1",
+                expected_version: 1,
+                status: "completed",
+                risk_level: "medium",
+                summary: Some("done"),
+                last_observation: None,
+                plan_json: None,
+                current_step_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(v2, 2);
+        // Stale version conflict
+        assert!(matches!(
+            db.update_agent_task_optimistic(AgentTaskUpdate {
+                task_id: "t1",
+                expected_version: 1,
+                status: "active",
+                risk_level: "low",
+                summary: None,
+                last_observation: None,
+                plan_json: None,
+                current_step_id: None,
+            })
+            .await,
+            Err(StorageError::OptimisticLockConflict { .. })
+        ));
+        // Even with latest version, terminal state `completed` refuses overwrite to `active`
+        assert!(matches!(
+            db.update_agent_task_optimistic(AgentTaskUpdate {
+                task_id: "t1",
+                expected_version: 2,
+                status: "active",
+                risk_level: "low",
+                summary: None,
+                last_observation: None,
+                plan_json: None,
+                current_step_id: None,
+            })
+            .await,
+            Err(StorageError::OptimisticLockConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn migrates_legacy_db_without_overwriting_existing() {
+        let dir = TempDir::new().unwrap();
+        let legacy = dir.path().join("ai_plugin.db");
+        let target = dir.path().join("an0.db");
+        fs::write(&legacy, b"legacy-bytes").unwrap();
+
+        let res = migrate_legacy_database(&target, &[dir.path().to_path_buf()]).unwrap();
+        assert!(res.migrated);
+        assert_eq!(fs::read(&target).unwrap(), b"legacy-bytes");
+        assert!(!legacy.exists());
+
+        // Never overwrite existing target
+        fs::write(&legacy, b"new-legacy").unwrap();
+        let res2 = migrate_legacy_database(&target, &[dir.path().to_path_buf()]).unwrap();
+        assert!(!res2.migrated);
+        assert_eq!(fs::read(&target).unwrap(), b"legacy-bytes");
+    }
+}

@@ -12,3 +12,5 @@ package-lock.json
 logs/*
 !logs/.gitkeep
 ano/
+/target/
+
