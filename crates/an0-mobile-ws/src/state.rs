@@ -3,9 +3,12 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use an0_agent::AgentEngine;
 use an0_config::{ConfigStore, DrawPreset, MobileWsConfig, ModelGroup, RegistrationMode};
 use an0_llm::LlmBackend;
+use an0_net::{WebFetchClient, WebSearchClient};
 use an0_protocol::{
     AccountSummary, ErrorCode, InvalidateCode, MOBILE_BACKPRESSURE_TERMINATE_BYTES, MemorySummary,
     ProcessStep, ProcessTracer, ProgressAction, ServerFrame,
@@ -14,11 +17,13 @@ use an0_storage::{
     AccountRecord, AccountStore, An0Db, HandshakeAuth, HandshakeScope, HistoryMediaStore,
     ServerAccessKey,
 };
+use an0_tools::ToolRegistry;
+use an0_vector::VectorMemoryEngine;
 use chrono::Utc;
 use dashmap::DashMap;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -157,6 +162,70 @@ pub enum TaskPhase {
     Committing,
 }
 
+#[derive(Debug, Clone)]
+pub struct PausableTimer {
+    total_ms: u64,
+    remaining_ms: u64,
+    running_since: Option<Instant>,
+    paused_depth: u32,
+}
+
+impl PausableTimer {
+    pub fn new(total_ms: u64) -> Self {
+        Self {
+            total_ms,
+            remaining_ms: total_ms,
+            running_since: (total_ms > 0).then(Instant::now),
+            paused_depth: 0,
+        }
+    }
+
+    pub fn total_budget_ms(&self) -> u64 {
+        self.total_ms
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_depth > 0
+    }
+
+    pub fn remaining_ms(&self) -> Option<u64> {
+        if self.total_ms == 0 {
+            return None;
+        }
+        if self.paused_depth > 0 {
+            return Some(self.remaining_ms);
+        }
+        let elapsed = self
+            .running_since
+            .map(|s| s.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        Some(self.remaining_ms.saturating_sub(elapsed))
+    }
+
+    pub fn pause(&mut self) {
+        if self.total_ms == 0 {
+            return;
+        }
+        if self.paused_depth == 0
+            && let Some(since) = self.running_since.take()
+        {
+            let elapsed = since.elapsed().as_millis() as u64;
+            self.remaining_ms = self.remaining_ms.saturating_sub(elapsed);
+        }
+        self.paused_depth = self.paused_depth.saturating_add(1);
+    }
+
+    pub fn resume(&mut self) {
+        if self.total_ms == 0 || self.paused_depth == 0 {
+            return;
+        }
+        self.paused_depth -= 1;
+        if self.paused_depth == 0 {
+            self.running_since = Some(Instant::now());
+        }
+    }
+}
+
 /// Active or detached (120s disconnect grace) chat/draw request tracked by the server.
 pub struct ActiveTask {
     pub request_id: String,
@@ -181,9 +250,47 @@ pub struct ActiveTask {
     pub draw_model_group: Option<ModelGroup>,
     pub approval_mode: String,
     pub tracer: Mutex<ProcessTracer>,
+    pub timeout_timer: Mutex<PausableTimer>,
+    pub timeout_notify: Arc<Notify>,
 }
 
 impl ActiveTask {
+    pub fn pause_timeout_for_approval(&self) {
+        self.timeout_timer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pause();
+        self.timeout_notify.notify_waiters();
+    }
+
+    pub fn resume_timeout_after_approval(&self) {
+        self.timeout_timer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resume();
+        self.timeout_notify.notify_waiters();
+    }
+
+    pub fn total_timeout_budget_ms(&self) -> u64 {
+        self.timeout_timer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_budget_ms()
+    }
+
+    pub fn remaining_timeout_ms(&self) -> Option<u64> {
+        self.timeout_timer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remaining_ms()
+    }
+
+    pub fn is_timeout_paused(&self) -> bool {
+        self.timeout_timer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_paused()
+    }
     pub fn phase(&self) -> TaskPhase {
         *self.phase.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -300,6 +407,13 @@ pub struct ServerInner {
     pub account_store: Arc<AccountStore>,
     pub db: Arc<An0Db>,
     pub media_store: Arc<HistoryMediaStore>,
+    pub vector: Option<Arc<VectorMemoryEngine>>,
+    pub web_fetcher: Arc<WebFetchClient>,
+    pub web_search: Arc<WebSearchClient>,
+    pub tool_registry: Arc<ToolRegistry>,
+    pub agent_engine: Arc<AgentEngine>,
+    pub enable_agent_tools: bool,
+    pub last_resolved_paths: Arc<DashMap<String, PathBuf>>,
     pub mobile_ws_config_file: PathBuf,
     pub enable_health_endpoints: bool,
     pub secret_writer: ConsoleSecretWriter,

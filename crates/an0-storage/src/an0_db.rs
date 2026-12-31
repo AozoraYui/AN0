@@ -251,6 +251,65 @@ pub struct GroupMemberJoinRow {
     pub expires_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorSourceCount {
+    pub count: i64,
+    pub max_id: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorSourceCounts {
+    pub user_histories: VectorSourceCount,
+    pub group_message_logs: VectorSourceCount,
+    pub memory_checkpoints: VectorSourceCount,
+    pub summary_cache: VectorSourceCount,
+    pub user_profiles: VectorSourceCount,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupMessageRow {
+    pub id: i64,
+    pub group_id: String,
+    pub message_id: String,
+    pub seq: Option<String>,
+    pub user_id: String,
+    pub nickname: String,
+    pub normalized_text: String,
+    pub image_meta: Value,
+    pub image_summary: String,
+    pub is_command: bool,
+    pub is_bot: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointRow {
+    pub id: i64,
+    pub user_id: String,
+    pub content: String,
+    pub date_str: String,
+    pub message_count: i64,
+    pub checkpoint_type: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummaryCacheRow {
+    pub id: i64,
+    pub user_id: String,
+    pub content: String,
+    pub date_str: String,
+    pub base_checkpoint_date: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserProfileRow {
+    pub user_id: String,
+    pub info: String,
+    pub last_updated: String,
+}
+
 pub struct An0Db {
     conn: Arc<Mutex<Connection>>,
     db_path: PathBuf,
@@ -1118,6 +1177,629 @@ impl An0Db {
         })
         .await
     }
+
+    // ---- M2: Vector Indexing, Summary Scheduler, Profile & Agent Step Accessors ----
+
+    pub async fn get_user_profile_row(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<UserProfileRow>, StorageError> {
+        let uid = user_id.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT user_id, info, COALESCE(last_updated, '') FROM user_profiles WHERE user_id = ?1",
+                params![uid],
+                |r| {
+                    Ok(UserProfileRow {
+                        user_id: r.get(0)?,
+                        info: r.get(1)?,
+                        last_updated: r.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+        .await
+    }
+
+    pub async fn delete_user_profile(&self, user_id: &str) -> Result<bool, StorageError> {
+        let uid = user_id.to_string();
+        self.with_conn(move |conn| {
+            let changed = conn.execute("DELETE FROM user_profiles WHERE user_id = ?1", params![uid])?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn get_latest_summary_cache(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<SummaryCacheRow>, StorageError> {
+        let uid = user_id.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, user_id, content, date_str, base_checkpoint_date, COALESCE(created_at, '')
+                 FROM summary_cache
+                 WHERE user_id = ?1
+                 ORDER BY date_str DESC, id DESC LIMIT 1",
+                params![uid],
+                |r| {
+                    Ok(SummaryCacheRow {
+                        id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        content: r.get(2)?,
+                        date_str: r.get(3)?,
+                        base_checkpoint_date: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+        .await
+    }
+
+    pub async fn get_conversation_history_by_date(
+        &self,
+        user_id: &str,
+        date_str: &str,
+    ) -> Result<Vec<HistoryTurnRow>, StorageError> {
+        let uid = user_id.to_string();
+        let date = date_str.to_string();
+        self.with_conn(move |conn| {
+            let sql = format!(
+                "SELECT id, user_id, role, parts, meta, created_at, date_str
+                 FROM user_histories
+                 WHERE user_id = ?1 AND date_str = ?2 AND {SQL_EXCLUDE_DRAW_ONLY}
+                 ORDER BY id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![uid, date], map_history_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_conversation_history_by_date_range(
+        &self,
+        user_id: &str,
+        after_date_exclusive: Option<&str>,
+        up_to_date_inclusive: Option<&str>,
+    ) -> Result<Vec<HistoryTurnRow>, StorageError> {
+        let uid = user_id.to_string();
+        let after = after_date_exclusive.map(ToString::to_string);
+        let up_to = up_to_date_inclusive.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            let mut sql = format!(
+                "SELECT id, user_id, role, parts, meta, created_at, date_str
+                 FROM user_histories
+                 WHERE user_id = ?1 AND {SQL_EXCLUDE_DRAW_ONLY}"
+            );
+            let mut p: Vec<rusqlite::types::Value> = vec![uid.into()];
+            if let Some(a) = after {
+                sql.push_str(&format!(" AND date_str > ?{}", p.len() + 1));
+                p.push(a.into());
+            }
+            if let Some(u) = up_to {
+                sql.push_str(&format!(" AND date_str <= ?{}", p.len() + 1));
+                p.push(u.into());
+            }
+            sql.push_str(" ORDER BY id ASC");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(p), map_history_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_all_user_ids_by_date_range(
+        &self,
+        start_date_inclusive: Option<&str>,
+        end_date_inclusive: Option<&str>,
+    ) -> Result<Vec<String>, StorageError> {
+        let start = start_date_inclusive.map(ToString::to_string);
+        let end = end_date_inclusive.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            let mut sql = format!(
+                "SELECT DISTINCT user_id FROM user_histories WHERE {SQL_EXCLUDE_DRAW_ONLY}"
+            );
+            let mut p: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(s) = start {
+                sql.push_str(&format!(" AND date_str >= ?{}", p.len() + 1));
+                p.push(s.into());
+            }
+            if let Some(e) = end {
+                sql.push_str(&format!(" AND date_str <= ?{}", p.len() + 1));
+                p.push(e.into());
+            }
+            sql.push_str(" ORDER BY user_id ASC");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(p), |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_agent_step(
+        &self,
+        task_id: &str,
+        step_index: i64,
+        step_type: &str,
+        tool_name: Option<&str>,
+        tool_args: &str,
+        status: &str,
+        content: Option<&str>,
+    ) -> Result<i64, StorageError> {
+        let tid = task_id.to_string();
+        let stype = step_type.to_string();
+        let tname = tool_name.map(ToString::to_string);
+        let targs = tool_args.to_string();
+        let stat = status.to_string();
+        let body = content.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO agent_steps
+                 (task_id, step_index, step_type, tool_name, tool_args, status, content, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![tid, step_index.max(1), stype, tname, targs, stat, body, db_utc_timestamp()],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+        .await
+    }
+
+    pub async fn get_active_agent_task(
+        &self,
+        user_id: &str,
+        group_id: Option<&str>,
+    ) -> Result<Option<AgentTaskRow>, StorageError> {
+        let uid = user_id.to_string();
+        let gid = group_id.map(ToString::to_string).filter(|s| !s.is_empty());
+        self.with_conn(move |conn| {
+            let row = if let Some(g) = gid {
+                conn.query_row(
+                    "SELECT task_id, user_id, group_id, objective, status, COALESCE(risk_level, 'low'),
+                            summary, last_observation, plan_json, current_step_id, version, scene_id,
+                            COALESCE(created_at, ''), COALESCE(updated_at, ''), completed_at
+                     FROM agent_tasks
+                     WHERE user_id = ?1 AND group_id = ?2 AND status IN ('active', 'waiting')
+                     ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                    params![uid, g],
+                    map_agent_task_row,
+                )
+                .optional()?
+            } else {
+                conn.query_row(
+                    "SELECT task_id, user_id, group_id, objective, status, COALESCE(risk_level, 'low'),
+                            summary, last_observation, plan_json, current_step_id, version, scene_id,
+                            COALESCE(created_at, ''), COALESCE(updated_at, ''), completed_at
+                     FROM agent_tasks
+                     WHERE user_id = ?1 AND status IN ('active', 'waiting')
+                     ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                    params![uid],
+                    map_agent_task_row,
+                )
+                .optional()?
+            };
+            Ok(row)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_group_message_log(
+        &self,
+        group_id: &str,
+        message_id: &str,
+        seq: Option<&str>,
+        user_id: &str,
+        nickname: &str,
+        normalized_text: &str,
+        image_meta: &Value,
+        image_summary: Option<&str>,
+        is_command: bool,
+        is_bot: bool,
+    ) -> Result<Option<i64>, StorageError> {
+        let gid = group_id.to_string();
+        let mid = message_id.to_string();
+        let sq = seq.map(ToString::to_string);
+        let uid = user_id.to_string();
+        let nick = nickname.to_string();
+        let text = normalized_text.to_string();
+        let imeta = serde_json::to_string(image_meta)?;
+        let isum = image_summary.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "INSERT OR IGNORE INTO group_message_logs
+                 (group_id, message_id, seq, user_id, nickname, normalized_text, image_meta, image_summary, is_command, is_bot, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    gid,
+                    mid,
+                    sq,
+                    uid,
+                    nick,
+                    text,
+                    imeta,
+                    isum,
+                    i32::from(is_command),
+                    i32::from(is_bot),
+                    db_utc_timestamp()
+                ],
+            )?;
+            Ok((changed > 0).then(|| conn.last_insert_rowid()))
+        })
+        .await
+    }
+
+    pub async fn get_vector_source_counts(&self) -> Result<VectorSourceCounts, StorageError> {
+        self.with_conn(|conn| {
+            let query_pair = |table: &str| -> rusqlite::Result<VectorSourceCount> {
+                let sql = format!("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM {table}");
+                conn.query_row(&sql, [], |r| {
+                    Ok(VectorSourceCount {
+                        count: r.get(0)?,
+                        max_id: r.get(1)?,
+                    })
+                })
+            };
+            let profile_count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM user_profiles", [], |r| r.get(0))?;
+            Ok(VectorSourceCounts {
+                user_histories: query_pair("user_histories")?,
+                group_message_logs: query_pair("group_message_logs")?,
+                memory_checkpoints: query_pair("memory_checkpoints")?,
+                summary_cache: query_pair("summary_cache")?,
+                user_profiles: VectorSourceCount { count: profile_count, max_id: 0 },
+            })
+        })
+        .await
+    }
+
+    pub async fn get_vector_history_rows_after(
+        &self,
+        last_id: i64,
+        limit: usize,
+    ) -> Result<Vec<HistoryTurnRow>, StorageError> {
+        let lim = limit.max(1) as i64;
+        let lid = last_id.max(0);
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, user_id, role, parts, meta, created_at, date_str
+                 FROM user_histories
+                 WHERE id > ?1
+                 ORDER BY id ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![lid, lim], map_history_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_vector_history_rows_by_user_date(
+        &self,
+        user_id: &str,
+        date_str: &str,
+    ) -> Result<Vec<HistoryTurnRow>, StorageError> {
+        let uid = user_id.to_string();
+        let date = date_str.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, user_id, role, parts, meta, created_at, date_str
+                 FROM user_histories
+                 WHERE user_id = ?1 AND date_str = ?2
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![uid, date], map_history_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_vector_group_message_rows_after(
+        &self,
+        last_id: i64,
+        limit: usize,
+    ) -> Result<Vec<GroupMessageRow>, StorageError> {
+        let lim = limit.max(1) as i64;
+        let lid = last_id.max(0);
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, group_id, message_id, seq, user_id, COALESCE(nickname, ''),
+                        normalized_text, COALESCE(image_meta, '[]'), COALESCE(image_summary, ''),
+                        COALESCE(is_command, 0), COALESCE(is_bot, 0), COALESCE(created_at, '')
+                 FROM group_message_logs
+                 WHERE id > ?1
+                 ORDER BY id ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![lid, lim], |r| {
+                    let imeta_raw: String = r.get(7)?;
+                    Ok(GroupMessageRow {
+                        id: r.get(0)?,
+                        group_id: r.get(1)?,
+                        message_id: r.get(2)?,
+                        seq: r.get(3)?,
+                        user_id: r.get(4)?,
+                        nickname: r.get(5)?,
+                        normalized_text: r.get(6)?,
+                        image_meta: serde_json::from_str(&imeta_raw)
+                            .unwrap_or_else(|_| Value::Array(Vec::new())),
+                        image_summary: r.get(8)?,
+                        is_command: r.get::<_, i64>(9)? != 0,
+                        is_bot: r.get::<_, i64>(10)? != 0,
+                        created_at: r.get(11)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_vector_checkpoint_rows_after(
+        &self,
+        last_id: i64,
+        limit: usize,
+    ) -> Result<Vec<CheckpointRow>, StorageError> {
+        let lim = limit.max(1) as i64;
+        let lid = last_id.max(0);
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, user_id, content, date_str, COALESCE(message_count, 0),
+                        COALESCE(checkpoint_type, 'incremental'), COALESCE(created_at, '')
+                 FROM memory_checkpoints
+                 WHERE id > ?1
+                 ORDER BY id ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![lid, lim], |r| {
+                    Ok(CheckpointRow {
+                        id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        content: r.get(2)?,
+                        date_str: r.get(3)?,
+                        message_count: r.get(4)?,
+                        checkpoint_type: r.get(5)?,
+                        created_at: r.get(6)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_vector_summary_rows_after(
+        &self,
+        last_id: i64,
+        limit: usize,
+    ) -> Result<Vec<SummaryCacheRow>, StorageError> {
+        let lim = limit.max(1) as i64;
+        let lid = last_id.max(0);
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, user_id, content, date_str, base_checkpoint_date, COALESCE(created_at, '')
+                 FROM summary_cache
+                 WHERE id > ?1
+                 ORDER BY id ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![lid, lim], |r| {
+                    Ok(SummaryCacheRow {
+                        id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        content: r.get(2)?,
+                        date_str: r.get(3)?,
+                        base_checkpoint_date: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_vector_profile_rows(&self) -> Result<Vec<UserProfileRow>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT user_id, info, COALESCE(last_updated, '')
+                 FROM user_profiles
+                 ORDER BY user_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(UserProfileRow {
+                        user_id: r.get(0)?,
+                        info: r.get(1)?,
+                        last_updated: r.get(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_all_user_ids(&self) -> Result<Vec<String>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT user_id FROM conversation_history ORDER BY user_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_full_checkpoint_by_date(
+        &self,
+        user_id: &str,
+        date_str: &str,
+    ) -> Result<Option<(String, String)>, StorageError> {
+        let uid = user_id.to_string();
+        let date = date_str.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT date_str, content FROM memory_checkpoints
+                 WHERE user_id = ?1 AND date_str = ?2 AND checkpoint_type = 'full'
+                 ORDER BY id DESC LIMIT 1",
+                params![uid, date],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+        .await
+    }
+
+    pub async fn get_summary_caches_after(
+        &self,
+        user_id: &str,
+        after_date: Option<&str>,
+    ) -> Result<Vec<SummaryCacheRow>, StorageError> {
+        let uid = user_id.to_string();
+        let after = after_date.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            let mut rows = Vec::new();
+            if let Some(after_d) = after {
+                let mut stmt = conn.prepare(
+                    "SELECT id, user_id, content, date_str, base_checkpoint_date, COALESCE(created_at, '')
+                     FROM summary_cache
+                     WHERE user_id = ?1 AND date_str > ?2
+                     ORDER BY date_str ASC, id ASC",
+                )?;
+                for r in stmt.query_map(params![uid, after_d], |r| {
+                    Ok(SummaryCacheRow {
+                        id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        content: r.get(2)?,
+                        date_str: r.get(3)?,
+                        base_checkpoint_date: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                })? {
+                    rows.push(r?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, user_id, content, date_str, base_checkpoint_date, COALESCE(created_at, '')
+                     FROM summary_cache
+                     WHERE user_id = ?1
+                     ORDER BY date_str ASC, id ASC",
+                )?;
+                for r in stmt.query_map(params![uid], |r| {
+                    Ok(SummaryCacheRow {
+                        id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        content: r.get(2)?,
+                        date_str: r.get(3)?,
+                        base_checkpoint_date: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                })? {
+                    rows.push(r?);
+                }
+            }
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_group_message_logs(
+        &self,
+        group_id: Option<&str>,
+        user_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<GroupMessageRow>, StorageError> {
+        let gid = group_id.map(ToString::to_string);
+        let uid = user_id.map(ToString::to_string);
+        let lim = limit.clamp(1, 500) as i64;
+        self.with_conn(move |conn| {
+            let mut sql = String::from(
+                "SELECT id, group_id, message_id, seq, user_id, COALESCE(nickname, ''),
+                        normalized_text, COALESCE(image_meta, '[]'), COALESCE(image_summary, ''),
+                        COALESCE(is_command, 0), COALESCE(is_bot, 0), COALESCE(created_at, '')
+                 FROM group_message_logs WHERE 1=1",
+            );
+            let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(g) = gid {
+                sql.push_str(" AND group_id = ?");
+                binds.push(rusqlite::types::Value::Text(g));
+            }
+            if let Some(u) = uid {
+                sql.push_str(" AND user_id = ?");
+                binds.push(rusqlite::types::Value::Text(u));
+            }
+            sql.push_str(" ORDER BY id DESC LIMIT ?");
+            binds.push(rusqlite::types::Value::Integer(lim));
+
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt
+                .query_map(rusqlite::params_from_iter(binds), |r| {
+                    let imeta_raw: String = r.get(7)?;
+                    Ok(GroupMessageRow {
+                        id: r.get(0)?,
+                        group_id: r.get(1)?,
+                        message_id: r.get(2)?,
+                        seq: r.get(3)?,
+                        user_id: r.get(4)?,
+                        nickname: r.get(5)?,
+                        normalized_text: r.get(6)?,
+                        image_meta: serde_json::from_str(&imeta_raw)
+                            .unwrap_or_else(|_| Value::Array(Vec::new())),
+                        image_summary: r.get(8)?,
+                        is_command: r.get::<_, i64>(9)? != 0,
+                        is_bot: r.get::<_, i64>(10)? != 0,
+                        created_at: r.get(11)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.reverse();
+            Ok(rows)
+        })
+        .await
+    }
+}
+
+fn map_agent_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTaskRow> {
+    Ok(AgentTaskRow {
+        task_id: r.get(0)?,
+        user_id: r.get(1)?,
+        group_id: r.get(2)?,
+        objective: r.get(3)?,
+        status: r.get(4)?,
+        risk_level: r.get(5)?,
+        summary: r.get(6)?,
+        last_observation: r.get(7)?,
+        plan_json: r.get(8)?,
+        current_step_id: r.get(9)?,
+        version: r.get(10)?,
+        scene_id: r.get(11)?,
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
+        completed_at: r.get(14)?,
+    })
 }
 
 fn strip_inline_data(parts: &Value) -> Value {

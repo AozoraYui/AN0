@@ -15,7 +15,7 @@
 |---|---|---|
 | **M0** | 工程骨架：配置、日志、协议类型、`an0.db` / `account.db` 双库兼容 | ✅ 完成 |
 | **M1** | LLM 网关、Mobile WS v3 服务端、独立主程序；AN0-APP 零改动直连 | ✅ 完成（实机冒烟待确认） |
-| **M2** | 纯 Rust 向量检索（本地 ONNX / 云端 API 双模）、联网工具、17 个核心工具、Agent 引擎、定时总结 | ⏳ 待开始 |
+| **M2** | 纯 Rust 向量检索（本地 ONNX / 云端 API 双模）、联网工具、17 个核心工具、Agent 引擎、定时总结 | ✅ 完成（实机灰度待确认） |
 | **M3** | `ChannelPlugin` 网关 + NapCat / QQ 官方 Bot 适配器，替换云崽 | ⏳ 待开始 |
 | **M4** | 多终端协同、移动端文件 I/O、systemd 部署、清理旧 JS | ⏳ 待开始 |
 
@@ -31,9 +31,14 @@ crates/
   an0-protocol/            # WS v3 帧强类型定义、处理流程追踪、历史同步哈希
   an0-storage/             # an0.db / account.db、scrypt 账号体系、零 Redis 状态存储、历史媒体
   an0-llm/                 # 多模型组容灾、超时分级、SSE、图片/GIF 处理、内容安全、输出守卫
-  an0-mobile-ws/           # Mobile WS v3 服务端（鉴权、限流、心跳、全部 45 上行 / 63 下行帧）
-  an0-server/              # 独立主程序 + an0-test-fixture（AN0-APP 联调夹具）
+  an0-vector/              # vectors.db、SQL 权限预过滤余弦检索、双模 Embedder（本地 ONNX / 云端 API）、断点续传
+  an0-net/                 # SSRF/DNS Pinning、三级 web_fetch（HTTP/CDP/Reader）、多引擎搜索、联网证据守卫、天气
+  an0-tools/               # ToolRegistry + 17 个核心工具（原生 ripgrep/sysinfo/symlink 沙箱/tmux/绘图）+ 9 Skills
+  an0-agent/               # Agent 状态机、5 层意图与授权门控、交互审批、自动 verify 门控、北京时区定时总结
+  an0-mobile-ws/           # Mobile WS v3 服务端（鉴权、限流、心跳、全部 45 上行 / 63 下行帧、并行向量与 Agent 接入）
+  an0-server/              # 独立主程序（含向量初始化与定时总结）+ an0-test-fixture（AN0-APP 联调夹具）
 config_template/           # 默认配置模板（首次启动自动复制到 config/）
+skills/                    # 9 个标准 Skill 引导文件（统一接入移动端与后续渠道）
 ```
 
 ## 构建与运行

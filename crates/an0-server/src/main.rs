@@ -4,14 +4,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use an0_agent::SummaryScheduler;
 use an0_config::{ConfigStore, RuntimePaths};
-use an0_llm::AiClient;
+use an0_llm::{AiClient, LlmBackend};
 use an0_mobile_ws::{MobileWsOptions, MobileWsServer};
 use an0_observability::{
     LogLevel, LogQuery, PluginFileLogger, PluginFileLoggerOptions, beijing_date_str,
     install_plugin_tracing, parse_log_date, parse_log_records, read_log_file,
 };
 use an0_storage::{AccountStore, An0Db, HistoryMediaStore, StateStore, migrate_legacy_database};
+use an0_vector::{VectorMemoryEngine, VectorStore};
 use chrono::Utc;
 
 fn main() -> ExitCode {
@@ -94,7 +96,41 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         paths.pictures_dir(),
         paths.ai_pictures_dir(),
     ));
-    let ai_client = Arc::new(AiClient::new(Arc::clone(&config_store))?);
+    let ai_client: Arc<dyn LlmBackend> = Arc::new(AiClient::new(Arc::clone(&config_store))?);
+
+    // Dual-mode pure-Rust vector memory engine (local_onnx | remote_api)
+    let vector_engine = match VectorStore::open(paths.vectors_db_file()) {
+        Ok(vstore) => {
+            let eng = Arc::new(VectorMemoryEngine::new(
+                Arc::clone(&config_store),
+                Arc::clone(&db),
+                Arc::new(vstore),
+                None,
+            ));
+            if let Err(err) = eng.init_background().await {
+                let _ = logger.log(
+                    LogLevel::Warn,
+                    &format!("[AN0] 向量记忆后台初始化提示: {err}"),
+                );
+            }
+            Some(eng)
+        }
+        Err(err) => {
+            let _ = logger.log(
+                LogLevel::Warn,
+                &format!("[AN0] vectors.db 打开失败，向量记忆暂不可用: {err}"),
+            );
+            None
+        }
+    };
+
+    // Start Beijing-time (Asia/Shanghai) daily 23:50 & monthly 1st 02:00 summary scheduler
+    let scheduler = SummaryScheduler::start(
+        Arc::clone(&db),
+        Arc::clone(&ai_client),
+        vector_engine.clone(),
+        Arc::clone(&config_store),
+    );
 
     let mobile_server = if cfg.mobile_ws.enabled {
         let srv = MobileWsServer::start(
@@ -105,6 +141,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             Arc::clone(&media_store),
             MobileWsOptions {
                 enable_health_endpoints: true,
+                vector: vector_engine,
                 ..Default::default()
             },
         )
@@ -125,6 +162,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 
     wait_for_shutdown_signal().await;
     let _ = logger.log(LogLevel::Info, "[AN0] 收到停止信号，正在优雅关闭...");
+    scheduler.stop().await;
     if let Some(srv) = mobile_server {
         srv.shutdown().await;
     }

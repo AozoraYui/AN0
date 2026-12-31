@@ -1,0 +1,347 @@
+use std::collections::HashSet;
+
+use an0_config::RuntimePaths;
+use an0_net::classify_web_fetch_target;
+use an0_tools::{ToolRisk, classify_tool_call_risk, resolve_shell_working_directory};
+use async_trait::async_trait;
+use serde_json::Value;
+
+use crate::intent::{is_explicit_web_fetch_origin, is_explicit_web_fetch_url};
+
+pub const MOBILE_APPROVAL_TIMEOUT_MS: u64 = 180_000;
+
+const ASK_APPROVAL_TOOLS: &[&str] = &[
+    "shell_exec",
+    "shell_session",
+    "workspace_patch",
+    "web_search",
+    "web_fetch",
+    "weather",
+    "draw_image",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalMode {
+    Ask,
+    Auto,
+    FullAccess,
+    UserRestricted,
+}
+
+impl ApprovalMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ask" => Self::Ask,
+            "full_access" => Self::FullAccess,
+            "user_restricted" => Self::UserRestricted,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::FullAccess => "full_access",
+            Self::UserRestricted => "user_restricted",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalEvaluation {
+    pub needs_approval: bool,
+    pub risk: ToolRisk,
+    pub reason: String,
+    pub approved_private_origin: Option<String>,
+    pub title: String,
+    pub preview: String,
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalDecision {
+    pub approved: bool,
+    pub decision: String,
+    pub approval_id: Option<String>,
+    pub wait_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[async_trait]
+pub trait ApprovalRequester: Send + Sync {
+    async fn request_approval(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        eval: &ApprovalEvaluation,
+        round: usize,
+        call_index: usize,
+    ) -> ApprovalDecision;
+}
+
+pub fn build_approval_preview(
+    tool_name: &str,
+    args: &Value,
+    user_message: &str,
+    paths: &RuntimePaths,
+) -> (String, String, Option<String>) {
+    let title = match tool_name {
+        "shell_exec" => "执行服务器命令",
+        "shell_session" => "操作持久 Shell 会话",
+        "workspace_patch" => "修改工作区文件",
+        "config_manage" => "修改配置文件",
+        "web_fetch" => "访问网页地址",
+        "web_search" => "联网搜索",
+        "weather" => "查询天气",
+        "draw_image" => "调用 AI 绘图",
+        _ => "执行敏感工具",
+    }
+    .to_string();
+
+    match tool_name {
+        "shell_exec" => {
+            let cmd = args
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let resolved = resolve_shell_working_directory(
+                args.get("cwd").and_then(Value::as_str),
+                &paths.workspace_dir,
+                paths,
+                &cmd,
+                user_message,
+            );
+            (
+                title,
+                cmd.chars().take(600).collect(),
+                Some(resolved.directory.to_string_lossy().into_owned()),
+            )
+        }
+        "shell_session" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("status")
+                .trim();
+            let input = args
+                .get("input")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let preview = if input.is_empty() {
+                format!("action={action}")
+            } else {
+                format!("[{action}] {input}")
+            };
+            let cwd = args
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            (title, preview.chars().take(600).collect(), cwd)
+        }
+        "workspace_patch" => {
+            let p = args.get("path").and_then(Value::as_str).unwrap_or("");
+            let preview = format!("修改文件：{p}");
+            (title, preview, None)
+        }
+        "config_manage" => {
+            let p = args.get("path").and_then(Value::as_str).unwrap_or("");
+            let kp = args.get("key_path").and_then(Value::as_str).unwrap_or("");
+            let op = args.get("operation").and_then(Value::as_str).unwrap_or("");
+            (title, format!("{p} [{op} {kp}]"), None)
+        }
+        "web_fetch" => {
+            let url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            (title, url.chars().take(400).collect(), None)
+        }
+        _ => {
+            let raw = serde_json::to_string(args).unwrap_or_default();
+            (title, raw.chars().take(400).collect(), None)
+        }
+    }
+}
+
+/// Layer 5: Evaluate approval policy (ask / auto / full_access) + Redline #4 private-origin web_fetch check.
+pub fn evaluate_tool_approval(
+    tool_name: &str,
+    args: &Value,
+    mode: ApprovalMode,
+    user_message: &str,
+    configured_private_origins: &[String],
+    turn_approved_private_origins: &HashSet<String>,
+    paths: &RuntimePaths,
+) -> ApprovalEvaluation {
+    let risk = classify_tool_call_risk(tool_name, args);
+    let (title, preview, cwd) = build_approval_preview(tool_name, args, user_message, paths);
+
+    // Redline #3 & #4: Private-origin `web_fetch` interactive approval & cloud metadata hard-exclusion
+    if tool_name == "web_fetch" {
+        let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+        let target = classify_web_fetch_target(url, configured_private_origins);
+        // Invalid, credential-bearing, cloud metadata, or already-configured private origin:
+        // NEVER pop an approvable dialog — metadata/creds proceed directly to an0-net SSRF hard-block!
+        if !target.valid
+            || target.has_credentials
+            || target.is_cloud_metadata
+            || target.is_configured_allowed
+        {
+            return ApprovalEvaluation {
+                needs_approval: false,
+                risk,
+                reason: String::new(),
+                approved_private_origin: None,
+                title,
+                preview,
+                cwd,
+            };
+        }
+        if target.is_private {
+            if turn_approved_private_origins.contains(&target.origin) {
+                return ApprovalEvaluation {
+                    needs_approval: false,
+                    risk: ToolRisk::High,
+                    reason: String::new(),
+                    approved_private_origin: Some(target.origin),
+                    title,
+                    preview,
+                    cwd,
+                };
+            }
+            // Only private URLs explicitly present in admin's original message may trigger approval;
+            // prompt-injected private URLs from web pages fall through to an0-net SSRF rejection.
+            if !is_explicit_web_fetch_url(url, user_message)
+                && !is_explicit_web_fetch_origin(url, user_message)
+            {
+                return ApprovalEvaluation {
+                    needs_approval: false,
+                    risk: ToolRisk::High,
+                    reason: String::new(),
+                    approved_private_origin: None,
+                    title,
+                    preview,
+                    cwd,
+                };
+            }
+            return ApprovalEvaluation {
+                needs_approval: mode != ApprovalMode::FullAccess,
+                risk: ToolRisk::High,
+                reason: format!(
+                    "即将访问未在白名单中的本机/内网地址（{}），需要管理员确认放行",
+                    target.origin
+                ),
+                approved_private_origin: Some(target.origin),
+                title,
+                preview,
+                cwd,
+            };
+        }
+    }
+
+    if mode == ApprovalMode::FullAccess {
+        return ApprovalEvaluation {
+            needs_approval: false,
+            risk,
+            reason: String::new(),
+            approved_private_origin: None,
+            title,
+            preview,
+            cwd,
+        };
+    }
+
+    let is_config_write = tool_name == "config_manage"
+        && matches!(
+            args.get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "update" | "set" | "delete" | "patch" | "merge" | "write"
+        );
+
+    if mode == ApprovalMode::Ask {
+        if ASK_APPROVAL_TOOLS.contains(&tool_name) || is_config_write || risk != ToolRisk::Low {
+            let reason = if risk == ToolRisk::High {
+                "检测到高风险操作，当前为「请求批准」模式"
+            } else if matches!(tool_name, "web_search" | "web_fetch" | "weather") {
+                "当前为「请求批准」模式，使用互联网前需确认"
+            } else {
+                "当前为「请求批准」模式，执行命令或修改文件前需确认"
+            };
+            return ApprovalEvaluation {
+                needs_approval: true,
+                risk,
+                reason: reason.into(),
+                approved_private_origin: None,
+                title,
+                preview,
+                cwd,
+            };
+        }
+        return ApprovalEvaluation {
+            needs_approval: false,
+            risk,
+            reason: String::new(),
+            approved_private_origin: None,
+            title,
+            preview,
+            cwd,
+        };
+    }
+
+    // Default `auto`: request approval only for high risk or mutating server operations
+    if risk == ToolRisk::High {
+        return ApprovalEvaluation {
+            needs_approval: true,
+            risk: ToolRisk::High,
+            reason: "检测到高风险操作（含命令替换、管道脚本或系统变更），需要管理员批准".into(),
+            approved_private_origin: None,
+            title,
+            preview,
+            cwd,
+        };
+    }
+    if tool_name == "workspace_patch" {
+        return ApprovalEvaluation {
+            needs_approval: true,
+            risk: ToolRisk::Medium,
+            reason: "即将修改服务器工作区文件，需要管理员批准".into(),
+            approved_private_origin: None,
+            title,
+            preview,
+            cwd,
+        };
+    }
+    if is_config_write {
+        return ApprovalEvaluation {
+            needs_approval: true,
+            risk: ToolRisk::Medium,
+            reason: "即将修改服务器配置文件，需要管理员批准".into(),
+            approved_private_origin: None,
+            title,
+            preview,
+            cwd,
+        };
+    }
+
+    ApprovalEvaluation {
+        needs_approval: false,
+        risk,
+        reason: String::new(),
+        approved_private_origin: None,
+        title,
+        preview,
+        cwd,
+    }
+}

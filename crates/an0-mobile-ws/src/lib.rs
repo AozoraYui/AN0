@@ -10,10 +10,14 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use an0_agent::AgentEngine;
 use an0_config::{ConfigStore, DrawPreset, MobileWsConfig, ModelGroup};
 use an0_llm::LlmBackend;
+use an0_net::{LocalBrowserConfig, LocalBrowserPool, WebFetchClient, WebSearchClient};
 use an0_protocol::MOBILE_HEARTBEAT_INTERVAL_MS;
 use an0_storage::{AccountStore, An0Db, HistoryMediaStore, ServerAccessKey};
+use an0_tools::{SkillCatalog, ToolRegistry, build_core_tool_registry};
+use an0_vector::VectorMemoryEngine;
 use axum::Router;
 use chrono::Utc;
 use dashmap::DashMap;
@@ -52,6 +56,9 @@ pub struct MobileWsOptions {
     pub draw_presets_override: Option<Vec<DrawPreset>>,
     pub enable_health_endpoints: bool,
     pub secret_writer: Option<ConsoleSecretWriter>,
+    pub vector: Option<Arc<VectorMemoryEngine>>,
+    pub tool_registry: Option<Arc<ToolRegistry>>,
+    pub enable_agent_tools: bool,
 }
 
 impl Default for MobileWsOptions {
@@ -63,6 +70,9 @@ impl Default for MobileWsOptions {
             draw_presets_override: None,
             enable_health_endpoints: false,
             secret_writer: None,
+            vector: None,
+            tool_registry: None,
+            enable_agent_tools: true,
         }
     }
 }
@@ -137,6 +147,22 @@ impl MobileWsServer {
             .map(|id| id.to_ascii_lowercase())
             .collect();
 
+        let app_cfg = config_store.get();
+        let browser_pool = Arc::new(LocalBrowserPool::new(LocalBrowserConfig {
+            idle_close_ms: app_cfg.models.features.local_browser_idle_close_ms,
+            ..Default::default()
+        }));
+        let web_fetcher = Arc::new(WebFetchClient::new(browser_pool));
+        let web_search = Arc::new(WebSearchClient::new());
+        let tool_registry = opts
+            .tool_registry
+            .unwrap_or_else(|| Arc::new(build_core_tool_registry()));
+        let skill_catalog = Arc::new(SkillCatalog::new(config_store.paths().skills_dir.clone()));
+        let agent_engine = Arc::new(AgentEngine::new(
+            Arc::clone(&tool_registry),
+            skill_catalog,
+        ));
+
         let inner = Arc::new(ServerInner {
             config_store,
             config_override: opts.config_override,
@@ -144,6 +170,13 @@ impl MobileWsServer {
             account_store,
             db,
             media_store,
+            vector: opts.vector,
+            web_fetcher,
+            web_search,
+            tool_registry,
+            agent_engine,
+            enable_agent_tools: opts.enable_agent_tools,
+            last_resolved_paths: Arc::new(DashMap::new()),
             mobile_ws_config_file: config_file,
             enable_health_endpoints: opts.enable_health_endpoints,
             secret_writer: Arc::clone(&secret_writer),

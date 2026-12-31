@@ -1,0 +1,518 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use an0_config::{ConfigStore, ModelGroup, RuntimePaths};
+use an0_llm::{
+    ChatTurn, LlmBackend, LlmError, LlmRequestOptions, LlmRequestType, LlmResponse, ModelPoolView,
+    ModelTestOutcome, ModelTestTarget, QuickIntentOptions,
+};
+use an0_net::{LocalBrowserConfig, LocalBrowserPool, WebFetchClient, WebSearchClient};
+use an0_storage::An0Db;
+use an0_tools::*;
+use an0_vector::{DeterministicHashEmbedder, VectorMemoryEngine, VectorStore};
+use async_trait::async_trait;
+use dashmap::DashMap;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+struct MockLlm {
+    reply: Mutex<String>,
+}
+
+impl MockLlm {
+    fn new(reply: impl Into<String>) -> Self {
+        Self {
+            reply: Mutex::new(reply.into()),
+        }
+    }
+}
+
+#[async_trait]
+impl LlmBackend for MockLlm {
+    async fn make_request(
+        &self,
+        _turns: &[ChatTurn],
+        _opts: &LlmRequestOptions,
+    ) -> Result<LlmResponse, LlmError> {
+        Ok(LlmResponse {
+            data: self.reply.lock().unwrap().clone(),
+            model_id: "mock-1".into(),
+            provider_id: "mock".into(),
+            finish_reason: Some("stop".into()),
+            usage: None,
+            elapsed_ms: 1,
+        })
+    }
+
+    async fn quick_intent_request(
+        &self,
+        turns: &[ChatTurn],
+        _opts: &QuickIntentOptions,
+        _validator: Option<&(dyn Fn(&LlmResponse) -> bool + Send + Sync)>,
+    ) -> Result<Option<LlmResponse>, LlmError> {
+        Ok(Some(
+            self.make_request(turns, &LlmRequestOptions::default())
+                .await?,
+        ))
+    }
+
+    fn has_intent_models(&self) -> bool {
+        true
+    }
+    fn has_multimodal_intent_model(&self) -> bool {
+        true
+    }
+    fn model_pool_view(&self) -> ModelPoolView {
+        ModelPoolView {
+            default_group: ModelGroup::Flash,
+            available_chat: vec![ModelGroup::Flash],
+            available_draw: vec![ModelGroup::Flash],
+            supports_gif_output: BTreeMap::new(),
+        }
+    }
+    fn model_group_status_snapshot(&self) -> Value {
+        json!({})
+    }
+    fn list_model_test_targets(&self) -> Vec<ModelTestTarget> {
+        Vec::new()
+    }
+    async fn test_model(
+        &self,
+        _reference: &str,
+        _request_type: Option<LlmRequestType>,
+        _prompt: Option<&str>,
+        _timeout_ms: Option<u64>,
+        _cancel: CancellationToken,
+        _persist_now: bool,
+    ) -> ModelTestOutcome {
+        unreachable!()
+    }
+}
+
+fn make_test_env(llm_reply: &str) -> (TempDir, ToolContext) {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("config_template")).unwrap();
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::create_dir_all(root.join("data/database")).unwrap();
+
+    let models_yaml = r#"
+providers:
+  - id: mock
+    name: Mock
+    base_url: http://127.0.0.1:9999/v1
+    api_key: test-key
+models:
+  - id: m1
+    provider: mock
+    alias: m1
+model_groups:
+  flash:
+    chat_models: [m1]
+    draw_models: []
+---
+vector_memory:
+  enabled: true
+shell_exec_timeout_ms: 2000
+shell_exec_max_timeout_ms: 5000
+"#;
+    fs::write(root.join("config/models_config.yaml"), models_yaml).unwrap();
+    for tpl in [
+        "access_control.yaml",
+        "ai_name.yaml",
+        "ai_prompt.yaml",
+        "draw_presets.yaml",
+        "mobile_ws.yaml",
+        "trusted_groups.yaml",
+    ] {
+        fs::write(root.join("config_template").join(tpl), "").unwrap();
+    }
+    fs::write(root.join("config_template/disabled_models.json"), "[]").unwrap();
+    fs::write(root.join("config_template/model_status.json"), "{}").unwrap();
+    fs::write(root.join("config_template/models_config.yaml"), models_yaml).unwrap();
+
+    let paths = RuntimePaths::from_root(root);
+    let config = Arc::new(ConfigStore::load(paths.clone()).unwrap());
+    let db = Arc::new(An0Db::open(paths.an0_db_file()).unwrap());
+    let vstore = Arc::new(VectorStore::open(paths.vectors_db_file()).unwrap());
+    let vector = Arc::new(VectorMemoryEngine::new(
+        Arc::clone(&config),
+        Arc::clone(&db),
+        vstore,
+        Some(Arc::new(DeterministicHashEmbedder::new("test-hash", 64))),
+    ));
+    let browser = Arc::new(LocalBrowserPool::new(LocalBrowserConfig::default()));
+    let web_fetcher = Arc::new(WebFetchClient::new(browser));
+    let web_search = Arc::new(WebSearchClient::new());
+
+    let ctx = ToolContext {
+        paths: paths.clone(),
+        config,
+        db,
+        llm: Arc::new(MockLlm::new(llm_reply)),
+        vector: Some(vector),
+        web_fetcher,
+        web_search,
+        image_deliverer: None,
+        last_resolved_paths: Arc::new(DashMap::new()),
+        platform: "mobile_client".into(),
+        channel_mask: ChannelMask::MOBILE,
+        user_id: "u_test".into(),
+        group_id: None,
+        is_master: true,
+        mobile_admin: true,
+        content_safety_admin: true,
+        enforce_tool_scope: false,
+        authorized_tool_names: HashSet::new(),
+        authorized_master_tool_names: MOBILE_ADMIN_DELEGATED_TOOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        user_message: String::new(),
+        original_user_message: String::new(),
+        request_id: "req-test".into(),
+        stage: "test".into(),
+        agent_task_id: String::new(),
+        confirmed_pending_action: false,
+        skip_directory_safety: false,
+        approved_private_origins: Vec::new(),
+        allow_private_network: false,
+        allowed_workspace_roots: vec![root.to_path_buf()],
+        mobile_images: Vec::new(),
+        extra_inline_images: Vec::new(),
+        model_group: ModelGroup::Flash,
+        draw_model_group: None,
+        allowed_model_groups: None,
+        allowed_draw_model_groups: None,
+        max_generated_image_bytes: 16 * 1024 * 1024,
+        cancel: CancellationToken::new(),
+    };
+    (dir, ctx)
+}
+
+#[tokio::test]
+async fn redline_1_tool_scope_and_mobile_admin_delegation_enforced() {
+    let (_dir, mut ctx) = make_test_env("ok");
+    let reg = build_core_tool_registry();
+    assert_eq!(reg.tool_names().len(), 17);
+    assert_eq!(MOBILE_ADMIN_DELEGATED_TOOLS.len(), 11);
+
+    // Layer 3 Redline #1: even master cannot execute a tool outside authorized_tool_names when enforce_tool_scope=true
+    ctx.enforce_tool_scope = true;
+    ctx.authorized_tool_names = HashSet::from(["weather".to_string()]);
+    let blocked = reg
+        .execute("system_info", json!({}), &ctx)
+        .await
+        .unwrap();
+    assert!(!blocked.success);
+    assert!(!blocked.protocol.ok);
+    assert_eq!(blocked.protocol.status, ToolResultStatus::Blocked);
+    assert!(blocked.error.unwrap().contains("不在本轮用户请求授权范围内"));
+
+    // Non-master mobile non-admin cannot call master-only tools
+    ctx.enforce_tool_scope = false;
+    ctx.is_master = false;
+    ctx.mobile_admin = false;
+    let denied = reg
+        .execute("shell_exec", json!({ "command": "echo hi" }), &ctx)
+        .await
+        .unwrap();
+    assert!(!denied.success);
+    assert!(denied.error.unwrap().contains("权限不足"));
+
+    // Mobile admin WITH authorized_master_tool_names CAN call delegated tool
+    ctx.mobile_admin = true;
+    let allowed = reg
+        .execute("workspace_list", json!({ "path": "." }), &ctx)
+        .await
+        .unwrap();
+    assert!(allowed.success);
+    assert!(allowed.protocol.ok);
+}
+
+#[tokio::test]
+async fn redline_2_dangling_symlink_escape_and_sensitive_paths_blocked() {
+    let (dir, ctx) = make_test_env("ok");
+    let outside = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // 1. Dangling symlink pointing outside workspace to a non-existent file!
+    let dangling_escape = root.join("dangling_out.txt");
+    symlink(outside.path().join("escaped_new.txt"), &dangling_escape).unwrap();
+    let opts = PathCheckOptions {
+        enforce_workspace_roots: true,
+        block_sensitive: true,
+        allowed_roots: vec![root.to_path_buf()],
+    };
+    let check = check_path_allowed_for_write(&dangling_escape, &ctx.paths, &opts);
+    assert!(
+        !check.allowed,
+        "dangling symlink escaping workspace MUST be rejected"
+    );
+
+    // 2. Dangling ancestor directory symlink pointing outside workspace!
+    let dir_link = root.join("linked_dir");
+    symlink(outside.path().join("future_sub"), &dir_link).unwrap();
+    let nested_escape = dir_link.join("deep/file.txt");
+    let check2 = check_path_allowed_for_write(&nested_escape, &ctx.paths, &opts);
+    assert!(
+        !check2.allowed,
+        "dangling ancestor dir symlink escaping workspace MUST be rejected"
+    );
+
+    // 3. Symlink loop (> 12 hops) must fail cleanly
+    let loop_a = root.join("loop_a");
+    let loop_b = root.join("loop_b");
+    symlink(&loop_b, &loop_a).unwrap();
+    symlink(&loop_a, &loop_b).unwrap();
+    let check_loop = check_path_allowed_for_write(&loop_a, &ctx.paths, &opts);
+    assert!(!check_loop.allowed);
+    assert!(check_loop.reason.unwrap().contains("软链接层数过多"));
+
+    // 4. Sensitive paths vs safe templates
+    assert!(is_sensitive_workspace_path(&root.join(".env")));
+    assert!(is_sensitive_workspace_path(&root.join(".env.production")));
+    assert!(!is_sensitive_workspace_path(&root.join(".env.example")));
+    assert!(is_sensitive_workspace_path(&root.join("config/models_config.yaml")));
+    assert!(is_sensitive_workspace_path(&root.join("config/mobile_ws.yaml")));
+    assert!(is_sensitive_workspace_path(&root.join("data/database/an0.db")));
+    assert!(is_sensitive_workspace_path(&root.join("secret.pem")));
+    assert!(is_sensitive_workspace_path(std::path::Path::new("/etc/shadow")));
+    assert!(!is_sensitive_workspace_path(
+        &root.join("config_template/models_config.yaml")
+    ));
+}
+
+#[tokio::test]
+async fn workspace_tools_search_patch_verify_and_config_manage_work_end_to_end() {
+    let (dir, ctx) = make_test_env("ok");
+    let root = dir.path();
+    let reg = build_core_tool_registry();
+
+    // Seed workspace files including sensitive .env (must be invisible to search & read!)
+    fs::write(root.join(".env"), "API_SECRET=SHOULD_NEVER_LEAK\n").unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let sample_path = root.join("src/sample.json");
+    fs::write(&sample_path, "{\n  \"greeting\": \"hello\",\n  \"count\": 1\n}\n").unwrap();
+    fs::set_permissions(&sample_path, fs::Permissions::from_mode(0o640)).unwrap();
+
+    // workspace_search must find "hello" in src/sample.json and NEVER leak .env
+    let search_secret = reg
+        .execute(
+            "workspace_search",
+            json!({ "query": "SHOULD_NEVER_LEAK", "path": "." }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(search_secret.protocol.ok);
+    assert_eq!(search_secret.data["count"].as_u64(), Some(0));
+
+    let search_ok = reg
+        .execute(
+            "workspace_search",
+            json!({ "query": "hello", "path": "." }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(search_ok.data["count"].as_u64(), Some(1));
+
+    // workspace_read
+    let read_res = reg
+        .execute("workspace_read", json!({ "path": "src/sample.json" }), &ctx)
+        .await
+        .unwrap();
+    assert!(read_res.protocol.ok);
+    assert!(read_res.formatted.contains("greeting"));
+
+    // workspace_patch preserves permissions & verifies readback
+    let patch_res = reg
+        .execute(
+            "workspace_patch",
+            json!({
+                "path": "src/sample.json",
+                "old_text": "\"hello\"",
+                "new_text": "\"world\""
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(patch_res.protocol.ok);
+    assert!(patch_res.protocol.verified);
+    assert_eq!(patch_res.protocol.changed, Some(true));
+    assert_eq!(
+        fs::metadata(&sample_path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+
+    // workspace_verify passes on valid JSON
+    let verify_ok = reg
+        .execute(
+            "workspace_verify",
+            json!({ "path": "src/sample.json", "include_git_diff": false }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(verify_ok.protocol.verified);
+
+    // config_manage: set, append, get, delete, RFC 6901 pointer, backup creation & __proto__ block
+    let cfg_path = root.join("app.yaml");
+    fs::write(&cfg_path, "groups:\n  \"100\":\n    disable:\n      - a\n").unwrap();
+    let upd = reg
+        .execute(
+            "config_manage",
+            json!({
+                "action": "update",
+                "path": cfg_path.to_string_lossy(),
+                "key_path": "/groups/100/disable",
+                "operation": "append",
+                "value": "b",
+                "backup": true
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(upd.protocol.ok);
+    assert!(upd.protocol.verified);
+    assert_eq!(upd.protocol.changed, Some(true));
+    let backup = upd.data["backupPath"].as_str().unwrap();
+    assert!(PathBuf::from(backup).exists());
+
+    let proto_err = reg
+        .execute(
+            "config_manage",
+            json!({
+                "action": "get",
+                "path": cfg_path.to_string_lossy(),
+                "key_path": "__proto__.polluted"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!proto_err.protocol.ok);
+    assert!(proto_err.protocol.error.contains("原型链"));
+}
+
+#[tokio::test]
+async fn shell_exec_process_group_kill_risk_tokenizer_and_system_info_work() {
+    let (_dir, mut ctx) = make_test_env("ok");
+    let reg = build_core_tool_registry();
+
+    // Hardware readonly diagnostic tokenizer tests
+    assert_eq!(
+        classify_shell_command_risk("sensors -u && smartctl -H /dev/sda && nvme smart-log /dev/nvme0n1"),
+        ToolRisk::Low
+    );
+    assert_ne!(classify_shell_command_risk("sensors -s"), ToolRisk::Low);
+    assert_ne!(classify_shell_command_risk("nvme format /dev/nvme0n1"), ToolRisk::Low);
+    assert_ne!(classify_shell_command_risk("smartctl -t short /dev/sda"), ToolRisk::Low);
+    assert_eq!(classify_shell_command_risk("rm -rf /tmp/foo"), ToolRisk::High);
+    assert_eq!(classify_shell_command_risk("bash -c 'echo hi'"), ToolRisk::High);
+
+    // High-risk shell_exec without confirmation creates pending action instead of running!
+    let pending = reg
+        .execute("shell_exec", json!({ "command": "rm -f /tmp/does_not_exist_an0_test" }), &ctx)
+        .await
+        .unwrap();
+    assert!(pending.protocol.pending);
+    assert!(pending.protocol.needs_confirmation);
+
+    // Safe command runs and returns stdout
+    let ok = reg
+        .execute("shell_exec", json!({ "command": "echo hello_an0" }), &ctx)
+        .await
+        .unwrap();
+    assert!(ok.protocol.ok);
+    assert_eq!(ok.data["stdout"].as_str(), Some("hello_an0"));
+
+    // Timeout kills process group promptly
+    ctx.confirmed_pending_action = true;
+    let timed = reg
+        .execute(
+            "shell_exec",
+            json!({ "command": "sleep 30", "timeout_ms": 500 }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!timed.protocol.ok);
+    assert_eq!(timed.data["timedOut"].as_bool(), Some(true));
+
+    // Terminal ANSI strip & SSH disconnect detection
+    assert_eq!(
+        sanitize_terminal_output("\x1b[32mhello\x1b[0m\r\n"),
+        "hello"
+    );
+    let (state, reason) = detect_shell_session_connection_state(
+        "packet_write_wait: Broken pipe\nConnection to 10.0.0.5 closed.",
+    );
+    assert_eq!(state, "disconnected");
+    assert!(!reason.is_empty());
+
+    // Pure-Rust sysinfo system_info tool
+    let sys = reg.execute("system_info", json!({}), &ctx).await.unwrap();
+    assert!(sys.protocol.ok);
+    assert!(sys.formatted.contains("实时系统状态信息"));
+}
+
+#[tokio::test]
+async fn user_profile_update_and_real_skill_catalog_integrity() {
+    let (_dir, ctx) = make_test_env("基本信息与称呼：\n由依\n偏好与习惯：\n喜欢 Rust");
+    let reg = build_core_tool_registry();
+
+    // Update user profile in source_text mode on mobile
+    let upd = reg
+        .execute(
+            "user_profile_update",
+            json!({ "source_text": "我喜欢 Rust，叫我由依", "mode": "source_text" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(upd.protocol.ok);
+    assert!(upd.protocol.verified);
+    let stored = ctx.db.get_user_profile("u_test").await.unwrap().unwrap();
+    assert!(stored.contains("由依"));
+
+    // Verify all 9 real SKILL.md files in the repo!
+    let repo_skills_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("skills");
+    let catalog = SkillCatalog::new(repo_skills_dir);
+    let loaded = catalog.load(true);
+    assert_eq!(loaded.len(), 9, "expected all 9 skills/*/SKILL.md to load");
+
+    let known: HashSet<&str> = ALL_KNOWN_SKILL_TOOLS.iter().copied().collect();
+    let report = verify_skill_catalog_integrity(&loaded, &known, CORE_TOOL_NAMES);
+    assert!(
+        report.is_valid(),
+        "skill catalog integrity failed: unknown={:?}, uncovered={:?}",
+        report.unknown_skill_tools,
+        report.uncovered_core_tools
+    );
+
+    // Skill selection skips casual greetings and selects relevant skills with <= 3 limit
+    let all_core: HashSet<String> = CORE_TOOL_NAMES.iter().map(|s| (*s).to_string()).collect();
+    let opts = SkillSelectOptions::with_defaults(all_core, true);
+    assert!(catalog.select_relevant("你好", &opts).is_empty());
+    let web_skills = catalog.select_relevant("帮我搜索最新 Rust 版本并打开网页链接核实来源", &opts);
+    assert!(!web_skills.is_empty());
+    assert_eq!(web_skills[0].skill.name, "web-research");
+    let guidance = format_skill_guidance(&web_skills, None);
+    assert!(guidance.chars().count() <= 12_000);
+    assert!(guidance.contains("web-research"));
+}

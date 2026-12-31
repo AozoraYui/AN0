@@ -196,6 +196,7 @@ async fn run_fixture() -> Result<(), Box<dyn std::error::Error>> {
             config_override: Some(ws_cfg),
             mobile_ws_config_file: Some(tmp.path().join("mobile_ws.yaml")),
             secret_writer: Some(Arc::new(|_, _| {})),
+            enable_agent_tools: false,
             ..Default::default()
         },
     )
