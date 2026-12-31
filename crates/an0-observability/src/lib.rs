@@ -1,6 +1,7 @@
 pub mod context;
 pub mod file_sink;
 pub mod redaction;
+pub mod tracing_bridge;
 
 pub use context::{
     LogContext, current_log_context, deduplicate_context_trace, format_log_context,
@@ -14,3 +15,4 @@ pub use file_sink::{
 pub use redaction::{
     format_log_preview, format_log_url, sanitize_json_value, sanitize_log_text,
 };
+pub use tracing_bridge::{PluginTracingSubscriber, install_plugin_tracing};

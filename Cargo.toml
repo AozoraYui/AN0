@@ -5,6 +5,9 @@ members = [
     "crates/an0-config",
     "crates/an0-protocol",
     "crates/an0-storage",
+    "crates/an0-llm",
+    "crates/an0-mobile-ws",
+    "crates/an0-server",
 ]
 
 [workspace.package]
@@ -18,17 +21,26 @@ an0-observability = { path = "crates/an0-observability" }
 an0-config = { path = "crates/an0-config" }
 an0-protocol = { path = "crates/an0-protocol" }
 an0-storage = { path = "crates/an0-storage" }
+an0-llm = { path = "crates/an0-llm" }
+an0-mobile-ws = { path = "crates/an0-mobile-ws" }
 
 arc-swap = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "tokio", "http1"] }
 base64 = "0.22"
 bitflags = { version = "2", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 dashmap = "6"
+futures-util = "0.3"
+gif = "0.13"
 hex = "0.4"
+http = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 moka = { version = "0.12", features = ["future", "sync"] }
 rand = "0.9"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "stream", "gzip", "brotli", "deflate"] }
 rusqlite = { version = "0.35", features = ["bundled", "modern_sqlite"] }
 scrypt = { version = "0.11", default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -39,7 +51,10 @@ subtle = "2"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.26"
+tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
+unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 zstd = "0.13"

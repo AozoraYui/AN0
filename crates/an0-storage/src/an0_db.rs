@@ -648,6 +648,145 @@ impl An0Db {
         .await
     }
 
+    pub async fn get_mobile_history_batch(
+        &self,
+        user_id: &str,
+        mobile_only: bool,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<HistoryTurnRow>, StorageError> {
+        let uid = user_id.to_string();
+        self.with_conn(move |conn| {
+            let source_clause = if mobile_only {
+                " AND json_valid(meta) = 1 AND json_extract(meta, '$.source') = 'mobile_chat'"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "SELECT id, user_id, role, parts, meta, created_at, date_str
+                 FROM user_histories
+                 WHERE user_id = ?1 AND id > ?2{source_clause}
+                 ORDER BY id ASC LIMIT ?3"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![uid, after_id, limit as i64], map_history_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn get_mobile_history_around(
+        &self,
+        user_id: &str,
+        mobile_only: bool,
+        target_id: i64,
+        before_count: usize,
+        after_count: usize,
+    ) -> Result<(bool, Vec<HistoryTurnRow>, bool, bool), StorageError> {
+        let uid = user_id.to_string();
+        self.with_conn(move |conn| {
+            let source_clause = if mobile_only {
+                " AND json_valid(meta) = 1 AND json_extract(meta, '$.source') = 'mobile_chat'"
+            } else {
+                ""
+            };
+            let target_sql = format!(
+                "SELECT id, user_id, role, parts, meta, created_at, date_str
+                 FROM user_histories
+                 WHERE user_id = ?1 AND id = ?2{source_clause}"
+            );
+            let target = conn.query_row(&target_sql, params![uid, target_id], map_history_row).optional()?;
+            let Some(target_row) = target else {
+                return Ok((false, Vec::new(), false, false));
+            };
+
+            let older_sql = format!(
+                "SELECT id, user_id, role, parts, meta, created_at, date_str
+                 FROM user_histories
+                 WHERE user_id = ?1 AND id < ?2{source_clause}
+                 ORDER BY id DESC LIMIT ?3"
+            );
+            let mut older_stmt = conn.prepare(&older_sql)?;
+            let mut older: Vec<HistoryTurnRow> = older_stmt
+                .query_map(params![uid, target_id, (before_count + 1) as i64], map_history_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            let has_older = older.len() > before_count;
+            older.truncate(before_count);
+            older.reverse();
+
+            let newer_sql = format!(
+                "SELECT id, user_id, role, parts, meta, created_at, date_str
+                 FROM user_histories
+                 WHERE user_id = ?1 AND id > ?2{source_clause}
+                 ORDER BY id ASC LIMIT ?3"
+            );
+            let mut newer_stmt = conn.prepare(&newer_sql)?;
+            let mut newer: Vec<HistoryTurnRow> = newer_stmt
+                .query_map(params![uid, target_id, (after_count + 1) as i64], map_history_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            let has_newer = newer.len() > after_count;
+            newer.truncate(after_count);
+
+            let mut combined = Vec::with_capacity(older.len() + 1 + newer.len());
+            combined.extend(older);
+            combined.push(target_row);
+            combined.extend(newer);
+            Ok((true, combined, has_older, has_newer))
+        })
+        .await
+    }
+
+    pub async fn get_mobile_history_search_batch(
+        &self,
+        user_id: &str,
+        mobile_only: bool,
+        role_filter: Option<&str>,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<HistoryTurnRow>, StorageError> {
+        let uid = user_id.to_string();
+        let role = role_filter.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            let source_clause = if mobile_only {
+                " AND json_valid(meta) = 1 AND json_extract(meta, '$.source') = 'mobile_chat'"
+            } else {
+                ""
+            };
+            let role_clause = if role.is_some() { " AND role = ?2" } else { "" };
+            let before_clause = if before_id.is_some() {
+                if role.is_some() { " AND id < ?3" } else { " AND id < ?2" }
+            } else {
+                ""
+            };
+            let limit_idx = 2 + usize::from(role.is_some()) + usize::from(before_id.is_some());
+            let sql = format!(
+                "SELECT id, user_id, role, parts, meta, created_at, date_str
+                 FROM user_histories
+                 WHERE user_id = ?1{source_clause}{role_clause}{before_clause}
+                 ORDER BY id DESC LIMIT ?{limit_idx}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = match (role, before_id) {
+                (Some(r), Some(b)) => stmt
+                    .query_map(params![uid, r, b, limit as i64], map_history_row)?
+                    .collect::<Result<Vec<_>, _>>()?,
+                (Some(r), None) => stmt
+                    .query_map(params![uid, r, limit as i64], map_history_row)?
+                    .collect::<Result<Vec<_>, _>>()?,
+                (None, Some(b)) => stmt
+                    .query_map(params![uid, b, limit as i64], map_history_row)?
+                    .collect::<Result<Vec<_>, _>>()?,
+                (None, None) => stmt
+                    .query_map(params![uid, limit as i64], map_history_row)?
+                    .collect::<Result<Vec<_>, _>>()?,
+            };
+            Ok(rows)
+        })
+        .await
+    }
+
     // ---- Zero-Redis Auto-Summary Counters ----
 
     pub async fn advance_auto_summary_counter(

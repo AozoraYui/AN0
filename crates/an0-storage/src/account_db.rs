@@ -763,6 +763,88 @@ impl AccountStore {
         .await
     }
 
+    /// Look up an active session by ID without rotating its token.
+    /// Returns `(account, token_version, expires_at)` if valid and active.
+    pub async fn get_session(
+        &self,
+        session_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<(AccountRecord, i64, i64)>, AccountError> {
+        let sid = session_id.to_string();
+        self.run_db(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT s.token_version, s.expires_at, s.revoked_at,
+                            a.account_id, a.username, a.disabled_at, COALESCE(l.qq_user_id, '')
+                     FROM mobile_account_sessions s
+                     JOIN mobile_accounts a ON a.account_id = s.account_id
+                     LEFT JOIN mobile_qq_links l ON l.account_id = a.account_id
+                     WHERE s.session_id = ?1",
+                    params![sid],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<i64>>(5)?,
+                            r.get::<_, String>(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((ver, expires_at, revoked_at, account_id, username, disabled_at, qq_user_id)) = row else {
+                return Ok(None);
+            };
+            if revoked_at.is_some() || disabled_at.is_some() || (expires_at != 0 && expires_at <= now_ms) {
+                return Ok(None);
+            }
+            Ok(Some((AccountRecord { id: account_id, username, qq_user_id }, ver, expires_at)))
+        })
+        .await
+    }
+
+    pub async fn logout(
+        &self,
+        session_id: &str,
+        token_version: i64,
+        now_ms: i64,
+    ) -> Result<bool, AccountError> {
+        let sid = session_id.to_string();
+        self.run_db(move |conn| {
+            let changed = conn.execute(
+                "UPDATE mobile_account_sessions
+                 SET revoked_at = ?1
+                 WHERE session_id = ?2 AND token_version = ?3 AND revoked_at IS NULL",
+                params![now_ms, sid, token_version],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn touch_account_last_seen(
+        &self,
+        account_id: &str,
+        now_ms: i64,
+        client_version: &str,
+    ) -> Result<(), AccountError> {
+        let acct_id = account_id.to_string();
+        let ver = clean_client_version(client_version);
+        self.run_db(move |conn| {
+            conn.execute(
+                "UPDATE mobile_accounts
+                 SET last_seen_at = ?1,
+                     last_client_version = CASE WHEN ?2 != '' THEN ?2 ELSE last_client_version END
+                 WHERE account_id = ?3",
+                params![now_ms, ver, acct_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Single-use session resumption: rotates token, increments `token_version`, promotes `backup` -> `device`.
     pub async fn resume_session(
         &self,
@@ -773,7 +855,7 @@ impl AccountStore {
         now_ms: i64,
     ) -> Result<AuthenticatedSession, AccountError> {
         if !is_mobile_secret(token) {
-            return Err(AccountError::coded("session_expired", "会话无效或已过期"));
+            return Err(AccountError::coded("authentication_failed", "登录凭据无效"));
         }
         let token_hash = digest_mobile_secret(token);
         let dev_opt = device_name.map(clean_device).filter(|d| !d.is_empty());
@@ -806,14 +888,14 @@ impl AccountStore {
                 )
                 .optional()?;
             let Some((session_id, account_id, token_version, session_kind, expires_at, revoked_at, username, disabled_at, qq_user_id)) = row else {
-                return Err(AccountError::coded("session_expired", "会话无效或已过期"));
+                return Err(AccountError::coded("authentication_failed", "登录凭据无效"));
             };
             if revoked_at.is_some()
                 || disabled_at.is_some()
                 || (expires_at != 0 && expires_at <= now_ms)
                 || req_acct.as_deref().is_some_and(|e| e != account_id)
             {
-                return Err(AccountError::coded("session_expired", "会话无效或已过期"));
+                return Err(AccountError::coded("authentication_failed", "登录凭据无效"));
             }
 
             let new_token = generate_base64url_secret(32);
@@ -829,7 +911,7 @@ impl AccountStore {
                 params![new_hash, next_ver, next_expires, dev_opt, session_id, token_version],
             )?;
             if updated != 1 {
-                return Err(AccountError::coded("session_expired", "会话已被并发更新"));
+                return Err(AccountError::coded("authentication_failed", "会话已被并发更新"));
             }
             if session_kind == "backup" {
                 prune_device_sessions_tx(&tx, &account_id, now_ms, Some(&session_id), 9)?;
@@ -1043,6 +1125,7 @@ impl AccountStore {
         username: &str,
         token: &str,
         new_password: &str,
+        required_account_id: Option<&str>,
         now_ms: i64,
     ) -> Result<String, AccountError> {
         let uname = validate_username(username)
@@ -1055,6 +1138,7 @@ impl AccountStore {
         }
         let hash = digest_mobile_secret(token);
         let new_pw = new_password.to_string();
+        let req_acct = required_account_id.map(ToString::to_string);
         self.run_db(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let row = tx
@@ -1070,7 +1154,11 @@ impl AccountStore {
             let Some((account_id, expires_at, used_at, actual_username)) = row else {
                 return Err(AccountError::coded("invalid_recovery_code", "找回码无效或已过期"));
             };
-            if used_at.is_some() || expires_at <= now_ms || actual_username.to_ascii_lowercase() != uname {
+            if used_at.is_some()
+                || expires_at <= now_ms
+                || actual_username.to_ascii_lowercase() != uname
+                || req_acct.as_deref().is_some_and(|expected| expected != account_id)
+            {
                 return Err(AccountError::coded("invalid_recovery_code", "找回码无效或已过期"));
             }
             let (new_salt, new_hash) = hash_password(&new_pw, PasswordKdf::ScryptV2);
@@ -1677,6 +1765,23 @@ impl AccountStore {
             )?;
             tx.commit()?;
             Ok(AccountRecord { id: acct.id, username: acct.username, qq_user_id: String::new() })
+        })
+        .await
+    }
+
+    pub async fn admin_unbind_qq_keep_sessions(
+        &self,
+        account_id: &str,
+    ) -> Result<(AccountRecord, bool, String), AccountError> {
+        let acct_id = account_id.to_string();
+        self.run_db(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let acct = load_account_tx(&tx, &acct_id)?
+                .ok_or_else(|| AccountError::coded("account_not_found", "账号不存在"))?;
+            let prev = acct.qq_user_id.clone();
+            let changed = tx.execute("DELETE FROM mobile_qq_links WHERE account_id = ?1", params![acct_id])? > 0;
+            tx.commit()?;
+            Ok((AccountRecord { id: acct.id, username: acct.username, qq_user_id: String::new() }, changed, prev))
         })
         .await
     }
