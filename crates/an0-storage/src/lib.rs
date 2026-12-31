@@ -12,10 +12,11 @@ pub use account_db::{
 };
 pub use an0_db::{
     AgentStepRow, AgentTaskRow, AgentTaskUpdate, An0Db, CheckpointRow, CreatedAtOffset,
-    DeliveryStateRow, GroupJoinRequestRow, GroupMemberJoinRow, GroupMessageRow, HistoryTurnInput,
-    HistoryTurnRow, LegacyMigrationOutcome, NewAgentTask, PendingActionRow, StorageError,
-    SummaryCacheRow, UserProfileRow, VectorSourceCount, VectorSourceCounts, beijing_today_str,
-    db_utc_timestamp, escape_like_pattern, migrate_legacy_database,
+    DeliveryStateRow, DirectMessageRow, GroupJoinRequestRow, GroupMemberAliasRow,
+    GroupMemberJoinRow, GroupMessageRow, HistoryTurnInput, HistoryTurnRow, LegacyMigrationOutcome,
+    NewAgentTask, OutboundForwardRow, PendingActionRow, StorageError, SummaryCacheRow,
+    UserProfileRow, VectorSourceCount, VectorSourceCounts, beijing_today_str, db_utc_timestamp,
+    escape_like_pattern, migrate_legacy_database,
 };
 pub use crypto::{
     PasswordKdf, digest_mobile_secret, generate_base64url_secret, generate_invite_code,

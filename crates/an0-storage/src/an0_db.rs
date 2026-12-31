@@ -149,6 +149,46 @@ pub struct HistoryTurnRow {
     pub date_str: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirectMessageRow {
+    pub id: i64,
+    pub user_id: String,
+    pub group_id: Option<String>,
+    pub scope_type: String,
+    pub message_id: String,
+    pub seq: Option<i64>,
+    pub nickname: String,
+    pub normalized_text: String,
+    pub image_meta: Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutboundForwardRow {
+    pub id: i64,
+    pub group_id: String,
+    pub message_id: String,
+    pub nodes_json: String,
+    pub normalized_text: String,
+    pub image_meta: Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupMemberAliasRow {
+    pub id: i64,
+    pub group_id: String,
+    pub target_user_id: String,
+    pub alias: String,
+    pub source_user_id: String,
+    pub source_nickname: String,
+    pub note: String,
+    pub is_joke: bool,
+    pub confidence: f64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryStateRow {
     pub delivery_key: String,
@@ -1777,6 +1817,331 @@ impl An0Db {
                 .collect::<Result<Vec<_>, _>>()?;
             rows.reverse();
             Ok(rows)
+        })
+        .await
+    }
+
+    // ---- M3: Channel Direct Logs, Outbound Forwards, Aliases, Join Requests & Resets ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_direct_message_log(
+        &self,
+        user_id: &str,
+        group_id: Option<&str>,
+        scope_type: &str,
+        message_id: &str,
+        seq: Option<i64>,
+        nickname: &str,
+        normalized_text: &str,
+        image_meta: &Value,
+    ) -> Result<(), StorageError> {
+        let uid = user_id.to_string();
+        let gid = group_id.map(ToString::to_string);
+        let stype = scope_type.to_string();
+        let mid = message_id.to_string();
+        let nick = nickname.to_string();
+        let text = normalized_text.to_string();
+        let imeta = serde_json::to_string(image_meta)?;
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO direct_message_logs
+                 (user_id, group_id, scope_type, message_id, seq, nickname, normalized_text, image_meta, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![uid, gid, stype, mid, seq, nick, text, imeta, db_utc_timestamp()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn save_outbound_forward_message(
+        &self,
+        group_id: &str,
+        message_id: &str,
+        nodes_json: &str,
+        normalized_text: &str,
+        image_meta: &Value,
+    ) -> Result<(), StorageError> {
+        let gid = group_id.to_string();
+        let mid = message_id.to_string();
+        let nodes = nodes_json.to_string();
+        let text = normalized_text.to_string();
+        let imeta = serde_json::to_string(image_meta)?;
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO outbound_forward_messages
+                 (group_id, message_id, nodes_json, normalized_text, image_meta, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![gid, mid, nodes, text, imeta, db_utc_timestamp()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_outbound_forward_message(
+        &self,
+        group_id: &str,
+        message_id: &str,
+    ) -> Result<Option<OutboundForwardRow>, StorageError> {
+        let gid = group_id.to_string();
+        let mid = message_id.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, group_id, message_id, nodes_json, normalized_text, COALESCE(image_meta, '[]'), COALESCE(created_at, '')
+                 FROM outbound_forward_messages WHERE group_id = ?1 AND message_id = ?2",
+                params![gid, mid],
+                |r| {
+                    let imeta_raw: String = r.get(5)?;
+                    Ok(OutboundForwardRow {
+                        id: r.get(0)?,
+                        group_id: r.get(1)?,
+                        message_id: r.get(2)?,
+                        nodes_json: r.get(3)?,
+                        normalized_text: r.get(4)?,
+                        image_meta: serde_json::from_str(&imeta_raw)
+                            .unwrap_or_else(|_| Value::Array(Vec::new())),
+                        created_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_group_member_alias(
+        &self,
+        group_id: &str,
+        target_user_id: &str,
+        alias: &str,
+        source_user_id: &str,
+        source_nickname: &str,
+        note: &str,
+        is_joke: bool,
+        confidence: f64,
+    ) -> Result<(), StorageError> {
+        let gid = group_id.to_string();
+        let tid = target_user_id.to_string();
+        let al = alias.to_string();
+        let suid = source_user_id.to_string();
+        let snick = source_nickname.to_string();
+        let n = note.to_string();
+        self.with_conn(move |conn| {
+            let now = db_utc_timestamp();
+            conn.execute(
+                "INSERT INTO group_member_aliases
+                 (group_id, target_user_id, alias, source_user_id, source_nickname, note, is_joke, confidence, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+                 ON CONFLICT(group_id, target_user_id, alias) DO UPDATE SET
+                   source_user_id = excluded.source_user_id,
+                   source_nickname = excluded.source_nickname,
+                   note = excluded.note,
+                   is_joke = excluded.is_joke,
+                   confidence = MAX(group_member_aliases.confidence, excluded.confidence),
+                   updated_at = excluded.updated_at",
+                params![gid, tid, al, suid, snick, n, i64::from(is_joke), confidence, now],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_group_member_aliases(
+        &self,
+        group_id: &str,
+        target_user_ids: &[String],
+        limit: usize,
+    ) -> Result<Vec<GroupMemberAliasRow>, StorageError> {
+        let gid = group_id.to_string();
+        let tids = target_user_ids.to_vec();
+        let lim = limit.clamp(1, 200) as i64;
+        self.with_conn(move |conn| {
+            let mut sql = String::from(
+                "SELECT id, group_id, target_user_id, alias, COALESCE(source_user_id, ''),
+                        COALESCE(source_nickname, ''), COALESCE(note, ''), COALESCE(is_joke, 0),
+                        COALESCE(confidence, 0.5), COALESCE(created_at, ''), COALESCE(updated_at, '')
+                 FROM group_member_aliases WHERE group_id = ?",
+            );
+            let mut binds: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(gid)];
+            if !tids.is_empty() {
+                let placeholders: Vec<&str> = tids.iter().map(|_| "?").collect();
+                sql.push_str(&format!(" AND target_user_id IN ({})", placeholders.join(",")));
+                for t in tids {
+                    binds.push(rusqlite::types::Value::Text(t));
+                }
+            }
+            sql.push_str(" ORDER BY updated_at DESC, id DESC LIMIT ?");
+            binds.push(rusqlite::types::Value::Integer(lim));
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(binds), |r| {
+                    Ok(GroupMemberAliasRow {
+                        id: r.get(0)?,
+                        group_id: r.get(1)?,
+                        target_user_id: r.get(2)?,
+                        alias: r.get(3)?,
+                        source_user_id: r.get(4)?,
+                        source_nickname: r.get(5)?,
+                        note: r.get(6)?,
+                        is_joke: r.get::<_, i64>(7)? != 0,
+                        confidence: r.get(8)?,
+                        created_at: r.get(9)?,
+                        updated_at: r.get(10)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn delete_group_member_alias(
+        &self,
+        group_id: &str,
+        target_user_id: &str,
+        alias: Option<&str>,
+    ) -> Result<usize, StorageError> {
+        let gid = group_id.to_string();
+        let tid = target_user_id.to_string();
+        let al = alias.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            let changed = if let Some(a) = al {
+                conn.execute(
+                    "DELETE FROM group_member_aliases WHERE group_id = ?1 AND target_user_id = ?2 AND alias = ?3",
+                    params![gid, tid, a],
+                )?
+            } else {
+                conn.execute(
+                    "DELETE FROM group_member_aliases WHERE group_id = ?1 AND target_user_id = ?2",
+                    params![gid, tid],
+                )?
+            };
+            Ok(changed)
+        })
+        .await
+    }
+
+    pub async fn get_group_join_requests(
+        &self,
+        group_id: Option<&str>,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<GroupJoinRequestRow>, StorageError> {
+        let gid = group_id.map(ToString::to_string);
+        let lim = limit.clamp(1, 200) as i64;
+        self.with_conn(move |conn| {
+            conn.execute("DELETE FROM group_join_requests WHERE expires_at <= ?1", params![now_ms])?;
+            let (sql, binds): (&str, Vec<rusqlite::types::Value>) = if let Some(g) = gid {
+                (
+                    "SELECT group_id, user_id, flag, sub_type, source, comment, nickname, created_at, expires_at
+                     FROM group_join_requests WHERE group_id = ?1 AND expires_at > ?2
+                     ORDER BY created_at DESC LIMIT ?3",
+                    vec![g.into(), now_ms.into(), lim.into()],
+                )
+            } else {
+                (
+                    "SELECT group_id, user_id, flag, sub_type, source, comment, nickname, created_at, expires_at
+                     FROM group_join_requests WHERE expires_at > ?1
+                     ORDER BY created_at DESC LIMIT ?2",
+                    vec![now_ms.into(), lim.into()],
+                )
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(binds), |r| {
+                    Ok(GroupJoinRequestRow {
+                        group_id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        flag: r.get(2)?,
+                        sub_type: r.get(3)?,
+                        source: r.get(4)?,
+                        comment: r.get(5)?,
+                        nickname: r.get(6)?,
+                        created_at: r.get(7)?,
+                        expires_at: r.get(8)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn delete_group_join_request(&self, flag: &str) -> Result<usize, StorageError> {
+        let fl = flag.to_string();
+        self.with_conn(move |conn| {
+            let changed = conn.execute("DELETE FROM group_join_requests WHERE flag = ?1", params![fl])?;
+            Ok(changed)
+        })
+        .await
+    }
+
+    pub async fn get_group_member_joins(
+        &self,
+        group_id: &str,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<GroupMemberJoinRow>, StorageError> {
+        let gid = group_id.to_string();
+        let lim = limit.clamp(1, 500) as i64;
+        self.with_conn(move |conn| {
+            conn.execute("DELETE FROM group_member_joins WHERE expires_at <= ?1", params![now_ms])?;
+            let mut stmt = conn.prepare(
+                "SELECT group_id, user_id, operator_id, nickname, join_time_ms, expires_at
+                 FROM group_member_joins
+                 WHERE group_id = ?1 AND expires_at > ?2
+                 ORDER BY join_time_ms DESC LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map(params![gid, now_ms, lim], |r| {
+                    Ok(GroupMemberJoinRow {
+                        group_id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        operator_id: r.get(2)?,
+                        nickname: r.get(3)?,
+                        join_time_ms: r.get(4)?,
+                        expires_at: r.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn update_group_message_image_summary(
+        &self,
+        group_id: &str,
+        message_id: &str,
+        image_summary: &str,
+    ) -> Result<bool, StorageError> {
+        let gid = group_id.to_string();
+        let mid = message_id.to_string();
+        let summary = image_summary.to_string();
+        self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "UPDATE group_message_logs SET image_summary = ?1 WHERE group_id = ?2 AND message_id = ?3",
+                params![summary, gid, mid],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn clear_user_memory(&self, user_id: &str) -> Result<usize, StorageError> {
+        let uid = user_id.to_string();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let h = tx.execute("DELETE FROM user_histories WHERE user_id = ?1", params![uid])?;
+            tx.execute("DELETE FROM memory_checkpoints WHERE user_id = ?1", params![uid])?;
+            tx.execute("DELETE FROM summary_cache WHERE user_id = ?1", params![uid])?;
+            tx.execute("DELETE FROM user_profiles WHERE user_id = ?1", params![uid])?;
+            tx.execute("DELETE FROM auto_summary_counters WHERE user_id = ?1", params![uid])?;
+            tx.commit()?;
+            Ok(h)
         })
         .await
     }

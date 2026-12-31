@@ -11,6 +11,9 @@ members = [
     "crates/an0-tools",
     "crates/an0-agent",
     "crates/an0-mobile-ws",
+    "crates/an0-channel",
+    "crates/an0-plugin-napcat",
+    "crates/an0-plugin-qq-official",
     "crates/an0-server",
 ]
 
@@ -31,6 +34,9 @@ an0-llm = { path = "crates/an0-llm" }
 an0-tools = { path = "crates/an0-tools" }
 an0-agent = { path = "crates/an0-agent" }
 an0-mobile-ws = { path = "crates/an0-mobile-ws" }
+an0-channel = { path = "crates/an0-channel" }
+an0-plugin-napcat = { path = "crates/an0-plugin-napcat" }
+an0-plugin-qq-official = { path = "crates/an0-plugin-qq-official" }
 
 arc-swap = "1"
 async-compression = { version = "0.4", features = ["tokio", "gzip", "brotli", "zlib", "deflate"] }
@@ -41,6 +47,7 @@ bitflags = { version = "2", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 dashmap = "6"
+ed25519-dalek = "2"
 encoding_rs = "0.8"
 futures-util = "0.3"
 gif = "0.13"
@@ -70,6 +77,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 subtle = "2"
 sysinfo = "0.40"
+tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 tokenizers = "1"

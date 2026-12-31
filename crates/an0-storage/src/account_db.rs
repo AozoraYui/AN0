@@ -1602,6 +1602,318 @@ impl AccountStore {
         .await
     }
 
+    pub async fn create_official_identity_token(
+        &self,
+        qq_user_id: &str,
+        now_ms: i64,
+    ) -> Result<(String, i64), AccountError> {
+        let qq = validate_qq(qq_user_id)
+            .ok_or_else(|| AccountError::coded("invalid_qq", "QQ 号格式无效"))?;
+        self.run_db(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM qq_official_identity_tokens WHERE qq_user_id = ?1 OR expires_at <= ?2",
+                params![qq, now_ms],
+            )?;
+            let token = generate_base64url_secret(24);
+            let expires_at = now_ms + PAIRING_TTL_MS;
+            tx.execute(
+                "INSERT INTO qq_official_identity_tokens (token_hash, qq_user_id, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![digest_mobile_secret(&token), qq, now_ms, expires_at],
+            )?;
+            tx.commit()?;
+            Ok((token, expires_at))
+        })
+        .await
+    }
+
+    pub async fn bind_official_open_id(
+        &self,
+        bot_id: &str,
+        open_id: &str,
+        token: &str,
+        now_ms: i64,
+    ) -> Result<String, AccountError> {
+        let bid = bot_id.trim().to_string();
+        let oid = open_id.trim().to_string();
+        let tok = token.trim();
+        if bid.is_empty() || oid.is_empty() || tok.len() != 32 {
+            return Err(AccountError::coded("invalid_pairing_token", "绑定码格式无效"));
+        }
+        let hash = digest_mobile_secret(tok);
+        self.run_db(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row = tx
+                .query_row(
+                    "SELECT qq_user_id, expires_at, used_at FROM qq_official_identity_tokens WHERE token_hash = ?1",
+                    params![hash],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?)),
+                )
+                .optional()?;
+            let Some((qq, exp, used)) = row else {
+                return Err(AccountError::coded("invalid_pairing_token", "绑定码无效或已过期"));
+            };
+            if used.is_some() || exp <= now_ms {
+                return Err(AccountError::coded("invalid_pairing_token", "绑定码无效或已过期"));
+            }
+            tx.execute(
+                "UPDATE qq_official_identity_tokens SET used_at = ?1 WHERE token_hash = ?2",
+                params![now_ms, hash],
+            )?;
+            tx.execute(
+                "DELETE FROM qq_official_identity_links WHERE bot_id = ?1 AND (open_id = ?2 OR qq_user_id = ?3)",
+                params![bid, oid, qq],
+            )?;
+            tx.execute(
+                "INSERT INTO qq_official_identity_links (bot_id, open_id, qq_user_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![bid, oid, qq, now_ms],
+            )?;
+            tx.execute(
+                "DELETE FROM qq_official_identity_requests WHERE bot_id = ?1 AND (open_id = ?2 OR qq_user_id = ?3)",
+                params![bid, oid, qq],
+            )?;
+            tx.commit()?;
+            Ok(qq)
+        })
+        .await
+    }
+
+    pub async fn unbind_official_open_id(
+        &self,
+        bot_id: &str,
+        open_id: &str,
+    ) -> Result<bool, AccountError> {
+        let bid = bot_id.trim().to_string();
+        let oid = open_id.trim().to_string();
+        self.run_db(move |conn| {
+            let changed = conn.execute(
+                "DELETE FROM qq_official_identity_links WHERE bot_id = ?1 AND open_id = ?2",
+                params![bid, oid],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn unbind_official_identity_by_qq(&self, qq_user_id: &str) -> Result<bool, AccountError> {
+        let qq = validate_qq(qq_user_id)
+            .ok_or_else(|| AccountError::coded("invalid_qq", "QQ 号格式无效"))?;
+        self.run_db(move |conn| {
+            let changed = conn.execute(
+                "DELETE FROM qq_official_identity_links WHERE qq_user_id = ?1",
+                params![qq],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn list_pending_official_identity_requests(
+        &self,
+        limit: usize,
+        offset: usize,
+        now_ms: i64,
+    ) -> Result<(Vec<OfficialIdentityRequest>, bool), AccountError> {
+        let lim = limit.clamp(1, 50) as i64;
+        let off = offset as i64;
+        self.run_db(move |conn| {
+            conn.execute(
+                "DELETE FROM qq_official_identity_requests WHERE expires_at <= ?1",
+                params![now_ms],
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT request_id, bot_id, open_id, qq_user_id, created_at, expires_at
+                 FROM qq_official_identity_requests
+                 WHERE expires_at > ?1
+                 ORDER BY created_at ASC LIMIT ?2 OFFSET ?3",
+            )?;
+            let mut rows = stmt
+                .query_map(params![now_ms, lim + 1, off], |r| {
+                    Ok(OfficialIdentityRequest {
+                        request_id: r.get(0)?,
+                        bot_id: r.get(1)?,
+                        open_id: r.get(2)?,
+                        qq_user_id: r.get(3)?,
+                        created_at: r.get(4)?,
+                        expires_at: r.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let has_more = rows.len() > lim as usize;
+            rows.truncate(lim as usize);
+            Ok((rows, has_more))
+        })
+        .await
+    }
+
+    pub async fn approve_official_identity_request(
+        &self,
+        request_id: &str,
+        expected_qq: &str,
+        now_ms: i64,
+    ) -> Result<(OfficialIdentityRequest, bool), AccountError> {
+        let rid = request_id.trim().to_ascii_lowercase();
+        let qq = validate_qq(expected_qq)
+            .ok_or_else(|| AccountError::coded("invalid_qq", "QQ 号格式无效"))?;
+        self.run_db(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row = tx
+                .query_row(
+                    "SELECT request_id, bot_id, open_id, qq_user_id, created_at, expires_at
+                     FROM qq_official_identity_requests WHERE request_id = ?1",
+                    params![rid],
+                    |r| {
+                        Ok(OfficialIdentityRequest {
+                            request_id: r.get(0)?,
+                            bot_id: r.get(1)?,
+                            open_id: r.get(2)?,
+                            qq_user_id: r.get(3)?,
+                            created_at: r.get(4)?,
+                            expires_at: r.get(5)?,
+                        })
+                    },
+                )
+                .optional()?;
+            let Some(req) = row else {
+                return Err(AccountError::coded("request_not_found", "未找到该绑定申请"));
+            };
+            if req.expires_at <= now_ms {
+                tx.execute(
+                    "DELETE FROM qq_official_identity_requests WHERE request_id = ?1",
+                    params![rid],
+                )?;
+                tx.commit()?;
+                return Ok((req, true));
+            }
+            if req.qq_user_id != qq {
+                return Err(AccountError::coded(
+                    "qq_mismatch",
+                    "输入的 QQ 号与该申请记录不一致，已拒绝批准",
+                ));
+            }
+            tx.execute(
+                "DELETE FROM qq_official_identity_links WHERE bot_id = ?1 AND (open_id = ?2 OR qq_user_id = ?3)",
+                params![req.bot_id, req.open_id, req.qq_user_id],
+            )?;
+            tx.execute(
+                "INSERT INTO qq_official_identity_links (bot_id, open_id, qq_user_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![req.bot_id, req.open_id, req.qq_user_id, now_ms],
+            )?;
+            tx.execute(
+                "DELETE FROM qq_official_identity_requests WHERE request_id = ?1",
+                params![rid],
+            )?;
+            tx.commit()?;
+            Ok((req, false))
+        })
+        .await
+    }
+
+    pub async fn reject_official_identity_request(
+        &self,
+        request_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, AccountError> {
+        let rid = request_id.trim().to_ascii_lowercase();
+        self.run_db(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let exp: Option<i64> = tx
+                .query_row(
+                    "SELECT expires_at FROM qq_official_identity_requests WHERE request_id = ?1",
+                    params![rid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(expires_at) = exp else {
+                return Err(AccountError::coded("request_not_found", "未找到该绑定申请"));
+            };
+            tx.execute(
+                "DELETE FROM qq_official_identity_requests WHERE request_id = ?1",
+                params![rid],
+            )?;
+            tx.commit()?;
+            Ok(expires_at <= now_ms)
+        })
+        .await
+    }
+
+    pub async fn get_account_for_qq(&self, qq_user_id: &str) -> Result<Option<AccountRecord>, AccountError> {
+        let Some(qq) = validate_qq(qq_user_id) else {
+            return Ok(None);
+        };
+        self.run_db(move |conn| {
+            conn.query_row(
+                "SELECT a.account_id, a.username, l.qq_user_id
+                 FROM mobile_qq_links l
+                 JOIN mobile_accounts a ON a.account_id = l.account_id
+                 WHERE l.qq_user_id = ?1 AND a.disabled_at IS NULL",
+                params![qq],
+                |r| {
+                    Ok(AccountRecord {
+                        id: r.get(0)?,
+                        username: r.get(1)?,
+                        qq_user_id: r.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(AccountError::from)
+        })
+        .await
+    }
+
+    pub async fn unbind_qq_by_admin(
+        &self,
+        qq_user_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<AccountRecord>, AccountError> {
+        let qq = validate_qq(qq_user_id)
+            .ok_or_else(|| AccountError::coded("invalid_qq", "QQ 号格式无效"))?;
+        self.run_db(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let acct = tx
+                .query_row(
+                    "SELECT a.account_id, a.username, l.qq_user_id
+                     FROM mobile_qq_links l
+                     JOIN mobile_accounts a ON a.account_id = l.account_id
+                     WHERE l.qq_user_id = ?1 AND a.disabled_at IS NULL",
+                    params![qq],
+                    |r| {
+                        Ok(AccountRecord {
+                            id: r.get(0)?,
+                            username: r.get(1)?,
+                            qq_user_id: r.get(2)?,
+                        })
+                    },
+                )
+                .optional()?;
+            tx.execute(
+                "DELETE FROM mobile_qq_pairing_tokens WHERE qq_user_id = ?1",
+                params![qq],
+            )?;
+            tx.execute(
+                "DELETE FROM mobile_qq_bind_challenges WHERE qq_user_id = ?1",
+                params![qq],
+            )?;
+            if let Some(ref a) = acct {
+                tx.execute(
+                    "DELETE FROM mobile_qq_links WHERE account_id = ?1",
+                    params![a.id],
+                )?;
+                tx.execute(
+                    "UPDATE mobile_account_sessions SET revoked_at = ?1 WHERE account_id = ?2 AND revoked_at IS NULL",
+                    params![now_ms, a.id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(acct)
+        })
+        .await
+    }
+
     pub async fn list_accounts(&self, limit: usize) -> Result<Vec<AdminAccountRow>, AccountError> {
         let cap = limit.clamp(1, 200) as i64;
         self.run_db(move |conn| {

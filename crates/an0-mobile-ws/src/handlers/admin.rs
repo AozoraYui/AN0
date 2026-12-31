@@ -279,6 +279,45 @@ fn persist_mobile_ws_yaml_field(
     Ok(())
 }
 
+/// Removes an admin account ID from both live state and `mobile_ws.yaml`, revoking its sessions.
+pub fn remove_admin_account(server: &ServerInner, account_id: &str) -> Result<bool, String> {
+    let norm = account_id.trim().to_ascii_lowercase();
+    let (removed, next_admins) = {
+        let mut set = server
+            .admin_account_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let removed = set.remove(&norm);
+        let mut v: Vec<String> = set.iter().cloned().collect();
+        v.sort();
+        (removed, v)
+    };
+    if !removed {
+        return Ok(false);
+    }
+    if let Err(err) = persist_mobile_ws_yaml_field(server, |map| {
+        map.insert(
+            serde_yaml_ng::Value::String("admin_account_ids".into()),
+            serde_yaml_ng::Value::Sequence(
+                next_admins
+                    .iter()
+                    .cloned()
+                    .map(serde_yaml_ng::Value::String)
+                    .collect(),
+            ),
+        );
+    }) {
+        server
+            .admin_account_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(norm);
+        return Err(format!("写入 mobile_ws.yaml 失败: {err}"));
+    }
+    server.invalidate_sessions(Some(&norm), None, None, false);
+    Ok(true)
+}
+
 pub async fn handle_admin_frame(
     server: &Arc<ServerInner>,
     conn: &Arc<ConnState>,

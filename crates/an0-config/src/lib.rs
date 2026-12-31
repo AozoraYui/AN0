@@ -1,9 +1,13 @@
+pub mod channels;
 pub mod files;
 pub mod mobile_ws;
 pub mod models;
 pub mod paths;
 pub mod store;
 
+pub use channels::{
+    ChannelGatewayConfig, ChannelsConfig, NapCatInstanceConfig, QqOfficialInstanceConfig,
+};
 pub use files::{
     AccessControlConfig, AccessControlMode, AiNameConfig, AiPromptConfig, DrawPreset,
     ModelStatusEntry, ModelStatusFile, ModelStatusMeta, PersonaTurn, ProviderStatusEntry,

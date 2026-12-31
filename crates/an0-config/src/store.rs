@@ -7,6 +7,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use thiserror::Error;
 
+use crate::channels::ChannelsConfig;
 use crate::files::{
     AccessControlConfig, AiNameConfig, AiPromptConfig, DrawPreset, ModelStatusFile,
     TrustedGroupsConfig, atomic_write_string,
@@ -19,6 +20,7 @@ const TEMPLATE_FILES: &[&str] = &[
     "access_control.yaml",
     "ai_name.yaml",
     "ai_prompt.yaml",
+    "channels.yaml",
     "disabled_models.json",
     "draw_presets.yaml",
     "mobile_ws.yaml",
@@ -49,6 +51,7 @@ pub struct AppConfig {
     pub draw_presets: Vec<DrawPreset>,
     pub access_control: AccessControlConfig,
     pub trusted_groups: TrustedGroupsConfig,
+    pub channels: ChannelsConfig,
     pub disabled_models: HashSet<String>,
     pub model_status: ModelStatusFile,
 }
@@ -79,6 +82,7 @@ impl AppConfig {
         let trusted_groups: TrustedGroupsConfig =
             read_yaml_or_default::<TrustedGroupsConfig>(&paths.config_file("trusted_groups.yaml"))?
                 .normalized();
+        let channels: ChannelsConfig = read_yaml_or_default(&paths.config_file("channels.yaml"))?;
 
         let disabled_vec: Vec<String> =
             read_json_or_default(&paths.config_file("disabled_models.json"))?;
@@ -117,6 +121,7 @@ impl AppConfig {
             draw_presets,
             access_control,
             trusted_groups,
+            channels,
             disabled_models,
             model_status,
         })

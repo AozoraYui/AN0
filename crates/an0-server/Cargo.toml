@@ -17,12 +17,17 @@ path = "src/bin/an0_test_fixture.rs"
 
 [dependencies]
 an0-agent.workspace = true
+an0-channel.workspace = true
 an0-config.workspace = true
 an0-llm.workspace = true
 an0-mobile-ws.workspace = true
+an0-net.workspace = true
 an0-observability.workspace = true
+an0-plugin-napcat.workspace = true
+an0-plugin-qq-official.workspace = true
 an0-protocol.workspace = true
 an0-storage.workspace = true
+an0-tools.workspace = true
 an0-vector.workspace = true
 async-trait.workspace = true
 chrono.workspace = true

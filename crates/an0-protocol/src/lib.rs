@@ -6,9 +6,9 @@ pub mod security;
 pub mod sync;
 
 pub use channel::{
-    ChannelCapabilities, ChannelEvent, ChannelRegistration, DeliveryErrorKind, MessageSegment,
-    OutboundMessage, PlatformSource, PluginRpcError, PluginRpcNotification, PluginRpcRequest,
-    PluginRpcResponse,
+    ChannelCapabilities, ChannelEvent, ChannelRegistration, DeliveryErrorKind, ForwardNode,
+    MessageSegment, OutboundMessage, PlatformSource, PluginRpcError, PluginRpcNotification,
+    PluginRpcRequest, PluginRpcResponse,
 };
 pub use constants::*;
 pub use frames::{

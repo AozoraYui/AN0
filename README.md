@@ -7,7 +7,7 @@
 
 - **算力与状态中心（`an0-server`）**：单个 Rust 二进制统一承载账号与会话、身份映射、SQLite 记忆、模型调用与容灾、Agent 与工具。不再依赖云崽、Node.js、Redis 或 Python 虚拟环境。
 - **分布式 I/O 终端（[AN0-APP](http://192.168.2.194:3001/AozoraYui/AN0-APP)）**：Android 客户端是首要终端，通过 Mobile WebSocket v3 协议接入；现有 `v0.8.14` 客户端**无需任何改动**即可直连 Rust 后端。
-- **渠道插件（规划中）**：QQ 以插件形式接入——核心提供 `ChannelPlugin` 网关，安装并配置 `an0-plugin-napcat`（OneBot 11）或 `an0-plugin-qq-official`（QQ 官方 Bot）后即插即用。
+- **渠道插件（已内置标准网关与 QQ 双适配器）**：QQ 以即插即用插件形式接入——核心提供 `ChannelPlugin` Gateway（`0o600` Unix Socket / 回环 WS JSON-RPC 2.0），支持同进程或独立守护进程运行 `an0-plugin-napcat`（OneBot 11 正/反向 WS + 20 个 QQ 专属工具）与 `an0-plugin-qq-official`（QQ 官方 Bot WS/Webhook + OpenAPI v2），与移动端完全隔离。
 
 ## 进度
 
@@ -16,7 +16,7 @@
 | **M0** | 工程骨架：配置、日志、协议类型、`an0.db` / `account.db` 双库兼容 | ✅ 完成 |
 | **M1** | LLM 网关、Mobile WS v3 服务端、独立主程序；AN0-APP 零改动直连 | ✅ 完成（实机冒烟待确认） |
 | **M2** | 纯 Rust 向量检索（本地 ONNX / 云端 API 双模）、联网工具、17 个核心工具、Agent 引擎、定时总结 | ✅ 完成（实机灰度待确认） |
-| **M3** | `ChannelPlugin` 网关 + NapCat / QQ 官方 Bot 适配器，替换云崽 | ⏳ 待开始 |
+| **M3** | `ChannelPlugin` 网关 + NapCat（OneBot 11 & 20 QQ 工具）+ QQ 官方 Bot 适配器 | ✅ 完成（实机联调待确认） |
 | **M4** | 多终端协同、移动端文件 I/O、systemd 部署、清理旧 JS | ⏳ 待开始 |
 
 > 重构期间（M0–M3）仓库根目录同时保留旧版 JS 源码，用于行为对照与回归验证，M3 验收后清理。
@@ -36,9 +36,13 @@ crates/
   an0-tools/               # ToolRegistry + 17 个核心工具（原生 ripgrep/sysinfo/symlink 沙箱/tmux/绘图）+ 9 Skills
   an0-agent/               # Agent 状态机、5 层意图与授权门控、交互审批、自动 verify 门控、北京时区定时总结
   an0-mobile-ws/           # Mobile WS v3 服务端（鉴权、限流、心跳、全部 45 上行 / 63 下行帧、并行向量与 Agent 接入）
-  an0-server/              # 独立主程序（含向量初始化与定时总结）+ an0-test-fixture（AN0-APP 联调夹具）
-config_template/           # 默认配置模板（首次启动自动复制到 config/）
-skills/                    # 9 个标准 Skill 引导文件（统一接入移动端与后续渠道）
+  an0-channel/             # ChannelPlugin SPI、UDS/WS JSON-RPC 2.0 网关、统一入站管道、畅聊、指令路由与幂等出站投递
+  an0-plugin-napcat/       # OneBot 11 正/反向 WS 适配器、本地 QQ 表情解析、20 个 QQ 专属工具 + 独立守护进程二进制
+  an0-plugin-qq-official/  # QQ 开放平台 OAuth2/WS/Webhook（Ed25519 验签）、msg_seq 被动计数、富媒体上传 + 独立守护进程二进制
+  an0-server/              # 独立主程序（移动端 + 渠道网关 + 向量 + 定时总结）+ an0-test-fixture（AN0-APP 联调夹具）
+config_template/           # 默认配置模板（首次启动自动复制到 config/，含 channels.yaml）
+data/qq_face_map.json      # 静态 QQ 表情映射表（零网络本地解析）
+skills/                    # 9 个标准 Skill 引导文件（统一覆盖移动端与 QQ 渠道 37 个注册工具）
 ```
 
 ## 构建与运行
@@ -57,6 +61,19 @@ cargo build --release --bin an0-server
 3. 公网访问通过同机 Nginx HTTPS/WSS 反代到该端口。
 
 服务提供 `/healthz` 与 `/readyz` 健康检查，收到 `SIGTERM` / `SIGINT` 时优雅停机。
+
+### 渠道插件接入（NapCat / QQ 官方 Bot）
+
+通过 `config/channels.yaml` 配置渠道插件，支持两种形态（均与移动端故障隔离）：
+
+- **同进程直连（极简部署）**：在 `config/channels.yaml` 的 `napcat` 或 `qq_official` 列表中将 `enabled: true` 并填入连接参数与鉴权密钥，`an0-server` 启动后自动挂载；
+- **独立守护进程（生产推荐）**：启用 `config/channels.yaml` 中的 `gateway`（`0o600` Unix Domain Socket 或带 Bearer Token 的回环 WS），再单独运行插件二进制，独立重启不中断移动端任务：
+
+```bash
+cargo build --release --bins
+./target/release/an0-plugin-napcat --help
+./target/release/an0-plugin-qq-official --help
+```
 
 ### 路径环境变量
 

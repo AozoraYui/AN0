@@ -5,16 +5,95 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use an0_agent::SummaryScheduler;
+use an0_channel::{
+    ChannelPlugin, ChannelPluginGateway, ChannelRouter, ChannelRouterDeps, MobileControlBridge,
+    RemoteToolBinder,
+};
 use an0_config::{ConfigStore, RuntimePaths};
 use an0_llm::{AiClient, LlmBackend};
+use an0_mobile_ws::state::{ServerInner, default_console_secret_writer};
 use an0_mobile_ws::{MobileWsOptions, MobileWsServer};
+use an0_net::{LocalBrowserConfig, LocalBrowserPool, WebFetchClient, WebSearchClient};
 use an0_observability::{
     LogLevel, LogQuery, PluginFileLogger, PluginFileLoggerOptions, beijing_date_str,
     install_plugin_tracing, parse_log_date, parse_log_records, read_log_file,
 };
-use an0_storage::{AccountStore, An0Db, HistoryMediaStore, StateStore, migrate_legacy_database};
+use an0_plugin_napcat::{
+    ChannelPluginOneBotBridge, NapCatPlugin, OneBotTransport, QqFaceMap, register_napcat_qq_tools,
+};
+use an0_plugin_qq_official::QqOfficialPlugin;
+use an0_protocol::{ChannelCapabilities, PlatformSource};
+use an0_storage::{
+    AccountRecord, AccountStore, An0Db, HistoryMediaStore, StateStore, migrate_legacy_database,
+};
+use an0_tools::build_core_tool_registry;
 use an0_vector::{VectorMemoryEngine, VectorStore};
 use chrono::Utc;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+struct ServerMobileBridge {
+    inner: Option<Arc<ServerInner>>,
+}
+
+impl MobileControlBridge for ServerMobileBridge {
+    fn notify_account_bound(&self, account: &AccountRecord) {
+        if let Some(ref srv) = self.inner {
+            srv.notify_account_bound(account, None);
+        }
+    }
+
+    fn invalidate_account_sessions(&self, account_id: &str) {
+        if let Some(ref srv) = self.inner {
+            srv.invalidate_sessions(Some(account_id), None, None, false);
+        }
+    }
+
+    fn status_summary(&self) -> Option<String> {
+        let srv = self.inner.as_ref()?;
+        let st = srv.status();
+        Some(format!(
+            "移动端协议 v{}；接入码版本 {}；注册{}；管理员 {} 个。\n连接 {}（已登录 {}）；对话任务 {}，待完成模型调用 {}。",
+            st.protocol,
+            st.access_key_version,
+            if st.registration_enabled { "开启" } else { "关闭" },
+            st.admin_accounts,
+            st.connections,
+            st.authenticated,
+            st.requests,
+            st.pending_model_calls,
+        ))
+    }
+
+    fn admin_account_ids(&self) -> Option<Vec<String>> {
+        let srv = self.inner.as_ref()?;
+        let mut ids: Vec<String> = srv
+            .admin_account_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        ids.sort();
+        Some(ids)
+    }
+
+    fn remove_admin_account(&self, account_id: &str) -> Result<bool, String> {
+        let Some(ref srv) = self.inner else {
+            return Err("移动端 WebSocket 服务未运行".into());
+        };
+        an0_mobile_ws::handlers::admin::remove_admin_account(srv, account_id)
+    }
+
+    fn write_console_secret(&self, label: &str, secret: &str) {
+        if let Some(ref srv) = self.inner {
+            (srv.secret_writer)(label, secret);
+        } else {
+            let writer = default_console_secret_writer();
+            writer(label, secret);
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -90,7 +169,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let db = Arc::new(An0Db::open(&main_db_path)?);
-    let _state_store = StateStore::new(Arc::clone(&db));
+    let state_store = Arc::new(StateStore::new(Arc::clone(&db)));
     let account_store = Arc::new(AccountStore::open(paths.account_db_file())?);
     let media_store = Arc::new(HistoryMediaStore::new(
         paths.pictures_dir(),
@@ -135,13 +214,13 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let mobile_server = if cfg.mobile_ws.enabled {
         let srv = MobileWsServer::start(
             Arc::clone(&config_store),
-            ai_client,
+            Arc::clone(&ai_client),
             Arc::clone(&account_store),
             Arc::clone(&db),
             Arc::clone(&media_store),
             MobileWsOptions {
                 enable_health_endpoints: true,
-                vector: vector_engine,
+                vector: vector_engine.clone(),
                 ..Default::default()
             },
         )
@@ -160,8 +239,155 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    // Plug-and-play ChannelPlugin Gateway & in-process QQ adapters (isolated from Mobile WS)
+    let channel_shutdown = CancellationToken::new();
+    let browser_pool = Arc::new(LocalBrowserPool::new(LocalBrowserConfig {
+        idle_close_ms: cfg.models.features.local_browser_idle_close_ms,
+        ..Default::default()
+    }));
+    let mobile_bridge: Arc<dyn MobileControlBridge> = Arc::new(ServerMobileBridge {
+        inner: mobile_server.as_ref().map(|s| Arc::clone(s.inner())),
+    });
+    let remote_tool_binder: RemoteToolBinder = Arc::new(|plugin, registry| {
+        if plugin.platform() == PlatformSource::QqOneBot
+            && plugin
+                .capabilities()
+                .contains(ChannelCapabilities::NUMERIC_QQ_VERIFIED)
+            && !registry.has("group_mute")
+        {
+            let bridge: Arc<dyn OneBotTransport> =
+                Arc::new(ChannelPluginOneBotBridge(Arc::clone(plugin)));
+            register_napcat_qq_tools(registry, bridge);
+        }
+    });
+    let channel_router = Arc::new(ChannelRouter::new(ChannelRouterDeps {
+        config_store: Arc::clone(&config_store),
+        db: Arc::clone(&db),
+        state: Arc::clone(&state_store),
+        account_store: Arc::clone(&account_store),
+        media_store: Arc::clone(&media_store),
+        llm: Arc::clone(&ai_client),
+        vector: vector_engine.clone(),
+        web_fetcher: Arc::new(WebFetchClient::new(browser_pool)),
+        web_search: Arc::new(WebSearchClient::new()),
+        tool_registry: build_core_tool_registry(),
+        mobile_bridge: Some(mobile_bridge),
+        remote_tool_binder: Some(remote_tool_binder),
+        shutdown_token: channel_shutdown.clone(),
+    }));
+
+    let channel_gateway = if cfg.channels.gateway.enabled {
+        match ChannelPluginGateway::start(&cfg.channels.gateway, Arc::clone(&channel_router)).await
+        {
+            Ok(gw) => {
+                let msg = format!(
+                    "[AN0] 渠道插件网关已启动: ws={:?}, uds={:?}",
+                    gw.ws_addr(),
+                    gw.uds_path()
+                );
+                println!("{msg}");
+                let _ = logger.log(LogLevel::Info, &msg);
+                Some(gw)
+            }
+            Err(err) => {
+                let _ = logger.log(
+                    LogLevel::Error,
+                    &format!("[AN0] 渠道插件网关启动失败（不影响移动端服务）: {err}"),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Start configured in-process NapCat & QQ Official Bot adapters
+    let (ch_ev_tx, mut ch_ev_rx) = mpsc::unbounded_channel();
+    let router_for_ev = Arc::clone(&channel_router);
+    let ev_stop = channel_shutdown.clone();
+    let ev_dispatch_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = ev_stop.cancelled() => break,
+                maybe = ch_ev_rx.recv() => {
+                    let Some(ev) = maybe else { break; };
+                    let r = Arc::clone(&router_for_ev);
+                    tokio::spawn(async move {
+                        r.handle_event(ev).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let face_map = Arc::new(QqFaceMap::load_from_file(
+        &paths.data_dir.join("qq_face_map.json"),
+    ));
+    for inst in cfg.channels.napcat.iter().filter(|i| i.enabled) {
+        match NapCatPlugin::start_from_config(
+            inst.clone(),
+            Arc::clone(&face_map),
+            ch_ev_tx.clone(),
+            channel_shutdown.child_token(),
+        )
+        .await
+        {
+            Ok(plugin) => {
+                let p: Arc<dyn ChannelPlugin> = Arc::new(plugin);
+                channel_router.register_plugin(p).await;
+                let _ = logger.log(
+                    LogLevel::Info,
+                    &format!(
+                        "[AN0] NapCat 插件已挂载: plugin_id={} bot_id={} mode={}",
+                        inst.plugin_id, inst.bot_id, inst.mode
+                    ),
+                );
+            }
+            Err(err) => {
+                let _ = logger.log(
+                    LogLevel::Warn,
+                    &format!("[AN0] NapCat 插件 {} 启动失败: {err}", inst.plugin_id),
+                );
+            }
+        }
+    }
+    for inst in cfg.channels.qq_official.iter().filter(|i| i.enabled) {
+        match QqOfficialPlugin::start_from_config(
+            inst.clone(),
+            ch_ev_tx.clone(),
+            channel_shutdown.child_token(),
+        )
+        .await
+        {
+            Ok(plugin) => {
+                let p: Arc<dyn ChannelPlugin> = Arc::new(plugin);
+                channel_router.register_plugin(p).await;
+                let _ = logger.log(
+                    LogLevel::Info,
+                    &format!(
+                        "[AN0] QQ 官方 Bot 插件已挂载: plugin_id={} bot_id={} mode={}",
+                        inst.plugin_id, inst.bot_id, inst.mode
+                    ),
+                );
+            }
+            Err(err) => {
+                let _ = logger.log(
+                    LogLevel::Warn,
+                    &format!("[AN0] QQ 官方 Bot 插件 {} 启动失败: {err}", inst.plugin_id),
+                );
+            }
+        }
+    }
+
     wait_for_shutdown_signal().await;
     let _ = logger.log(LogLevel::Info, "[AN0] 收到停止信号，正在优雅关闭...");
+    channel_shutdown.cancel();
+    drop(ch_ev_tx);
+    let _ = ev_dispatch_task.await;
+    channel_router.plugins().shutdown_all().await;
+    if let Some(gw) = channel_gateway {
+        gw.shutdown().await;
+    }
     scheduler.stop().await;
     if let Some(srv) = mobile_server {
         srv.shutdown().await;
