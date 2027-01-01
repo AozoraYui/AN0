@@ -155,6 +155,7 @@ shell_exec_max_timeout_ms: 5000
         paths: paths.clone(),
         config,
         db,
+        event_bus: None,
         llm: Arc::new(MockLlm::new(llm_reply)),
         vector: Some(vector),
         web_fetcher,
@@ -200,8 +201,8 @@ shell_exec_max_timeout_ms: 5000
 async fn redline_1_tool_scope_and_mobile_admin_delegation_enforced() {
     let (_dir, mut ctx) = make_test_env("ok");
     let reg = build_core_tool_registry();
-    assert_eq!(reg.tool_names().len(), 17);
-    assert_eq!(MOBILE_ADMIN_DELEGATED_TOOLS.len(), 11);
+    assert_eq!(reg.tool_names().len(), 18);
+    assert_eq!(MOBILE_ADMIN_DELEGATED_TOOLS.len(), 12);
 
     // Layer 3 Redline #1: even master cannot execute a tool outside authorized_tool_names when enforce_tool_scope=true
     ctx.enforce_tool_scope = true;
@@ -485,7 +486,7 @@ async fn user_profile_update_and_real_skill_catalog_integrity() {
     let stored = ctx.db.get_user_profile("u_test").await.unwrap().unwrap();
     assert!(stored.contains("由依"));
 
-    // Verify all 9 real SKILL.md files in the repo!
+    // Verify all 10 real SKILL.md files in the repo!
     let repo_skills_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -494,7 +495,7 @@ async fn user_profile_update_and_real_skill_catalog_integrity() {
         .join("skills");
     let catalog = SkillCatalog::new(repo_skills_dir);
     let loaded = catalog.load(true);
-    assert_eq!(loaded.len(), 9, "expected all 9 skills/*/SKILL.md to load");
+    assert_eq!(loaded.len(), 10, "expected all 10 skills/*/SKILL.md to load");
 
     let known: HashSet<&str> = ALL_KNOWN_SKILL_TOOLS.iter().copied().collect();
     let report = verify_skill_catalog_integrity(&loaded, &known, CORE_TOOL_NAMES);
@@ -515,4 +516,50 @@ async fn user_profile_update_and_real_skill_catalog_integrity() {
     let guidance = format_skill_guidance(&web_skills, None);
     assert!(guidance.chars().count() <= 12_000);
     assert!(guidance.contains("web-research"));
+}
+
+#[tokio::test]
+async fn system_events_query_tool_and_non_admin_isolation() {
+    let (_dir, mut ctx) = make_test_env("ok");
+    let bus = an0_storage::SystemEventBus::open_in_memory().unwrap();
+    bus.emit(
+        an0_storage::NewSystemEvent::new(
+            an0_storage::EventCategory::LlmFailover,
+            an0_storage::EventSeverity::Warn,
+            "an0-llm",
+            "qianye/gemini-3.8-flash 配额耗尽冷却 300s",
+        )
+        .with_dedup_key("llm:quota:test"),
+    );
+    bus.emit(an0_storage::NewSystemEvent::new(
+        an0_storage::EventCategory::Auth,
+        an0_storage::EventSeverity::Info,
+        "mobile_ws",
+        "aozorayui 密码登录成功",
+    ));
+    ctx.event_bus = Some(bus);
+
+    let reg = build_core_tool_registry();
+    let res = reg
+        .execute(
+            "system_events_query",
+            json!({ "category": "llm_failover", "min_severity": "warn", "limit": 10 }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(res.protocol.ok);
+    assert!(res.protocol.verified);
+    let events = res.protocol.facts["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(events[0]["summary"].as_str().unwrap().contains("gemini-3.8-flash"));
+
+    // Non-admin mobile user must be blocked from Master tool `system_events_query`
+    ctx.is_master = false;
+    ctx.mobile_admin = false;
+    let denied = reg
+        .execute("system_events_query", json!({}), &ctx)
+        .await
+        .unwrap();
+    assert!(!denied.protocol.ok);
 }

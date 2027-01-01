@@ -97,6 +97,7 @@ pub fn build_approval_preview(
         "workspace_verify" => "校验工作区改动",
         "config_manage" => "读取/修改配置",
         "system_info" => "查看系统状态",
+        "system_events_query" => "查询系统运行事件",
         "web_fetch" => "读取网页内容",
         "web_search" => "联网搜索",
         "weather" => "查询天气",
@@ -236,6 +237,11 @@ pub fn build_approval_preview(
         "system_info" => {
             let scope = args.get("scope").and_then(Value::as_str).unwrap_or("overview");
             (title, format!("scope={scope}"), None)
+        }
+        "system_events_query" => {
+            let cat = args.get("category").and_then(Value::as_str).unwrap_or("all");
+            let mins = args.get("since_minutes").and_then(Value::as_i64).unwrap_or(1440);
+            (title, format!("category={cat}, since_minutes={mins}"), None)
         }
         "user_profile_update" => {
             let mode = args.get("mode").and_then(Value::as_str).unwrap_or("auto");

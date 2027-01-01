@@ -325,7 +325,7 @@ async fn upgrade_security_enforces_401_403_and_trust_proxy() {
     assert_eq!(hello["type"], "server.hello");
     assert_eq!(hello["protocol"], 3);
     assert_eq!(hello["limits"]["max_output_image_bytes"], 16_777_216);
-    assert_eq!(hello["features"].as_object().unwrap().len(), 44);
+    assert_eq!(hello["features"].as_object().unwrap().len(), 45);
 
     h.server.shutdown().await;
 }
@@ -1730,6 +1730,211 @@ enable_shell_exec: true
     .unwrap();
     let del = recv_json(&mut ws_a).await;
     assert_eq!(del["type"], "workspace.file.deleted");
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn system_events_admin_stream_query_ack_and_non_admin_guard() {
+    let tmp = TempDir::new().unwrap();
+    let mut paths = RuntimePaths::from_root(tmp.path());
+    paths.config_template_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("config_template");
+    let mut cfg = MobileWsConfig {
+        enabled: true,
+        port: 0,
+        draw_image_enabled: false,
+        max_auth_per_minute: 120,
+        max_handshakes_per_minute: 120,
+        registration_mode: RegistrationMode::Open,
+        registration_enabled: true,
+        ..MobileWsConfig::default()
+    };
+    let config_store = Arc::new(ConfigStore::load(paths).unwrap());
+    let account_store = Arc::new(AccountStore::open(tmp.path().join("account.db")).unwrap());
+    let db = Arc::new(An0Db::open(tmp.path().join("an0.db")).unwrap());
+    let media_store = Arc::new(HistoryMediaStore::new(
+        tmp.path().join("pics"),
+        tmp.path().join("ai_pics"),
+    ));
+    let event_bus = an0_storage::SystemEventBus::open_in_memory().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let admin_acct = account_store
+        .register("evadmin", "AdminPass123!", "AdminPhone", "test", now_ms)
+        .await
+        .unwrap();
+    cfg.admin_account_ids = vec![admin_acct.account.id.clone()];
+
+    let server = MobileWsServer::start(
+        config_store,
+        Arc::new(DeterministicLlm { delay_ms: 0 }),
+        account_store,
+        db,
+        media_store,
+        MobileWsOptions {
+            config_override: Some(cfg),
+            mobile_ws_config_file: Some(tmp.path().join("mobile_ws.yaml")),
+            secret_writer: Some(Arc::new(|_, _| {})),
+            event_bus: Some(Arc::clone(&event_bus)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let access_token = server.initial_access_key().created_token.clone().unwrap();
+
+    // Connect admin + normal user
+    let mut ws_admin = ws_connect(&server.ws_url(), Some(&access_token), &[]).await.unwrap();
+    let hello = recv_json(&mut ws_admin).await;
+    assert_eq!(hello["type"], "server.hello");
+    assert_eq!(hello["features"]["system_events"], true);
+
+    ws_admin
+        .send(Message::Text(
+            json!({
+                "type": "account.login",
+                "request_id": "adm-login",
+                "username": "evadmin",
+                "password": "AdminPass123!",
+                "device_name": "AdminPhone"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let login_ok = recv_json(&mut ws_admin).await;
+    assert_eq!(login_ok["type"], "account.authenticated");
+
+    let mut ws_user = ws_connect(&server.ws_url(), Some(&access_token), &[]).await.unwrap();
+    let _ = recv_json(&mut ws_user).await;
+    ws_user
+        .send(Message::Text(
+            json!({
+                "type": "account.register",
+                "request_id": "usr-reg",
+                "username": "evuser",
+                "password": "UserPass123!",
+                "device_name": "UserPhone"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let usr_ok = recv_json(&mut ws_user).await;
+    assert_eq!(usr_ok["type"], "account.authenticated");
+
+    // Non-admin must be rejected with admin_required
+    ws_user
+        .send(Message::Text(
+            json!({ "type": "admin.events.list", "request_id": "usr-ev-list" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let denied = recv_json(&mut ws_user).await;
+    assert_eq!(denied["type"], "error");
+    assert_eq!(denied["code"], "forbidden");
+
+    // Emit a critical event -> admin receives real-time `system.event` push
+    event_bus.emit(
+        an0_storage::NewSystemEvent::new(
+            an0_storage::EventCategory::LlmFailover,
+            an0_storage::EventSeverity::Critical,
+            "an0-llm",
+            "全部模型候选耗尽",
+        )
+        .with_dedup_key("test:pool_exhausted"),
+    );
+
+    let mut saw_critical_push = false;
+    let mut critical_id = 0_i64;
+    for _ in 0..8 {
+        let f = recv_json(&mut ws_admin).await;
+        if f["type"] == "system.event"
+            && f["event"]["severity"] == "critical"
+            && f["event"]["summary"] == "全部模型候选耗尽"
+        {
+            saw_critical_push = true;
+            critical_id = f["event"]["id"].as_i64().unwrap();
+            assert!(f["unacked_alert_count"].as_i64().unwrap() >= 1);
+            break;
+        }
+    }
+    assert!(saw_critical_push, "admin must receive live system.event push");
+
+    // Admin queries filtered events
+    ws_admin
+        .send(Message::Text(
+            json!({
+                "type": "admin.events.list",
+                "request_id": "adm-ev-list",
+                "category": "llm_failover",
+                "unacked_only": true,
+                "limit": 20
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let list_res = loop {
+        let f = recv_json(&mut ws_admin).await;
+        if f["type"] == "admin.events.list.result" {
+            break f;
+        }
+    };
+    assert_eq!(list_res["events"].as_array().unwrap().len(), 1);
+    assert_eq!(list_res["events"][0]["id"], critical_id);
+    // 2 unacked alerts: 1 security warn from non-admin probe + 1 critical llm_failover
+    assert_eq!(list_res["unacked_alert_count"], 2);
+
+    // Admin acks the critical event
+    ws_admin
+        .send(Message::Text(
+            json!({
+                "type": "admin.events.ack",
+                "request_id": "adm-ev-ack",
+                "event_id": critical_id
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ack_res = loop {
+        let f = recv_json(&mut ws_admin).await;
+        if f["type"] == "admin.events.ack.result" {
+            break f;
+        }
+    };
+    assert_eq!(ack_res["acked_count"], 1);
+    assert_eq!(ack_res["unacked_alert_count"], 1);
+
+    // Admin acks all remaining events
+    ws_admin
+        .send(Message::Text(
+            json!({
+                "type": "admin.events.ack",
+                "request_id": "adm-ev-ack-all",
+                "ack_all": true
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ack_all_res = loop {
+        let f = recv_json(&mut ws_admin).await;
+        if f["type"] == "admin.events.ack.result" {
+            break f;
+        }
+    };
+    assert!(ack_all_res["acked_count"].as_u64().unwrap() >= 1);
+    assert_eq!(ack_all_res["unacked_alert_count"], 0);
 
     server.shutdown().await;
 }

@@ -56,6 +56,43 @@ async fn try_fastfetch() -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct HostResourceSnapshot {
+    pub memory_used_percent: Option<f64>,
+    pub swap_used_percent: Option<f64>,
+    pub root_disk_used_percent: Option<f64>,
+    pub root_disk_available_bytes: u64,
+}
+
+/// Lightweight numeric snapshot for periodic host watermark monitoring (no process/temp enumeration).
+pub fn collect_host_resource_snapshot() -> HostResourceSnapshot {
+    let mut snap = HostResourceSnapshot::default();
+    if let Ok(mut sys) = System::new() {
+        sys.refresh_memory();
+        let total_mem = sys.total_memory();
+        if total_mem > 0 {
+            snap.memory_used_percent = Some((sys.used_memory() as f64 / total_mem as f64) * 100.0);
+        }
+        let total_swap = sys.total_swap();
+        if total_swap > 0 {
+            snap.swap_used_percent = Some((sys.used_swap() as f64 / total_swap as f64) * 100.0);
+        }
+    }
+    if let Ok(disks) = Disks::new_with_refreshed_list() {
+        for d in &disks {
+            if d.mount_point() == std::path::Path::new("/") && d.total_space() > 0 {
+                let total = d.total_space();
+                let avail = d.available_space();
+                let used = total.saturating_sub(avail);
+                snap.root_disk_used_percent = Some((used as f64 / total as f64) * 100.0);
+                snap.root_disk_available_bytes = avail;
+                break;
+            }
+        }
+    }
+    snap
+}
+
 pub fn collect_native_system_info() -> Value {
     let sys = System::new_all().ok();
     let hostname = System::host_name().unwrap_or_else(|_| "unknown".into());

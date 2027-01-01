@@ -232,6 +232,31 @@ impl std::fmt::Debug for StreamDeltaSink {
 }
 
 #[derive(Debug, Clone)]
+pub enum LlmTelemetryEvent {
+    CooldownTriggered {
+        stage: String,
+        provider_id: String,
+        provider_name: String,
+        model_id: String,
+        scope: ErrorScope,
+        quota_exhausted: bool,
+        cooldown_secs: u64,
+        http_status: Option<u16>,
+        reason: String,
+    },
+    PoolExhausted {
+        stage: String,
+        model_group: String,
+        attempts: usize,
+        candidate_count: usize,
+        stopped_by_budget: bool,
+        summary: String,
+    },
+}
+
+pub type LlmTelemetryCallback = Arc<dyn Fn(LlmTelemetryEvent) + Send + Sync>;
+
+#[derive(Debug, Clone)]
 pub struct LlmRequestOptions {
     pub request_type: LlmRequestType,
     pub model_group: ModelGroup,

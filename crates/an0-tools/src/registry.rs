@@ -13,6 +13,7 @@ use crate::protocol::{
     Tool, ToolContext, ToolError, ToolExecutionOutput, ToolPermission, normalize_tool_result,
 };
 use crate::shell::{ShellExecTool, ShellSessionTool};
+use crate::system_events::SystemEventsQueryTool;
 use crate::system_info::SystemInfoTool;
 use crate::workspace::{
     WorkspaceListTool, WorkspacePatchTool, WorkspaceReadTool, WorkspaceSearchTool,
@@ -22,15 +23,17 @@ use crate::workspace::{
 pub const MOBILE_ADMIN_READ_ONLY_TOOLS: &[&str] = &[
     "web_fetch",
     "system_info",
+    "system_events_query",
     "workspace_list",
     "workspace_search",
     "workspace_read",
 ];
 
-/// Exact 11-tool delegated whitelist for mobile admin accounts.
+/// Exact 12-tool delegated whitelist for mobile admin accounts.
 pub const MOBILE_ADMIN_DELEGATED_TOOLS: &[&str] = &[
     "web_fetch",
     "system_info",
+    "system_events_query",
     "config_manage",
     "workspace_list",
     "workspace_survey",
@@ -42,12 +45,13 @@ pub const MOBILE_ADMIN_DELEGATED_TOOLS: &[&str] = &[
     "shell_session",
 ];
 
-/// The 17 built-in core tools registered by `an0-tools`.
+/// The 18 built-in core tools registered by `an0-tools`.
 pub const CORE_TOOL_NAMES: &[&str] = &[
     "web_search",
     "web_fetch",
     "weather",
     "system_info",
+    "system_events_query",
     "config_manage",
     "workspace_list",
     "workspace_survey",
@@ -63,13 +67,14 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "vision_relay",
 ];
 
-/// Complete 37-tool catalog (17 core tools + 20 M3 QQ plugin tools) for skill catalog integrity checks.
+/// Complete 38-tool catalog (18 core tools + 20 M3 QQ plugin tools) for skill catalog integrity checks.
 pub const ALL_KNOWN_SKILL_TOOLS: &[&str] = &[
-    // 17 core tools
+    // 18 core tools
     "web_search",
     "web_fetch",
     "weather",
     "system_info",
+    "system_events_query",
     "config_manage",
     "workspace_list",
     "workspace_survey",
@@ -437,6 +442,7 @@ pub fn build_core_tool_registry() -> ToolRegistry {
     reg.register(Arc::new(WebFetchTool));
     reg.register(Arc::new(WeatherTool));
     reg.register(Arc::new(SystemInfoTool));
+    reg.register(Arc::new(SystemEventsQueryTool));
     reg.register(Arc::new(ConfigManageTool));
     reg.register(Arc::new(WorkspaceListTool));
     reg.register(Arc::new(WorkspaceSurveyTool));

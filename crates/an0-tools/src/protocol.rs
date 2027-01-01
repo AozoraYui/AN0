@@ -5,7 +5,7 @@ use std::sync::Arc;
 use an0_config::{ConfigStore, ModelGroup, RuntimePaths};
 use an0_llm::{InlineImage, LlmBackend};
 use an0_net::{WebFetchClient, WebSearchClient};
-use an0_storage::An0Db;
+use an0_storage::{An0Db, SystemEventBus};
 use an0_vector::VectorMemoryEngine;
 use async_trait::async_trait;
 use bitflags::bitflags;
@@ -529,6 +529,7 @@ pub struct ToolContext {
     pub paths: RuntimePaths,
     pub config: Arc<ConfigStore>,
     pub db: Arc<An0Db>,
+    pub event_bus: Option<Arc<SystemEventBus>>,
     pub llm: Arc<dyn LlmBackend>,
     pub vector: Option<Arc<VectorMemoryEngine>>,
     pub web_fetcher: Arc<WebFetchClient>,

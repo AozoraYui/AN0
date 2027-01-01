@@ -28,6 +28,7 @@ pub use model_output::{
 pub use prompt_security::APPLICATION_SECURITY_INSTRUCTION;
 pub use types::{
     ChatTurn, ContentPart, FailoverCallback, FailoverEvent, ImageOutputFormat, InlineImage,
-    LlmError, LlmRequestOptions, LlmRequestType, LlmResponse, StreamDeltaSink, TokenUsage,
-    UsageSnapshot, UsageTracker, current_usage_tracker, with_usage_tracking,
+    LlmError, LlmRequestOptions, LlmRequestType, LlmResponse, LlmTelemetryCallback,
+    LlmTelemetryEvent, StreamDeltaSink, TokenUsage, UsageSnapshot, UsageTracker,
+    current_usage_tracker, with_usage_tracking,
 };

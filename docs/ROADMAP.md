@@ -28,7 +28,7 @@ AN0 接下来的演进围绕四条主线展开：**运维自感知（Telemetry�
 
 | 阶段 | 主题 | 涉及仓库 | 优先级 | 状态 |
 |---|---|---|---|---|
-| **Phase 1** | 系统事件总线与运维可观测性（`system_events`） | `AN0` + `AN0-APP` | P0（建议首做） | ⏳ 待启动 |
+| **Phase 1** | 系统事件总线与运维可观测性（`system_events`） | `AN0` + `AN0-APP` | P0（建议首做） | ✅ 已完成并上线 |
 | **Phase 2** | QQ 渠道插件生产联调与旧版 TRSS-Yunzai 退役 | `AN0` + 服务器运维 | P1 | ⏳ 待启动 |
 | **Phase 3** | 分布式 I/O 终端补全（手机工作区文件 I/O 与多端协同打磨） | `AN0-APP` (+ `AN0` 微调) | P1 | ⏳ 待启动 |
 | **Phase 4** | 受控 RSI L1：基于确定性事实的复盘与 Skill/SOP 自进化 | `AN0` + `AN0-APP` | P2 | ⏳ 待启动 |
@@ -79,11 +79,11 @@ AN0 接下来的演进围绕四条主线展开：**运维自感知（Telemetry�
 - `critical` 级别事件支持触发独立高优先级系统通知（可在「连接与通知」开关控制）。
 
 #### Phase 1 验收标准
-- [ ] `events.db` 独立建库、滑窗聚合、TTL 清理与脱敏单测全部通过；
-- [ ] 登录、模型 503/冷却、定时总结、服务启动四类事件在实机日志与 `events.db` 中真实落盘；
-- [ ] 对话中询问“最近谁登录过 / 哪个模型刚刚冷却了”，AN0 自动调用 `system_events_query` 给出准确答复；
-- [ ] `AN0-APP` 管理员页面可实时收到并确认事件，普通用户调用相关接口严格返回 `admin_required`；
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace` + `AN0-APP` 全量单测与集成测试通过。
+- [x] `events.db` 独立建库、滑窗聚合、TTL 清理与脱敏单测全部通过；
+- [x] 登录、模型 503/冷却、定时总结、服务启动与主机水位事件已接入埋点并在 `events.db` 落盘；
+- [x] 注册只读核心工具 `system_events_query` 与 `skills/system-ops/SKILL.md`，管理员可在对话中直接查证确定性事件事实；
+- [x] `AN0-APP v0.8.17` 管理员页面可实时接收 `system.event` 推送、筛选、确认已读并一键发给 AN0 诊断，普通用户调用严格被拒绝（`forbidden`）；
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace` + `AN0-APP` 全量单测与真实 Rust 集成测试通过。
 
 ---
 

@@ -133,3 +133,8 @@ app_releases_url: ""
 #   https://an0.example.com:8700/owner/AN0-APP/releases
 # 配置后，客户端在检测更新、App 内下载 APK 以及“浏览器打开”时优先使用直连地址，若不可达再自动回退至 app_releases_url。
 app_releases_direct_url: ""
+
+# 可选：是否在管理员移动会话中注入极简未读 error/critical 系统事件摘要（布尔值，默认 false）。
+# 开启后仅当最近 24 小时存在未确认的 error/critical 级系统事件时，才向管理员上下文追加最多 5 行单行提示，
+# 提醒 AI 可通过 system_events_query 工具查证详情，不向普通账号注入且严格限长防上下文污染。
+system_events_digest_enabled: false

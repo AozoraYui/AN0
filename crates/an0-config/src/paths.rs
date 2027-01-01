@@ -69,6 +69,10 @@ impl RuntimePaths {
         self.database_dir().join("vectors.db")
     }
 
+    pub fn events_db_file(&self) -> PathBuf {
+        self.database_dir().join("events.db")
+    }
+
     pub fn mobile_client_dir(&self) -> PathBuf {
         self.data_dir.join("mobile_client")
     }

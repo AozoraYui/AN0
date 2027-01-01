@@ -17,7 +17,7 @@ use an0_llm::{
     ModelTestOutcome, ModelTestTarget, QuickIntentOptions, TokenUsage,
 };
 use an0_mobile_ws::{MobileWsOptions, MobileWsServer};
-use an0_storage::{AccountStore, An0Db, HistoryMediaStore};
+use an0_storage::{AccountStore, An0Db, HistoryMediaStore, SystemEventBus};
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -164,6 +164,7 @@ async fn run_fixture() -> Result<(), Box<dyn std::error::Error>> {
     let config_store = Arc::new(ConfigStore::load(paths)?);
     let account_store = Arc::new(AccountStore::open(tmp.path().join("account.db"))?);
     let db = Arc::new(An0Db::open(tmp.path().join("memory.db"))?);
+    let event_bus = SystemEventBus::open_in_memory()?;
     let pictures_dir = tmp.path().join("pictures");
     let ai_pictures_dir = tmp.path().join("ai_pictures");
     let media_store = Arc::new(HistoryMediaStore::new(
@@ -196,6 +197,7 @@ async fn run_fixture() -> Result<(), Box<dyn std::error::Error>> {
             config_override: Some(ws_cfg),
             mobile_ws_config_file: Some(tmp.path().join("mobile_ws.yaml")),
             secret_writer: Some(Arc::new(|_, _| {})),
+            event_bus: Some(event_bus),
             enable_agent_tools: false,
             ..Default::default()
         },

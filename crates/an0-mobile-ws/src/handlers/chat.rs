@@ -2172,6 +2172,7 @@ async fn execute_normal_chat(
             paths: server.config_store.paths().clone(),
             config: Arc::clone(&server.config_store),
             db: Arc::clone(&server.db),
+            event_bus: server.event_bus.clone(),
             llm: tracked_llm,
             vector: server.vector.clone(),
             web_fetcher: Arc::clone(&server.web_fetcher),
@@ -2385,6 +2386,14 @@ async fn execute_normal_chat(
 
     if !agent_out.clarification_instruction.is_empty() {
         turns.push(ChatTurn::user(agent_out.clarification_instruction.clone()));
+    }
+
+    if is_admin
+        && server.ws_config().system_events_digest_enabled
+        && let Some(ref bus) = server.event_bus
+        && let Some(digest) = bus.format_admin_digest(5)
+    {
+        turns.push(ChatTurn::user(digest));
     }
 
     let mut user_parts = vec![ContentPart::Text(prompt_text.to_string())];

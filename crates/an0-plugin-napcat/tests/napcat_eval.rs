@@ -114,6 +114,7 @@ fn make_ctx(dir: &TempDir, db: Arc<An0Db>, mask: ChannelMask, confirmed: bool) -
         paths,
         config: cfg,
         db,
+        event_bus: None,
         llm: Arc::new(DummyLlm),
         vector: None,
         web_fetcher: Arc::new(WebFetchClient::new(browser)),

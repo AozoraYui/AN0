@@ -17,8 +17,8 @@ pub use frames::{
     HistorySearchItem, HistorySearchRole, InvalidateCode, InviteStatusItem, MemorySummary,
     ModelGroupsHello, ModelStatusEntry, ModelTestCategory, ModelTestTarget,
     PendingApprovalSnapshot, ProgressAction, RejectReason, ServerFeatures, ServerFrame,
-    ServerHello, ServerLimits, SessionInfo, SessionKind, SyncDraftState, UploadImageDecl,
-    WorkspaceFileEntry, parse_client_frame,
+    ServerHello, ServerLimits, SessionInfo, SessionKind, SyncDraftState, SystemEventItem,
+    UploadImageDecl, WorkspaceFileEntry, parse_client_frame,
 };
 pub use process_trace::{
     ApprovalRisk, ApprovalStatus, ProcessStep, ProcessStepEntry, ProcessStepKind,

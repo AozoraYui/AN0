@@ -362,6 +362,7 @@ pub async fn handle_pre_auth(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("unknown");
+        let client_label = conn.client_label.as_deref().unwrap_or("unknown");
         let online_conns = server.connections.len();
         let online_accts = server.online_account_ids().len();
         let login_ctx = LogContext::new("mobile", &conn.peer, "");
@@ -371,7 +372,7 @@ pub async fn handle_pre_auth(
                 auth_res.account.username,
                 format_short_id(&auth_res.account.id, 8),
                 role_label,
-                conn.client_label.as_deref().unwrap_or("unknown"),
+                client_label,
                 dev_label,
                 auth_method,
                 conn.conn_id,
@@ -382,6 +383,29 @@ pub async fn handle_pre_auth(
             );
         })
         .await;
+        let mut login_ev = an0_storage::NewSystemEvent::new(
+            an0_storage::EventCategory::Auth,
+            an0_storage::EventSeverity::Info,
+            "mobile_ws",
+            format!(
+                "{}({role_label}) {auth_method}成功 · IP={} · 设备={dev_label} · {client_label}",
+                auth_res.account.username, conn.peer
+            ),
+        )
+        .with_payload(serde_json::json!({
+            "account_id": auth_res.account.id,
+            "username": auth_res.account.username,
+            "role": role_label,
+            "method": auth_method,
+            "peer": conn.peer,
+            "device": dev_label,
+            "client": client_label,
+        }));
+        if matches!(frame, ClientFrame::AccountSession { .. }) {
+            login_ev = login_ev
+                .with_dedup_key(format!("auth:resume:{}:{}", auth_res.account.id, conn.peer));
+        }
+        server.emit_system_event(login_ev);
         send_auth_reply(server, conn, req_id, &auth_res);
     }
 

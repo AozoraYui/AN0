@@ -8,6 +8,7 @@ pub mod registry;
 pub mod shell;
 pub mod shell_safety;
 pub mod skills;
+pub mod system_events;
 pub mod system_info;
 pub mod workspace;
 
@@ -53,7 +54,11 @@ pub use skills::{
     SelectedSkill, SkillCatalog, SkillDefinition, SkillIntegrityReport, SkillSelectOptions,
     format_skill_guidance, parse_skill_markdown, verify_skill_catalog_integrity,
 };
-pub use system_info::{SystemInfoTool, collect_native_system_info};
+pub use system_events::SystemEventsQueryTool;
+pub use system_info::{
+    HostResourceSnapshot, SystemInfoTool, collect_host_resource_snapshot,
+    collect_native_system_info,
+};
 pub use workspace::{
     WorkspaceListTool, WorkspacePatchTool, WorkspaceReadTool, WorkspaceSearchTool,
     WorkspaceSurveyTool, WorkspaceVerifyTool,

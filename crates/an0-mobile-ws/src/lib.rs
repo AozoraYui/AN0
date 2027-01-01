@@ -15,8 +15,8 @@ use an0_agent::AgentEngine;
 use an0_config::{ConfigStore, DrawPreset, MobileWsConfig, ModelGroup};
 use an0_llm::LlmBackend;
 use an0_net::{LocalBrowserConfig, LocalBrowserPool, WebFetchClient, WebSearchClient};
-use an0_protocol::MOBILE_HEARTBEAT_INTERVAL_MS;
-use an0_storage::{AccountStore, An0Db, HistoryMediaStore, ServerAccessKey};
+use an0_protocol::{MOBILE_HEARTBEAT_INTERVAL_MS, ServerFrame, SystemEventItem};
+use an0_storage::{AccountStore, An0Db, HistoryMediaStore, ServerAccessKey, SystemEventBus};
 use an0_tools::{SkillCatalog, ToolRegistry, build_core_tool_registry};
 use an0_vector::VectorMemoryEngine;
 use axum::Router;
@@ -58,6 +58,7 @@ pub struct MobileWsOptions {
     pub enable_health_endpoints: bool,
     pub secret_writer: Option<ConsoleSecretWriter>,
     pub vector: Option<Arc<VectorMemoryEngine>>,
+    pub event_bus: Option<Arc<SystemEventBus>>,
     pub tool_registry: Option<Arc<ToolRegistry>>,
     pub enable_agent_tools: bool,
 }
@@ -72,6 +73,7 @@ impl Default for MobileWsOptions {
             enable_health_endpoints: false,
             secret_writer: None,
             vector: None,
+            event_bus: None,
             tool_registry: None,
             enable_agent_tools: true,
         }
@@ -85,6 +87,7 @@ pub struct MobileWsServer {
     initial_access_key: ServerAccessKey,
     server_task: Mutex<Option<JoinHandle<()>>>,
     heartbeat_task: Mutex<Option<JoinHandle<()>>>,
+    event_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl MobileWsServer {
@@ -170,6 +173,7 @@ impl MobileWsServer {
             client,
             account_store,
             db,
+            event_bus: opts.event_bus.clone(),
             media_store,
             vector: opts.vector,
             web_fetcher,
@@ -253,6 +257,46 @@ impl MobileWsServer {
             }
         });
 
+        let event_handle = opts.event_bus.map(|bus| {
+            let mut rx = bus.subscribe();
+            let ev_inner = Arc::clone(&inner);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = ev_inner.shutdown_token.cancelled() => break,
+                        recv = rx.recv() => {
+                            match recv {
+                                Ok(broadcast_ev) => {
+                                    let row = broadcast_ev.event;
+                                    let frame = ServerFrame::SystemEvent {
+                                        event: SystemEventItem {
+                                            id: row.id,
+                                            ts_ms: row.ts_ms,
+                                            last_ts_ms: row.last_ts_ms,
+                                            category: row.category,
+                                            severity: row.severity,
+                                            source: row.source,
+                                            count: row.count,
+                                            summary: row.summary,
+                                            payload_json: row.payload_json,
+                                            acked_at_ms: row.acked_at_ms,
+                                            acked_by: row.acked_by,
+                                        },
+                                        unacked_alert_count: broadcast_ev.unacked_alert_count,
+                                    };
+                                    ev_inner.broadcast_to_admins(&frame);
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                    warn!(skipped, "admin system.event subscriber lagged");
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                }
+            })
+        });
+
         info!(
             addr = %bound_addr,
             path = %cfg.path,
@@ -267,6 +311,7 @@ impl MobileWsServer {
             initial_access_key: initial_key,
             server_task: Mutex::new(Some(server_handle)),
             heartbeat_task: Mutex::new(Some(hb_handle)),
+            event_task: Mutex::new(event_handle),
         })
     }
 
@@ -345,6 +390,10 @@ impl MobileWsServer {
 
         let hb = self.heartbeat_task.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(h) = hb {
+            let _ = h.await;
+        }
+        let ev = self.event_task.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = ev {
             let _ = h.await;
         }
         let srv = self.server_task.lock().unwrap_or_else(|e| e.into_inner()).take();

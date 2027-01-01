@@ -274,7 +274,9 @@ pub async fn dispatch_text_frame(server: &Arc<ServerInner>, conn: &Arc<ConnState
         | ClientFrame::AdminAccountBindQq { .. }
         | ClientFrame::AdminAccountUnbindQq { .. }
         | ClientFrame::AdminAccountRename { .. }
-        | ClientFrame::AdminAccountDelete { .. } => {
+        | ClientFrame::AdminAccountDelete { .. }
+        | ClientFrame::AdminEventsList { .. }
+        | ClientFrame::AdminEventsAck { .. } => {
             admin::handle_admin_frame(server, conn, &session, req_id, env.frame).await
         }
         ClientFrame::SyncTasksList {}

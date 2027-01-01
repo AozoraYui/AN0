@@ -7,11 +7,12 @@ use an0_llm::LlmRequestType;
 use an0_observability::sanitize_log_text;
 use an0_protocol::{
     AdminAccountItem, ClientFrame, DrawPresetItem, ErrorCode, InviteStatusItem, ModelStatusEntry,
-    ModelTestTarget, ServerFrame,
+    ModelTestTarget, ServerFrame, SystemEventItem,
 };
 use an0_storage::{
-    AccountError, DEFAULT_INVITE_TTL_MS, InviteCreateInput, MAX_INVITE_TTL_MS, MIN_INVITE_TTL_MS,
-    generate_base64url_secret, validate_qq, validate_username,
+    AccountError, DEFAULT_INVITE_TTL_MS, EventCategory, EventQuery, EventSeverity,
+    InviteCreateInput, MAX_INVITE_TTL_MS, MIN_INVITE_TTL_MS, generate_base64url_secret,
+    validate_qq, validate_username,
 };
 use chrono::Utc;
 use serde_json::Value;
@@ -1414,6 +1415,209 @@ pub async fn handle_admin_frame(
                 account_id: deleted.id,
                 username: deleted.username,
             });
+        }
+        ClientFrame::AdminEventsList {
+            limit,
+            category,
+            severity,
+            min_severity,
+            unacked_only,
+            keyword,
+            since_minutes,
+        } => {
+            let Some(rid) = require_admin_message(server, conn, session, req_id) else {
+                return Ok(());
+            };
+            let Some(ref bus) = server.event_bus else {
+                conn.handle.send_frame(&ServerFrame::AdminEventsListResult {
+                    request_id: Some(rid.to_string()),
+                    events: Vec::new(),
+                    total: 0,
+                    unacked_total: 0,
+                    unacked_alert_count: 0,
+                });
+                return Ok(());
+            };
+            let parsed_category = match category.as_deref().map(str::trim) {
+                None | Some("") | Some("all") => None,
+                Some(raw) => match EventCategory::parse(raw) {
+                    Some(c) => Some(c),
+                    None => {
+                        server.send_error(
+                            &conn.handle,
+                            false,
+                            Some(rid),
+                            ErrorCode::InvalidFieldValue,
+                            Some("不支持的事件类别"),
+                        );
+                        return Ok(());
+                    }
+                },
+            };
+            let parsed_severity = match severity.as_deref().map(str::trim) {
+                None | Some("") | Some("all") => None,
+                Some(raw) => match EventSeverity::parse(raw) {
+                    Some(s) => Some(s),
+                    None => {
+                        server.send_error(
+                            &conn.handle,
+                            false,
+                            Some(rid),
+                            ErrorCode::InvalidFieldValue,
+                            Some("不支持的事件级别"),
+                        );
+                        return Ok(());
+                    }
+                },
+            };
+            let parsed_min_severity = match min_severity.as_deref().map(str::trim) {
+                None | Some("") | Some("all") => None,
+                Some(raw) => match EventSeverity::parse(raw) {
+                    Some(s) => Some(s),
+                    None => {
+                        server.send_error(
+                            &conn.handle,
+                            false,
+                            Some(rid),
+                            ErrorCode::InvalidFieldValue,
+                            Some("不支持的最低事件级别"),
+                        );
+                        return Ok(());
+                    }
+                },
+            };
+            let since_ms = since_minutes
+                .filter(|&m| m > 0)
+                .map(|m| now_ms.saturating_sub(m.min(129_600) * 60 * 1000));
+            let query = EventQuery {
+                since_ms,
+                category: parsed_category,
+                severity: parsed_severity,
+                min_severity: parsed_min_severity,
+                unacked_only: unacked_only.unwrap_or(false),
+                keyword: keyword.and_then(|k| {
+                    let t = k.trim().to_string();
+                    (!t.is_empty()).then_some(t)
+                }),
+                limit: limit.unwrap_or(50).clamp(1, 200) as usize,
+            };
+            let bus_c = Arc::clone(bus);
+            let queried = tokio::task::spawn_blocking(move || {
+                let rows = bus_c.query(&query)?;
+                let stats = bus_c.stats(None)?;
+                Ok::<_, an0_storage::EventStoreError>((rows, stats))
+            })
+            .await;
+            match queried {
+                Ok(Ok((rows, stats))) => {
+                    let events = rows
+                        .into_iter()
+                        .map(|r| SystemEventItem {
+                            id: r.id,
+                            ts_ms: r.ts_ms,
+                            last_ts_ms: r.last_ts_ms,
+                            category: r.category,
+                            severity: r.severity,
+                            source: r.source,
+                            count: r.count,
+                            summary: r.summary,
+                            payload_json: r.payload_json,
+                            acked_at_ms: r.acked_at_ms,
+                            acked_by: r.acked_by,
+                        })
+                        .collect();
+                    conn.handle.send_frame(&ServerFrame::AdminEventsListResult {
+                        request_id: Some(rid.to_string()),
+                        events,
+                        total: stats.total,
+                        unacked_total: stats.unacked_total,
+                        unacked_alert_count: stats.unacked_alert_count,
+                    });
+                }
+                _ => {
+                    server.send_error(
+                        &conn.handle,
+                        false,
+                        Some(rid),
+                        ErrorCode::InternalError,
+                        Some("读取系统事件失败"),
+                    );
+                }
+            }
+        }
+        ClientFrame::AdminEventsAck { event_id, ack_all, category } => {
+            let Some(rid) = require_admin_message(server, conn, session, req_id) else {
+                return Ok(());
+            };
+            let Some(ref bus) = server.event_bus else {
+                conn.handle.send_frame(&ServerFrame::AdminEventsAckResult {
+                    request_id: Some(rid.to_string()),
+                    acked_count: 0,
+                    unacked_total: 0,
+                    unacked_alert_count: 0,
+                });
+                return Ok(());
+            };
+            let parsed_category = match category.as_deref().map(str::trim) {
+                None | Some("") | Some("all") => None,
+                Some(raw) => match EventCategory::parse(raw) {
+                    Some(c) => Some(c),
+                    None => {
+                        server.send_error(
+                            &conn.handle,
+                            false,
+                            Some(rid),
+                            ErrorCode::InvalidFieldValue,
+                            Some("不支持的事件类别"),
+                        );
+                        return Ok(());
+                    }
+                },
+            };
+            let do_all = ack_all.unwrap_or(false);
+            if !do_all && event_id.is_none() {
+                server.send_error(
+                    &conn.handle,
+                    false,
+                    Some(rid),
+                    ErrorCode::InvalidFieldValue,
+                    Some("请提供 event_id 或 ack_all=true"),
+                );
+                return Ok(());
+            }
+            let actor = session.account.username.clone();
+            let bus_c = Arc::clone(bus);
+            let res = tokio::task::spawn_blocking(move || {
+                let acked = if do_all {
+                    bus_c.ack_all(parsed_category, &actor)?
+                } else if let Some(id) = event_id {
+                    usize::from(bus_c.ack_by_id(id, &actor)?)
+                } else {
+                    0
+                };
+                let stats = bus_c.stats(None)?;
+                Ok::<_, an0_storage::EventStoreError>((acked, stats))
+            })
+            .await;
+            match res {
+                Ok(Ok((acked_count, stats))) => {
+                    conn.handle.send_frame(&ServerFrame::AdminEventsAckResult {
+                        request_id: Some(rid.to_string()),
+                        acked_count,
+                        unacked_total: stats.unacked_total,
+                        unacked_alert_count: stats.unacked_alert_count,
+                    });
+                }
+                _ => {
+                    server.send_error(
+                        &conn.handle,
+                        false,
+                        Some(rid),
+                        ErrorCode::InternalError,
+                        Some("确认系统事件失败"),
+                    );
+                }
+            }
         }
         _ => {}
     }

@@ -84,6 +84,8 @@ pub struct MobileWsConfig {
     pub allowed_origins: Vec<String>,
     pub app_releases_url: String,
     pub app_releases_direct_url: String,
+    #[serde(default)]
+    pub system_events_digest_enabled: bool,
 }
 
 impl Default for MobileWsConfig {
@@ -120,6 +122,7 @@ impl Default for MobileWsConfig {
             allowed_origins: Vec::new(),
             app_releases_url: String::new(),
             app_releases_direct_url: String::new(),
+            system_events_digest_enabled: false,
         }
     }
 }
@@ -268,6 +271,8 @@ impl MobileWsConfig {
         }
 
         cfg.draw_image_enabled = get_bool("draw_image_enabled", cfg.draw_image_enabled);
+        cfg.system_events_digest_enabled =
+            get_bool("system_events_digest_enabled", cfg.system_events_digest_enabled);
         cfg.max_connections = get_int("max_connections", 24, 1, 128) as usize;
         cfg.max_unauthenticated_connections =
             get_int("max_unauthenticated_connections", 8, 1, 32) as usize;

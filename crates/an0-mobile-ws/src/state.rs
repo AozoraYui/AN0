@@ -14,8 +14,8 @@ use an0_protocol::{
     ProcessStep, ProcessTracer, ProgressAction, ServerFrame,
 };
 use an0_storage::{
-    AccountRecord, AccountStore, An0Db, HandshakeAuth, HandshakeScope, HistoryMediaStore,
-    ServerAccessKey,
+    AccountRecord, AccountStore, An0Db, EventCategory, EventSeverity, HandshakeAuth,
+    HandshakeScope, HistoryMediaStore, NewSystemEvent, ServerAccessKey, SystemEventBus,
 };
 use an0_tools::ToolRegistry;
 use an0_vector::VectorMemoryEngine;
@@ -426,6 +426,7 @@ pub struct ServerInner {
     pub client: Arc<dyn LlmBackend>,
     pub account_store: Arc<AccountStore>,
     pub db: Arc<An0Db>,
+    pub event_bus: Option<Arc<SystemEventBus>>,
     pub media_store: Arc<HistoryMediaStore>,
     pub vector: Option<Arc<VectorMemoryEngine>>,
     pub web_fetcher: Arc<WebFetchClient>,
@@ -552,6 +553,45 @@ impl ServerInner {
         };
         if should_log {
             warn!(event, count, peer, "mobile security audit event");
+        }
+        let (category, severity) = match event {
+            "password_changed"
+            | "password_reset_completed"
+            | "admin_enrollment_granted"
+            | "admin_account_renamed"
+            | "admin_account_deleted" => (EventCategory::Auth, EventSeverity::Info),
+            "admin_enrollment_invalid_code" => (EventCategory::Security, EventSeverity::Error),
+            _ => (EventCategory::Security, EventSeverity::Warn),
+        };
+        let ev = NewSystemEvent::new(
+            category,
+            severity,
+            "mobile_ws",
+            format!("安全审计: {event} (peer={peer})"),
+        )
+        .with_dedup_key(format!("mobile_audit:{event}:{peer}"))
+        .with_payload(serde_json::json!({
+            "audit_event": event,
+            "peer": peer,
+            "total_counter": count,
+        }));
+        self.emit_system_event(ev);
+    }
+
+    pub fn emit_system_event(&self, event: NewSystemEvent) {
+        if let Some(ref bus) = self.event_bus {
+            let _ = bus.emit(event);
+        }
+    }
+
+    pub fn broadcast_to_admins(&self, frame: &ServerFrame) {
+        for entry in self.connections.iter() {
+            let st = entry.value();
+            if let Some(sess) = st.session_snapshot()
+                && self.is_admin_account(&sess.account.id)
+            {
+                st.handle.send_frame(frame);
+            }
         }
     }
 

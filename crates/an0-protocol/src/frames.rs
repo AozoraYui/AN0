@@ -535,6 +535,33 @@ pub enum ClientFrame {
     WorkspaceFileDelete {
         path: String,
     },
+    // Phase 1 Telemetry: Admin System Events
+    #[serde(rename = "admin.events.list")]
+    AdminEventsList {
+        #[serde(default)]
+        limit: Option<u32>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        severity: Option<String>,
+        #[serde(default)]
+        min_severity: Option<String>,
+        #[serde(default)]
+        unacked_only: Option<bool>,
+        #[serde(default)]
+        keyword: Option<String>,
+        #[serde(default)]
+        since_minutes: Option<i64>,
+    },
+    #[serde(rename = "admin.events.ack")]
+    AdminEventsAck {
+        #[serde(default)]
+        event_id: Option<i64>,
+        #[serde(default)]
+        ack_all: Option<bool>,
+        #[serde(default)]
+        category: Option<String>,
+    },
 }
 
 impl ClientFrame {
@@ -673,6 +700,16 @@ fn known_client_type_fields(ty: &str) -> Option<&'static [&'static str]> {
         "workspace.file.list" => &["dir", "scope"],
         "workspace.file.download" => &["path", "scope"],
         "workspace.file.delete" => &["path"],
+        "admin.events.list" => &[
+            "limit",
+            "category",
+            "severity",
+            "min_severity",
+            "unacked_only",
+            "keyword",
+            "since_minutes",
+        ],
+        "admin.events.ack" => &["event_id", "ack_all", "category"],
         _ => return None,
     })
 }
@@ -787,6 +824,8 @@ pub struct ServerFeatures {
     pub draft_sync: bool,
     #[serde(default)]
     pub workspace_file_io: bool,
+    #[serde(default)]
+    pub system_events: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -975,6 +1014,24 @@ pub struct WorkspaceFileEntry {
     pub size_bytes: u64,
     pub is_dir: bool,
     pub modified_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemEventItem {
+    pub id: i64,
+    pub ts_ms: i64,
+    pub last_ts_ms: i64,
+    pub category: String,
+    pub severity: String,
+    pub source: String,
+    pub count: i64,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acked_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acked_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1515,6 +1572,29 @@ pub enum ServerFrame {
     WorkspaceFileDeleted {
         request_id: String,
         path: String,
+    },
+    // Phase 1 Telemetry: Admin System Events
+    #[serde(rename = "system.event")]
+    SystemEvent {
+        event: SystemEventItem,
+        unacked_alert_count: i64,
+    },
+    #[serde(rename = "admin.events.list.result")]
+    AdminEventsListResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        events: Vec<SystemEventItem>,
+        total: i64,
+        unacked_total: i64,
+        unacked_alert_count: i64,
+    },
+    #[serde(rename = "admin.events.ack.result")]
+    AdminEventsAckResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        acked_count: usize,
+        unacked_total: i64,
+        unacked_alert_count: i64,
     },
 }
 

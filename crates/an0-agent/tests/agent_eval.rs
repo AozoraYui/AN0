@@ -231,6 +231,7 @@ agent_max_tool_calls: 16
         paths: paths.clone(),
         config,
         db,
+        event_bus: None,
         llm,
         vector: Some(Arc::clone(&vector)),
         web_fetcher,

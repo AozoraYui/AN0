@@ -1,6 +1,7 @@
 pub mod account_db;
 pub mod an0_db;
 pub mod crypto;
+pub mod events_db;
 pub mod media_store;
 pub mod state_store;
 
@@ -23,6 +24,11 @@ pub use crypto::{
     generate_qq_bind_challenge_code, hash_password, is_mobile_secret, matches_mobile_access_key,
     normalize_invite_code, normalize_qq_bind_challenge_code, validate_password, validate_qq,
     validate_username, verify_password_constant_time,
+};
+pub use events_db::{
+    BroadcastSystemEvent, EVENT_ALERT_TTL_MS, EVENT_DEDUP_WINDOW_MS, EVENT_INFO_TTL_MS,
+    EventCategory, EventQuery, EventSeverity, EventStats, EventStore, EventStoreError,
+    NewSystemEvent, RecordOutcome, SystemEventBus, SystemEventRow,
 };
 pub use media_store::{
     DEFAULT_MAX_MEDIA_READ_BYTES, HistoryMediaStore, LoadedMedia, MediaCategory, MediaStoreError,

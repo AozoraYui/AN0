@@ -59,6 +59,7 @@ const MODEL_PLANNED_READ_ONLY_TOOLS: &[&str] = &[
     "web_search",
     "weather",
     "system_info",
+    "system_events_query",
     "shell_session",
     "workspace_list",
     "workspace_survey",
@@ -171,6 +172,9 @@ static SHELL_SESSION_READ_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static WORKSPACE_VERIFY_CUE_RE: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)(?:检查|校验|验证|语法检查|diff|变更|测试)"));
+static SYSTEM_EVENTS_INTENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?i)(?:系统事件|运维动态|谁登录过?|登录记录|登录审计|异常登录|安全事件|安全拦截|模型冷却|模型故障|哪个模型(?:挂了|失败|报错|冷却)|容灾|熔断|服务报错|后台报错|最近.*(?:报错|错误|告警|异常|事件)|定时总结.*(?:失败|状态|记录)|events?\.db|system_events)")
+});
 
 /// Extract the primary user instruction strictly before `\n=== 引用` and strip chat command prefixes.
 pub fn get_primary_user_instruction(text: &str) -> String {
@@ -380,6 +384,7 @@ pub fn enabled_tools_for_mobile(
     if is_admin {
         push_if("web_fetch", feat.enable_web_fetch || feat.enable_web_search);
         push_if("system_info", true);
+        push_if("system_events_query", true);
         push_if("config_manage", true);
         push_if("workspace_list", true);
         push_if("workspace_survey", true);
@@ -433,7 +438,10 @@ pub fn select_tool_candidates(
         add(&["web_fetch"]);
     }
     if !HARDWARE_HOWTO_RE.is_match(&primary) && SYSTEM_INFO_INTENT_RE.is_match(&primary) {
-        add(&["system_info", "shell_exec", "shell_session"]);
+        add(&["system_info", "system_events_query", "shell_exec", "shell_session"]);
+    }
+    if SYSTEM_EVENTS_INTENT_RE.is_match(&primary) {
+        add(&["system_events_query", "system_info"]);
     }
     if LOCAL_FILE_INTENT_RE.is_match(&primary) {
         add(&[
@@ -581,6 +589,11 @@ pub fn is_explicit_tool_intent(
         "weather" => WEATHER_INTENT_RE.is_match(instruction),
         "system_info" => {
             !HARDWARE_HOWTO_RE.is_match(instruction) && SYSTEM_INFO_INTENT_RE.is_match(instruction)
+        }
+        "system_events_query" => {
+            SYSTEM_EVENTS_INTENT_RE.is_match(instruction)
+                || (!HARDWARE_HOWTO_RE.is_match(instruction)
+                    && SYSTEM_INFO_INTENT_RE.is_match(instruction))
         }
         "memory_search" => MEMORY_SEARCH_INTENT_RE.is_match(instruction),
         "user_profile_update" => {

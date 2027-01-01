@@ -4,7 +4,11 @@ use std::time::Duration;
 use an0_config::{ConfigStore, ModelGroup, expand_prompt};
 use an0_llm::{ChatTurn, ContentPart, LlmBackend, LlmRequestOptions, LlmRequestType};
 use an0_observability::run_with_log_context;
-use an0_storage::{An0Db, HistoryTurnRow, beijing_today_str};
+use an0_storage::{
+    An0Db, EventCategory, EventSeverity, HistoryTurnRow, NewSystemEvent, SystemEventBus,
+    beijing_today_str,
+};
+use serde_json::json;
 use an0_tools::{is_ai_error_response, update_user_profile_from_summary};
 use an0_vector::{
     VectorMemoryEngine, build_checkpoint_row_vector_docs, build_summary_row_vector_docs,
@@ -434,6 +438,16 @@ impl SummaryScheduler {
         vector: Option<Arc<VectorMemoryEngine>>,
         config_store: Arc<ConfigStore>,
     ) -> Self {
+        Self::start_with_events(db, llm, vector, config_store, None)
+    }
+
+    pub fn start_with_events(
+        db: Arc<An0Db>,
+        llm: Arc<dyn LlmBackend>,
+        vector: Option<Arc<VectorMemoryEngine>>,
+        config_store: Arc<ConfigStore>,
+        event_bus: Option<Arc<SystemEventBus>>,
+    ) -> Self {
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
         let handle = tokio::spawn(async move {
@@ -460,10 +474,11 @@ impl SummaryScheduler {
                             let llm_c = Arc::clone(&llm);
                             let vec_c = vector.clone();
                             let cfg_c = Arc::clone(&config_store);
+                            let bus_c = event_bus.clone();
                             let stop_c = stop.clone();
                             let d = today.clone();
                             tokio::spawn(run_with_log_context(None, async move {
-                                run_daily_incremental_all(&db_c, llm_c.as_ref(), vec_c.as_deref(), &cfg_c, &d, stop_c).await;
+                                run_daily_incremental_all(&db_c, llm_c.as_ref(), vec_c.as_deref(), &cfg_c, bus_c.as_deref(), &d, stop_c).await;
                             }));
                         }
 
@@ -473,10 +488,11 @@ impl SummaryScheduler {
                             let llm_c = Arc::clone(&llm);
                             let vec_c = vector.clone();
                             let cfg_c = Arc::clone(&config_store);
+                            let bus_c = event_bus.clone();
                             let stop_c = stop.clone();
                             let d = today.clone();
                             tokio::spawn(run_with_log_context(None, async move {
-                                run_monthly_full_all(&db_c, llm_c.as_ref(), vec_c.as_deref(), &cfg_c, &d, stop_c).await;
+                                run_monthly_full_all(&db_c, llm_c.as_ref(), vec_c.as_deref(), &cfg_c, bus_c.as_deref(), &d, stop_c).await;
                             }));
                         }
                     }
@@ -504,6 +520,7 @@ pub async fn run_daily_incremental_all(
     llm: &dyn LlmBackend,
     vector: Option<&VectorMemoryEngine>,
     config_store: &ConfigStore,
+    event_bus: Option<&SystemEventBus>,
     today: &str,
     cancel: CancellationToken,
 ) {
@@ -511,14 +528,27 @@ pub async fn run_daily_incremental_all(
         Ok(ids) => ids,
         Err(err) => {
             error!(error = %err, "failed to list users for daily incremental summary");
+            if let Some(bus) = event_bus {
+                bus.emit(
+                    NewSystemEvent::new(
+                        EventCategory::Scheduler,
+                        EventSeverity::Error,
+                        "scheduler",
+                        format!("每日增量总结拉取用户列表失败: {err}"),
+                    )
+                    .with_dedup_key("scheduler:daily:list_users"),
+                );
+            }
             return;
         }
     };
+    let mut ok_count = 0usize;
+    let mut fail_count = 0usize;
     for uid in user_ids {
         if cancel.is_cancelled() {
             break;
         }
-        if let Err(err) = create_incremental_checkpoint(
+        match create_incremental_checkpoint(
             db,
             llm,
             vector,
@@ -530,8 +560,39 @@ pub async fn run_daily_incremental_all(
         )
         .await
         {
-            error!(user_id = %uid, error = %err, "daily incremental checkpoint failed");
+            Ok(true) => ok_count += 1,
+            Ok(false) => {}
+            Err(err) => {
+                fail_count += 1;
+                error!(user_id = %uid, error = %err, "daily incremental checkpoint failed");
+                if let Some(bus) = event_bus {
+                    bus.emit(
+                        NewSystemEvent::new(
+                            EventCategory::Scheduler,
+                            EventSeverity::Error,
+                            "scheduler",
+                            format!("每日增量总结失败 (user={uid}, date={today}): {err}"),
+                        )
+                        .with_dedup_key(format!("scheduler:daily:fail:{today}:{uid}"))
+                        .with_payload(json!({ "user_id": uid, "date": today, "error": err })),
+                    );
+                }
+            }
         }
+    }
+    if let Some(bus) = event_bus
+        && (ok_count > 0 || fail_count > 0)
+    {
+        let sev = if fail_count > 0 { EventSeverity::Warn } else { EventSeverity::Info };
+        bus.emit(
+            NewSystemEvent::new(
+                EventCategory::Scheduler,
+                sev,
+                "scheduler",
+                format!("每日增量总结完成 ({today}): 成功 {ok_count}，失败 {fail_count}"),
+            )
+            .with_payload(json!({ "date": today, "ok": ok_count, "failed": fail_count })),
+        );
     }
 }
 
@@ -540,6 +601,7 @@ pub async fn run_monthly_full_all(
     llm: &dyn LlmBackend,
     vector: Option<&VectorMemoryEngine>,
     config_store: &ConfigStore,
+    event_bus: Option<&SystemEventBus>,
     today: &str,
     cancel: CancellationToken,
 ) {
@@ -547,17 +609,61 @@ pub async fn run_monthly_full_all(
         Ok(ids) => ids,
         Err(err) => {
             error!(error = %err, "failed to list users for monthly full checkpoint");
+            if let Some(bus) = event_bus {
+                bus.emit(
+                    NewSystemEvent::new(
+                        EventCategory::Scheduler,
+                        EventSeverity::Error,
+                        "scheduler",
+                        format!("月度全量总结拉取用户列表失败: {err}"),
+                    )
+                    .with_dedup_key("scheduler:monthly:list_users"),
+                );
+            }
             return;
         }
     };
+    let mut ok_count = 0usize;
+    let mut fail_count = 0usize;
     for uid in user_ids {
         if cancel.is_cancelled() {
             break;
         }
-        if let Err(err) =
-            create_full_checkpoint(db, llm, vector, config_store, &uid, today, cancel.clone()).await
+        match create_full_checkpoint(db, llm, vector, config_store, &uid, today, cancel.clone())
+            .await
         {
-            error!(user_id = %uid, error = %err, "monthly full checkpoint failed");
+            Ok(true) => ok_count += 1,
+            Ok(false) => {}
+            Err(err) => {
+                fail_count += 1;
+                error!(user_id = %uid, error = %err, "monthly full checkpoint failed");
+                if let Some(bus) = event_bus {
+                    bus.emit(
+                        NewSystemEvent::new(
+                            EventCategory::Scheduler,
+                            EventSeverity::Error,
+                            "scheduler",
+                            format!("月度全量总结失败 (user={uid}, date={today}): {err}"),
+                        )
+                        .with_dedup_key(format!("scheduler:monthly:fail:{today}:{uid}"))
+                        .with_payload(json!({ "user_id": uid, "date": today, "error": err })),
+                    );
+                }
+            }
         }
+    }
+    if let Some(bus) = event_bus
+        && (ok_count > 0 || fail_count > 0)
+    {
+        let sev = if fail_count > 0 { EventSeverity::Warn } else { EventSeverity::Info };
+        bus.emit(
+            NewSystemEvent::new(
+                EventCategory::Scheduler,
+                sev,
+                "scheduler",
+                format!("月度全量总结完成 ({today}): 成功 {ok_count}，失败 {fail_count}"),
+            )
+            .with_payload(json!({ "date": today, "ok": ok_count, "failed": fail_count })),
+        );
     }
 }

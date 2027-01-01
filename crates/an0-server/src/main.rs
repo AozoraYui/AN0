@@ -10,7 +10,7 @@ use an0_channel::{
     RemoteToolBinder,
 };
 use an0_config::{ConfigStore, RuntimePaths};
-use an0_llm::{AiClient, LlmBackend};
+use an0_llm::{AiClient, ErrorScope, LlmBackend, LlmTelemetryEvent};
 use an0_mobile_ws::state::{ServerInner, default_console_secret_writer};
 use an0_mobile_ws::{MobileWsOptions, MobileWsServer};
 use an0_net::{LocalBrowserConfig, LocalBrowserPool, WebFetchClient, WebSearchClient};
@@ -24,9 +24,12 @@ use an0_plugin_napcat::{
 use an0_plugin_qq_official::QqOfficialPlugin;
 use an0_protocol::{ChannelCapabilities, PlatformSource};
 use an0_storage::{
-    AccountRecord, AccountStore, An0Db, HistoryMediaStore, StateStore, migrate_legacy_database,
+    AccountRecord, AccountStore, An0Db, EventCategory, EventSeverity, HistoryMediaStore,
+    NewSystemEvent, StateStore, SystemEventBus, migrate_legacy_database,
 };
-use an0_tools::build_core_tool_registry;
+use an0_tools::{
+    HostResourceSnapshot, build_core_tool_registry, collect_host_resource_snapshot,
+};
 use an0_vector::{VectorMemoryEngine, VectorStore};
 use chrono::Utc;
 use tokio::sync::mpsc;
@@ -175,7 +178,110 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         paths.pictures_dir(),
         paths.ai_pictures_dir(),
     ));
-    let ai_client: Arc<dyn LlmBackend> = Arc::new(AiClient::new(Arc::clone(&config_store))?);
+    let event_bus = match SystemEventBus::open(paths.events_db_file()) {
+        Ok(bus) => {
+            bus.emit(
+                NewSystemEvent::new(
+                    EventCategory::System,
+                    EventSeverity::Info,
+                    "an0-server",
+                    "AN0 独立 Rust 后端已启动",
+                )
+                .with_payload(serde_json::json!({
+                    "root": paths.root_dir.to_string_lossy(),
+                    "mobile_ws_enabled": cfg.mobile_ws.enabled,
+                })),
+            );
+            Some(bus)
+        }
+        Err(err) => {
+            let _ = logger.log(
+                LogLevel::Warn,
+                &format!("[AN0] events.db 打开失败，系统事件总线暂不可用: {err}"),
+            );
+            None
+        }
+    };
+
+    let mut raw_ai_client = AiClient::new(Arc::clone(&config_store))?;
+    if let Some(ref bus) = event_bus {
+        let bus_llm = Arc::clone(bus);
+        raw_ai_client = raw_ai_client.with_telemetry_callback(Arc::new(move |ev| match ev {
+            LlmTelemetryEvent::CooldownTriggered {
+                stage,
+                provider_id,
+                provider_name,
+                model_id,
+                scope,
+                quota_exhausted,
+                cooldown_secs,
+                http_status,
+                reason,
+            } => {
+                let kind = if quota_exhausted {
+                    "配额/容量耗尽"
+                } else if scope == ErrorScope::Provider {
+                    "供应商熔断"
+                } else {
+                    "模型冷却"
+                };
+                let dedup = if scope == ErrorScope::Provider {
+                    format!("llm:provider_cooldown:{provider_id}")
+                } else {
+                    format!("llm:model_cooldown:{provider_id}/{model_id}")
+                };
+                let summary = format!(
+                    "{kind} [{stage}] | {provider_name}/{model_id} 冷却 {cooldown_secs}s: {reason}"
+                );
+                let _ = bus_llm.emit(
+                    NewSystemEvent::new(
+                        EventCategory::LlmFailover,
+                        EventSeverity::Warn,
+                        "an0-llm",
+                        summary,
+                    )
+                    .with_dedup_key(dedup)
+                    .with_payload(serde_json::json!({
+                        "stage": stage,
+                        "provider_id": provider_id,
+                        "provider_name": provider_name,
+                        "model_id": model_id,
+                        "scope": format!("{scope:?}"),
+                        "quota_exhausted": quota_exhausted,
+                        "cooldown_secs": cooldown_secs,
+                        "http_status": http_status,
+                        "reason": reason,
+                    })),
+                );
+            }
+            LlmTelemetryEvent::PoolExhausted {
+                stage,
+                model_group,
+                attempts,
+                candidate_count,
+                stopped_by_budget,
+                summary,
+            } => {
+                let _ = bus_llm.emit(
+                    NewSystemEvent::new(
+                        EventCategory::LlmFailover,
+                        EventSeverity::Error,
+                        "an0-llm",
+                        format!("模型池全部失败 [{stage}/{model_group}]: {summary}"),
+                    )
+                    .with_dedup_key(format!("llm:pool_exhausted:{stage}:{model_group}"))
+                    .with_payload(serde_json::json!({
+                        "stage": stage,
+                        "model_group": model_group,
+                        "attempts": attempts,
+                        "candidate_count": candidate_count,
+                        "stopped_by_budget": stopped_by_budget,
+                    })),
+                );
+            }
+        }));
+    }
+    let ai_client: Arc<dyn LlmBackend> = Arc::new(raw_ai_client);
 
     // Dual-mode pure-Rust vector memory engine (local_onnx | remote_api)
     let vector_engine = match VectorStore::open(paths.vectors_db_file()) {
@@ -191,6 +297,17 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                     LogLevel::Warn,
                     &format!("[AN0] 向量记忆后台初始化提示: {err}"),
                 );
+                if let Some(ref bus) = event_bus {
+                    bus.emit(
+                        NewSystemEvent::new(
+                            EventCategory::Vector,
+                            EventSeverity::Warn,
+                            "an0-vector",
+                            format!("向量记忆后台初始化异常: {err}"),
+                        )
+                        .with_dedup_key("vector:init_background"),
+                    );
+                }
             }
             Some(eng)
         }
@@ -199,16 +316,28 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                 LogLevel::Warn,
                 &format!("[AN0] vectors.db 打开失败，向量记忆暂不可用: {err}"),
             );
+            if let Some(ref bus) = event_bus {
+                bus.emit(
+                    NewSystemEvent::new(
+                        EventCategory::Vector,
+                        EventSeverity::Error,
+                        "an0-vector",
+                        format!("vectors.db 打开失败，向量记忆不可用: {err}"),
+                    )
+                    .with_dedup_key("vector:open_failed"),
+                );
+            }
             None
         }
     };
 
     // Start Beijing-time (Asia/Shanghai) daily 23:50 & monthly 1st 02:00 summary scheduler
-    let scheduler = SummaryScheduler::start(
+    let scheduler = SummaryScheduler::start_with_events(
         Arc::clone(&db),
         Arc::clone(&ai_client),
         vector_engine.clone(),
         Arc::clone(&config_store),
+        event_bus.clone(),
     );
 
     let mobile_server = if cfg.mobile_ws.enabled {
@@ -221,6 +350,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             MobileWsOptions {
                 enable_health_endpoints: true,
                 vector: vector_engine.clone(),
+                event_bus: event_bus.clone(),
                 ..Default::default()
             },
         )
@@ -291,6 +421,17 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                     LogLevel::Error,
                     &format!("[AN0] 渠道插件网关启动失败（不影响移动端服务）: {err}"),
                 );
+                if let Some(ref bus) = event_bus {
+                    bus.emit(
+                        NewSystemEvent::new(
+                            EventCategory::Channel,
+                            EventSeverity::Error,
+                            "channel-gateway",
+                            format!("渠道插件网关启动失败: {err}"),
+                        )
+                        .with_dedup_key("channel:gateway_start_failed"),
+                    );
+                }
                 None
             }
         }
@@ -376,9 +517,41 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Low-frequency host resource watermark monitor (every 5 minutes)
+    let host_monitor_task = event_bus.as_ref().map(|bus| {
+        let bus_c = Arc::clone(bus);
+        let stop = channel_shutdown.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = interval.tick() => {
+                        let snapshot = tokio::task::spawn_blocking(collect_host_resource_snapshot).await;
+                        if let Ok(snap) = snapshot {
+                            check_host_watermarks(&bus_c, &snap);
+                        }
+                    }
+                }
+            }
+        })
+    });
+
     wait_for_shutdown_signal().await;
     let _ = logger.log(LogLevel::Info, "[AN0] 收到停止信号，正在优雅关闭...");
+    if let Some(ref bus) = event_bus {
+        bus.emit(NewSystemEvent::new(
+            EventCategory::System,
+            EventSeverity::Info,
+            "an0-server",
+            "收到停止信号，AN0 服务端正在优雅关闭",
+        ));
+    }
     channel_shutdown.cancel();
+    if let Some(h) = host_monitor_task {
+        let _ = h.await;
+    }
     drop(ch_ev_tx);
     let _ = ev_dispatch_task.await;
     channel_router.plugins().shutdown_all().await;
@@ -391,6 +564,44 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     }
     let _ = logger.log(LogLevel::Info, "[AN0] 服务已安全退出");
     Ok(())
+}
+
+fn check_host_watermarks(bus: &SystemEventBus, snap: &HostResourceSnapshot) {
+    if let Some(mem_pct) = snap.memory_used_percent
+        && mem_pct >= 92.0
+    {
+        let sev = if mem_pct >= 97.0 { EventSeverity::Critical } else { EventSeverity::Warn };
+        bus.emit(
+            NewSystemEvent::new(
+                EventCategory::System,
+                sev,
+                "host-monitor",
+                format!("主机内存占用偏高: {mem_pct:.1}%"),
+            )
+            .with_dedup_key("host:memory_high")
+            .with_payload(serde_json::json!({ "memory_used_percent": mem_pct })),
+        );
+    }
+
+    if let Some(used_pct) = snap.root_disk_used_percent
+        && used_pct >= 90.0
+    {
+        let sev = if used_pct >= 95.0 { EventSeverity::Critical } else { EventSeverity::Warn };
+        bus.emit(
+            NewSystemEvent::new(
+                EventCategory::System,
+                sev,
+                "host-monitor",
+                format!("主机根分区 / 磁盘占用告警: {used_pct:.1}%"),
+            )
+            .with_dedup_key("host:disk_root_high")
+            .with_payload(serde_json::json!({
+                "mount": "/",
+                "used_percent": used_pct,
+                "available_gb": (snap.root_disk_available_bytes as f64 / 1024.0 / 1024.0 / 1024.0),
+            })),
+        );
+    }
 }
 
 async fn wait_for_shutdown_signal() {

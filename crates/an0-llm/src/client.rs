@@ -24,7 +24,8 @@ use crate::media::detect_image_mime;
 use crate::prompt_security::APPLICATION_SECURITY_INSTRUCTION;
 use crate::types::{
     ChatTurn, ContentPart, FailoverEvent, ImageOutputFormat, LlmError, LlmRequestOptions,
-    LlmRequestType, LlmResponse, StreamDeltaSink, TokenUsage, current_usage_tracker,
+    LlmRequestType, LlmResponse, LlmTelemetryCallback, LlmTelemetryEvent, StreamDeltaSink,
+    TokenUsage, current_usage_tracker,
 };
 
 const EMPTY_INTENT_RETRY_INSTRUCTION: &str = "上次输出为空或不是有效 JSON。请重新判断并直接返回完整 JSON 对象；若无法确定是否安全，decision 必须为 review。";
@@ -258,6 +259,7 @@ pub struct AiClient {
     cooldowns: Arc<Mutex<CooldownTracker>>,
     status: Arc<Mutex<ModelStatusFile>>,
     save_pending: Arc<std::sync::atomic::AtomicBool>,
+    telemetry: Option<LlmTelemetryCallback>,
 }
 
 fn format_token_usage_note(usage: Option<&TokenUsage>) -> String {
@@ -380,7 +382,19 @@ impl AiClient {
             cooldowns: Arc::new(Mutex::new(CooldownTracker::default())),
             status: Arc::new(Mutex::new(initial_status)),
             save_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            telemetry: None,
         })
+    }
+
+    pub fn with_telemetry_callback(mut self, callback: LlmTelemetryCallback) -> Self {
+        self.telemetry = Some(callback);
+        self
+    }
+
+    fn emit_telemetry(&self, event: LlmTelemetryEvent) {
+        if let Some(ref cb) = self.telemetry {
+            cb(event);
+        }
     }
 
     /// Mirrors legacy `common.js:resolveProxyUrl({ autoDetectProxy: true })`:
@@ -1831,6 +1845,19 @@ impl LlmBackend for AiClient {
                     self.record_provider_fail(&cand.provider.id, &message);
                     self.schedule_model_status_save();
                     let safe_err = sanitize_log_text(&message);
+                    if let Some(secs) = cooled_secs {
+                        self.emit_telemetry(LlmTelemetryEvent::CooldownTriggered {
+                            stage: opts.stage.clone(),
+                            provider_id: cand.provider.id.clone(),
+                            provider_name: cand.provider.name.clone(),
+                            model_id: cand.model.model_id.clone(),
+                            scope: classified.scope,
+                            quota_exhausted: classified.quota_exhausted,
+                            cooldown_secs: secs,
+                            http_status: classified.status,
+                            reason: safe_err.chars().take(320).collect(),
+                        });
+                    }
                     let cooldown_note = cooled_secs
                         .map(|s| format!(" · 冷却{s}s"))
                         .unwrap_or_default();
@@ -1877,6 +1904,14 @@ impl LlmBackend for AiClient {
             )
         };
         error!(stage = %opts.stage, error = %err_msg, "all model candidates failed");
+        self.emit_telemetry(LlmTelemetryEvent::PoolExhausted {
+            stage: opts.stage.clone(),
+            model_group: opts.model_group.to_string(),
+            attempts: attempt,
+            candidate_count,
+            stopped_by_budget,
+            summary: summary.clone(),
+        });
         Err(LlmError::RequestFailed(err_msg))
     }
 
@@ -2043,6 +2078,20 @@ impl LlmBackend for AiClient {
                     self.record_model_fail(&status_key);
                     self.record_provider_fail(&provider.id, &message);
                     self.schedule_model_status_save();
+                    let safe_err = sanitize_log_text(&message);
+                    if let Some(secs) = cooled_secs {
+                        self.emit_telemetry(LlmTelemetryEvent::CooldownTriggered {
+                            stage: opts.stage.clone(),
+                            provider_id: provider.id.clone(),
+                            provider_name: provider.name.clone(),
+                            model_id: model.model_id.clone(),
+                            scope: classified.scope,
+                            quota_exhausted: classified.quota_exhausted,
+                            cooldown_secs: secs,
+                            http_status: classified.status,
+                            reason: safe_err.chars().take(320).collect(),
+                        });
+                    }
                     let cooldown_note = cooled_secs
                         .map(|s| format!(" · 冷却{s}s"))
                         .unwrap_or_default();
@@ -2054,7 +2103,7 @@ impl LlmBackend for AiClient {
                         elapsed as f64 / 1000.0,
                         classified.scope,
                         cooldown_note,
-                        sanitize_log_text(&message),
+                        safe_err,
                     );
                 }
             }
