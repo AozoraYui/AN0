@@ -10,8 +10,8 @@
 
 | 模块 | 当前版本 / 提交 | 状态 | 核心能力摘要 |
 |---|---|---|---|
-| **AN0 Rust 后端** | `an0-rust` @ `b25db23` | ✅ 已部署生产（`systemd`） | M0–M4 全量完工；零 Node.js / 零 Redis / 零 Python；75.9 万条历史向量零重算迁移 + 内存 int8 并行索引（检索 ~370ms）；供应商沉底 + 短期熔断冷却 + 单模型中文配额 300s 冷却 + 意图共享冷却 + 单轮时间预算；SSE 增量流式；完整无截断日志；`config_manage` 敏感路径拦截与密钥脱敏；`PREFER_NON_PER_CALL_MODELS` 开关；`an0-server.service` 开机自启 |
-| **AN0-APP 移动端** | `main` @ `v0.8.16` (Build 73) | ✅ 已发布 Gitea Releases | 增量流式渲染 + 持久化流式开关（纳入 `.an0bak` 备份）；5 主项精简设置页与清晰二级页；WS v4 多端任务/审批/草稿同步；模型冷却倒计时徽章；130/130 单元与真实 Rust 后端集成测试通过 |
+| **AN0 Rust 后端** | `an0-rust` @ `e29209e` | ✅ 已部署生产（`systemd`） | M0–M4 + Phase 1（`events.db` 系统事件总线 + `system_events_query` + `skills/system-ops`）+ 跨发行版 `an0` 短命令与 `deploy/install.sh` 一键部署全量上线；零 Node.js / 零 Redis / 零 Python；75.9 万条历史向量零重算迁移 + 内存 int8 并行索引；供应商沉底 + 短期熔断冷却 + 中文配额 300s 冷却 + 单轮时间预算；SSE 增量流式；完整无截断日志；`an0-server.service` 开机自启 |
+| **AN0-APP 移动端** | `main` @ `v0.9.1` (Build 76) | ✅ 已发布 Gitea Releases | Phase 1 系统事件页 + 高优通知 + 一键发给 AN0 诊断；Phase 3 受限工作区文件 I/O（64 MiB 分块上传下载 + SHA-256 校验 + 聊天引用附件）；用户管理多维正倒序排序 + 精简输入栏；增量流式渲染与开关；WS v4 多端任务/审批/草稿同步；全量单测与真实 Rust 后端集成测试通过 |
 | **原重构搁置 Backlog** | `RUST_REFACTOR_PLAN.md §12.4` | ✅ 已全部结项 | `config_manage` 安全边界加固与 `PREFER_NON_PER_CALL_MODELS` 按量优先开关均已在 `f3591a3` 中实现并上线 |
 
 ### 生产运维红线备忘（全阶段适用）
@@ -24,16 +24,17 @@
 
 ## 二、总体演进路线总览
 
-AN0 接下来的演进围绕四条主线展开：**运维自感知（Telemetry） → 多渠道收口（QQ 插件上线） → 分布式 I/O 体验补全（工作区文件与多端协同） → 受控递归自演进（Bounded RSI）**。
+AN0 接下来的演进围绕五条主线展开：**运维自感知（Telemetry） → 多渠道收口（QQ 插件上线） → 分布式 I/O 体验补全（工作区文件与多端协同） → Agent v2 内核升代（原生 ReAct + 并发屏障 + Spill + 上下文治理） → 受控递归自演进（Bounded RSI）**。
 
 | 阶段 | 主题 | 涉及仓库 | 优先级 | 状态 |
 |---|---|---|---|---|
-| **Phase 1** | 系统事件总线与运维可观测性（`system_events`） | `AN0` + `AN0-APP` | P0（建议首做） | ✅ 已完成并上线 |
+| **Phase 1** | 系统事件总线与运维可观测性（`system_events`） | `AN0` + `AN0-APP` | P0 | ✅ 已完成并上线 |
 | **Phase 2** | QQ 渠道插件生产联调与旧版 TRSS-Yunzai 退役 | `AN0` + 服务器运维 | P1 | 🚧 工程与告警就绪（待填密钥实机联调） |
-| **Phase 3** | 分布式 I/O 终端补全（手机工作区文件 I/O 与多端协同打磨） | `AN0-APP` (+ `AN0` 微调) | P1 | ✅ 已完成并发布 `v0.9.0` |
-| **Phase 4** | 受控 RSI L1：基于确定性事实的复盘与 Skill/SOP 自进化 | `AN0` + `AN0-APP` | P2 | ⏳ 待启动 |
+| **Phase 3** | 分布式 I/O 终端补全（手机工作区文件 I/O 与多端协同打磨） | `AN0-APP` (+ `AN0` 微调) | P1 | ✅ 已完成并发布 `v0.9.1` |
+| **Phase 3.5（Agent v2）** | 服务端 Agent 内核升代（详见 [AGENT_V2_PLAN.md](AGENT_V2_PLAN.md)：Stage A–D） | `AN0` | P0（建议优先推进） | 📋 详细规划已定稿，待开工 |
+| **Phase 4** | 受控 RSI L1：基于确定性事实的复盘与 Skill/SOP 自进化 | `AN0` + `AN0-APP` | P2 | ⏳ 待启动（承接 Agent v2 Stage D） |
 | **Phase 5** | 受控 RSI L2：影子分支代码修复 + 自动化门禁 + PR 审阅 | `AN0` + Gitea CI/PR | P3 | ⏳ 待启动 |
-| **Phase 6** | 工程卫生：一键部署脚本、协议文档同步与 GitHub 清理发布 | `AN0` + `AN0-APP` | 持续推进 | ⏳ 待启动 |
+| **Phase 6** | 工程卫生：一键部署脚本、协议文档同步与 GitHub 清理发布 | `AN0` + `AN0-APP` | 持续推进 | 🚧 `an0` CLI 与安装脚本已完成，其余持续推进 |
 
 ---
 
@@ -127,6 +128,19 @@ AN0 接下来的演进围绕四条主线展开：**运维自感知（Telemetry�
 - [ ] 两台客户端同时登录同一账号：验证一端发起长任务、另一端实时观看进度与流式结果；
 - [ ] 验证一端发起需审批工具调用、另一端弹窗批准/拒绝后状态实时同步且无重复执行；
 - [ ] 验证输入草稿跨端同步与防回声覆盖逻辑在高频输入和清屏场景下稳定可靠。
+
+---
+
+### Phase 3.5（Agent v2）：服务端 Agent 内核升代
+
+> **独立详规文档**：[docs/AGENT_V2_PLAN.md](AGENT_V2_PLAN.md)（参考 DeepSeek Harness 核心机制并按 AN0 Rust 单二进制架构裁剪）
+
+核心分 4 个独立可灰度验收的 Stage（另留远期扩展池 Stage E）推进，作为进入 Phase 4/5 RSI 之前的引擎升代基座：
+- **Stage A（P0 止血与工具执行层升代）**：修复多轮观察 12K 头尾互切失明 Bug、`SpillStore` 首尾保留落盘、`is_concurrency_safe` 并发池+独占屏障批调度、`ObservedStateGate`（先读后改 + CAS）+ `workspace_write` + 多文件 `apply_patch` + `workspace_verify` 补全 `.rs`/`.toml`/`.kt`、按需 `skill_read`、零成本 `RepeatToolReminder`、`todo_write` 任务清单与 SQLite FTS5+向量混合检索；
+- **Stage B（P1 原生 ReAct 换代）**：`an0-llm` 原生 `tools`/`tool_calls` 与 SSE 流式分片重组、`NativeAgentEngine` 单循环 ReAct、`PolicyProfile` 解耦管理员只读探索与 QQ 群聊严格防误触、`RuntimeContextTracker` 稳定 System 前缀解锁 KV Cache、Keyless 录制回放测试框架（支持 `agent_engine_mode` 一键回滚）；
+- **Stage C（P2 上下文治理、后台作业与 OS 沙箱）**：零成本 `ToolResultPruner` + 成对平衡压缩与溢出自愈、通用后台作业运行时（`JobRegistry` + `run_in_background` + 超时自动 detach + `job_*`）、Linux Landlock/`bwrap` 内核级进程沙箱、轮末 `workspace_changes` Diff 摘要与 `present_file` 交付物；
+- **Stage D（P3 交互升维、通用日程、MCP 与中枢进化）**：盘活 `agent_tasks` 做可恢复 `Goal` 状态机、`events.db` 自动只读巡检、只读隔离 `subagent_explore`、通用宿主 Cron/间隔日程（`ScheduleService`）、结构化多选提问 `ask_user_question` 与 `plan_mode` 审批、外部 MCP 客户端桥接（stdio + Streamable HTTP）、Git Worktree 隔离池与审批制 `episodic_lessons` 沉淀表；
+- **Stage E（远期可选扩展池）**：多机 SSH 执行宿主（`exec-host`）、`lsp` 工具（`rust-analyzer`）、多代理协作任务板（`team_task_*`）。
 
 ---
 
