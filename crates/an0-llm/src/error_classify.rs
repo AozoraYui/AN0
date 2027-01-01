@@ -12,6 +12,7 @@ pub enum ErrorScope {
 pub struct ClassifiedError {
     pub retryable: bool,
     pub is_timeout: bool,
+    pub quota_exhausted: bool,
     pub scope: ErrorScope,
     pub status: Option<u16>,
 }
@@ -38,9 +39,14 @@ static PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static MODEL_CAPACITY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)no capacity available(?:\s+for\s+model)?|model[_ -]?overloaded|overloaded_error|\b(?:the\s+|this\s+|that\s+)?model\b.{0,40}\b(?:is\s+)?(?:currently\s+)?(?:overloaded|busy|saturated|temporarily unavailable|experiencing high demand|under high load)\b|\b(?:the\s+)?engine\s+is\s+currently\s+overloaded\b|(?:当前模型|该模型|此模型).{0,24}(?:负载过高|过载|拥堵|繁忙|容量不足|暂时不可用|限流)|上游负载已饱和",
+        r"(?i)no capacity available(?:\s+for\s+model)?|model[_ -]?overloaded|overloaded_error|\b(?:the\s+|this\s+|that\s+)?model\b.{0,40}\b(?:is\s+)?(?:currently\s+)?(?:overloaded|busy|saturated|temporarily unavailable|experiencing high demand|under high load)\b|\b(?:the\s+)?engine\s+is\s+currently\s+overloaded\b|(?:当前模型|该模型|此模型).{0,24}(?:负载过高|过载|拥堵|繁忙|容量不足|暂时不可用|限流)|没有容量|无可用容量|容量已满|重置额度|额度已用完|额度耗尽|配额已用完|配额耗尽|上游负载已饱和",
     )
     .unwrap_or_else(|e| unreachable!("valid regex: {e}"))
+});
+
+static MODEL_QUOTA_EXHAUSTED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)没有容量|重置额度|额度已用完|额度耗尽|配额已用完|配额耗尽|daily\s+(?:limit|quota)\s+(?:reached|exceeded)")
+        .unwrap_or_else(|e| unreachable!("valid regex: {e}"))
 });
 
 static FOR_MODEL_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -63,7 +69,8 @@ static TRANSIENT_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap_or_else(|e| unreachable!("valid regex: {e}"))
 });
 
-/// Exact 7-tier error classifier matching `AiClient.js:_classifyRequestError` & `resilience_eval.js`.
+/// Exact 7-tier error classifier matching `AiClient.js:_classifyRequestError` & `resilience_eval.js`,
+/// extended with Chinese single-model capacity/daily-quota recognition.
 pub fn classify_request_error(message: &str, explicit_status: Option<u16>) -> ClassifiedError {
     let status = explicit_status.or_else(|| {
         HTTP_STATUS_RE
@@ -73,29 +80,35 @@ pub fn classify_request_error(message: &str, explicit_status: Option<u16>) -> Cl
 
     // 1. Billing / Auth -> Provider
     if matches!(status, Some(401..=403)) || BILLING_RE.is_match(message) {
-        return ClassifiedError { retryable: false, is_timeout: false, scope: ErrorScope::Provider, status };
+        return ClassifiedError { retryable: false, is_timeout: false, quota_exhausted: false, scope: ErrorScope::Provider, status };
     }
     // 2. Model Unavailable -> Model
     if status == Some(404) || MODEL_UNAVAIL_RE.is_match(message) {
-        return ClassifiedError { retryable: false, is_timeout: false, scope: ErrorScope::Model, status };
+        return ClassifiedError { retryable: false, is_timeout: false, quota_exhausted: false, scope: ErrorScope::Model, status };
     }
     // 3. Content / Parameter -> Model
     if status == Some(400) || PARAM_RE.is_match(message) {
-        return ClassifiedError { retryable: false, is_timeout: false, scope: ErrorScope::Model, status };
+        return ClassifiedError { retryable: false, is_timeout: false, quota_exhausted: false, scope: ErrorScope::Model, status };
     }
-    // 4. Single-Model Capacity / Overload -> Model (stays on aggregator's next model!)
+    // 4. Single-Model Capacity / Overload / Daily Quota -> Model (stays on aggregator's next model!)
     if MODEL_CAPACITY_RE.is_match(message)
         || (matches!(status, Some(429 | 500 | 503 | 529)) && FOR_MODEL_RE.is_match(message))
     {
-        return ClassifiedError { retryable: true, is_timeout: false, scope: ErrorScope::Model, status };
+        return ClassifiedError {
+            retryable: true,
+            is_timeout: false,
+            quota_exhausted: MODEL_QUOTA_EXHAUSTED_RE.is_match(message),
+            scope: ErrorScope::Model,
+            status,
+        };
     }
     // 5. Empty Response -> Provider
     if EMPTY_RE.is_match(message) {
-        return ClassifiedError { retryable: true, is_timeout: false, scope: ErrorScope::Provider, status };
+        return ClassifiedError { retryable: true, is_timeout: false, quota_exhausted: false, scope: ErrorScope::Provider, status };
     }
     // 6. Timeout -> Provider
     if matches!(status, Some(408 | 504)) || TIMEOUT_RE.is_match(message) {
-        return ClassifiedError { retryable: true, is_timeout: true, scope: ErrorScope::Provider, status };
+        return ClassifiedError { retryable: true, is_timeout: true, quota_exhausted: false, scope: ErrorScope::Provider, status };
     }
     // 7. Transient / Default
     let is_transient = matches!(status, Some(409 | 425 | 429))
@@ -104,6 +117,7 @@ pub fn classify_request_error(message: &str, explicit_status: Option<u16>) -> Cl
     ClassifiedError {
         retryable: true,
         is_timeout: false,
+        quota_exhausted: false,
         scope: if is_transient { ErrorScope::Provider } else { ErrorScope::Model },
         status,
     }
@@ -120,6 +134,13 @@ mod tests {
         assert_eq!(classify_request_error("HTTP 503 No capacity available for model gemini-2.5", Some(503)).scope, ErrorScope::Model);
         assert_eq!(classify_request_error("HTTP 529 overloaded_error", Some(529)).scope, ErrorScope::Model);
         assert_eq!(classify_request_error("HTTP 429 Rate limit exceeded for model gpt-5", Some(429)).scope, ErrorScope::Model);
+
+        let zh_quota = classify_request_error(
+            r#"HTTP状态码: 503，响应: {"error":{"message":"gemini-3.8-flash 没有容量了，每日16:00后重置额度。"}}"#,
+            Some(503),
+        );
+        assert_eq!(zh_quota.scope, ErrorScope::Model);
+        assert!(zh_quota.quota_exhausted);
 
         assert_eq!(classify_request_error("HTTP 402 Insufficient Balance", Some(402)).scope, ErrorScope::Provider);
         assert_eq!(classify_request_error("HTTP 503 Service Unavailable", Some(503)).scope, ErrorScope::Provider);

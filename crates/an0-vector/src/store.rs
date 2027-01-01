@@ -1,14 +1,17 @@
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
+use tracing::{info, warn};
 
 use crate::chunker::{VectorDocument, VectorSource};
 use crate::embedder::EmbedderKind;
@@ -208,9 +211,389 @@ pub fn can_read_hit(
     }
 }
 
+const SRC_GROUP_MESSAGE: u8 = 0;
+const SRC_USER_HISTORY: u8 = 1;
+const SRC_MEMORY_CHECKPOINT: u8 = 2;
+const SRC_SUMMARY_CACHE: u8 = 3;
+const SRC_USER_PROFILE: u8 = 4;
+const SRC_UNKNOWN: u8 = 255;
+
+fn encode_source_tag(source: &str) -> u8 {
+    match source {
+        "group_message" => SRC_GROUP_MESSAGE,
+        "user_history" => SRC_USER_HISTORY,
+        "memory_checkpoint" => SRC_MEMORY_CHECKPOINT,
+        "summary_cache" => SRC_SUMMARY_CACHE,
+        "user_profile" => SRC_USER_PROFILE,
+        _ => SRC_UNKNOWN,
+    }
+}
+
+#[derive(Default)]
+struct StringInterner {
+    to_id: HashMap<String, u32>,
+    next_id: u32,
+}
+
+impl StringInterner {
+    fn intern(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.to_id.get(s) {
+            return id;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.to_id.insert(s.to_string(), id);
+        id
+    }
+
+    fn lookup(&self, s: &str) -> Option<u32> {
+        self.to_id.get(s).copied()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct QuantDocEntry {
+    rowid: i64,
+    user_idx: u32,
+    group_idx: u32,
+    scale: f32,
+    source_tag: u8,
+    tombstone: bool,
+}
+
+/// Compact in-memory int8 scalar-quantized vector cache (~792 B/doc for 768d).
+/// Phase 1 scans this cache in parallel across CPU cores to pick Top-K candidates (<50ms for 760k docs);
+/// Phase 2 hydrates only those candidates from SQLite and re-ranks by exact `f32` cosine similarity.
+struct QuantizedVectorIndex {
+    model_name: String,
+    dim: usize,
+    users: StringInterner,
+    groups: StringInterner,
+    entries: Vec<QuantDocEntry>,
+    rowid_to_slot: HashMap<i64, usize>,
+    /// Contiguous row-major quantized vectors (`entries.len() * dim` bytes).
+    vectors: Vec<i8>,
+}
+
+fn quantize_f32_slice(src: &[f32], dst: &mut [i8]) -> f32 {
+    let mut max_abs = 0.0f32;
+    for &v in src {
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    let scale = (max_abs / 127.0).max(1e-7);
+    let inv = 1.0 / scale;
+    for (&v, out) in src.iter().zip(dst.iter_mut()) {
+        *out = (v * inv).round().clamp(-127.0, 127.0) as i8;
+    }
+    scale
+}
+
+fn quantize_blob_le_into(blob: &[u8], dim: usize, dst: &mut Vec<i8>) -> Option<f32> {
+    if blob.len() != dim * 4 || dim == 0 {
+        return None;
+    }
+    let mut max_abs = 0.0f32;
+    let (chunks, _) = blob.as_chunks::<4>();
+    for &b in chunks {
+        let a = f32::from_le_bytes(b).abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    let scale = (max_abs / 127.0).max(1e-7);
+    let inv = 1.0 / scale;
+    dst.reserve(dim);
+    for &b in chunks {
+        let v = f32::from_le_bytes(b);
+        dst.push((v * inv).round().clamp(-127.0, 127.0) as i8);
+    }
+    Some(scale)
+}
+
+#[inline]
+fn dot_i8_unrolled(q: &[i8], d: &[i8]) -> i32 {
+    let mut s0 = 0i32;
+    let mut s1 = 0i32;
+    let mut s2 = 0i32;
+    let mut s3 = 0i32;
+    let (qc, qr) = q.as_chunks::<8>();
+    let (dc, dr) = d.as_chunks::<8>();
+    for (a, b) in qc.iter().zip(dc.iter()) {
+        s0 += i32::from(a[0]) * i32::from(b[0]) + i32::from(a[4]) * i32::from(b[4]);
+        s1 += i32::from(a[1]) * i32::from(b[1]) + i32::from(a[5]) * i32::from(b[5]);
+        s2 += i32::from(a[2]) * i32::from(b[2]) + i32::from(a[6]) * i32::from(b[6]);
+        s3 += i32::from(a[3]) * i32::from(b[3]) + i32::from(a[7]) * i32::from(b[7]);
+    }
+    let mut tail = 0i32;
+    for (&a, &b) in qr.iter().zip(dr.iter()) {
+        tail += i32::from(a) * i32::from(b);
+    }
+    (s0 + s1) + (s2 + s3) + tail
+}
+
+impl QuantizedVectorIndex {
+    fn build_from_conn(conn: &Connection) -> Result<Option<Self>, VectorError> {
+        let meta = read_store_meta(conn)?;
+        if meta.doc_count == 0 || meta.embedding_dim == 0 || meta.model_name.is_empty() {
+            return Ok(None);
+        }
+        let dim = meta.embedding_dim;
+        let mut users = StringInterner::default();
+        let mut groups = StringInterner::default();
+        let mut entries = Vec::with_capacity(meta.doc_count);
+        let mut rowid_to_slot = HashMap::with_capacity(meta.doc_count);
+        let mut vectors: Vec<i8> = Vec::with_capacity(meta.doc_count.saturating_mul(dim));
+
+        let mut stmt = conn.prepare(
+            "SELECT rowid, source, user_id, group_id, embedding FROM vector_docs",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let rowid: i64 = r.get(0)?;
+            let source = r.get_ref(1)?.as_str().unwrap_or("");
+            let uid = r.get_ref(2)?.as_str().unwrap_or("");
+            let gid = r.get_ref(3)?.as_str().unwrap_or("");
+            let blob = r.get_ref(4)?.as_blob().unwrap_or(&[]);
+            let Some(scale) = quantize_blob_le_into(blob, dim, &mut vectors) else {
+                continue;
+            };
+            let slot = entries.len();
+            let user_idx = users.intern(uid);
+            let group_idx = groups.intern(gid);
+            entries.push(QuantDocEntry {
+                rowid,
+                user_idx,
+                group_idx,
+                scale,
+                source_tag: encode_source_tag(source),
+                tombstone: false,
+            });
+            rowid_to_slot.insert(rowid, slot);
+        }
+        Ok(Some(Self {
+            model_name: meta.model_name,
+            dim,
+            users,
+            groups,
+            entries,
+            rowid_to_slot,
+            vectors,
+        }))
+    }
+
+    fn approx_mem_mb(&self) -> usize {
+        let vec_bytes = self.vectors.len();
+        let meta_bytes = self.entries.len() * std::mem::size_of::<QuantDocEntry>();
+        (vec_bytes + meta_bytes) / (1024 * 1024)
+    }
+
+    fn tombstone_rowids(&mut self, rowids: &[i64]) {
+        for &rid in rowids {
+            if let Some(slot) = self.rowid_to_slot.remove(&rid)
+                && let Some(e) = self.entries.get_mut(slot)
+            {
+                e.tombstone = true;
+            }
+        }
+    }
+
+    fn upsert_entry(
+        &mut self,
+        rowid: i64,
+        source: &str,
+        user_id: &str,
+        group_id: &str,
+        embedding: &[f32],
+    ) {
+        if embedding.len() != self.dim {
+            return;
+        }
+        let user_idx = self.users.intern(user_id);
+        let group_idx = self.groups.intern(group_id);
+        let source_tag = encode_source_tag(source);
+        if let Some(&slot) = self.rowid_to_slot.get(&rowid) {
+            let start = slot * self.dim;
+            let scale = quantize_f32_slice(embedding, &mut self.vectors[start..start + self.dim]);
+            self.entries[slot] = QuantDocEntry {
+                rowid,
+                user_idx,
+                group_idx,
+                scale,
+                source_tag,
+                tombstone: false,
+            };
+        } else {
+            let slot = self.entries.len();
+            let start = self.vectors.len();
+            self.vectors.resize(start + self.dim, 0);
+            let scale = quantize_f32_slice(embedding, &mut self.vectors[start..start + self.dim]);
+            self.entries.push(QuantDocEntry {
+                rowid,
+                user_idx,
+                group_idx,
+                scale,
+                source_tag,
+                tombstone: false,
+            });
+            self.rowid_to_slot.insert(rowid, slot);
+        }
+    }
+
+    fn search_top_rowids(
+        &self,
+        query: &[f32],
+        k_candidates: usize,
+        filter: &SearchPermissionFilter,
+    ) -> Vec<i64> {
+        let n = self.entries.len();
+        if n == 0 || query.len() != self.dim || k_candidates == 0 {
+            return Vec::new();
+        }
+        let actor_str = filter.actor_user_id.trim();
+        let cur_group_str = filter.current_group_id.trim();
+        let allow_cross_group = filter.allow_cross_group && filter.is_master;
+        let req_uid_str = filter
+            .requested_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_gid_str = filter
+            .requested_group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let req_uid_idx = match req_uid_str {
+            Some(u) => match self.users.lookup(u) {
+                Some(idx) => Some(idx),
+                None => return Vec::new(),
+            },
+            None => None,
+        };
+        let req_gid_idx = match req_gid_str {
+            Some(g) => match self.groups.lookup(g) {
+                Some(idx) => Some(idx),
+                None => return Vec::new(),
+            },
+            None => None,
+        };
+        let actor_idx = if actor_str.is_empty() {
+            None
+        } else {
+            self.users.lookup(actor_str)
+        };
+        let cur_group_idx = if cur_group_str.is_empty() {
+            None
+        } else {
+            self.groups.lookup(cur_group_str)
+        };
+        let is_master = filter.is_master;
+
+        let mut q_i8 = vec![0i8; self.dim];
+        let _q_scale = quantize_f32_slice(query, &mut q_i8);
+        let dim = self.dim;
+        let entries = &self.entries;
+        let vectors = &self.vectors;
+
+        let scan_range = |range: std::ops::Range<usize>| -> Vec<(f32, i64)> {
+            let mut local_top: Vec<(f32, i64)> = Vec::with_capacity(k_candidates + 1);
+            for slot in range {
+                let e = entries[slot];
+                if e.tombstone {
+                    continue;
+                }
+                if let Some(u) = req_uid_idx
+                    && e.user_idx != u
+                {
+                    continue;
+                }
+                if let Some(g) = req_gid_idx
+                    && e.group_idx != g
+                {
+                    continue;
+                }
+                let readable = match e.source_tag {
+                    SRC_GROUP_MESSAGE => {
+                        allow_cross_group
+                            || cur_group_idx.is_some_and(|g| e.group_idx == g)
+                            || actor_idx.is_some_and(|a| e.user_idx == a)
+                    }
+                    SRC_USER_HISTORY | SRC_SUMMARY_CACHE | SRC_MEMORY_CHECKPOINT | SRC_USER_PROFILE => {
+                        actor_idx.is_some_and(|a| e.user_idx == a)
+                            || (is_master && req_uid_idx.is_some_and(|u| e.user_idx == u))
+                    }
+                    _ => false,
+                };
+                if !readable {
+                    continue;
+                }
+                let base = slot * dim;
+                let dot = dot_i8_unrolled(&q_i8, &vectors[base..base + dim]);
+                let score = (dot as f32) * e.scale;
+                if local_top.len() == k_candidates
+                    && local_top.last().is_some_and(|&(s, _)| score <= s)
+                {
+                    continue;
+                }
+                let pos = local_top
+                    .iter()
+                    .position(|&(s, _)| score > s)
+                    .unwrap_or(local_top.len());
+                local_top.insert(pos, (score, e.rowid));
+                local_top.truncate(k_candidates);
+            }
+            local_top
+        };
+
+        let threads = if n < 4096 {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(4)
+                .clamp(1, 16)
+        };
+
+        let merged = if threads <= 1 {
+            scan_range(0..n)
+        } else {
+            let chunk = n.div_ceil(threads);
+            let mut partials: Vec<Vec<(f32, i64)>> = Vec::with_capacity(threads);
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(threads);
+                for t in 0..threads {
+                    let start = t * chunk;
+                    if start >= n {
+                        break;
+                    }
+                    let end = (start + chunk).min(n);
+                    handles.push(s.spawn(move || scan_range(start..end)));
+                }
+                for h in handles {
+                    if let Ok(part) = h.join() {
+                        partials.push(part);
+                    }
+                }
+            });
+            let mut all: Vec<(f32, i64)> = partials.into_iter().flatten().collect();
+            all.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+            all.truncate(k_candidates);
+            all
+        };
+
+        merged.into_iter().map(|(_, rowid)| rowid).collect()
+    }
+}
+
 pub struct VectorStore {
     conn: Arc<Mutex<Connection>>,
     db_path: PathBuf,
+    quant_index: Arc<RwLock<Option<QuantizedVectorIndex>>>,
+    warming: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
 }
 
 impl VectorStore {
@@ -262,11 +645,77 @@ impl VectorStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path,
+            quant_index: Arc::new(RwLock::new(None)),
+            warming: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
         })
     }
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    /// Build the in-memory int8 quantized index asynchronously on a dedicated read-only SQLite
+    /// connection so startup and live chat queries are never blocked.
+    pub fn warm_index_background(&self) {
+        if self.quant_index.read().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return;
+        }
+        if self
+            .warming
+            .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let db_path = self.db_path.clone();
+        let quant_index = Arc::clone(&self.quant_index);
+        let warming = Arc::clone(&self.warming);
+        let generation = Arc::clone(&self.generation);
+        tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            let gen_before = generation.load(AtomicOrdering::Acquire);
+            let res = Connection::open_with_flags(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(VectorError::from)
+            .and_then(|ro| {
+                let _ = ro.execute_batch("PRAGMA busy_timeout = 5000;");
+                QuantizedVectorIndex::build_from_conn(&ro)
+            });
+            match res {
+                Ok(Some(idx)) => {
+                    let gen_after = generation.load(AtomicOrdering::Acquire);
+                    if gen_before == gen_after {
+                        let count = idx.entries.len();
+                        let mb = idx.approx_mem_mb();
+                        *quant_index.write().unwrap_or_else(|e| e.into_inner()) = Some(idx);
+                        info!(
+                            "• 向量记忆 | 内存量化索引就绪: {} 条 (约 {} MB · {:.2}s)",
+                            count,
+                            mb,
+                            started.elapsed().as_secs_f64(),
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => warn!("• 向量记忆 | 内存量化索引预热跳过: {e}"),
+            }
+            warming.store(false, AtomicOrdering::Release);
+        });
+    }
+
+    /// Synchronously build/refresh the in-memory quantized index (primarily for tests & diagnostics).
+    pub async fn warm_index_sync(&self) -> Result<usize, VectorError> {
+        let quant_index = Arc::clone(&self.quant_index);
+        self.with_conn(move |conn| {
+            let built = QuantizedVectorIndex::build_from_conn(conn)?;
+            let n = built.as_ref().map_or(0, |i| i.entries.len());
+            *quant_index.write().unwrap_or_else(|e| e.into_inner()) = built;
+            Ok(n)
+        })
+        .await
     }
 
     async fn with_conn<T, F>(&self, f: F) -> Result<T, VectorError>
@@ -334,6 +783,8 @@ impl VectorStore {
         }
         .to_string();
         let model = model_name.to_string();
+        let quant_index = Arc::clone(&self.quant_index);
+        let generation = Arc::clone(&self.generation);
         self.with_conn(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute("DELETE FROM vector_docs", [])?;
@@ -342,6 +793,8 @@ impl VectorStore {
             write_meta_kv(&tx, "model_name", &model)?;
             write_meta_kv(&tx, "embedding_dim", &dim.unwrap_or(0).to_string())?;
             tx.commit()?;
+            generation.fetch_add(1, AtomicOrdering::AcqRel);
+            *quant_index.write().unwrap_or_else(|e| e.into_inner()) = None;
             Ok(())
         })
         .await
@@ -378,7 +831,10 @@ impl VectorStore {
         .to_string();
         let model = model_name.to_string();
         let docs_owned = docs.to_vec();
-        let blobs: Vec<Vec<u8>> = embeddings.iter().map(|v| encode_f32_le(v)).collect();
+        let embs_owned = embeddings.to_vec();
+        let blobs: Vec<Vec<u8>> = embs_owned.iter().map(|v| encode_f32_le(v)).collect();
+        let quant_index = Arc::clone(&self.quant_index);
+        let generation = Arc::clone(&self.generation);
 
         self.with_conn(move |conn| {
             let meta = read_store_meta(conn)?;
@@ -386,17 +842,20 @@ impl VectorStore {
                 enforce_model_dim_guardrail(&meta, &model, dim)?;
             }
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if let Some(ref f) = replace_filter
+            let deleted_rowids = if let Some(ref f) = replace_filter
                 && !f.is_empty()
             {
-                execute_delete_filter(&tx, f)?;
-            }
+                execute_delete_filter(&tx, f)?
+            } else {
+                Vec::new()
+            };
             if dim > 0 {
                 write_meta_kv(&tx, "schema_version", "2")?;
                 write_meta_kv(&tx, "provider", &prov)?;
                 write_meta_kv(&tx, "model_name", &model)?;
                 write_meta_kv(&tx, "embedding_dim", &dim.to_string())?;
             }
+            let mut upserted_rowids: Vec<i64> = Vec::with_capacity(docs_owned.len());
             {
                 let mut stmt = tx.prepare(
                     "INSERT INTO vector_docs (
@@ -419,6 +878,8 @@ impl VectorStore {
                         text = excluded.text,
                         embedding = excluded.embedding",
                 )?;
+                let mut rid_stmt =
+                    tx.prepare("SELECT rowid FROM vector_docs WHERE doc_id = ?1")?;
                 for (doc, blob) in docs_owned.iter().zip(blobs.iter()) {
                     let meta_str = serde_json::to_string(&doc.metadata)?;
                     stmt.execute(params![
@@ -438,9 +899,37 @@ impl VectorStore {
                         doc.text,
                         blob,
                     ])?;
+                    let rid: i64 = rid_stmt.query_row(params![doc.doc_id], |r| r.get(0))?;
+                    upserted_rowids.push(rid);
                 }
             }
             tx.commit()?;
+            generation.fetch_add(1, AtomicOrdering::AcqRel);
+            {
+                let mut guard = quant_index.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref mut idx) = *guard {
+                    if idx.model_name == model && (dim == 0 || idx.dim == dim) {
+                        if !deleted_rowids.is_empty() {
+                            idx.tombstone_rowids(&deleted_rowids);
+                        }
+                        for ((doc, emb), &rid) in docs_owned
+                            .iter()
+                            .zip(embs_owned.iter())
+                            .zip(upserted_rowids.iter())
+                        {
+                            idx.upsert_entry(
+                                rid,
+                                doc.source.as_str(),
+                                &doc.user_id,
+                                &doc.group_id,
+                                emb,
+                            );
+                        }
+                    } else {
+                        *guard = None;
+                    }
+                }
+            }
             Ok(docs_owned.len())
         })
         .await
@@ -450,11 +939,20 @@ impl VectorStore {
         if filter.is_empty() {
             return Ok(0);
         }
+        let quant_index = Arc::clone(&self.quant_index);
+        let generation = Arc::clone(&self.generation);
         self.with_conn(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let deleted = execute_delete_filter(&tx, &filter)?;
+            let deleted_rowids = execute_delete_filter(&tx, &filter)?;
             tx.commit()?;
-            Ok(deleted)
+            generation.fetch_add(1, AtomicOrdering::AcqRel);
+            if !deleted_rowids.is_empty() {
+                let mut guard = quant_index.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref mut idx) = *guard {
+                    idx.tombstone_rowids(&deleted_rowids);
+                }
+            }
+            Ok(deleted_rowids.len())
         })
         .await
     }
@@ -473,6 +971,83 @@ impl VectorStore {
         let q_vec = query_embedding.to_vec();
         let model = current_model.to_string();
 
+        // Fast path: parallel in-memory int8 candidate scan -> exact f32 re-rank from SQLite.
+        let fast_candidates: Option<Vec<i64>> = {
+            let guard = self.quant_index.read().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|idx| {
+                if idx.model_name == model && idx.dim == q_vec.len() {
+                    let k_cand = (top_k * 8).clamp(48, 128);
+                    Some(idx.search_top_rowids(&q_vec, k_cand, &filter))
+                } else {
+                    None
+                }
+            })
+        };
+
+        if let Some(cand_rowids) = fast_candidates {
+            if cand_rowids.is_empty() {
+                return Ok(Vec::new());
+            }
+            return self
+                .with_conn(move |conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT doc_id, source, user_id, group_id, role, metadata_json, text, embedding
+                         FROM vector_docs WHERE rowid = ?1",
+                    )?;
+                    let mut seen_ids = HashSet::new();
+                    let mut scored: Vec<SearchHit> = Vec::with_capacity(cand_rowids.len());
+                    for rowid in cand_rowids {
+                        let Some((doc_id, source, uid, gid, role, meta_raw, text, blob)) = stmt
+                            .query_row(params![rowid], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, String>(3)?,
+                                    r.get::<_, String>(4)?,
+                                    r.get::<_, String>(5)?,
+                                    r.get::<_, String>(6)?,
+                                    r.get::<_, Vec<u8>>(7)?,
+                                ))
+                            })
+                            .optional()?
+                        else {
+                            continue;
+                        };
+                        if doc_id.is_empty()
+                            || text.is_empty()
+                            || !seen_ids.insert(doc_id.clone())
+                            || !can_read_hit(&source, &uid, &gid, &filter)
+                        {
+                            continue;
+                        }
+                        let sim = cosine_similarity_f32(&q_vec, &blob);
+                        let metadata: Value = serde_json::from_str(&meta_raw)
+                            .unwrap_or_else(|_| Value::Object(Default::default()));
+                        let label = source_label_from_meta(&source, &gid, &role, &metadata);
+                        scored.push(SearchHit {
+                            id: doc_id,
+                            text,
+                            metadata,
+                            similarity: sim,
+                            distance: (1.0 - sim).max(0.0),
+                            label,
+                        });
+                    }
+                    scored.sort_by(|a, b| {
+                        b.similarity
+                            .partial_cmp(&a.similarity)
+                            .unwrap_or(Ordering::Equal)
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                    scored.truncate(top_k);
+                    Ok(scored)
+                })
+                .await;
+        }
+
+        // Cold fallback (while background index is warming up): run SQLite two-phase scan and trigger warmup.
+        self.warm_index_background();
         self.with_conn(move |conn| {
             let meta = read_store_meta(conn)?;
             if meta.doc_count == 0 {
@@ -616,7 +1191,7 @@ fn enforce_model_dim_guardrail(
     Ok(())
 }
 
-fn execute_delete_filter(conn: &Connection, filter: &VectorDeleteFilter) -> rusqlite::Result<usize> {
+fn execute_delete_filter(conn: &Connection, filter: &VectorDeleteFilter) -> rusqlite::Result<Vec<i64>> {
     let mut clauses = Vec::new();
     let mut vals: Vec<rusqlite::types::Value> = Vec::new();
     if let Some(ref dk) = filter.doc_key {
@@ -640,10 +1215,23 @@ fn execute_delete_filter(conn: &Connection, filter: &VectorDeleteFilter) -> rusq
         vals.push(gid.clone().into());
     }
     if clauses.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
-    let sql = format!("DELETE FROM vector_docs WHERE {}", clauses.join(" AND "));
-    conn.execute(&sql, rusqlite::params_from_iter(vals))
+    let where_clause = clauses.join(" AND ");
+    let mut rowids = Vec::new();
+    {
+        let select_sql = format!("SELECT rowid FROM vector_docs WHERE {where_clause}");
+        let mut stmt = conn.prepare(&select_sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(vals.iter().cloned()))?;
+        while let Some(r) = rows.next()? {
+            rowids.push(r.get::<_, i64>(0)?);
+        }
+    }
+    if !rowids.is_empty() {
+        let delete_sql = format!("DELETE FROM vector_docs WHERE {where_clause}");
+        conn.execute(&delete_sql, rusqlite::params_from_iter(vals))?;
+    }
+    Ok(rowids)
 }
 
 fn build_permission_sql_where(

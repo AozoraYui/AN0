@@ -267,6 +267,7 @@ pub struct ActiveTask {
     pub draw_preset: Option<DrawPreset>,
     pub draw_model_group: Option<ModelGroup>,
     pub approval_mode: String,
+    pub stream: bool,
     pub tracer: Mutex<ProcessTracer>,
     pub timeout_timer: Mutex<PausableTimer>,
     pub timeout_notify: Arc<Notify>,

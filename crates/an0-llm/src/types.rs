@@ -209,6 +209,28 @@ pub fn current_usage_tracker() -> Option<UsageTracker> {
     ACTIVE_USAGE_TRACKER.try_with(Clone::clone).ok()
 }
 
+/// Callback sink invoked incrementally as visible assistant text deltas arrive over SSE.
+#[derive(Clone)]
+pub struct StreamDeltaSink(Arc<dyn Fn(&str) + Send + Sync>);
+
+impl StreamDeltaSink {
+    pub fn new(f: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn emit(&self, delta: &str) {
+        if !delta.is_empty() {
+            (self.0)(delta);
+        }
+    }
+}
+
+impl std::fmt::Debug for StreamDeltaSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StreamDeltaSink(..)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LlmRequestOptions {
     pub request_type: LlmRequestType,
@@ -220,6 +242,7 @@ pub struct LlmRequestOptions {
     pub response_format_json: bool,
     pub image_output_format: ImageOutputFormat,
     pub suppress_error_details: bool,
+    pub stream_delta: Option<StreamDeltaSink>,
     pub cancel: CancellationToken,
 }
 
@@ -235,6 +258,7 @@ impl Default for LlmRequestOptions {
             response_format_json: false,
             image_output_format: ImageOutputFormat::Default,
             suppress_error_details: false,
+            stream_delta: None,
             cancel: CancellationToken::new(),
         }
     }

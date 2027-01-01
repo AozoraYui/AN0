@@ -129,7 +129,7 @@ fn build_server_hello(server: &ServerInner, handshake: &HandshakeAuth) -> Server
             backup_session: true,
             backup_session_ttl: true,
             invite_codes: true,
-            streaming: false,
+            streaming: true,
             history_pagination: true,
             history_search: true,
             history_around: true,

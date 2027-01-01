@@ -56,12 +56,13 @@ impl PoolingStrategy {
 }
 
 type CompiledPlan = TypedRunnableModel;
+type PlanCache = Mutex<HashMap<(usize, usize), Arc<CompiledPlan>>>;
 
 struct OnnxRuntimeInner {
     tokenizer: Tokenizer,
     base_model: InferenceModel,
     num_inputs: usize,
-    plans: Mutex<HashMap<(usize, usize), Arc<CompiledPlan>>>,
+    plans: PlanCache,
     pooling: PoolingStrategy,
     normalize: bool,
     max_seq_len: usize,
@@ -70,7 +71,9 @@ struct OnnxRuntimeInner {
 impl OnnxRuntimeInner {
     fn bucket_seq_len(&self, raw_len: usize) -> usize {
         let clamped = raw_len.clamp(1, self.max_seq_len);
-        for &bucket in &[16usize, 32, 64, 128, 256, 512] {
+        // Keep bucket cardinality small (e.g. only 32 & 128 for default max_seq_len=128)
+        // so resident batch=1 compiled plans stay compact (~2 plans max instead of 48).
+        for &bucket in &[32usize, 128, 256, 512] {
             if clamped <= bucket {
                 return bucket.min(self.max_seq_len);
             }
@@ -78,13 +81,7 @@ impl OnnxRuntimeInner {
         self.max_seq_len
     }
 
-    fn plan_for(&self, batch: usize, seq_len: usize) -> Result<Arc<CompiledPlan>, VectorError> {
-        {
-            let guard = self.plans.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(plan) = guard.get(&(batch, seq_len)) {
-                return Ok(Arc::clone(plan));
-            }
-        }
+    fn compile_plan(&self, batch: usize, seq_len: usize) -> Result<Arc<CompiledPlan>, VectorError> {
         let mut model = self.base_model.clone();
         for idx in 0..self.num_inputs {
             model
@@ -94,19 +91,58 @@ impl OnnxRuntimeInner {
                 )
                 .map_err(|e| VectorError::Embedding(format!("ONNX input fact error: {e}")))?;
         }
-        let arc_plan = model
+        model
             .into_optimized()
             .and_then(|m| m.into_runnable())
-            .map_err(|e| VectorError::Embedding(format!("ONNX compile error: {e}")))?;
-        let mut guard = self.plans.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= 48 {
-            guard.clear();
-        }
-        guard.insert((batch, seq_len), Arc::clone(&arc_plan));
-        Ok(arc_plan)
+            .map_err(|e| VectorError::Embedding(format!("ONNX compile error: {e}")))
     }
 
-    fn run_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, VectorError> {
+    fn plan_for(
+        &self,
+        batch: usize,
+        seq_len: usize,
+        ephemeral_cache: Option<&PlanCache>,
+    ) -> Result<Arc<CompiledPlan>, VectorError> {
+        // Only cache batch=1 plans persistently (used by online single-query retrieval).
+        // Multi-batch plans (backfill/indexing) live in a call-scoped ephemeral cache and are
+        // immediately freed once embed_batch finishes, avoiding multi-GB resident weight copies.
+        if batch == 1 {
+            {
+                let guard = self.plans.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(plan) = guard.get(&(1, seq_len)) {
+                    return Ok(Arc::clone(plan));
+                }
+            }
+            let arc_plan = self.compile_plan(1, seq_len)?;
+            let mut guard = self.plans.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= 4 {
+                guard.clear();
+            }
+            guard.insert((1, seq_len), Arc::clone(&arc_plan));
+            return Ok(arc_plan);
+        }
+
+        if let Some(cache) = ephemeral_cache {
+            {
+                let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(plan) = guard.get(&(batch, seq_len)) {
+                    return Ok(Arc::clone(plan));
+                }
+            }
+            let arc_plan = self.compile_plan(batch, seq_len)?;
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert((batch, seq_len), Arc::clone(&arc_plan));
+            return Ok(arc_plan);
+        }
+
+        self.compile_plan(batch, seq_len)
+    }
+
+    fn run_batch(
+        &self,
+        texts: &[String],
+        ephemeral_cache: Option<&PlanCache>,
+    ) -> Result<Vec<Vec<f32>>, VectorError> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
@@ -168,7 +204,7 @@ impl OnnxRuntimeInner {
             inputs.push(make_tensor(type_buf)?);
         }
 
-        let plan = self.plan_for(batch, seq_len)?;
+        let plan = self.plan_for(batch, seq_len, ephemeral_cache)?;
         let outputs = plan
             .run(inputs)
             .map_err(|e| VectorError::Embedding(format!("ONNX inference failed: {e}")))?;
@@ -311,7 +347,7 @@ impl LocalOnnxEmbedder {
             normalize: cfg.normalize,
             max_seq_len: cfg.max_seq_len.clamp(16, 512),
         });
-        let probe = inner.run_batch(&["维度探测".to_string()])?;
+        let probe = inner.run_batch(&["维度探测".to_string()], None)?;
         let probed_dim = probe.first().map_or(0, Vec::len);
         if probed_dim == 0 {
             return Err(VectorError::Embedding("ONNX 模型输出维度为 0".into()));
@@ -350,6 +386,28 @@ impl Embedder for LocalOnnxEmbedder {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
+        if texts.len() == 1 {
+            let permit = Arc::clone(&self.semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| VectorError::Embedding("ONNX semaphore closed".into()))?;
+            let inner = Arc::clone(&self.inner);
+            let batch_vec = texts.to_vec();
+            let vecs = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                inner.run_batch(&batch_vec, None)
+            })
+            .await
+            .map_err(|e| VectorError::Embedding(format!("ONNX worker join failed: {e}")))??;
+            if let Some(first) = vecs.first() {
+                self.dim.store(first.len(), Ordering::Release);
+            }
+            return Ok(vecs);
+        }
+
+        // Call-scoped plan cache for multi-batch chunks; dropped immediately after this batch
+        // returns so large batch plans never pin multi-GB weights in steady-state RAM.
+        let ephemeral_plans: Arc<PlanCache> = Arc::new(Mutex::new(HashMap::new()));
         // Sort by length so each chunk pads to a tight sequence bucket, then run the
         // chunks concurrently (tract is single-threaded per run) and restore order.
         let mut order: Vec<usize> = (0..texts.len()).collect();
@@ -361,11 +419,12 @@ impl Embedder for LocalOnnxEmbedder {
                 .await
                 .map_err(|_| VectorError::Embedding("ONNX semaphore closed".into()))?;
             let inner = Arc::clone(&self.inner);
+            let cache = Arc::clone(&ephemeral_plans);
             let batch_vec: Vec<String> = idx_chunk.iter().map(|&i| texts[i].clone()).collect();
             let idxs = idx_chunk.to_vec();
             handles.push(tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                inner.run_batch(&batch_vec).map(|v| (idxs, v))
+                inner.run_batch(&batch_vec, Some(&cache)).map(|v| (idxs, v))
             }));
         }
         let mut all: Vec<Vec<f32>> = vec![Vec::new(); texts.len()];

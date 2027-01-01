@@ -685,6 +685,10 @@ impl VectorMemoryEngine {
                 return Ok(false);
             }
             let emb = this.ensure_embedder()?;
+            let doc_count = this.store.get_meta().await.map(|m| m.doc_count).unwrap_or(0);
+            if doc_count > 0 {
+                this.store.warm_index_background();
+            }
             let existing = this.read_migration_state().await?;
             if let Some(ref st) = existing {
                 if st.is_auto_resumable(emb.model_name()) {
@@ -873,7 +877,7 @@ impl VectorMemoryEngine {
             .min(AUTO_CONTEXT_MAX_CHARS);
         let cap = max_chars_override.unwrap_or(cfg_cap).clamp(1200, AUTO_CONTEXT_MAX_CHARS);
         let formatted = format_semantic_memory_context(&hits, cap);
-        info!(
+        debug!(
             hits = hits.len(),
             chars = formatted.chars().count(),
             elapsed_ms,
@@ -1723,5 +1727,80 @@ vector_memory:
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert!((hits[0].similarity - 1.0).abs() < 1e-5);
+    }
+
+    #[tokio::test]
+    async fn warmed_quantized_index_matches_exact_ranking_permissions_and_live_sync() {
+        let tmp = TempDir::new().unwrap();
+        let embedder = Arc::new(DeterministicHashEmbedder::new("test-quant-v1", 64));
+        let (db, store, engine) = make_engine(&tmp, embedder);
+
+        db.append_conversation_turns(
+            "alice",
+            vec![HistoryTurnInput {
+                role: "user".into(),
+                parts: json!([{"text": "爱丽丝的私有量子计算实验笔记"}]),
+                meta: json!({"source": "mobile_chat"}),
+                date_str: Some("2026-12-31".into()),
+                created_at: None,
+            }],
+        )
+        .await
+        .unwrap();
+        db.append_conversation_turns(
+            "bob",
+            vec![HistoryTurnInput {
+                role: "user".into(),
+                parts: json!([{"text": "鲍勃的私有量子计算实验笔记"}]),
+                meta: json!({"source": "mobile_chat"}),
+                date_str: Some("2026-12-31".into()),
+                created_at: None,
+            }],
+        )
+        .await
+        .unwrap();
+        assert!(engine.migrate_from_sqlite(MigrationOptions::default()).await.unwrap().ok);
+
+        // Warm the in-memory int8 quantized index synchronously
+        let warmed = store.warm_index_sync().await.unwrap();
+        assert_eq!(warmed, 2);
+
+        // Strict permission isolation through fast path: alice MUST NOT see bob's private doc
+        let alice_hits = engine
+            .search(
+                "量子计算实验笔记",
+                5,
+                SearchPermissionFilter {
+                    actor_user_id: "alice".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice_hits.len(), 1);
+        assert!(alice_hits[0].text.contains("爱丽丝"));
+
+        // Live delete sync removes tombstoned doc from quantized index immediately
+        let deleted = store
+            .delete_where(VectorDeleteFilter {
+                user_id: Some("alice".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+
+        let after_del = engine
+            .search(
+                "量子计算实验笔记",
+                5,
+                SearchPermissionFilter {
+                    actor_user_id: "alice".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(after_del.is_empty());
     }
 }

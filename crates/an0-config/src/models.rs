@@ -378,6 +378,8 @@ pub struct RuntimeFeatureConfig {
     pub model_max_attempts: usize,
     /// Total failover time budget (ms) for a single `make_request` call (`0` = disabled).
     pub model_failover_budget_ms: u64,
+    /// When `true`, stably prioritize `per_call: false` (token-billed) models ahead of `per_call: true` models.
+    pub prefer_non_per_call_models: bool,
     pub vector_memory: VectorMemoryConfig,
     pub user_profile_max_chars: usize,
     pub user_profile_output_max_tokens: u32,
@@ -447,6 +449,7 @@ impl Default for RuntimeFeatureConfig {
             model_long_request_timeout_ms: 600_000,
             model_max_attempts: 0,
             model_failover_budget_ms: 90_000,
+            prefer_non_per_call_models: false,
             vector_memory: VectorMemoryConfig::default(),
             user_profile_max_chars: 24_000,
             user_profile_output_max_tokens: 16_384,
@@ -699,6 +702,7 @@ fn is_feature_doc(map: &Mapping) -> bool {
         "MODEL_LONG_REQUEST_TIMEOUT_MS",
         "MODEL_MAX_ATTEMPTS",
         "MODEL_FAILOVER_BUDGET_MS",
+        "PREFER_NON_PER_CALL_MODELS",
         "weather_api_key",
         "openweathermap_api_key",
     ];
@@ -1015,6 +1019,8 @@ pub fn parse_models_config_yaml(yaml_content: &str) -> Result<ModelsDocumentBund
             Some(v) => parse_clamped_i64(Some(v), 90_000, 0, 900_000) as u64,
             None => 90_000,
         };
+        features.prefer_non_per_call_models =
+            parse_bool(map_get(fdoc, "PREFER_NON_PER_CALL_MODELS"), false);
 
         // Vector memory (legacy keys + new config-driven dual-mode embedding block)
         let mut vm = VectorMemoryConfig {

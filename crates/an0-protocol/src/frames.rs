@@ -377,6 +377,8 @@ pub enum ClientFrame {
         approval_mode: Option<String>,
         #[serde(default)]
         workspace_files: Option<Vec<String>>,
+        #[serde(default)]
+        stream: Option<bool>,
     },
     #[serde(rename = "chat.cancel")]
     ChatCancel {},
@@ -642,6 +644,7 @@ fn known_client_type_fields(ty: &str) -> Option<&'static [&'static str]> {
             "draw_preset",
             "approval_mode",
             "workspace_files",
+            "stream",
         ],
         "chat.approval.decision" => &["approval_id", "decision"],
         "chat.history" => &["before_id", "after_id", "limit", "scope"],
@@ -1116,6 +1119,8 @@ pub enum ServerFrame {
     ChatImageUploadCompleted { request_id: String, upload_id: String, total_bytes: u64 },
     #[serde(rename = "chat.started")]
     ChatStarted { request_id: String },
+    #[serde(rename = "chat.delta")]
+    ChatDelta { request_id: String, delta: String },
     #[serde(rename = "chat.progress")]
     ChatProgress {
         request_id: String,

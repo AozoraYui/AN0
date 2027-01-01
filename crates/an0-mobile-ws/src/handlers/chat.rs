@@ -14,7 +14,7 @@ use an0_llm::{
     ChatTurn, ContentPart, FailoverEvent, ImageOutputFormat, ImageProcessOptions, InlineImage,
     LlmBackend, LlmError, LlmRequestOptions, LlmRequestType, LlmResponse, ModelPoolView,
     ModelTestOutcome, ModelTestTarget, OutputAuditOptions, QuickIntentOptions,
-    RetryInstructionOptions, SafetyContextMessage, SafetyReviewInput, UsageTracker,
+    RetryInstructionOptions, SafetyContextMessage, SafetyReviewInput, StreamDeltaSink, UsageTracker,
     build_final_answer_retry_instruction, detect_image_mime, has_leaked_internal_analysis,
     has_leaked_tool_call_protocol, inspect_unsupported_tool_result_claim,
     inspect_unsupported_user_profile_claim, is_animated_image_requested, is_plan_only_response,
@@ -305,6 +305,7 @@ pub async fn handle_chat_send(
         draw_preset,
         approval_mode,
         workspace_files,
+        stream,
     } = frame
     else {
         return Ok(());
@@ -580,6 +581,7 @@ pub async fn handle_chat_send(
         draw_preset: resolved_preset,
         draw_model_group: resolved_draw_group,
         approval_mode: effective_approval_mode,
+        stream: stream.unwrap_or(false),
         tracer: Mutex::new(ProcessTracer::new()),
         timeout_timer: Mutex::new(PausableTimer::new(timeout_secs.saturating_mul(1000))),
         timeout_notify: Arc::new(Notify::new()),
@@ -2405,6 +2407,22 @@ async fn execute_normal_chat(
         return;
     }
 
+    let stream_delta = if task.stream {
+        let srv_s = Arc::clone(server);
+        let task_s = Arc::clone(task);
+        Some(StreamDeltaSink::new(move |delta| {
+            srv_s.send_for_task(
+                &task_s,
+                &ServerFrame::ChatDelta {
+                    request_id: task_s.request_id.clone(),
+                    delta: delta.to_string(),
+                },
+            );
+        }))
+    } else {
+        None
+    };
+
     let llm_res = {
         let _guard = PendingSubmissionGuard::enter(server);
         server
@@ -2418,6 +2436,7 @@ async fn execute_normal_chat(
                     stage: "mobile_chat".into(),
                     request_id: Some(task.trace_id.clone()),
                     suppress_error_details: true,
+                    stream_delta,
                     cancel: task.cancel.clone(),
                     ..Default::default()
                 },

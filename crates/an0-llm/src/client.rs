@@ -24,7 +24,7 @@ use crate::media::detect_image_mime;
 use crate::prompt_security::APPLICATION_SECURITY_INSTRUCTION;
 use crate::types::{
     ChatTurn, ContentPart, FailoverEvent, ImageOutputFormat, LlmError, LlmRequestOptions,
-    LlmRequestType, LlmResponse, TokenUsage, current_usage_tracker,
+    LlmRequestType, LlmResponse, StreamDeltaSink, TokenUsage, current_usage_tracker,
 };
 
 const EMPTY_INTENT_RETRY_INSTRUCTION: &str = "上次输出为空或不是有效 JSON。请重新判断并直接返回完整 JSON 对象；若无法确定是否安全，decision 必须为 review。";
@@ -41,6 +41,8 @@ const AUTO_PROXY_CACHE_TTL_MS: u64 = 60_000;
 const PROVIDER_COOLDOWN_TRIGGER: u32 = 2;
 const PROVIDER_COOLDOWN_STEPS_SECS: &[u64] = &[60, 180, 300];
 const MODEL_COOLDOWN_STEPS_SECS: &[u64] = &[30, 60, 120];
+/// Longer model-only cooldown when upstream explicitly reports daily capacity/quota exhaustion.
+const MODEL_QUOTA_COOLDOWN_SECS: u64 = 300;
 /// Minimum per-attempt timeout floor when clamping against the failover budget.
 const MIN_BUDGET_ATTEMPT_TIMEOUT_MS: u64 = 5_000;
 
@@ -197,7 +199,14 @@ impl CooldownTracker {
     }
 
     /// Returns newly entered cooldown duration (seconds) if this failure triggered or extended cooldown.
-    fn record_failure(&mut self, provider_id: &str, model_key: &str, scope: ErrorScope, now: Instant) -> Option<u64> {
+    fn record_failure(
+        &mut self,
+        provider_id: &str,
+        model_key: &str,
+        scope: ErrorScope,
+        quota_exhausted: bool,
+        now: Instant,
+    ) -> Option<u64> {
         match scope {
             ErrorScope::Provider => {
                 let entry = self.providers.entry(provider_id.to_string()).or_default();
@@ -213,8 +222,12 @@ impl CooldownTracker {
             ErrorScope::Model => {
                 let entry = self.models.entry(model_key.to_string()).or_default();
                 entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-                let step = entry.consecutive_failures.saturating_sub(1) as usize;
-                let secs = MODEL_COOLDOWN_STEPS_SECS[step.min(MODEL_COOLDOWN_STEPS_SECS.len() - 1)];
+                let secs = if quota_exhausted {
+                    MODEL_QUOTA_COOLDOWN_SECS
+                } else {
+                    let step = entry.consecutive_failures.saturating_sub(1) as usize;
+                    MODEL_COOLDOWN_STEPS_SECS[step.min(MODEL_COOLDOWN_STEPS_SECS.len() - 1)]
+                };
                 entry.cooldown_until = Some(now + Duration::from_secs(secs));
                 Some(secs)
             }
@@ -488,6 +501,9 @@ impl AiClient {
                 score,
             });
         }
+        if cfg.models.features.prefer_non_per_call_models {
+            out.sort_by_key(|c| c.model.per_call);
+        }
         out
     }
 
@@ -673,12 +689,16 @@ impl AiClient {
             }
         }
 
+        let want_stream = req_type == LlmRequestType::Chat && opts.stream_delta.is_some();
         let mut body = json!({
             "model": model.model_id,
             "messages": messages,
             "max_tokens": max_tokens,
-            "stream": false
+            "stream": want_stream
         });
+        if want_stream {
+            body["stream_options"] = json!({ "include_usage": true });
+        }
         if opts.response_format_json {
             body["response_format"] = json!({ "type": "json_object" });
         }
@@ -730,9 +750,31 @@ impl AiClient {
         };
 
         let status = resp.status();
-        let raw_text = tokio::select! {
-            _ = opts.cancel.cancelled() => return Err(AttemptError::Cancelled),
-            res = resp.text() => res.map_err(|e| AttemptError::Failed { message: e.to_string(), status: Some(status.as_u16()) })?,
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let (raw_text, streamed_doc) = if status.is_success()
+            && (want_stream || content_type.contains("text/event-stream"))
+        {
+            read_sse_or_json_stream(resp, req_type, opts.stream_delta.as_ref(), &opts.cancel)
+                .await
+                .map_err(|e| match e {
+                    AttemptError::Cancelled => AttemptError::Cancelled,
+                    AttemptError::Failed { message, .. } => AttemptError::Failed {
+                        message,
+                        status: Some(status.as_u16()),
+                    },
+                })?
+        } else {
+            let txt = tokio::select! {
+                _ = opts.cancel.cancelled() => return Err(AttemptError::Cancelled),
+                res = resp.text() => res.map_err(|e| AttemptError::Failed { message: e.to_string(), status: Some(status.as_u16()) })?,
+            };
+            (txt, None)
         };
 
         if !status.is_success() {
@@ -760,19 +802,23 @@ impl AiClient {
             });
         }
 
-        let data: Value = match serde_json::from_str(&raw_text) {
-            Ok(v) => v,
-            Err(_) => {
-                if raw_text.trim_start().starts_with("data: ")
-                    && (raw_text.contains("[DONE]") || raw_text.contains("\"finish_reason\""))
-                {
-                    parse_sse_stream_response(&raw_text, req_type)
-                } else {
-                    let preview: String = raw_text.chars().take(200).collect();
-                    return Err(AttemptError::Failed {
-                        message: format!("无法解析的响应: {preview}..."),
-                        status: Some(status.as_u16()),
-                    });
+        let data: Value = if let Some(doc) = streamed_doc {
+            doc
+        } else {
+            match serde_json::from_str(&raw_text) {
+                Ok(v) => v,
+                Err(_) => {
+                    if raw_text.trim_start().starts_with("data: ")
+                        && (raw_text.contains("[DONE]") || raw_text.contains("\"finish_reason\""))
+                    {
+                        parse_sse_stream_response(&raw_text, req_type)
+                    } else {
+                        let preview: String = raw_text.chars().take(200).collect();
+                        return Err(AttemptError::Failed {
+                            message: format!("无法解析的响应: {preview}..."),
+                            status: Some(status.as_u16()),
+                        });
+                    }
                 }
             }
         };
@@ -980,6 +1026,7 @@ impl AiClient {
 struct AttemptOptions {
     response_format_json: bool,
     image_output_format: ImageOutputFormat,
+    stream_delta: Option<StreamDeltaSink>,
     cancel: CancellationToken,
 }
 
@@ -1113,6 +1160,216 @@ static MARKDOWN_IMAGE_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(
 static SSE_DATA_IMAGE_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
     Regex::new(r"!\[[^\]]*\]\((data:image/[^)]+)\)").unwrap_or_else(|e| unreachable!("valid regex: {e}"))
 });
+
+/// Incremental `<think>...</think>` / `<thought>...</thought>` filter so streamed deltas
+/// never leak chain-of-thought tags to clients even when tags split across SSE chunks.
+#[derive(Default)]
+struct ThinkTagStreamFilter {
+    in_think: bool,
+    pending: String,
+}
+
+impl ThinkTagStreamFilter {
+    fn push(&mut self, chunk: &str) -> String {
+        self.pending.push_str(chunk);
+        let mut out = String::new();
+        loop {
+            if self.in_think {
+                if let Some((pos, len)) = Self::find_close_tag(&self.pending) {
+                    self.pending.drain(..pos + len);
+                    self.in_think = false;
+                    continue;
+                }
+                // Keep at most 16 bytes in case a closing tag spans chunks
+                let keep = self.pending.len().min(16);
+                let mut cut = self.pending.len().saturating_sub(keep);
+                while cut > 0 && !self.pending.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                if cut > 0 {
+                    self.pending.drain(..cut);
+                }
+                break;
+            } else if let Some((pos, len)) = Self::find_open_tag(&self.pending) {
+                out.push_str(&self.pending[..pos]);
+                self.pending.drain(..pos + len);
+                self.in_think = true;
+                continue;
+            } else if let Some(lt) = self.pending.rfind('<') {
+                let tail = &self.pending[lt..];
+                if tail.len() < 12 && Self::is_possible_tag_prefix(tail) {
+                    out.push_str(&self.pending[..lt]);
+                    self.pending.drain(..lt);
+                    break;
+                }
+                out.push_str(&self.pending);
+                self.pending.clear();
+                break;
+            } else {
+                out.push_str(&self.pending);
+                self.pending.clear();
+                break;
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        if self.in_think {
+            self.pending.clear();
+            String::new()
+        } else {
+            std::mem::take(&mut self.pending)
+        }
+    }
+
+    fn find_open_tag(s: &str) -> Option<(usize, usize)> {
+        let lower = s.to_ascii_lowercase();
+        let mut best: Option<(usize, usize)> = None;
+        for tag in ["<think>", "<thought>", "<thinking>"] {
+            if let Some(p) = lower.find(tag)
+                && best.is_none_or(|(bp, _)| p < bp)
+            {
+                best = Some((p, tag.len()));
+            }
+        }
+        best
+    }
+
+    fn find_close_tag(s: &str) -> Option<(usize, usize)> {
+        let lower = s.to_ascii_lowercase();
+        let mut best: Option<(usize, usize)> = None;
+        for tag in ["</think>", "</thought>", "</thinking>"] {
+            if let Some(p) = lower.find(tag)
+                && best.is_none_or(|(bp, _)| p < bp)
+            {
+                best = Some((p, tag.len()));
+            }
+        }
+        best
+    }
+
+    fn is_possible_tag_prefix(tail: &str) -> bool {
+        let lower = tail.to_ascii_lowercase();
+        ["<think>", "<thought>", "<thinking>"]
+            .iter()
+            .any(|t| t.starts_with(&lower))
+    }
+}
+
+/// Reads an HTTP response incrementally via `reqwest::Response::chunk()`.
+/// If the stream contains SSE `data: ` lines, emits visible content deltas live to `delta_sink`
+/// and returns the assembled OpenAI-compatible JSON document; otherwise returns the raw text.
+async fn read_sse_or_json_stream(
+    mut resp: reqwest::Response,
+    req_type: LlmRequestType,
+    delta_sink: Option<&StreamDeltaSink>,
+    cancel: &CancellationToken,
+) -> Result<(String, Option<Value>), AttemptError> {
+    let mut raw_bytes: Vec<u8> = Vec::new();
+    let mut line_buf = String::new();
+    let mut saw_sse_data = false;
+    let mut accumulated = String::new();
+    let mut usage: Option<Value> = None;
+    let mut finish_reason: Option<String> = None;
+    let mut think_filter = ThinkTagStreamFilter::default();
+
+    let mut process_line = |line: &str| {
+        let clean = line.trim_end_matches('\r');
+        let Some(rest) = clean.strip_prefix("data:") else {
+            return;
+        };
+        let trimmed = rest.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        saw_sse_data = true;
+        if trimmed == "[DONE]" {
+            return;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(trimmed) else {
+            return;
+        };
+        if let Some(u) = chunk.get("usage")
+            && !u.is_null()
+        {
+            usage = Some(u.clone());
+        }
+        if let Some(choice) = chunk.get("choices").and_then(|c| c.get(0)) {
+            if let Some(fr) = choice
+                .get("finish_reason")
+                .or_else(|| choice.get("finishReason"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                finish_reason = Some(fr.to_ascii_lowercase());
+            }
+            if let Some(dc) = choice
+                .get("delta")
+                .and_then(|d| d.get("content"))
+                .and_then(Value::as_str)
+            {
+                accumulated.push_str(dc);
+                if let Some(sink) = delta_sink {
+                    let visible = think_filter.push(dc);
+                    if !visible.is_empty() {
+                        sink.emit(&visible);
+                    }
+                }
+            }
+        }
+    };
+
+    loop {
+        let next = tokio::select! {
+            _ = cancel.cancelled() => return Err(AttemptError::Cancelled),
+            c = resp.chunk() => c.map_err(|e| AttemptError::Failed {
+                message: e.to_string(),
+                status: None,
+            })?,
+        };
+        let Some(bytes) = next else {
+            break;
+        };
+        raw_bytes.extend_from_slice(&bytes);
+        line_buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(nl) = line_buf.find('\n') {
+            let line: String = line_buf.drain(..=nl).collect();
+            process_line(line.trim_end_matches('\n'));
+        }
+    }
+    if !line_buf.is_empty() {
+        let tail = std::mem::take(&mut line_buf);
+        process_line(&tail);
+    }
+    if saw_sse_data {
+        if let Some(sink) = delta_sink {
+            let rem = think_filter.finish();
+            if !rem.is_empty() {
+                sink.emit(&rem);
+            }
+        }
+        let mut message = json!({ "content": accumulated });
+        if req_type == LlmRequestType::Image
+            && let Some(cap) = SSE_DATA_IMAGE_RE.captures(&accumulated)
+        {
+            message["images"] = json!([{ "image_url": { "url": &cap[1] } }]);
+        }
+        let mut choice = json!({ "message": message });
+        if let Some(fr) = finish_reason {
+            choice["finish_reason"] = json!(fr);
+        }
+        let mut doc = json!({ "choices": [choice] });
+        if let Some(u) = usage {
+            doc["usage"] = u;
+        }
+        return Ok((String::new(), Some(doc)));
+    }
+
+    let raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
+    Ok((raw_text, None))
+}
 
 fn parse_sse_stream_response(stream_text: &str, req_type: LlmRequestType) -> Value {
     let mut accumulated = String::new();
@@ -1457,6 +1714,7 @@ impl LlmBackend for AiClient {
         let attempt_opts = AttemptOptions {
             response_format_json: opts.response_format_json,
             image_output_format: opts.image_output_format,
+            stream_delta: opts.stream_delta.clone(),
             cancel: opts.cancel.clone(),
         };
 
@@ -1529,7 +1787,13 @@ impl LlmBackend for AiClient {
                     let classified = classify_request_error(&message, status);
                     let cooled_secs = {
                         let mut cd = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
-                        cd.record_failure(&cand.provider.id, &cand.status_key, classified.scope, Instant::now())
+                        cd.record_failure(
+                            &cand.provider.id,
+                            &cand.status_key,
+                            classified.scope,
+                            classified.quota_exhausted,
+                            Instant::now(),
+                        )
                     };
                     if classified.scope == ErrorScope::Provider
                         && demote_provider_in_pool(&mut pool, &cand.provider.id)
@@ -1623,26 +1887,49 @@ impl LlmBackend for AiClient {
         validator: Option<&(dyn Fn(&LlmResponse) -> bool + Send + Sync)>,
     ) -> Result<Option<LlmResponse>, LlmError> {
         let cfg = self.config_store.get();
-        let candidates = self.intent_models(&cfg, opts.require_multimodal);
-        if candidates.is_empty() {
+        let raw_candidates = self.intent_models(&cfg, opts.require_multimodal);
+        if raw_candidates.is_empty() {
             return Ok(None);
+        }
+        let mut pool: Vec<PoolCandidate> = raw_candidates
+            .into_iter()
+            .map(|(provider, model)| {
+                let status_key = model.status_key();
+                PoolCandidate {
+                    provider,
+                    model,
+                    status_key,
+                    score: 0.0,
+                }
+            })
+            .collect();
+        {
+            let cd = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+            pool = order_pool_by_cooldown(pool, &cd, Instant::now());
         }
         let max_attempts = opts
             .max_attempts
             .filter(|&n| n > 0)
-            .map_or(candidates.len(), |n| n.min(candidates.len()));
+            .map_or(pool.len(), |n| n.min(pool.len()));
         let base_max_tokens = opts.max_tokens.max(256);
         let attempt_opts = AttemptOptions {
             response_format_json: opts.response_format_json,
             image_output_format: ImageOutputFormat::Default,
+            stream_delta: None,
             cancel: opts.cancel.clone(),
         };
 
         let mut empty_retried = false;
-        for (provider, model) in candidates.into_iter().take(max_attempts) {
+        let mut tried = 0usize;
+        while !pool.is_empty() && tried < max_attempts {
             if opts.cancel.is_cancelled() {
                 return Err(LlmError::Cancelled);
             }
+            let cand = pool.remove(0);
+            tried += 1;
+            let provider = cand.provider;
+            let model = cand.model;
+            let status_key = cand.status_key;
             let started = Instant::now();
             let mut res = self
                 .attempt_request(
@@ -1714,9 +2001,12 @@ impl LlmBackend for AiClient {
             }
 
             let elapsed = started.elapsed().as_millis() as u64;
-            let status_key = model.status_key();
             match res {
                 Ok(ok_resp) => {
+                    {
+                        let mut cd = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+                        cd.record_success(&provider.id, &status_key);
+                    }
                     self.record_model_success(&status_key, elapsed);
                     self.record_provider_success(&provider.id);
                     self.schedule_model_status_save();
@@ -1735,16 +2025,35 @@ impl LlmBackend for AiClient {
                     // Explicit contract: cancellation MUST NOT record model/provider failure!
                     return Err(LlmError::Cancelled);
                 }
-                Err(AttemptError::Failed { message, .. }) => {
+                Err(AttemptError::Failed { message, status }) => {
+                    let classified = classify_request_error(&message, status);
+                    let cooled_secs = {
+                        let mut cd = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+                        cd.record_failure(
+                            &provider.id,
+                            &status_key,
+                            classified.scope,
+                            classified.quota_exhausted,
+                            Instant::now(),
+                        )
+                    };
+                    if classified.scope == ErrorScope::Provider {
+                        demote_provider_in_pool(&mut pool, &provider.id);
+                    }
                     self.record_model_fail(&status_key);
                     self.record_provider_fail(&provider.id, &message);
                     self.schedule_model_status_save();
+                    let cooldown_note = cooled_secs
+                        .map(|s| format!(" · 冷却{s}s"))
+                        .unwrap_or_default();
                     warn!(
-                        "• 意图模型失败 [{}] | {}/{} ({:.2}s): {}",
+                        "• 意图模型失败 [{}] | {}/{} ({:.2}s · {:?}{}): {}",
                         opts.stage,
                         provider.name,
                         model.model_id,
                         elapsed as f64 / 1000.0,
+                        classified.scope,
+                        cooldown_note,
                         sanitize_log_text(&message),
                     );
                 }
@@ -2042,6 +2351,7 @@ impl LlmBackend for AiClient {
                 &AttemptOptions {
                     response_format_json: false,
                     image_output_format: ImageOutputFormat::Default,
+                    stream_delta: None,
                     cancel: cancel.clone(),
                 },
             )
@@ -2496,10 +2806,11 @@ model_groups:
         let t0 = Instant::now();
 
         // 1st provider failure does not cool down yet; 2nd triggers 60s provider cooldown.
-        assert_eq!(tracker.record_failure("p1", "p1::m1", ErrorScope::Provider, t0), None);
-        assert_eq!(tracker.record_failure("p1", "p1::m1", ErrorScope::Provider, t0), Some(60));
-        // 1st model failure triggers 30s model cooldown.
-        assert_eq!(tracker.record_failure("p2", "p2::m3", ErrorScope::Model, t0), Some(30));
+        assert_eq!(tracker.record_failure("p1", "p1::m1", ErrorScope::Provider, false, t0), None);
+        assert_eq!(tracker.record_failure("p1", "p1::m1", ErrorScope::Provider, false, t0), Some(60));
+        // 1st model failure triggers 30s model cooldown; quota-exhausted model triggers 300s.
+        assert_eq!(tracker.record_failure("p2", "p2::m3", ErrorScope::Model, false, t0), Some(30));
+        assert_eq!(tracker.record_failure("p2", "p2::m5", ErrorScope::Model, true, t0), Some(300));
 
         let pool = vec![
             make_cand("p1", "m1"),
@@ -2557,5 +2868,55 @@ model_groups:
         assert!(demote_provider_in_pool(&mut pool, "p1"));
         let ids: Vec<&str> = pool.iter().map(|c| c.model.id.as_str()).collect();
         assert_eq!(ids, vec!["b1", "c1", "a2", "a3", "a4"]);
+    }
+
+    #[test]
+    fn think_tag_stream_filter_strips_split_tags_without_leaking() {
+        let mut f = ThinkTagStreamFilter::default();
+        let mut visible = String::new();
+        for piece in ["Hel", "lo <thi", "nk>secret ", "cot</thi", "nk> world!"] {
+            visible.push_str(&f.push(piece));
+        }
+        visible.push_str(&f.finish());
+        assert_eq!(visible, "Hello  world!");
+    }
+
+    #[tokio::test]
+    async fn streaming_deltas_emit_live_and_strip_think_tags() {
+        let (base_url, _mock) = spawn_mock_server().await;
+        let yaml = format!(
+            r#"
+providers:
+  - id: p1
+    name: StreamP1
+    base_url: "{base_url}"
+    api_key: "sk-test"
+models:
+  - id: m-sse
+    provider: p1
+model_groups:
+  flash:
+    chat_models: [m-sse]
+"#
+        );
+        let (_tmp, client) = make_client_with_yaml(&yaml);
+        let deltas = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deltas_cb = Arc::clone(&deltas);
+        let resp = client
+            .make_request(
+                &[ChatTurn::user("hi")],
+                &LlmRequestOptions {
+                    stream_delta: Some(StreamDeltaSink::new(move |d| {
+                        deltas_cb.lock().unwrap().push(d.to_string());
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.data, "Hello SSE!");
+        let joined = deltas.lock().unwrap().join("");
+        assert_eq!(joined, "Hello SSE!");
+        assert!(!joined.contains("SECRET_THOUGHT"));
     }
 }

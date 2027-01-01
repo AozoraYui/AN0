@@ -3,6 +3,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use an0_observability::sanitize_log_text;
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{Map, Value, json};
@@ -14,6 +15,130 @@ use crate::protocol::{Tool, ToolContext, ToolError, ToolPermission, ToolRawResul
 const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_READ_CHARS: usize = 30_000;
 const FORBIDDEN_SEGMENTS: &[&str] = &["__proto__", "constructor", "prototype"];
+const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
+
+const HARD_SENSITIVE_PREFIXES: &[&str] = &["/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/root/.ssh", "/proc", "/sys"];
+const HARD_SENSITIVE_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube", "mobile_client_db"];
+const HARD_SENSITIVE_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pfx", "jks", "kdbx", "db", "sqlite", "sqlite3", "db-wal", "db-shm"];
+const HARD_SENSITIVE_FILENAMES: &[&str] = &[".env", ".git-credentials", ".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa", "credentials.json", "secrets.json", "secrets.yaml", "secrets.yml"];
+
+fn is_hard_sensitive_config_path(path: &Path) -> bool {
+    let normalized = normalize_lexically(path);
+    let raw = normalized.to_string_lossy().replace('\\', "/");
+    let lower = raw.to_ascii_lowercase();
+    for prefix in HARD_SENSITIVE_PREFIXES {
+        if lower == *prefix || lower.starts_with(&format!("{prefix}/")) {
+            return true;
+        }
+    }
+    let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.iter().any(|s| HARD_SENSITIVE_DIRS.contains(s)) {
+        return true;
+    }
+    let base = segments.last().copied().unwrap_or("");
+    if HARD_SENSITIVE_FILENAMES.contains(&base) {
+        return true;
+    }
+    if (base == ".env" || base.starts_with(".env."))
+        && !matches!(base, ".env.example" | ".env.sample" | ".env.template")
+    {
+        return true;
+    }
+    if let Some(ext) = Path::new(base).extension().and_then(|s| s.to_str())
+        && HARD_SENSITIVE_EXTENSIONS.contains(&ext)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_secret_key_name(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase().replace('-', "_");
+    if k.is_empty() {
+        return false;
+    }
+    matches!(
+        k.as_str(),
+        "api_key"
+            | "apikey"
+            | "access_key"
+            | "access_key_hash"
+            | "secret"
+            | "secret_key"
+            | "client_secret"
+            | "app_secret"
+            | "webhook_secret"
+            | "private_key"
+            | "password"
+            | "passwd"
+            | "passphrase"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "bot_token"
+            | "bearer"
+            | "authorization"
+            | "cookie"
+            | "weather_api_key"
+            | "openweathermap_api_key"
+    ) || k.ends_with("_api_key")
+        || k.ends_with("_secret")
+        || k.ends_with("_token")
+        || k.ends_with("_password")
+        || k.ends_with("_private_key")
+}
+
+fn redact_secret_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_secret_key_name(k) {
+                    if v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()) {
+                        out.insert(k.clone(), v.clone());
+                    } else {
+                        out.insert(k.clone(), Value::String(REDACTED_PLACEHOLDER.to_string()));
+                    }
+                } else {
+                    out.insert(k.clone(), redact_secret_value(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_secret_value).collect()),
+        Value::String(s) => Value::String(sanitize_log_text(s)),
+        other => other.clone(),
+    }
+}
+
+fn redact_raw_config_text(content: &str) -> String {
+    let mut lines = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            lines.push(sanitize_log_text(line));
+            continue;
+        }
+        if let Some(colon) = line.find(':') {
+            let lhs = &line[..colon];
+            let raw_key = lhs.trim().trim_start_matches('-').trim().trim_matches(['"', '\'']);
+            let rhs = line[colon + 1..].trim();
+            if is_secret_key_name(raw_key) && !rhs.is_empty() && rhs != "\"\"" && rhs != "''" && rhs != "null" {
+                lines.push(format!("{lhs}: \"{REDACTED_PLACEHOLDER}\""));
+                continue;
+            }
+        }
+        lines.push(sanitize_log_text(line));
+    }
+    lines.join("\n")
+}
+
+fn path_targets_secret(segments: &[PathSegment]) -> bool {
+    segments.iter().any(|seg| match seg {
+        PathSegment::Key(k) => is_secret_key_name(k),
+        PathSegment::Index(_) => false,
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PathSegment {
@@ -518,6 +643,13 @@ impl Tool for ConfigManageTool {
                 Ok(p) => p,
                 Err(e) => return json!({ "ok": false, "error": format!("无法解析真实路径: {e}") }),
             };
+            if is_hard_sensitive_config_path(&requested) || is_hard_sensitive_config_path(&real_path) {
+                return json!({
+                    "ok": false,
+                    "error": "安全拦截：禁止通过 config_manage 访问敏感凭据、私钥或数据库文件。",
+                    "recoverable": false
+                });
+            }
             let format = infer_format(&real_path, &req_format);
             let content = match fs::read_to_string(&real_path) {
                 Ok(c) => c,
@@ -539,13 +671,14 @@ impl Tool for ConfigManageTool {
                 });
             }
             if action == "read" {
-                let total = content.chars().count();
+                let safe_content = redact_raw_config_text(&content);
+                let total = safe_content.chars().count();
                 let truncated = total > MAX_READ_CHARS;
                 let text = if truncated {
-                    let head: String = content.chars().take(MAX_READ_CHARS).collect();
+                    let head: String = safe_content.chars().take(MAX_READ_CHARS).collect();
                     format!("{head}\n…（已截断，共 {total} 字符）")
                 } else {
-                    content
+                    safe_content
                 };
                 return json!({
                     "ok": true,
@@ -555,7 +688,7 @@ impl Tool for ConfigManageTool {
                     "verified": true,
                     "truncated": truncated,
                     "content": text,
-                    "summary": format!("已读取配置文件，共 {total} 字符")
+                    "summary": format!("已读取配置文件（敏感字段已脱敏），共 {total} 字符")
                 });
             }
 
@@ -566,16 +699,24 @@ impl Tool for ConfigManageTool {
             };
 
             if action == "get" {
+                if path_targets_secret(&segments) {
+                    return json!({
+                        "ok": false,
+                        "error": format!("安全拦截：禁止通过 config_manage 直接读取敏感密钥字段（{key_path}）。"),
+                        "recoverable": false
+                    });
+                }
                 let Some(found) = get_value_at(&root, &segments) else {
                     return json!({ "ok": false, "error": format!("配置路径不存在：{key_path}"), "recoverable": true });
                 };
+                let safe_val = redact_secret_value(found);
                 return json!({
                     "ok": true,
                     "action": "get",
                     "path": real_path.to_string_lossy(),
                     "format": format,
                     "keyPath": key_path,
-                    "value": found,
+                    "value": safe_val,
                     "verified": true,
                     "summary": format!("已读取配置路径 {key_path}")
                 });
@@ -591,6 +732,16 @@ impl Tool for ConfigManageTool {
                 Ok(res) => res,
                 Err(e) => return json!({ "ok": false, "error": e, "recoverable": true }),
             };
+            let is_secret_target = path_targets_secret(&segments);
+            let safe_preview = |opt: Option<Value>| -> Value {
+                match opt {
+                    None => Value::Null,
+                    Some(v) if is_secret_target => {
+                        if v.is_null() { Value::Null } else { Value::String(REDACTED_PLACEHOLDER.to_string()) }
+                    }
+                    Some(v) => redact_secret_value(&v),
+                }
+            };
             if !changed {
                 return json!({
                     "ok": true,
@@ -601,8 +752,8 @@ impl Tool for ConfigManageTool {
                     "keyPath": key_path,
                     "changed": false,
                     "verified": true,
-                    "before": before,
-                    "after": after,
+                    "before": safe_preview(before),
+                    "after": safe_preview(after),
                     "summary": "目标配置已经是期望状态，无需写入"
                 });
             }
@@ -651,8 +802,8 @@ impl Tool for ConfigManageTool {
                 "changed": true,
                 "verified": true,
                 "backupPath": backup_path.map(|p| p.to_string_lossy().into_owned()),
-                "before": before,
-                "after": verified_val,
+                "before": safe_preview(before),
+                "after": safe_preview(verified_val),
                 "summary": format!("已原子更新 {key_path}，并通过重新解析与目标值校验")
             })
         })
@@ -704,5 +855,37 @@ impl Tool for ConfigManageTool {
         }
         out.push_str("\n【结构化配置结果结束】\n");
         out
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_sensitive_files_and_redacts_secret_keys() {
+        assert!(is_hard_sensitive_config_path(Path::new("/root/.env")));
+        assert!(is_hard_sensitive_config_path(Path::new("/root/.ssh/id_ed25519")));
+        assert!(is_hard_sensitive_config_path(Path::new("/root/AN0/data/mobile_client_db/account.db")));
+        assert!(!is_hard_sensitive_config_path(Path::new("/root/AN0/config/models_config.yaml")));
+
+        let raw = "providers:\n  - id: p1\n    api_key: sk-secret-1234567890abcdef\n    base_url: https://example.com\n";
+        let safe = redact_raw_config_text(raw);
+        assert!(!safe.contains("sk-secret-1234567890abcdef"));
+        assert!(safe.contains("[REDACTED]"));
+        assert!(safe.contains("https://example.com"));
+
+        let obj = json!({
+            "providers": [{
+                "id": "p1",
+                "api_key": "sk-secret-value",
+                "nested": { "client_secret": "s3cr3t", "ok": 42 }
+            }]
+        });
+        let redacted = redact_secret_value(&obj);
+        assert_eq!(redacted["providers"][0]["api_key"], "[REDACTED]");
+        assert_eq!(redacted["providers"][0]["nested"]["client_secret"], "[REDACTED]");
+        assert_eq!(redacted["providers"][0]["nested"]["ok"], 42);
     }
 }
