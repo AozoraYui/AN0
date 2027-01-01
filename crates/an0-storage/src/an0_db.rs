@@ -2485,7 +2485,7 @@ impl An0Db {
     pub async fn get_all_user_ids(&self) -> Result<Vec<String>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT user_id FROM conversation_history ORDER BY user_id ASC",
+                "SELECT DISTINCT user_id FROM user_histories ORDER BY user_id ASC",
             )?;
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))?
@@ -3501,6 +3501,7 @@ mod tests {
         // Context excludes draw_only; mobile pagination includes draw_only
         assert_eq!(db.get_conversation_history("u1").await.unwrap().len(), 1);
         assert_eq!(db.get_user_message_count("u1").await.unwrap(), 1);
+        assert_eq!(db.get_all_user_ids().await.unwrap(), vec!["u1".to_string()]);
         assert_eq!(db.get_mobile_history_rows("u1", true, None, None, 10).await.unwrap().len(), 2);
 
         // save_conversation_for_date without draw_only MUST preserve existing draw_only turn
