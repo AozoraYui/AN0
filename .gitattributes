@@ -1,0 +1,5 @@
+# Keep GitHub Linguist language statistics accurate for AN0
+deploy/bin/an0 linguist-language=Shell
+crates/an0-storage/tests/fixtures/** linguist-vendored
+crates/an0-agent/tests/replay/fixtures/** linguist-vendored
+data/qq_face_map.json linguist-vendored
