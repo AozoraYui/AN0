@@ -823,12 +823,14 @@ pub fn classify_tool_call_risk(tool_name: &str, args: &Value) -> ToolRisk {
                 ToolRisk::Low
             }
         }
-        "workspace_patch" => ToolRisk::Medium,
+        "workspace_patch" | "workspace_write" | "apply_patch" => ToolRisk::Medium,
         "workspace_list"
         | "workspace_survey"
         | "workspace_search"
         | "workspace_read"
-        | "workspace_verify" => ToolRisk::Low,
+        | "workspace_verify"
+        | "skill_read"
+        | "todo_write" => ToolRisk::Low,
         "group_leave" | "group_kick" | "group_whole_mute" | "group_mute" => ToolRisk::High,
         "group_request_handle"
         | "group_send_message"

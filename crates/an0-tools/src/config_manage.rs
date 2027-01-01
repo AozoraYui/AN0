@@ -527,6 +527,16 @@ impl Tool for ConfigManageTool {
         ToolPermission::Master
     }
 
+    fn is_concurrency_safe(&self, args: &Value) -> bool {
+        matches!(
+            args.get("action")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("get" | "list" | "read" | "inspect")
+        )
+    }
+
     fn description(&self) -> &'static str {
         "结构化读取、查询、校验或原子更新服务器 YAML/JSON 配置文件。支持点路径与 RFC 6901 JSON Pointer，自动备份并写后重新解析校验。"
     }

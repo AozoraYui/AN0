@@ -13,11 +13,13 @@ use crate::protocol::{
     Tool, ToolContext, ToolError, ToolExecutionOutput, ToolPermission, normalize_tool_result,
 };
 use crate::shell::{ShellExecTool, ShellSessionTool};
+use crate::skills::SkillReadTool;
 use crate::system_events::SystemEventsQueryTool;
 use crate::system_info::SystemInfoTool;
+use crate::todo::TodoWriteTool;
 use crate::workspace::{
-    WorkspaceListTool, WorkspacePatchTool, WorkspaceReadTool, WorkspaceSearchTool,
-    WorkspaceSurveyTool, WorkspaceVerifyTool,
+    ApplyPatchTool, WorkspaceListTool, WorkspacePatchTool, WorkspaceReadTool, WorkspaceSearchTool,
+    WorkspaceSurveyTool, WorkspaceVerifyTool, WorkspaceWriteTool,
 };
 
 pub const MOBILE_ADMIN_READ_ONLY_TOOLS: &[&str] = &[
@@ -27,9 +29,10 @@ pub const MOBILE_ADMIN_READ_ONLY_TOOLS: &[&str] = &[
     "workspace_list",
     "workspace_search",
     "workspace_read",
+    "skill_read",
 ];
 
-/// Exact 12-tool delegated whitelist for mobile admin accounts.
+/// Delegated whitelist for mobile admin accounts.
 pub const MOBILE_ADMIN_DELEGATED_TOOLS: &[&str] = &[
     "web_fetch",
     "system_info",
@@ -40,12 +43,16 @@ pub const MOBILE_ADMIN_DELEGATED_TOOLS: &[&str] = &[
     "workspace_search",
     "workspace_read",
     "workspace_patch",
+    "workspace_write",
+    "apply_patch",
     "workspace_verify",
     "shell_exec",
     "shell_session",
+    "skill_read",
+    "todo_write",
 ];
 
-/// The 18 built-in core tools registered by `an0-tools`.
+/// Built-in core tools registered by `an0-tools`.
 pub const CORE_TOOL_NAMES: &[&str] = &[
     "web_search",
     "web_fetch",
@@ -58,6 +65,8 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "workspace_search",
     "workspace_read",
     "workspace_patch",
+    "workspace_write",
+    "apply_patch",
     "workspace_verify",
     "shell_exec",
     "shell_session",
@@ -65,11 +74,13 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "user_profile_update",
     "draw_image",
     "vision_relay",
+    "skill_read",
+    "todo_write",
 ];
 
-/// Complete 38-tool catalog (18 core tools + 20 M3 QQ plugin tools) for skill catalog integrity checks.
+/// Complete tool catalog (core tools + 20 M3 QQ plugin tools) for skill catalog integrity checks.
 pub const ALL_KNOWN_SKILL_TOOLS: &[&str] = &[
-    // 18 core tools
+    // core tools
     "web_search",
     "web_fetch",
     "weather",
@@ -81,6 +92,8 @@ pub const ALL_KNOWN_SKILL_TOOLS: &[&str] = &[
     "workspace_search",
     "workspace_read",
     "workspace_patch",
+    "workspace_write",
+    "apply_patch",
     "workspace_verify",
     "shell_exec",
     "shell_session",
@@ -88,6 +101,8 @@ pub const ALL_KNOWN_SKILL_TOOLS: &[&str] = &[
     "user_profile_update",
     "draw_image",
     "vision_relay",
+    "skill_read",
+    "todo_write",
     // 20 M3 QQ / channel-plugin tools
     "file_send",
     "file_download",
@@ -449,6 +464,8 @@ pub fn build_core_tool_registry() -> ToolRegistry {
     reg.register(Arc::new(WorkspaceSearchTool));
     reg.register(Arc::new(WorkspaceReadTool));
     reg.register(Arc::new(WorkspacePatchTool));
+    reg.register(Arc::new(WorkspaceWriteTool));
+    reg.register(Arc::new(ApplyPatchTool));
     reg.register(Arc::new(WorkspaceVerifyTool));
     reg.register(Arc::new(ShellExecTool));
     reg.register(Arc::new(ShellSessionTool));
@@ -456,5 +473,7 @@ pub fn build_core_tool_registry() -> ToolRegistry {
     reg.register(Arc::new(UserProfileUpdateTool));
     reg.register(Arc::new(DrawImageTool));
     reg.register(Arc::new(VisionRelayTool));
+    reg.register(Arc::new(SkillReadTool));
+    reg.register(Arc::new(TodoWriteTool));
     reg
 }

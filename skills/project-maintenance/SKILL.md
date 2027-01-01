@@ -20,7 +20,11 @@ tools:
   - workspace_search
   - workspace_read
   - workspace_patch
+  - workspace_write
+  - apply_patch
   - workspace_verify
+  - skill_read
+  - todo_write
   - config_manage
   - shell_exec
 priority: 95

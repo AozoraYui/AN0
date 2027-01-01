@@ -345,14 +345,51 @@ impl Tool for ShellExecTool {
 
         let stdout_clean = sanitize_terminal_output(&String::from_utf8_lossy(&stdout_bytes));
         let stderr_clean = sanitize_terminal_output(&String::from_utf8_lossy(&stderr_bytes));
-        let (stdout_page, start_c, end_c, stdout_more) =
-            paginate_chars(&stdout_clean, offset_chars, max_output_chars);
-        let (stderr_page, _, _, stderr_more) =
-            paginate_chars(&stderr_clean, 0, (max_output_chars / 2).max(2000));
+        let spill_inline_budget = feat
+            .agent_spill_inline_chars
+            .min(max_output_chars)
+            .max(1000);
+        let spill_store = ctx.effective_spill_store();
+        let spill_scope = ctx.spill_scope_key();
+
+        let (stdout_page, start_c, end_c, stdout_more, stdout_spill) = if offset_chars > 0 {
+            let (s, sc, ec, more) = paginate_chars(&stdout_clean, offset_chars, max_output_chars);
+            (s, sc, ec, more, None)
+        } else {
+            let out_spill = spill_store.spill_if_oversized(
+                &ctx.user_id,
+                &spill_scope,
+                "shell_exec_stdout",
+                &stdout_clean,
+                spill_inline_budget,
+            );
+            let total_c = stdout_clean.chars().count();
+            let more = out_spill.truncated && out_spill.spilled.is_none();
+            (out_spill.inline_text, 0, total_c.min(spill_inline_budget), more, out_spill.spilled)
+        };
+
+        let stderr_budget = (spill_inline_budget / 2).max(2000);
+        let stderr_spill_outcome = spill_store.spill_if_oversized(
+            &ctx.user_id,
+            &spill_scope,
+            "shell_exec_stderr",
+            &stderr_clean,
+            stderr_budget,
+        );
+        let stderr_page = stderr_spill_outcome.inline_text;
+        let stderr_more = stderr_spill_outcome.truncated && stderr_spill_outcome.spilled.is_none();
+        let stderr_spill = stderr_spill_outcome.spilled;
 
         let exit_code = exit_status.and_then(|s| s.code());
         let ok = !timed_out && exit_code == Some(0);
         let has_more = stdout_more || stderr_more;
+        let mut next_hints: Vec<String> = Vec::new();
+        if let Some(ref sp) = stdout_spill {
+            next_hints.push(sp.retrieval_hint.clone());
+        }
+        if let Some(ref sp) = stderr_spill {
+            next_hints.push(sp.retrieval_hint.clone());
+        }
 
         Ok(ToolRawResult::Json(json!({
             "ok": ok,
@@ -368,6 +405,11 @@ impl Tool for ShellExecTool {
             "stdout": stdout_page,
             "stderr": stderr_page,
             "totalChars": stdout_clean.chars().count(),
+            "spill": {
+                "stdout": stdout_spill,
+                "stderr": stderr_spill
+            },
+            "next_hints": next_hints,
             "paging": {
                 "offsetChars": start_c,
                 "endChars": end_c,
@@ -605,6 +647,16 @@ fn meaningful_output_delta(before: &str, after: &str, input: &str) -> String {
 impl Tool for ShellSessionTool {
     fn name(&self) -> &'static str {
         "shell_session"
+    }
+
+    fn is_concurrency_safe(&self, args: &Value) -> bool {
+        matches!(
+            args.get("action")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("status" | "read" | "capture")
+        )
     }
 
     fn permission(&self) -> ToolPermission {

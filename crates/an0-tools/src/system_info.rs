@@ -189,6 +189,10 @@ impl Tool for SystemInfoTool {
         "system_info"
     }
 
+    fn is_concurrency_safe(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn permission(&self) -> ToolPermission {
         ToolPermission::Master
     }

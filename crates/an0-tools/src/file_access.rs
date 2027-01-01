@@ -210,6 +210,8 @@ pub struct PathCheckOptions {
     pub enforce_workspace_roots: bool,
     pub block_sensitive: bool,
     pub allowed_roots: Vec<PathBuf>,
+    /// Read-only roots (e.g. session SpillStore directory). Never honored by `check_path_allowed_for_write`.
+    pub allowed_read_only_roots: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -240,6 +242,28 @@ pub fn check_path_allowed(
     };
 
     if opts.enforce_workspace_roots {
+        if !opts.allowed_read_only_roots.is_empty() {
+            let mut ro_roots = Vec::new();
+            for cand in &opts.allowed_read_only_roots {
+                if let Ok(real) = fs::canonicalize(cand)
+                    && !ro_roots.contains(&real)
+                {
+                    ro_roots.push(real);
+                }
+            }
+            if ro_roots
+                .iter()
+                .any(|root| is_path_within_root(&real_path, root))
+            {
+                return PathCheckResult {
+                    allowed: true,
+                    real_path,
+                    real_root: None,
+                    reason: None,
+                    path_policy: "会话只读 Spill 目录校验",
+                };
+            }
+        }
         let allowed_roots = get_allowed_workspace_roots(paths, &opts.allowed_roots);
         if !allowed_roots
             .iter()
@@ -363,6 +387,31 @@ pub fn check_path_allowed_for_write(
             };
         }
     };
+
+    // Never allow writing into session spill directory or any explicitly read-only root
+    let spill_root = fs::canonicalize(paths.data_dir.join("spill"))
+        .unwrap_or_else(|_| normalize_lexically(&paths.data_dir.join("spill")));
+    if is_path_within_root(&real_path, &spill_root) {
+        return PathCheckResult {
+            allowed: false,
+            real_path,
+            real_root: Some(real_parent),
+            reason: Some("会话 Spill 缓存目录仅允许只读查阅，禁止写入或修改".into()),
+            path_policy: "会话只读 Spill 目录写保护",
+        };
+    }
+    for ro in &opts.allowed_read_only_roots {
+        let ro_real = fs::canonicalize(ro).unwrap_or_else(|_| normalize_lexically(ro));
+        if is_path_within_root(&real_path, &ro_real) {
+            return PathCheckResult {
+                allowed: false,
+                real_path,
+                real_root: Some(real_parent),
+                reason: Some("目标位于只读根目录内，禁止写入或修改".into()),
+                path_policy: "只读根目录写保护",
+            };
+        }
+    }
 
     if opts.enforce_workspace_roots {
         let allowed_roots = get_allowed_workspace_roots(paths, &opts.allowed_roots);

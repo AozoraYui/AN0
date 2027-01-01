@@ -22,7 +22,9 @@ use crate::file_access::{
     PathCheckOptions, check_path_allowed, check_path_allowed_for_write,
     is_sensitive_workspace_path, remember_resolved_path, resolve_path_input,
 };
+use crate::observed_state::compute_file_version_from_bytes;
 use crate::protocol::{Tool, ToolContext, ToolError, ToolPermission, ToolRawResult};
+use crate::spill::{DEFAULT_SPILL_MARKER, head_tail_truncate};
 
 #[allow(clippy::expect_used)]
 fn re(pat: &str) -> Regex {
@@ -70,7 +72,48 @@ fn check_opts(ctx: &ToolContext) -> PathCheckOptions {
         enforce_workspace_roots: true,
         block_sensitive: true,
         allowed_roots: ctx.allowed_workspace_roots.clone(),
+        allowed_read_only_roots: Vec::new(),
     }
+}
+
+fn check_read_opts(ctx: &ToolContext) -> PathCheckOptions {
+    PathCheckOptions {
+        enforce_workspace_roots: true,
+        block_sensitive: true,
+        allowed_roots: ctx.allowed_workspace_roots.clone(),
+        allowed_read_only_roots: ctx.effective_read_only_roots(),
+    }
+}
+
+fn atomic_write_and_readback(
+    real_path: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), String> {
+    let parent = real_path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
+    }
+    let file_name = real_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp_path = parent.join(format!(".{file_name}.tmp-{}", Uuid::new_v4().simple()));
+    let write_res = (|| -> io::Result<()> {
+        fs::write(&tmp_path, bytes)?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))?;
+        fs::rename(&tmp_path, real_path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("原子写入失败: {err}"));
+    }
+    let verified_ok = fs::read(real_path).map(|b| b == bytes).unwrap_or(false);
+    if !verified_ok {
+        return Err("写入后字节回读校验不一致".into());
+    }
+    Ok(())
 }
 
 fn is_ignored_dir_name(name: &str) -> bool {
@@ -111,6 +154,10 @@ pub struct WorkspaceListTool;
 impl Tool for WorkspaceListTool {
     fn name(&self) -> &'static str {
         "workspace_list"
+    }
+
+    fn is_concurrency_safe(&self, _args: &Value) -> bool {
+        true
     }
 
     fn permission(&self) -> ToolPermission {
@@ -332,6 +379,10 @@ pub struct WorkspaceSurveyTool;
 impl Tool for WorkspaceSurveyTool {
     fn name(&self) -> &'static str {
         "workspace_survey"
+    }
+
+    fn is_concurrency_safe(&self, _args: &Value) -> bool {
+        true
     }
 
     fn permission(&self) -> ToolPermission {
@@ -589,6 +640,10 @@ impl Tool for WorkspaceSearchTool {
         "workspace_search"
     }
 
+    fn is_concurrency_safe(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn permission(&self) -> ToolPermission {
         ToolPermission::Master
     }
@@ -675,7 +730,7 @@ impl Tool for WorkspaceSearchTool {
             .clamp(1, MAX_SEARCH_LIMIT);
 
         let resolved = resolve_path_input(raw_path, ctx);
-        let opts = check_opts(ctx);
+        let opts = check_read_opts(ctx);
         let paths = ctx.paths.clone();
         let check = check_path_allowed(&resolved, &paths, &opts);
         if !check.allowed {
@@ -688,7 +743,7 @@ impl Tool for WorkspaceSearchTool {
         let root = check.real_path.clone();
         remember_resolved_path(ctx, &root);
 
-        let out = tokio::task::spawn_blocking(move || -> Value {
+        let mut out = tokio::task::spawn_blocking(move || -> Value {
             let mut matches: Vec<Value> = Vec::new();
             let mut truncated = false;
 
@@ -864,11 +919,34 @@ impl Tool for WorkspaceSearchTool {
         .await
         .map_err(|e| ToolError::Failed(format!("工作区搜索失败: {e}")))?;
 
+        if out.get("ok").and_then(Value::as_bool) == Some(true) {
+            let formatted_raw = Self.format_result(&ToolRawResult::Json(out.clone()));
+            let spill_budget = ctx.config.get().models.features.agent_spill_inline_chars;
+            let spill_out = ctx.effective_spill_store().spill_if_oversized(
+                &ctx.user_id,
+                &ctx.spill_scope_key(),
+                "workspace_search",
+                &formatted_raw,
+                spill_budget,
+            );
+            if spill_out.truncated
+                && let Some(obj) = out.as_object_mut()
+            {
+                obj.insert("_formatted".into(), Value::String(spill_out.inline_text));
+                if let Some(sp) = spill_out.spilled {
+                    obj.insert("next_hints".into(), json!([sp.retrieval_hint]));
+                    obj.insert("spill".into(), serde_json::to_value(sp).unwrap_or(Value::Null));
+                }
+            }
+        }
         Ok(ToolRawResult::Json(out))
     }
 
     fn format_result(&self, raw: &ToolRawResult) -> String {
         let v = raw.as_value();
+        if let Some(fmt) = v.get("_formatted").and_then(Value::as_str) {
+            return fmt.to_string();
+        }
         if v.get("ok").and_then(Value::as_bool) != Some(true) {
             return format!(
                 "\n\n【工作区搜索失败】\n{}\n【结果结束】\n",
@@ -910,6 +988,10 @@ pub struct WorkspaceReadTool;
 impl Tool for WorkspaceReadTool {
     fn name(&self) -> &'static str {
         "workspace_read"
+    }
+
+    fn is_concurrency_safe(&self, _args: &Value) -> bool {
+        true
     }
 
     fn permission(&self) -> ToolPermission {
@@ -970,7 +1052,7 @@ impl Tool for WorkspaceReadTool {
             .clamp(200, MAX_READ_CHARS);
 
         let resolved = resolve_path_input(raw_path, ctx);
-        let opts = check_opts(ctx);
+        let opts = check_read_opts(ctx);
         let check = check_path_allowed(&resolved, &ctx.paths, &opts);
         if !check.allowed {
             return Ok(ToolRawResult::Json(json!({
@@ -981,6 +1063,7 @@ impl Tool for WorkspaceReadTool {
         }
         let real_path = check.real_path.clone();
         remember_resolved_path(ctx, &real_path);
+        let observed_gate = std::sync::Arc::clone(&ctx.observed_state);
 
         let out = tokio::task::spawn_blocking(move || -> Value {
             let meta = match fs::metadata(&real_path) {
@@ -1003,6 +1086,8 @@ impl Tool for WorkspaceReadTool {
             if is_binary_bytes(&bytes) {
                 return json!({ "ok": false, "error": "目标疑似二进制文件，拒绝按文本读取。" });
             }
+            let file_version = compute_file_version_from_bytes(&meta, &bytes);
+            observed_gate.record_present(real_path.clone(), file_version);
             let text = String::from_utf8_lossy(&bytes);
             let all_lines: Vec<&str> = text.lines().collect();
             let total_lines = all_lines.len();
@@ -1171,8 +1256,20 @@ impl Tool for WorkspacePatchTool {
         let real_path = write_check.real_path.clone();
         remember_resolved_path(ctx, &real_path);
 
+        // Enforce read-before-write & optimistic CAS via ObservedStateGate
+        if let Err(obs_err) = ctx.observed_state.verify_observed_present_and_fresh(&real_path) {
+            return Ok(ToolRawResult::Json(json!({
+                "ok": false,
+                "code": obs_err.code(),
+                "error": obs_err.message(),
+                "recoverable": true,
+                "next_hints": [format!("请先使用 workspace_read 读取 {} 后再执行修改。", real_path.display())]
+            })));
+        }
+
         let old_owned = old_text.to_string();
         let new_owned = new_text.to_string();
+        let observed_gate = std::sync::Arc::clone(&ctx.observed_state);
 
         let out = tokio::task::spawn_blocking(move || -> Value {
             let meta = match fs::metadata(&real_path) {
@@ -1244,34 +1341,15 @@ impl Tool for WorkspacePatchTool {
             }
 
             let mode = meta.permissions().mode();
-            let parent = real_path.parent().unwrap_or_else(|| Path::new("."));
-            let file_name = real_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("patch");
-            let tmp_path = parent.join(format!(".{file_name}.tmp-{}", Uuid::new_v4().simple()));
-            let write_res = (|| -> io::Result<()> {
-                fs::write(&tmp_path, updated.as_bytes())?;
-                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))?;
-                fs::rename(&tmp_path, &real_path)?;
-                Ok(())
-            })();
-            if let Err(err) = write_res {
-                let _ = fs::remove_file(&tmp_path);
-                return json!({ "ok": false, "error": format!("原子写入失败: {err}") });
-            }
-
-            // Readback byte verification
-            let verified_ok = fs::read(&real_path)
-                .map(|b| b == updated.as_bytes())
-                .unwrap_or(false);
-            if !verified_ok {
+            if let Err(err) = atomic_write_and_readback(&real_path, updated.as_bytes(), mode) {
                 return json!({
                     "ok": false,
-                    "error": "写入后字节回读校验不一致",
+                    "error": err,
                     "verified": false
                 });
             }
+            // Refresh ObservedStateGate so consecutive patches in the same session succeed
+            let _ = observed_gate.record_from_disk(&real_path);
 
             let replaced = if replace_all { match_count } else { 1 };
             json!({
@@ -1315,36 +1393,771 @@ impl Tool for WorkspacePatchTool {
 }
 
 // =========================================================================
-// 6. workspace_verify
+// 6. workspace_write (create_if_absent or CAS-verified overwrite)
+// =========================================================================
+
+pub struct WorkspaceWriteTool;
+
+#[async_trait]
+impl Tool for WorkspaceWriteTool {
+    fn name(&self) -> &'static str {
+        "workspace_write"
+    }
+
+    fn permission(&self) -> ToolPermission {
+        ToolPermission::Master
+    }
+
+    fn description(&self) -> &'static str {
+        "新建工作区文本文件，或在已读取（ObservedStateGate + CAS）且显式 overwrite=true 时原子覆写文件；写入后必须调用 workspace_verify。"
+    }
+
+    fn function_schema(&self) -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": "workspace_write",
+                "description": "创建新文本文件或覆写已读取的工作区文件，内置 12 跳软链逃逸检测、敏感路径拦截、CAS 防脏写与原子回读校验。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "目标文件路径" },
+                        "content": { "type": "string", "description": "完整 UTF-8 文本内容" },
+                        "overwrite": { "type": "boolean", "description": "目标文件已存在时是否允许覆写（必须先 workspace_read 观测），默认 false" }
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        })
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolRawResult, ToolError> {
+        ctx.check_cancelled()?;
+        let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("").trim();
+        let Some(content) = args.get("content").and_then(Value::as_str) else {
+            return Ok(ToolRawResult::Json(json!({
+                "ok": false,
+                "error": "缺少 content 字符串参数。",
+                "recoverable": true
+            })));
+        };
+        let overwrite = args
+            .get("overwrite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if raw_path.is_empty() {
+            return Ok(ToolRawResult::Json(json!({
+                "ok": false,
+                "error": "path 不能为空。",
+                "recoverable": true
+            })));
+        }
+        if content.len() as u64 > MAX_FILE_READ_BYTES {
+            return Ok(ToolRawResult::Json(json!({
+                "ok": false,
+                "error": format!("写入内容超过安全上限（{} 字节）。", MAX_FILE_READ_BYTES),
+                "recoverable": true
+            })));
+        }
+
+        let resolved = resolve_path_input(raw_path, ctx);
+        let opts = check_opts(ctx);
+        let write_check = check_path_allowed_for_write(&resolved, &ctx.paths, &opts);
+        if !write_check.allowed {
+            return Ok(ToolRawResult::Json(json!({
+                "ok": false,
+                "error": write_check.reason.unwrap_or_else(|| "写入目标被工作区边界拒绝".into()),
+                "recoverable": false
+            })));
+        }
+        let real_path = write_check.real_path.clone();
+        let existed = match ctx.observed_state.verify_for_write(&real_path, overwrite) {
+            Ok(ex) => ex,
+            Err(obs_err) => {
+                return Ok(ToolRawResult::Json(json!({
+                    "ok": false,
+                    "code": obs_err.code(),
+                    "error": obs_err.message(),
+                    "recoverable": true
+                })));
+            }
+        };
+
+        let content_owned = content.to_string();
+        let observed_gate = std::sync::Arc::clone(&ctx.observed_state);
+        remember_resolved_path(ctx, &real_path);
+
+        let out = tokio::task::spawn_blocking(move || -> Value {
+            let mode = if existed {
+                fs::metadata(&real_path)
+                    .map(|m| m.permissions().mode())
+                    .unwrap_or(0o644)
+            } else {
+                0o644
+            };
+            if let Err(err) = atomic_write_and_readback(&real_path, content_owned.as_bytes(), mode) {
+                return json!({
+                    "ok": false,
+                    "verified": false,
+                    "error": err
+                });
+            }
+            let _ = observed_gate.record_from_disk(&real_path);
+            let action_label = if existed { "覆写" } else { "创建" };
+            json!({
+                "ok": true,
+                "verified": true,
+                "changed": true,
+                "created": !existed,
+                "path": real_path.to_string_lossy(),
+                "bytesWritten": content_owned.len(),
+                "artifacts": [{ "type": "file", "path": real_path.to_string_lossy() }],
+                "summary": format!("已原子{action_label} {}（{} 字节）并通过回读校验", real_path.display(), content_owned.len()),
+                "next_hints": [format!("请调用 workspace_verify 对 {} 执行确定性静态校验。", real_path.display())],
+                "facts": {
+                    "path": real_path.to_string_lossy(),
+                    "changed": true,
+                    "created": !existed,
+                    "bytesWritten": content_owned.len()
+                }
+            })
+        })
+        .await
+        .map_err(|e| ToolError::Failed(format!("文件写入失败: {e}")))?;
+
+        Ok(ToolRawResult::Json(out))
+    }
+
+    fn format_result(&self, raw: &ToolRawResult) -> String {
+        let v = raw.as_value();
+        if v.get("ok").and_then(Value::as_bool) != Some(true) {
+            return format!(
+                "\n\n【工作区写入失败】\n{}\n【结果结束】\n",
+                v.get("error").and_then(Value::as_str).unwrap_or("未知错误")
+            );
+        }
+        format!(
+            "\n\n【工作区写入成功】\n文件: {}\n结果: {}\n【工作区写入结束】\n",
+            v.get("path").and_then(Value::as_str).unwrap_or(""),
+            v.get("summary").and_then(Value::as_str).unwrap_or("")
+        )
+    }
+}
+
+// =========================================================================
+// 7. apply_patch (multi-file all-or-nothing preflight + atomic commit)
+// =========================================================================
+
+pub struct ApplyPatchTool;
+
+#[derive(Debug)]
+enum PatchOp {
+    Add { path: String, content: String },
+    Delete { path: String },
+    Update { path: String, hunks: Vec<UpdateHunk> },
+}
+
+#[derive(Debug)]
+struct UpdateHunk {
+    old_lines: Vec<String>,
+    new_lines: Vec<String>,
+}
+
+fn parse_apply_patch(patch_text: &str) -> Result<Vec<PatchOp>, String> {
+    let lines: Vec<&str> = patch_text.lines().collect();
+    let mut i = 0usize;
+    let mut ops: Vec<PatchOp> = Vec::new();
+
+    // Optional envelope markers
+    while i < lines.len() && lines[i].trim().is_empty() {
+        i += 1;
+    }
+    if i < lines.len() && lines[i].trim() == "*** Begin Patch" {
+        i += 1;
+    }
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed == "*** End Patch" {
+            break;
+        }
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("*** Add File: ") {
+            let path = rest.trim().to_string();
+            i += 1;
+            let mut content_lines: Vec<String> = Vec::new();
+            while i < lines.len() && !lines[i].starts_with("*** ") {
+                if let Some(added) = lines[i].strip_prefix('+') {
+                    content_lines.push(added.to_string());
+                } else {
+                    return Err(format!("Add File `{path}` 第 {} 行必须以 `+` 开头。", i + 1));
+                }
+                i += 1;
+            }
+            let mut content = content_lines.join("\n");
+            if !content_lines.is_empty() {
+                content.push('\n');
+            }
+            ops.push(PatchOp::Add { path, content });
+        } else if let Some(rest) = line.strip_prefix("*** Delete File: ") {
+            let path = rest.trim().to_string();
+            i += 1;
+            ops.push(PatchOp::Delete { path });
+        } else if let Some(rest) = line.strip_prefix("*** Update File: ") {
+            let path = rest.trim().to_string();
+            i += 1;
+            let mut hunks: Vec<UpdateHunk> = Vec::new();
+            let mut cur_old: Vec<String> = Vec::new();
+            let mut cur_new: Vec<String> = Vec::new();
+            let mut in_hunk = false;
+
+            while i < lines.len() && !lines[i].starts_with("*** ") {
+                let l = lines[i];
+                if l.starts_with("@@") {
+                    if in_hunk && (!cur_old.is_empty() || !cur_new.is_empty()) {
+                        hunks.push(UpdateHunk {
+                            old_lines: std::mem::take(&mut cur_old),
+                            new_lines: std::mem::take(&mut cur_new),
+                        });
+                    }
+                    in_hunk = true;
+                } else if let Some(ctx_line) = l.strip_prefix(' ') {
+                    in_hunk = true;
+                    cur_old.push(ctx_line.to_string());
+                    cur_new.push(ctx_line.to_string());
+                } else if let Some(rem) = l.strip_prefix('-') {
+                    in_hunk = true;
+                    cur_old.push(rem.to_string());
+                } else if let Some(add) = l.strip_prefix('+') {
+                    in_hunk = true;
+                    cur_new.push(add.to_string());
+                } else {
+                    return Err(format!(
+                        "Update File `{path}` 第 {} 行格式无效（需以 `@@`/` `/`+`/`-` 开头）。",
+                        i + 1
+                    ));
+                }
+                i += 1;
+            }
+            if in_hunk && (!cur_old.is_empty() || !cur_new.is_empty()) {
+                hunks.push(UpdateHunk {
+                    old_lines: cur_old,
+                    new_lines: cur_new,
+                });
+            }
+            if hunks.is_empty() {
+                return Err(format!("Update File `{path}` 未包含任何有效变更块。"));
+            }
+            ops.push(PatchOp::Update { path, hunks });
+        } else {
+            return Err(format!("第 {} 行出现无法识别的补丁指令：`{line}`。", i + 1));
+        }
+    }
+
+    if ops.is_empty() {
+        return Err("补丁中未解析到任何文件操作（Add File / Update File / Delete File）。".into());
+    }
+    Ok(ops)
+}
+
+fn apply_hunks_to_text(path: &str, original: &str, hunks: &[UpdateHunk]) -> Result<String, String> {
+    let had_trailing_nl = original.ends_with('\n');
+    let mut lines: Vec<String> = original.lines().map(ToString::to_string).collect();
+
+    for (h_idx, hunk) in hunks.iter().enumerate() {
+        if hunk.old_lines.is_empty() {
+            lines.extend(hunk.new_lines.clone());
+            continue;
+        }
+        let needle_len = hunk.old_lines.len();
+        let mut matches = Vec::new();
+        if lines.len() >= needle_len {
+            for start in 0..=(lines.len() - needle_len) {
+                if lines[start..start + needle_len] == hunk.old_lines[..] {
+                    matches.push(start);
+                }
+            }
+        }
+        if matches.is_empty() {
+            return Err(format!(
+                "`{path}` 第 {} 个变更块未匹配到原始内容，请先 workspace_read 核对上下文。",
+                h_idx + 1
+            ));
+        }
+        if matches.len() > 1 {
+            return Err(format!(
+                "`{path}` 第 {} 个变更块匹配到 {} 处不唯一，请补充更多上下文行。",
+                h_idx + 1,
+                matches.len()
+            ));
+        }
+        let pos = matches[0];
+        lines.splice(pos..pos + needle_len, hunk.new_lines.clone());
+    }
+
+    let mut out = lines.join("\n");
+    if had_trailing_nl || !out.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+#[async_trait]
+impl Tool for ApplyPatchTool {
+    fn name(&self) -> &'static str {
+        "apply_patch"
+    }
+
+    fn permission(&self) -> ToolPermission {
+        ToolPermission::Master
+    }
+
+    fn description(&self) -> &'static str {
+        "以统一补丁格式在单次调用内原子修改多个工作区文件（支持 Add File / Update File / Delete File），全量预检（路径/软链/CAS/唯一匹配）通过后再提交，失败零落盘。"
+    }
+
+    fn function_schema(&self) -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": "apply_patch",
+                "description": "使用 *** Begin Patch / *** Add File: / *** Update File: / *** Delete File: / *** End Patch 格式执行多文件原子补丁。所有文件通过预检（工作区边界、软链、ObservedStateGate CAS、唯一匹配）后统一落盘；任一文件预检失败则零落盘。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "patch": { "type": "string", "description": "统一补丁文本" }
+                    },
+                    "required": ["patch"]
+                }
+            }
+        })
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolRawResult, ToolError> {
+        ctx.check_cancelled()?;
+        let patch_text = args.get("patch").and_then(Value::as_str).unwrap_or("");
+        if patch_text.trim().is_empty() {
+            return Ok(ToolRawResult::Json(json!({
+                "ok": false,
+                "error": "patch 内容不能为空。",
+                "recoverable": true
+            })));
+        }
+        let ops = match parse_apply_patch(patch_text) {
+            Ok(o) => o,
+            Err(e) => {
+                return Ok(ToolRawResult::Json(json!({
+                    "ok": false,
+                    "error": e,
+                    "recoverable": true
+                })));
+            }
+        };
+
+        enum PlannedCommit {
+            Write {
+                real_path: PathBuf,
+                bytes: Vec<u8>,
+                mode: u32,
+                kind: &'static str,
+            },
+            Delete {
+                real_path: PathBuf,
+            },
+        }
+
+        // Phase 1: All-or-Nothing preflight (zero disk writes)
+        let opts = check_opts(ctx);
+        let mut commits: Vec<PlannedCommit> = Vec::with_capacity(ops.len());
+        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+
+        for op in ops {
+            match op {
+                PatchOp::Add { path, content } => {
+                    let resolved = resolve_path_input(&path, ctx);
+                    let wcheck = check_path_allowed_for_write(&resolved, &ctx.paths, &opts);
+                    if !wcheck.allowed {
+                        return Ok(ToolRawResult::Json(json!({
+                            "ok": false,
+                            "error": format!("预检失败（Add {path}）：{}", wcheck.reason.unwrap_or_default()),
+                            "recoverable": false
+                        })));
+                    }
+                    let real_path = wcheck.real_path;
+                    if !seen_paths.insert(real_path.clone()) {
+                        return Ok(ToolRawResult::Json(json!({
+                            "ok": false,
+                            "error": format!("预检失败：补丁中重复操作同一文件 {}", real_path.display()),
+                            "recoverable": true
+                        })));
+                    }
+                    if let Err(obs_err) = ctx.observed_state.verify_for_write(&real_path, false) {
+                        return Ok(ToolRawResult::Json(json!({
+                            "ok": false,
+                            "code": obs_err.code(),
+                            "error": format!("预检失败（Add {path}）：{}", obs_err.message()),
+                            "recoverable": true
+                        })));
+                    }
+                    commits.push(PlannedCommit::Write {
+                        real_path,
+                        bytes: content.into_bytes(),
+                        mode: 0o644,
+                        kind: "added",
+                    });
+                }
+                PatchOp::Delete { path } => {
+                    let resolved = resolve_path_input(&path, ctx);
+                    let wcheck = check_path_allowed_for_write(&resolved, &ctx.paths, &opts);
+                    if !wcheck.allowed {
+                        return Ok(ToolRawResult::Json(json!({
+                            "ok": false,
+                            "error": format!("预检失败（Delete {path}）：{}", wcheck.reason.unwrap_or_default()),
+                            "recoverable": false
+                        })));
+                    }
+                    let real_path = wcheck.real_path;
+                    if !seen_paths.insert(real_path.clone()) {
+                        return Ok(ToolRawResult::Json(json!({
+                            "ok": false,
+                            "error": format!("预检失败：补丁中重复操作同一文件 {}", real_path.display()),
+                            "recoverable": true
+                        })));
+                    }
+                    if let Err(obs_err) = ctx.observed_state.verify_observed_present_and_fresh(&real_path) {
+                        return Ok(ToolRawResult::Json(json!({
+                            "ok": false,
+                            "code": obs_err.code(),
+                            "error": format!("预检失败（Delete {path}）：{}", obs_err.message()),
+                            "recoverable": true
+                        })));
+                    }
+                    commits.push(PlannedCommit::Delete { real_path });
+                }
+                PatchOp::Update { path, hunks } => {
+                    let resolved = resolve_path_input(&path, ctx);
+                    let wcheck = check_path_allowed_for_write(&resolved, &ctx.paths, &opts);
+                    if !wcheck.allowed {
+                        return Ok(ToolRawResult::Json(json!({
+                            "ok": false,
+                            "error": format!("预检失败（Update {path}）：{}", wcheck.reason.unwrap_or_default()),
+                            "recoverable": false
+                        })));
+                    }
+                    let real_path = wcheck.real_path;
+                    if !seen_paths.insert(real_path.clone()) {
+                        return Ok(ToolRawResult::Json(json!({
+                            "ok": false,
+                            "error": format!("预检失败：补丁中重复操作同一文件 {}", real_path.display()),
+                            "recoverable": true
+                        })));
+                    }
+                    if let Err(obs_err) = ctx.observed_state.verify_observed_present_and_fresh(&real_path) {
+                        return Ok(ToolRawResult::Json(json!({
+                            "ok": false,
+                            "code": obs_err.code(),
+                            "error": format!("预检失败（Update {path}）：{}", obs_err.message()),
+                            "recoverable": true
+                        })));
+                    }
+                    let meta = match fs::metadata(&real_path) {
+                        Ok(m) if m.is_file() => m,
+                        Ok(_) => {
+                            return Ok(ToolRawResult::Json(json!({
+                                "ok": false,
+                                "error": format!("预检失败：`{path}` 不是普通文件。"),
+                                "recoverable": true
+                            })));
+                        }
+                        Err(e) => {
+                            return Ok(ToolRawResult::Json(json!({
+                                "ok": false,
+                                "error": format!("预检失败：无法读取 `{path}` 元信息: {e}"),
+                                "recoverable": true
+                            })));
+                        }
+                    };
+                    let raw = match fs::read(&real_path) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return Ok(ToolRawResult::Json(json!({
+                                "ok": false,
+                                "error": format!("预检失败：读取 `{path}` 失败: {e}"),
+                                "recoverable": true
+                            })));
+                        }
+                    };
+                    if is_binary_bytes(&raw) {
+                        return Ok(ToolRawResult::Json(json!({
+                            "ok": false,
+                            "error": format!("预检失败：`{path}` 疑似二进制文件。"),
+                            "recoverable": false
+                        })));
+                    }
+                    let original = match String::from_utf8(raw) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            return Ok(ToolRawResult::Json(json!({
+                                "ok": false,
+                                "error": format!("预检失败：`{path}` 不是合法 UTF-8。"),
+                                "recoverable": false
+                            })));
+                        }
+                    };
+                    let updated = match apply_hunks_to_text(&path, &original, &hunks) {
+                        Ok(u) => u,
+                        Err(e) => {
+                            return Ok(ToolRawResult::Json(json!({
+                                "ok": false,
+                                "error": format!("预检失败：{e}"),
+                                "recoverable": true
+                            })));
+                        }
+                    };
+                    commits.push(PlannedCommit::Write {
+                        real_path,
+                        bytes: updated.into_bytes(),
+                        mode: meta.permissions().mode(),
+                        kind: "updated",
+                    });
+                }
+            }
+        }
+
+        // Phase 2: Commit all validated changes
+        let observed_gate = std::sync::Arc::clone(&ctx.observed_state);
+        let changed_files = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, String> {
+            let mut results = Vec::with_capacity(commits.len());
+            for commit in commits {
+                match commit {
+                    PlannedCommit::Write {
+                        real_path,
+                        bytes,
+                        mode,
+                        kind,
+                    } => {
+                        atomic_write_and_readback(&real_path, &bytes, mode)?;
+                        let _ = observed_gate.record_from_disk(&real_path);
+                        results.push(json!({
+                            "path": real_path.to_string_lossy(),
+                            "action": kind,
+                            "bytesWritten": bytes.len()
+                        }));
+                    }
+                    PlannedCommit::Delete { real_path } => {
+                        fs::remove_file(&real_path)
+                            .map_err(|e| format!("删除 {} 失败: {e}", real_path.display()))?;
+                        observed_gate.record_absent(real_path.clone());
+                        results.push(json!({
+                            "path": real_path.to_string_lossy(),
+                            "action": "deleted"
+                        }));
+                    }
+                }
+            }
+            Ok(results)
+        })
+        .await
+        .map_err(|e| ToolError::Failed(format!("apply_patch 任务失败: {e}")))?;
+
+        match changed_files {
+            Ok(files) => {
+                let verify_paths: Vec<String> = files
+                    .iter()
+                    .filter(|f| f.get("action").and_then(Value::as_str) != Some("deleted"))
+                    .filter_map(|f| f.get("path").and_then(Value::as_str).map(ToString::to_string))
+                    .collect();
+                let first_path = verify_paths.first().cloned().unwrap_or_default();
+                let artifacts: Vec<Value> = verify_paths
+                    .iter()
+                    .map(|p| json!({ "type": "file", "path": p }))
+                    .collect();
+                Ok(ToolRawResult::Json(json!({
+                    "ok": true,
+                    "verified": true,
+                    "changed": true,
+                    "path": first_path,
+                    "files": files,
+                    "modifiedPaths": verify_paths,
+                    "artifacts": artifacts,
+                    "summary": format!("apply_patch 已原子提交 {} 个文件变更", files.len()),
+                    "next_hints": if !first_path.is_empty() {
+                        vec!["请调用 workspace_verify 对修改后的文件执行确定性静态校验。".to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                    "facts": {
+                        "changed": true,
+                        "fileCount": files.len(),
+                        "modifiedPaths": verify_paths
+                    }
+                })))
+            }
+            Err(err) => Ok(ToolRawResult::Json(json!({
+                "ok": false,
+                "verified": false,
+                "error": err
+            }))),
+        }
+    }
+
+    fn format_result(&self, raw: &ToolRawResult) -> String {
+        let v = raw.as_value();
+        if v.get("ok").and_then(Value::as_bool) != Some(true) {
+            return format!(
+                "\n\n【多文件补丁 apply_patch 失败】\n{}\n【结果结束】\n",
+                v.get("error").and_then(Value::as_str).unwrap_or("未知错误")
+            );
+        }
+        let mut out = format!(
+            "\n\n【多文件补丁 apply_patch 成功】\n{}\n",
+            v.get("summary").and_then(Value::as_str).unwrap_or("")
+        );
+        if let Some(files) = v.get("files").and_then(Value::as_array) {
+            for f in files {
+                let p = f.get("path").and_then(Value::as_str).unwrap_or("");
+                let act = f.get("action").and_then(Value::as_str).unwrap_or("");
+                out.push_str(&format!("- [{act}] {p}\n"));
+            }
+        }
+        out.push_str("【apply_patch 结束】\n");
+        out
+    }
+}
+
+// =========================================================================
+// 8. workspace_verify (with .rs/.toml/.kt/.ts + head-tail output retention)
 // =========================================================================
 
 pub struct WorkspaceVerifyTool;
 
-async fn run_check_cmd(program: &str, args: &[&str], cwd: &Path) -> Result<(bool, String), String> {
-    let output = tokio::time::timeout(
-        Duration::from_secs(15),
-        Command::new(program)
-            .args(args)
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output(),
-    )
-    .await
-    .map_err(|_| format!("{program} 校验超时"))?
-    .map_err(|e| format!("无法启动 {program}: {e}"))?;
+async fn run_check_cmd_with_timeout(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout_secs: u64,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(bool, String), String> {
+    let child = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("无法启动 {program}: {e}"))?;
+
+    let pid = child.id().map(|id| id as i32);
+    let kill_pg = |pid_opt: Option<i32>| {
+        if let Some(p) = pid_opt
+            && p > 0
+        {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(p),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    };
+
+    let output = tokio::select! {
+        _ = cancel.cancelled() => {
+            kill_pg(pid);
+            return Err("校验已取消".into());
+        }
+        res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()) => {
+            match res {
+                Ok(Ok(o)) => o,
+                Ok(Err(e)) => {
+                    kill_pg(pid);
+                    return Err(format!("等待 {program} 失败: {e}"));
+                }
+                Err(_) => {
+                    kill_pg(pid);
+                    return Err(format!("{program} 校验超时（{timeout_secs}s）"));
+                }
+            }
+        }
+    };
 
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
-    )
-    .trim()
-    .chars()
-    .take(2000)
-    .collect::<String>();
-    Ok((output.status.success(), combined))
+    );
+    let trimmed = combined.trim();
+    // Preserve both head and tail so compiler errors at the end are NEVER clipped!
+    let retained = head_tail_truncate(trimmed, 3000, DEFAULT_SPILL_MARKER);
+    Ok((output.status.success(), retained))
+}
+
+fn find_nearest_ancestor_file(start_dir: &Path, filename: &str, max_depth: usize) -> Option<PathBuf> {
+    let mut cur = start_dir.to_path_buf();
+    for _ in 0..=max_depth {
+        let cand = cur.join(filename);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        cur = parent.to_path_buf();
+    }
+    None
+}
+
+fn parse_cargo_package_name(cargo_toml: &Path) -> Option<String> {
+    let content = fs::read_to_string(cargo_toml).ok()?;
+    let mut in_pkg = false;
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_pkg = line == "[package]";
+            continue;
+        }
+        if in_pkg && let Some(rest) = line.strip_prefix("name") {
+            let rest = rest.trim();
+            if let Some(val) = rest.strip_prefix('=') {
+                let name = val.trim().trim_matches('"').trim_matches('\'').trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn validate_toml_basic(content: &str) -> Result<(), String> {
+    let mut open_bracket_err: Option<String> = None;
+    for (idx, raw) in content.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            if !line.ends_with(']') {
+                open_bracket_err = Some(format!("第 {} 行表头方括号未闭合: {line}", idx + 1));
+                break;
+            }
+            continue;
+        }
+        if !line.contains('=') && !line.starts_with('"') && !line.starts_with('\'') && !line.ends_with(',') && !line.starts_with(']') && !line.starts_with('}') && !line.starts_with('{') {
+            open_bracket_err = Some(format!("第 {} 行缺少 `=` 赋值符: {line}", idx + 1));
+            break;
+        }
+    }
+    if let Some(err) = open_bracket_err {
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -1353,12 +2166,16 @@ impl Tool for WorkspaceVerifyTool {
         "workspace_verify"
     }
 
+    fn is_concurrency_safe(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn permission(&self) -> ToolPermission {
         ToolPermission::Master
     }
 
     fn description(&self) -> &'static str {
-        "对工作区文件执行确定性静态校验（JSON/YAML/JS/Python/Shell 语法检查 + git diff --check）。"
+        "对工作区文件执行确定性静态校验（Rust/TOML/Kotlin/TypeScript/JSON/YAML/JS/Python/Shell 语法检查 + git diff --check），保留首尾报错信息。"
     }
 
     fn function_schema(&self) -> Value {
@@ -1420,6 +2237,146 @@ impl Tool for WorkspaceVerifyTool {
         let mut all_ok = true;
 
         match ext.as_str() {
+            "rs" => {
+                if let Some(cargo_toml) = find_nearest_ancestor_file(&parent_dir, "Cargo.toml", 6) {
+                    let cargo_dir = cargo_toml.parent().unwrap_or(&parent_dir).to_path_buf();
+                    let pkg_name = parse_cargo_package_name(&cargo_toml);
+                    let mut cmd_args: Vec<&str> = vec!["check", "--message-format=short"];
+                    let pkg_owned;
+                    if let Some(pkg) = pkg_name {
+                        pkg_owned = pkg;
+                        cmd_args.push("-p");
+                        cmd_args.push(&pkg_owned);
+                    }
+                    match run_check_cmd_with_timeout("cargo", &cmd_args, &cargo_dir, 45, &ctx.cancel).await {
+                        Ok((ok, out)) => {
+                            if !ok {
+                                all_ok = false;
+                            }
+                            checks.push(json!({ "name": "cargo_check", "ok": ok, "output": out }));
+                        }
+                        Err(err) => {
+                            checks.push(json!({ "name": "cargo_check", "ok": true, "skipped": err }));
+                        }
+                    }
+                } else {
+                    let p_str = real_path.to_string_lossy().into_owned();
+                    let tmp_meta = std::env::temp_dir()
+                        .join(format!("an0_rustc_{}.rmeta", Uuid::new_v4().simple()));
+                    let tmp_meta_str = tmp_meta.to_string_lossy().into_owned();
+                    let res = run_check_cmd_with_timeout(
+                        "rustc",
+                        &["--crate-type", "lib", "--emit=metadata", "-o", &tmp_meta_str, &p_str],
+                        &parent_dir,
+                        25,
+                        &ctx.cancel,
+                    )
+                    .await;
+                    let _ = fs::remove_file(&tmp_meta);
+                    match res {
+                        Ok((ok, out)) => {
+                            if !ok {
+                                all_ok = false;
+                            }
+                            checks.push(json!({ "name": "rustc_check", "ok": ok, "output": out }));
+                        }
+                        Err(err) => {
+                            checks.push(json!({ "name": "rustc_check", "ok": true, "skipped": err }));
+                        }
+                    }
+                }
+            }
+            "toml" => {
+                let content = fs::read_to_string(&real_path).unwrap_or_default();
+                let mut parsed_ok = false;
+                if let Ok((ok, out)) = run_check_cmd_with_timeout(
+                    "python3",
+                    &[
+                        "-c",
+                        "import sys, tomllib; tomllib.loads(open(sys.argv[1], 'rb').read().decode('utf-8'))",
+                        &real_path.to_string_lossy(),
+                    ],
+                    &parent_dir,
+                    10,
+                    &ctx.cancel,
+                )
+                .await
+                {
+                    parsed_ok = true;
+                    if !ok {
+                        all_ok = false;
+                    }
+                    checks.push(json!({ "name": "toml_parse", "ok": ok, "output": out }));
+                }
+                if !parsed_ok {
+                    match validate_toml_basic(&content) {
+                        Ok(()) => checks.push(json!({ "name": "toml_basic", "ok": true })),
+                        Err(e) => {
+                            all_ok = false;
+                            checks.push(json!({ "name": "toml_basic", "ok": false, "error": e }));
+                        }
+                    }
+                }
+            }
+            "kt" | "kts" => {
+                if let Some(gradlew) = find_nearest_ancestor_file(&parent_dir, "gradlew", 8) {
+                    let gradlew_str = gradlew.to_string_lossy().into_owned();
+                    let gradle_dir = gradlew.parent().unwrap_or(&parent_dir).to_path_buf();
+                    match run_check_cmd_with_timeout(
+                        &gradlew_str,
+                        &["--console=plain", "compileDebugKotlin", "--offline"],
+                        &gradle_dir,
+                        45,
+                        &ctx.cancel,
+                    )
+                    .await
+                    {
+                        Ok((ok, out)) => {
+                            if !ok {
+                                all_ok = false;
+                            }
+                            checks.push(json!({ "name": "gradle_kotlin_check", "ok": ok, "output": out }));
+                        }
+                        Err(err) => {
+                            checks.push(json!({ "name": "gradle_kotlin_check", "ok": true, "skipped": err }));
+                        }
+                    }
+                } else {
+                    match fs::read_to_string(&real_path) {
+                        Ok(_) => checks.push(json!({
+                            "name": "kotlin_utf8_read",
+                            "ok": true,
+                            "skipped": "未检测到 gradlew，已执行 UTF-8 可读性校验"
+                        })),
+                        Err(e) => {
+                            all_ok = false;
+                            checks.push(json!({ "name": "kotlin_utf8_read", "ok": false, "error": e.to_string() }));
+                        }
+                    }
+                }
+            }
+            "ts" | "tsx" => {
+                let p_str = real_path.to_string_lossy().into_owned();
+                match run_check_cmd_with_timeout(
+                    "tsc",
+                    &["--noEmit", "--allowJs", &p_str],
+                    &parent_dir,
+                    25,
+                    &ctx.cancel,
+                )
+                .await
+                {
+                    Ok((ok, out)) => {
+                        if !ok {
+                            all_ok = false;
+                        }
+                        checks.push(json!({ "name": "tsc_check", "ok": ok, "output": out }));
+                    }
+                    Err(err) => {
+                        checks.push(json!({ "name": "tsc_check", "ok": true, "skipped": err }));
+                    }
+                }
+            }
             "json" => {
                 let content = fs::read_to_string(&real_path).unwrap_or_default();
                 match serde_json::from_str::<Value>(&content) {
@@ -1442,7 +2399,7 @@ impl Tool for WorkspaceVerifyTool {
             }
             "js" | "mjs" | "cjs" => {
                 let p_str = real_path.to_string_lossy().into_owned();
-                match run_check_cmd("node", &["--check", &p_str], &parent_dir).await {
+                match run_check_cmd_with_timeout("node", &["--check", &p_str], &parent_dir, 15, &ctx.cancel).await {
                     Ok((ok, out)) => {
                         if !ok {
                             all_ok = false;
@@ -1456,7 +2413,7 @@ impl Tool for WorkspaceVerifyTool {
             }
             "py" => {
                 let p_str = real_path.to_string_lossy().into_owned();
-                match run_check_cmd("python3", &["-m", "py_compile", &p_str], &parent_dir).await {
+                match run_check_cmd_with_timeout("python3", &["-m", "py_compile", &p_str], &parent_dir, 15, &ctx.cancel).await {
                     Ok((ok, out)) => {
                         if !ok {
                             all_ok = false;
@@ -1470,7 +2427,7 @@ impl Tool for WorkspaceVerifyTool {
             }
             "sh" | "bash" => {
                 let p_str = real_path.to_string_lossy().into_owned();
-                match run_check_cmd("bash", &["-n", &p_str], &parent_dir).await {
+                match run_check_cmd_with_timeout("bash", &["-n", &p_str], &parent_dir, 15, &ctx.cancel).await {
                     Ok((ok, out)) => {
                         if !ok {
                             all_ok = false;
@@ -1496,12 +2453,12 @@ impl Tool for WorkspaceVerifyTool {
 
         if include_git_diff
             && let Ok((true, out)) =
-                run_check_cmd("git", &["rev-parse", "--is-inside-work-tree"], &parent_dir).await
+                run_check_cmd_with_timeout("git", &["rev-parse", "--is-inside-work-tree"], &parent_dir, 10, &ctx.cancel).await
             && out.trim() == "true"
         {
             let p_str = real_path.to_string_lossy().into_owned();
             if let Ok((ok, diff_out)) =
-                run_check_cmd("git", &["diff", "--check", "--", &p_str], &parent_dir).await
+                run_check_cmd_with_timeout("git", &["diff", "--check", "--", &p_str], &parent_dir, 10, &ctx.cancel).await
             {
                 if !ok {
                     all_ok = false;

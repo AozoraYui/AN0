@@ -1,5 +1,7 @@
 pub mod approval;
+pub mod batch;
 pub mod engine;
+pub mod guards;
 pub mod intent;
 pub mod runtime;
 pub mod scheduler;
@@ -8,12 +10,14 @@ pub use approval::{
     ApprovalDecision, ApprovalEvaluation, ApprovalMode, ApprovalRequester,
     MOBILE_APPROVAL_TIMEOUT_MS, build_approval_preview, evaluate_tool_approval,
 };
+pub use batch::{BatchToolCall, BatchToolOutcome, execute_tool_batch};
 pub use engine::{
     AUTO_FETCH_MAX_URLS, AgentEngine, AgentProgressSink, AgentRunInput, AgentRunOutput,
     AgentState, FINAL_REPLY_RESERVE_MS, MAX_TOOL_RESULT_CHARS, MAX_TOOLS_PER_ROUND,
     MAX_TOTAL_OBSERVATION_CHARS, TimeoutBudgetReader, run_vector_and_tools_in_parallel,
     strip_generation_time_markers,
 };
+pub use guards::{RepeatGuardAction, RepeatToolReminder};
 pub use intent::{
     BlockedToolDetail, IntentFilterOptions, IntentFilterOutcome, ToolCall,
     enabled_tools_for_mobile, extract_urls_from_text, filter_tool_calls_by_intent,
@@ -28,7 +32,8 @@ pub use runtime::{
     AgentBudget, NormalizedPlanMetadata, OutcomeLedger, PendingVerification, PreparedRound,
     RoundObservation, RoundVerification, StagnationTracker, ToolOutcomeEntry, agent_tool_call_key,
     build_agent_round_fingerprint, decide_agent_continuation, find_pending_workspace_verification,
-    normalize_agent_plan, parse_json_object_from_text, prepare_agent_round,
+    format_observations_for_planner, normalize_agent_plan, parse_json_object_from_text,
+    prepare_agent_round,
     resolve_persisted_agent_status, retain_agent_continuation_tools, should_continue_agent_round,
     stable_agent_stringify, summarize_deterministic_round, verify_agent_round,
 };

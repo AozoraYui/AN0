@@ -13,7 +13,7 @@ pub use account_db::{
 };
 pub use an0_db::{
     AgentStepRow, AgentTaskRow, AgentTaskUpdate, An0Db, CheckpointRow, CreatedAtOffset,
-    DeliveryStateRow, DirectMessageRow, GroupJoinRequestRow, GroupMemberAliasRow,
+    DeliveryStateRow, DirectMessageRow, FtsMemoryHit, GroupJoinRequestRow, GroupMemberAliasRow,
     GroupMemberJoinRow, GroupMessageRow, HistoryTurnInput, HistoryTurnRow, LegacyMigrationOutcome,
     NewAgentTask, OutboundForwardRow, PendingActionRow, StorageError, SummaryCacheRow,
     UserProfileRow, VectorSourceCount, VectorSourceCounts, beijing_today_str, db_utc_timestamp,

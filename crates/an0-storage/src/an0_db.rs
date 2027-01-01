@@ -356,6 +356,65 @@ pub struct An0Db {
     created_at_offset: CreatedAtOffset,
 }
 
+fn build_fts5_match_query(raw: &str) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == '.' || ch == ':' || ch == '/' {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    let quoted: Vec<String> = tokens
+        .into_iter()
+        .filter(|t| t.chars().count() >= 2)
+        .take(10)
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .collect();
+    if quoted.is_empty() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        return format!("\"{}\"", trimmed.replace('"', "\"\""));
+    }
+    quoted.join(" OR ")
+}
+
+fn extract_readable_parts_text(parts_json: &str) -> String {
+    let Ok(val) = serde_json::from_str::<Value>(parts_json) else {
+        return parts_json.to_string();
+    };
+    if let Some(arr) = val.as_array() {
+        let mut out = Vec::new();
+        for item in arr {
+            if let Some(t) = item.get("text").and_then(Value::as_str)
+                && !t.trim().is_empty()
+            {
+                out.push(t.trim().to_string());
+            }
+        }
+        if !out.is_empty() {
+            return out.join("\n");
+        }
+    }
+    parts_json.to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FtsMemoryHit {
+    pub source: String,
+    pub row_id: i64,
+    pub user_id: String,
+    pub date_str: String,
+    pub text: String,
+    pub rank: f64,
+}
+
 impl An0Db {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let db_path = db_path.as_ref().to_path_buf();
@@ -380,6 +439,131 @@ impl An0Db {
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    /// Hybrid FTS5 exact/keyword search across `user_histories` and `summary_cache`.
+    /// When `user_id_filter` is `Some(uid)`, strictly isolates results to that user.
+    pub async fn search_memory_fts(
+        &self,
+        raw_query: &str,
+        user_id_filter: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<FtsMemoryHit>, StorageError> {
+        let fts_query = build_fts5_match_query(raw_query);
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_rows = limit.clamp(1, 50) as i64;
+        self.with_conn(move |conn| {
+            let mut hits = Vec::new();
+            // 1. Search user_histories_fts
+            if let Some(ref uid) = user_id_filter {
+                let mut stmt = conn.prepare(
+                    "SELECT h.id, h.user_id, h.date_str, h.parts, bm25(user_histories_fts) AS score
+                     FROM user_histories_fts f
+                     JOIN user_histories h ON h.id = f.rowid
+                     WHERE user_histories_fts MATCH ?1 AND h.user_id = ?2
+                     ORDER BY score ASC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![&fts_query, uid, max_rows], |r| {
+                    Ok(FtsMemoryHit {
+                        source: "conversation_history".into(),
+                        row_id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        date_str: r.get(2)?,
+                        text: extract_readable_parts_text(&r.get::<_, String>(3)?),
+                        rank: r.get::<_, f64>(4).unwrap_or(0.0),
+                    })
+                })?;
+                for row in rows.flatten() {
+                    if !row.text.trim().is_empty() {
+                        hits.push(row);
+                    }
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT h.id, h.user_id, h.date_str, h.parts, bm25(user_histories_fts) AS score
+                     FROM user_histories_fts f
+                     JOIN user_histories h ON h.id = f.rowid
+                     WHERE user_histories_fts MATCH ?1
+                     ORDER BY score ASC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![&fts_query, max_rows], |r| {
+                    Ok(FtsMemoryHit {
+                        source: "conversation_history".into(),
+                        row_id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        date_str: r.get(2)?,
+                        text: extract_readable_parts_text(&r.get::<_, String>(3)?),
+                        rank: r.get::<_, f64>(4).unwrap_or(0.0),
+                    })
+                })?;
+                for row in rows.flatten() {
+                    if !row.text.trim().is_empty() {
+                        hits.push(row);
+                    }
+                }
+            }
+
+            // 2. Search summary_cache_fts
+            if let Some(ref uid) = user_id_filter {
+                let mut stmt = conn.prepare(
+                    "SELECT s.id, s.user_id, s.date_str, s.content, bm25(summary_cache_fts) AS score
+                     FROM summary_cache_fts f
+                     JOIN summary_cache s ON s.id = f.rowid
+                     WHERE summary_cache_fts MATCH ?1 AND s.user_id = ?2
+                     ORDER BY score ASC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![&fts_query, uid, max_rows], |r| {
+                    Ok(FtsMemoryHit {
+                        source: "summary_cache".into(),
+                        row_id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        date_str: r.get(2)?,
+                        text: r.get(3)?,
+                        rank: r.get::<_, f64>(4).unwrap_or(0.0),
+                    })
+                })?;
+                for row in rows.flatten() {
+                    if !row.text.trim().is_empty() {
+                        hits.push(row);
+                    }
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT s.id, s.user_id, s.date_str, s.content, bm25(summary_cache_fts) AS score
+                     FROM summary_cache_fts f
+                     JOIN summary_cache s ON s.id = f.rowid
+                     WHERE summary_cache_fts MATCH ?1
+                     ORDER BY score ASC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![&fts_query, max_rows], |r| {
+                    Ok(FtsMemoryHit {
+                        source: "summary_cache".into(),
+                        row_id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        date_str: r.get(2)?,
+                        text: r.get(3)?,
+                        rank: r.get::<_, f64>(4).unwrap_or(0.0),
+                    })
+                })?;
+                for row in rows.flatten() {
+                    if !row.text.trim().is_empty() {
+                        hits.push(row);
+                    }
+                }
+            }
+
+            // Lower BM25 score = better match in SQLite FTS5
+            hits.sort_by(|a, b| a.rank.total_cmp(&b.rank));
+            hits.truncate(max_rows as usize);
+            Ok(hits)
+        })
+        .await
     }
 
     pub fn created_at_offset(&self) -> CreatedAtOffset {
@@ -2477,6 +2661,58 @@ fn init_an0_tables(conn: &mut Connection) -> Result<(), rusqlite::Error> {
         "CREATE INDEX IF NOT EXISTS idx_user_histories_user_date ON user_histories(user_id, date_str);
          CREATE INDEX IF NOT EXISTS idx_user_histories_user_id   ON user_histories(user_id);",
     )?;
+
+    // FTS5 virtual tables for exact keyword / error-code / path recall alongside vector search.
+    // Uses unicode61 tokenizer; safely backfills existing rows once if empty.
+    let had_hist_fts = table_exists(conn, "user_histories_fts")?;
+    let had_sum_fts = table_exists(conn, "summary_cache_fts")?;
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS user_histories_fts USING fts5(
+            parts,
+            content='user_histories',
+            content_rowid='id',
+            tokenize='unicode61'
+        );
+        CREATE TRIGGER IF NOT EXISTS trg_user_histories_fts_ai AFTER INSERT ON user_histories BEGIN
+            INSERT INTO user_histories_fts(rowid, parts) VALUES (new.id, new.parts);
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_user_histories_fts_ad AFTER DELETE ON user_histories BEGIN
+            INSERT INTO user_histories_fts(user_histories_fts, rowid, parts) VALUES ('delete', old.id, old.parts);
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_user_histories_fts_au AFTER UPDATE ON user_histories BEGIN
+            INSERT INTO user_histories_fts(user_histories_fts, rowid, parts) VALUES ('delete', old.id, old.parts);
+            INSERT INTO user_histories_fts(rowid, parts) VALUES (new.id, new.parts);
+        END;
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS summary_cache_fts USING fts5(
+            content,
+            content='summary_cache',
+            content_rowid='id',
+            tokenize='unicode61'
+        );
+        CREATE TRIGGER IF NOT EXISTS trg_summary_cache_fts_ai AFTER INSERT ON summary_cache BEGIN
+            INSERT INTO summary_cache_fts(rowid, content) VALUES (new.id, new.content);
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_summary_cache_fts_ad AFTER DELETE ON summary_cache BEGIN
+            INSERT INTO summary_cache_fts(summary_cache_fts, rowid, content) VALUES ('delete', old.id, old.content);
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_summary_cache_fts_au AFTER UPDATE ON summary_cache BEGIN
+            INSERT INTO summary_cache_fts(summary_cache_fts, rowid, content) VALUES ('delete', old.id, old.content);
+            INSERT INTO summary_cache_fts(rowid, content) VALUES (new.id, new.content);
+        END;",
+    )?;
+    if !had_hist_fts {
+        let _ = conn.execute(
+            "INSERT INTO user_histories_fts(user_histories_fts) VALUES('rebuild')",
+            [],
+        );
+    }
+    if !had_sum_fts {
+        let _ = conn.execute(
+            "INSERT INTO summary_cache_fts(summary_cache_fts) VALUES('rebuild')",
+            [],
+        );
+    }
 
     let had_migration_row: bool = conn
         .query_row("SELECT 1 FROM migration_status WHERE id = 1", [], |_| Ok(true))

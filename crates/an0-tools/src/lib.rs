@@ -3,13 +3,16 @@ pub mod file_access;
 pub mod media_tools;
 pub mod memory_tools;
 pub mod net_tools;
+pub mod observed_state;
 pub mod protocol;
 pub mod registry;
 pub mod shell;
 pub mod shell_safety;
 pub mod skills;
+pub mod spill;
 pub mod system_events;
 pub mod system_info;
+pub mod todo;
 pub mod workspace;
 
 pub use config_manage::ConfigManageTool;
@@ -28,6 +31,10 @@ pub use memory_tools::{
     is_ai_error_response, load_user_profile_text, update_user_profile_from_summary,
 };
 pub use net_tools::{WeatherTool, WebFetchTool, WebSearchTool};
+pub use observed_state::{
+    FileVersion, ObservationCheckError, ObservedFileState, ObservedStateGate,
+    compute_file_version_from_bytes, inspect_disk_file_version,
+};
 pub use protocol::{
     ChannelMask, DeterministicDecision, ImageDeliverer, MobileReferenceImage, NormalizedToolResult,
     Tool, ToolContext, ToolError, ToolExecutionOutput, ToolMetrics, ToolPermission, ToolRawResult,
@@ -51,15 +58,21 @@ pub use shell_safety::{
     validate_shell_directory_safety,
 };
 pub use skills::{
-    SelectedSkill, SkillCatalog, SkillDefinition, SkillIntegrityReport, SkillSelectOptions,
-    format_skill_guidance, parse_skill_markdown, verify_skill_catalog_integrity,
+    SelectedSkill, SkillCatalog, SkillDefinition, SkillIntegrityReport, SkillReadTool,
+    SkillSelectOptions, format_skill_guidance, parse_skill_markdown,
+    verify_skill_catalog_integrity,
+};
+pub use spill::{
+    DEFAULT_SPILL_INLINE_CHARS, DEFAULT_SPILL_MARKER, DEFAULT_SPILL_MAX_AGE_SECS, SpillOutcome,
+    SpillRef, SpillStore, head_tail_truncate,
 };
 pub use system_events::SystemEventsQueryTool;
 pub use system_info::{
     HostResourceSnapshot, SystemInfoTool, collect_host_resource_snapshot,
     collect_native_system_info,
 };
+pub use todo::{TodoItem, TodoState, TodoStatus, TodoWriteTool};
 pub use workspace::{
-    WorkspaceListTool, WorkspacePatchTool, WorkspaceReadTool, WorkspaceSearchTool,
-    WorkspaceSurveyTool, WorkspaceVerifyTool,
+    ApplyPatchTool, WorkspaceListTool, WorkspacePatchTool, WorkspaceReadTool, WorkspaceSearchTool,
+    WorkspaceSurveyTool, WorkspaceVerifyTool, WorkspaceWriteTool,
 };

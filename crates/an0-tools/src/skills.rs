@@ -284,6 +284,157 @@ impl SkillCatalog {
         scored.truncate(max_skills);
         scored
     }
+
+    /// Format a compact sorted catalog (`name + description`) for on-demand loading via `skill_read` (< 400 tokens).
+    pub fn format_compact_catalog(&self, is_master: bool, enabled_tools: &[String]) -> String {
+        let mut skills = self.load(false);
+        skills.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut lines = Vec::new();
+        for s in skills {
+            if s.audience == "master" && !is_master {
+                continue;
+            }
+            if !s.tools.is_empty() && !s.tools.iter().any(|t| enabled_tools.contains(t)) {
+                continue;
+            }
+            let desc: String = s.description.chars().take(120).collect();
+            lines.push(format!("- `{}`: {}", s.name, desc));
+        }
+        if lines.is_empty() {
+            return String::new();
+        }
+        format!(
+            "【可用 Skill 目录（按需调用 skill_read(name) 获取详细操作规范）】\n{}",
+            lines.join("\n")
+        )
+    }
+
+    pub fn find_by_name(&self, name: &str) -> Option<SkillDefinition> {
+        let target = name.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return None;
+        }
+        self.load(false)
+            .into_iter()
+            .find(|s| s.name.eq_ignore_ascii_case(&target))
+    }
+}
+
+pub struct SkillReadTool;
+
+#[async_trait::async_trait]
+impl crate::protocol::Tool for SkillReadTool {
+    fn name(&self) -> &'static str {
+        "skill_read"
+    }
+
+    fn permission(&self) -> crate::protocol::ToolPermission {
+        crate::protocol::ToolPermission::All
+    }
+
+    fn is_concurrency_safe(&self, _args: &serde_json::Value) -> bool {
+        true
+    }
+
+    fn description(&self) -> &'static str {
+        "按名称按需读取指定 Skill 的完整操作指导与检查清单（带角色与启用工具可见性校验）。"
+    }
+
+    fn function_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "skill_read",
+                "description": "按需读取指定名称的 Skill 详细规范（仅返回当前角色有权限查看的 Skill）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Skill 名称（来自可用 Skill 目录）" }
+                    },
+                    "required": ["name"]
+                }
+            }
+        })
+    }
+
+    async fn execute(
+        &self,
+        args: serde_json::Value,
+        ctx: &crate::protocol::ToolContext,
+    ) -> Result<crate::protocol::ToolRawResult, crate::protocol::ToolError> {
+        ctx.check_cancelled()?;
+        let name = args
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() {
+            return Ok(crate::protocol::ToolRawResult::Json(serde_json::json!({
+                "ok": false,
+                "error": "缺少 Skill 名称 name。",
+                "recoverable": true
+            })));
+        }
+        let catalog = SkillCatalog::new(ctx.paths.skills_dir.clone());
+        let Some(skill) = catalog.find_by_name(name) else {
+            return Ok(crate::protocol::ToolRawResult::Json(serde_json::json!({
+                "ok": false,
+                "error": format!("未找到名为 `{name}` 的 Skill。"),
+                "recoverable": true
+            })));
+        };
+        let is_privileged = ctx.is_master || ctx.mobile_admin;
+        if skill.audience == "master" && !is_privileged {
+            return Ok(crate::protocol::ToolRawResult::Json(serde_json::json!({
+                "ok": false,
+                "status": "blocked",
+                "error": format!("权限不足：Skill `{}` 仅限管理员查看。", skill.name),
+                "recoverable": false
+            })));
+        }
+        if ctx.enforce_tool_scope
+            && !skill.tools.is_empty()
+            && !skill
+                .tools
+                .iter()
+                .any(|t| ctx.authorized_tool_names.contains(t))
+        {
+            return Ok(crate::protocol::ToolRawResult::Json(serde_json::json!({
+                "ok": false,
+                "status": "blocked",
+                "error": format!("当前会话未启用 Skill `{}` 所需的关联工具。", skill.name),
+                "recoverable": false
+            })));
+        }
+        Ok(crate::protocol::ToolRawResult::Json(serde_json::json!({
+            "ok": true,
+            "verified": true,
+            "name": skill.name,
+            "description": skill.description,
+            "tools": skill.tools,
+            "body": skill.body,
+            "summary": format!("已加载 Skill `{}`", skill.name)
+        })))
+    }
+
+    fn format_result(&self, raw: &crate::protocol::ToolRawResult) -> String {
+        let v = raw.as_value();
+        if v.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+            return format!(
+                "\n\n【Skill 读取失败】\n{}\n【结果结束】\n",
+                v.get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("未知错误")
+            );
+        }
+        let name = v.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+        let desc = v
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let body = v.get("body").and_then(serde_json::Value::as_str).unwrap_or("");
+        format!("\n\n【Skill 规范：{name}】\n{desc}\n\n{body}\n【Skill 规范结束】\n")
+    }
 }
 
 pub fn format_skill_guidance(selected: &[SelectedSkill], max_chars: Option<usize>) -> String {

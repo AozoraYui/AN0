@@ -185,6 +185,11 @@ shell_exec_max_timeout_ms: 5000
         approved_private_origins: Vec::new(),
         allow_private_network: false,
         allowed_workspace_roots: vec![root.to_path_buf()],
+        allowed_read_only_roots: Vec::new(),
+        observed_state: Arc::new(an0_tools::ObservedStateGate::new()),
+        spill_store: None,
+        todo_state: an0_tools::TodoState::new(),
+        todo_step_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         mobile_images: Vec::new(),
         extra_inline_images: Vec::new(),
         model_group: ModelGroup::Flash,
@@ -201,8 +206,8 @@ shell_exec_max_timeout_ms: 5000
 async fn redline_1_tool_scope_and_mobile_admin_delegation_enforced() {
     let (_dir, mut ctx) = make_test_env("ok");
     let reg = build_core_tool_registry();
-    assert_eq!(reg.tool_names().len(), 18);
-    assert_eq!(MOBILE_ADMIN_DELEGATED_TOOLS.len(), 12);
+    assert_eq!(reg.tool_names().len(), 22);
+    assert_eq!(MOBILE_ADMIN_DELEGATED_TOOLS.len(), 16);
 
     // Layer 3 Redline #1: even master cannot execute a tool outside authorized_tool_names when enforce_tool_scope=true
     ctx.enforce_tool_scope = true;
@@ -250,6 +255,7 @@ async fn redline_2_dangling_symlink_escape_and_sensitive_paths_blocked() {
         enforce_workspace_roots: true,
         block_sensitive: true,
         allowed_roots: vec![root.to_path_buf()],
+        allowed_read_only_roots: Vec::new(),
     };
     let check = check_path_allowed_for_write(&dangling_escape, &ctx.paths, &opts);
     assert!(
@@ -562,4 +568,210 @@ async fn system_events_query_tool_and_non_admin_isolation() {
         .await
         .unwrap();
     assert!(!denied.protocol.ok);
+}
+
+#[tokio::test]
+async fn stage_a_observed_state_write_apply_patch_verify_spill_skill_todo_and_fts5() {
+    let (dir, mut ctx) = make_test_env("ok");
+    let root = dir.path();
+    let reg = build_core_tool_registry();
+
+    // 1. ObservedStateGate: workspace_patch BEFORE workspace_read must fail with FS_NOT_OBSERVED
+    let target = root.join("demo.toml");
+    fs::write(&target, "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+    let unread_patch = reg
+        .execute(
+            "workspace_patch",
+            json!({ "path": "demo.toml", "old_text": "0.1.0", "new_text": "0.2.0" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!unread_patch.protocol.ok);
+    assert_eq!(unread_patch.data["code"], "FS_NOT_OBSERVED");
+
+    // Read -> patch succeeds -> external write triggers CAS FS_STALE_VERSION
+    let read_ok = reg
+        .execute("workspace_read", json!({ "path": "demo.toml" }), &ctx)
+        .await
+        .unwrap();
+    assert!(read_ok.protocol.ok);
+    let patch_ok = reg
+        .execute(
+            "workspace_patch",
+            json!({ "path": "demo.toml", "old_text": "0.1.0", "new_text": "0.2.0" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(patch_ok.protocol.ok);
+    fs::write(&target, "[package]\nname = \"demo\"\nversion = \"0.9.9\"\n").unwrap();
+    let stale_patch = reg
+        .execute(
+            "workspace_patch",
+            json!({ "path": "demo.toml", "old_text": "0.9.9", "new_text": "1.0.0" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!stale_patch.protocol.ok);
+    assert_eq!(stale_patch.data["code"], "FS_STALE_VERSION");
+
+    // 2. workspace_write: new file succeeds, blind overwrite of existing file rejected
+    let created = reg
+        .execute(
+            "workspace_write",
+            json!({ "path": "notes.toml", "content": "[meta]\nok = true\n" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(created.protocol.ok);
+    let blind_overwrite = reg
+        .execute(
+            "workspace_write",
+            json!({ "path": "notes.toml", "content": "[meta]\nok = false\n" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!blind_overwrite.protocol.ok);
+    assert_eq!(blind_overwrite.data["code"], "FS_ALREADY_EXISTS");
+
+    // 3. apply_patch: All-or-Nothing preflight (if file #2 fails preflight, file #1 is NOT written)
+    let f1 = root.join("multi_a.txt");
+    let f2 = root.join("multi_b.txt");
+    fs::write(&f1, "alpha\nbeta\n").unwrap();
+    fs::write(&f2, "one\ntwo\n").unwrap();
+    // Only read f1, do NOT read f2 -> preflight fails on f2 -> f1 must stay untouched!
+    assert!(
+        reg.execute("workspace_read", json!({ "path": "multi_a.txt" }), &ctx)
+            .await
+            .unwrap()
+            .protocol
+            .ok
+    );
+    let bad_patch = "*** Begin Patch\n*** Update File: multi_a.txt\n@@\n alpha\n-beta\n+BETA\n*** Update File: multi_b.txt\n@@\n one\n-two\n+TWO\n*** End Patch";
+    let atomic_fail = reg
+        .execute("apply_patch", json!({ "patch": bad_patch }), &ctx)
+        .await
+        .unwrap();
+    assert!(!atomic_fail.protocol.ok);
+    assert_eq!(fs::read_to_string(&f1).unwrap(), "alpha\nbeta\n");
+
+    // Now read f2 as well -> apply_patch commits both atomically + adds multi_c.txt
+    assert!(
+        reg.execute("workspace_read", json!({ "path": "multi_b.txt" }), &ctx)
+            .await
+            .unwrap()
+            .protocol
+            .ok
+    );
+    let good_patch = "*** Begin Patch\n*** Update File: multi_a.txt\n@@\n alpha\n-beta\n+BETA\n*** Update File: multi_b.txt\n@@\n one\n-two\n+TWO\n*** Add File: multi_c.txt\n+gamma\n*** End Patch";
+    let atomic_ok = reg
+        .execute("apply_patch", json!({ "patch": good_patch }), &ctx)
+        .await
+        .unwrap();
+    assert!(atomic_ok.protocol.ok);
+    assert_eq!(fs::read_to_string(&f1).unwrap(), "alpha\nBETA\n");
+    assert_eq!(fs::read_to_string(&f2).unwrap(), "one\nTWO\n");
+    assert_eq!(fs::read_to_string(root.join("multi_c.txt")).unwrap(), "gamma\n");
+
+    // 4. workspace_verify on .toml (valid vs invalid) and standalone .rs
+    let v_toml_ok = reg
+        .execute("workspace_verify", json!({ "path": "notes.toml", "include_git_diff": false }), &ctx)
+        .await
+        .unwrap();
+    assert!(v_toml_ok.protocol.verified);
+
+    fs::write(root.join("broken.toml"), "[broken\nkey = 1\n").unwrap();
+    let v_toml_bad = reg
+        .execute("workspace_verify", json!({ "path": "broken.toml", "include_git_diff": false }), &ctx)
+        .await
+        .unwrap();
+    assert!(!v_toml_bad.protocol.verified);
+
+    fs::write(root.join("valid_lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+    let v_rs_ok = reg
+        .execute("workspace_verify", json!({ "path": "valid_lib.rs", "include_git_diff": false }), &ctx)
+        .await
+        .unwrap();
+    assert!(v_rs_ok.protocol.verified);
+
+    // 5. SpillStore integration with shell_exec + read-only spill root access via workspace_read
+    let big_shell = reg
+        .execute("shell_exec", json!({ "command": "seq 1 5000" }), &ctx)
+        .await
+        .unwrap();
+    assert!(big_shell.protocol.ok);
+    let stdout_str = big_shell.data["stdout"].as_str().unwrap();
+    assert!(stdout_str.starts_with("1\n2\n"));
+    assert!(stdout_str.contains("\n5000"));
+    let spill_locator = big_shell.data["spill"]["stdout"]["locator"]
+        .as_str()
+        .expect("oversized shell_exec stdout must spill to disk");
+    // workspace_read MUST be able to read the session spill file, while workspace_patch MUST refuse writing it!
+    let read_spill = reg
+        .execute("workspace_read", json!({ "path": spill_locator }), &ctx)
+        .await
+        .unwrap();
+    assert!(read_spill.protocol.ok);
+    let write_spill = reg
+        .execute(
+            "workspace_write",
+            json!({ "path": spill_locator, "content": "tamper", "overwrite": true }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!write_spill.protocol.ok);
+
+    // 6. skill_read on-demand & role check
+    ctx.paths.skills_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+    let skill_res = reg
+        .execute("skill_read", json!({ "name": "project-maintenance" }), &ctx)
+        .await
+        .unwrap();
+    assert!(skill_res.protocol.ok);
+    assert!(skill_res.formatted.contains("workspace_patch"));
+
+    // 7. todo_write tool
+    let todo_res = reg
+        .execute(
+            "todo_write",
+            json!({
+                "todos": [
+                    { "content": "检查编译", "status": "completed" },
+                    { "content": "补充测试", "status": "in_progress" }
+                ]
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(todo_res.protocol.ok);
+    assert_eq!(todo_res.data["completed"], 1);
+    assert_eq!(todo_res.data["in_progress"], 1);
+
+    // 8. SQLite FTS5 hybrid memory_search (even when vector engine is None!)
+    ctx.db
+        .append_conversation_turns(
+            &ctx.user_id,
+            vec![an0_storage::HistoryTurnInput {
+                role: "user".into(),
+                parts: json!([{ "text": "排查端口 192.168.2.194:3001 错误码 ERR_SOCKET_4291" }]),
+                meta: json!({ "source": "mobile_chat" }),
+                date_str: Some("2027-01-01".into()),
+                created_at: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let fts_res = reg
+        .execute("memory_search", json!({ "query": "ERR_SOCKET_4291" }), &ctx)
+        .await
+        .unwrap();
+    assert!(fts_res.protocol.ok);
+    assert!(fts_res.data["count"].as_u64().unwrap_or(0) >= 1);
+    assert!(fts_res.formatted.contains("ERR_SOCKET_4291"));
 }

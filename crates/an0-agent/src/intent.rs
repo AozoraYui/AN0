@@ -68,11 +68,15 @@ const MODEL_PLANNED_READ_ONLY_TOOLS: &[&str] = &[
     "workspace_verify",
     "memory_search",
     "config_manage",
+    "skill_read",
+    "todo_write",
 ];
 
 const SIDE_EFFECT_TOOLS: &[&str] = &[
     "user_profile_update",
     "workspace_patch",
+    "workspace_write",
+    "apply_patch",
     "draw_image",
 ];
 
@@ -83,6 +87,8 @@ const SEMANTIC_VALIDATION_TOOLS: &[&str] = &[
     "shell_session",
     "config_manage",
     "workspace_patch",
+    "workspace_write",
+    "apply_patch",
 ];
 
 const SHELL_TOOLS: &[&str] = &["shell_exec", "shell_session"];
@@ -380,6 +386,8 @@ pub fn enabled_tools_for_mobile(
     push_if("memory_search", feat.vector_memory.enabled);
     push_if("user_profile_update", true);
     push_if("draw_image", allow_draw && feat.enable_ai_draw);
+    push_if("skill_read", true);
+    push_if("todo_write", true);
 
     if is_admin {
         push_if("web_fetch", feat.enable_web_fetch || feat.enable_web_search);
@@ -391,6 +399,8 @@ pub fn enabled_tools_for_mobile(
         push_if("workspace_search", true);
         push_if("workspace_read", true);
         push_if("workspace_patch", true);
+        push_if("workspace_write", true);
+        push_if("apply_patch", true);
         push_if("workspace_verify", true);
         push_if("shell_exec", feat.enable_shell_exec);
         push_if("shell_session", feat.enable_shell_session);
@@ -456,6 +466,8 @@ pub fn select_tool_candidates(
         add(&[
             "workspace_read",
             "workspace_patch",
+            "workspace_write",
+            "apply_patch",
             "workspace_verify",
             "config_manage",
             "shell_exec",
@@ -571,7 +583,10 @@ pub fn is_explicit_tool_intent(
         "workspace_list" | "workspace_survey" | "workspace_search" | "workspace_read" => {
             LOCAL_FILE_INTENT_RE.is_match(instruction)
         }
-        "workspace_patch" => LOCAL_MUTATION_INTENT_RE.is_match(instruction),
+        "workspace_patch" | "workspace_write" | "apply_patch" => {
+            LOCAL_MUTATION_INTENT_RE.is_match(instruction)
+        }
+        "skill_read" | "todo_write" => true,
         "workspace_verify" => {
             opts.allow_continuation && LOCAL_MUTATION_INTENT_RE.is_match(instruction)
         }

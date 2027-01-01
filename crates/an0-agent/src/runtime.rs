@@ -6,6 +6,7 @@ use an0_config::ModelGroup;
 use an0_llm::{ChatTurn, ContentPart, LlmBackend, LlmRequestOptions, LlmRequestType};
 use an0_tools::{
     NormalizedToolResult, ToolRisk, classify_tool_call_risk, deterministic_tool_decision,
+    head_tail_truncate,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -269,12 +270,115 @@ pub fn retain_agent_continuation_tools(
 
 #[derive(Debug, Clone)]
 pub struct RoundObservation {
+    pub round: usize,
     pub tool: String,
     pub args: Value,
     pub status: String,
     pub data: Value,
     pub protocol: NormalizedToolResult,
     pub text: String,
+}
+
+/// Format multi-round observations for the planner without dropping recent rounds.
+/// - Latest round gets 60% of `budget_chars` (each item head+tail truncated so errors at the tail survive).
+/// - Earlier rounds share the remaining 40% with compact structured metadata (tool, status, summary, error, spill path).
+pub fn format_observations_for_planner(
+    history: &[RoundObservation],
+    current_round: usize,
+    budget_chars: usize,
+) -> String {
+    if history.is_empty() || budget_chars == 0 {
+        return String::new();
+    }
+    let latest_round = history
+        .iter()
+        .map(|o| o.round)
+        .max()
+        .unwrap_or(current_round.saturating_sub(1));
+
+    let latest_items: Vec<&RoundObservation> = history
+        .iter()
+        .filter(|o| o.round == latest_round)
+        .collect();
+    let earlier_items: Vec<&RoundObservation> = history
+        .iter()
+        .filter(|o| o.round < latest_round)
+        .collect();
+
+    let latest_budget = if earlier_items.is_empty() {
+        budget_chars
+    } else {
+        (budget_chars * 60) / 100
+    };
+    let earlier_budget = budget_chars.saturating_sub(latest_budget);
+
+    let mut sections: Vec<String> = Vec::new();
+
+    if !earlier_items.is_empty() && earlier_budget > 0 {
+        let per_item = (earlier_budget / earlier_items.len()).max(240);
+        let mut earlier_lines = Vec::with_capacity(earlier_items.len());
+        for obs in &earlier_items {
+            let spill_note = extract_spill_locator(&obs.data)
+                .map(|p| format!(" | spill={p}"))
+                .unwrap_or_default();
+            let err_note = if !obs.protocol.error.trim().is_empty() {
+                format!(" | error={}", head_tail_truncate(&obs.protocol.error, 200, "…"))
+            } else {
+                String::new()
+            };
+            let summary = if !obs.protocol.summary.trim().is_empty() {
+                obs.protocol.summary.as_str()
+            } else {
+                obs.text.as_str()
+            };
+            let line = format!(
+                "[第{}轮] {} ({})：{}{}{}",
+                obs.round,
+                obs.tool,
+                obs.status,
+                head_tail_truncate(summary, per_item.saturating_sub(80), "…"),
+                err_note,
+                spill_note
+            );
+            earlier_lines.push(head_tail_truncate(&line, per_item, "…"));
+        }
+        sections.push(format!(
+            "【较早轮次摘要】\n{}",
+            head_tail_truncate(&earlier_lines.join("\n"), earlier_budget, "\n…[历史摘要省略]…\n")
+        ));
+    }
+
+    if !latest_items.is_empty() && latest_budget > 0 {
+        let per_item = (latest_budget / latest_items.len()).max(400);
+        let mut latest_blocks = Vec::with_capacity(latest_items.len());
+        for obs in &latest_items {
+            let body = head_tail_truncate(&obs.text, per_item.saturating_sub(64), "\n…[中间省略]…\n");
+            latest_blocks.push(format!(
+                "[第{}轮最新] 工具：{}（{}）\n{}",
+                obs.round, obs.tool, obs.status, body
+            ));
+        }
+        sections.push(format!(
+            "【最近一轮详细观察（第 {} 轮）】\n{}",
+            latest_round,
+            head_tail_truncate(&latest_blocks.join("\n\n"), latest_budget, "\n…[中间省略]…\n")
+        ));
+    }
+
+    sections.join("\n\n")
+}
+
+fn extract_spill_locator(data: &Value) -> Option<String> {
+    if let Some(s) = data.pointer("/spill/locator").and_then(Value::as_str) {
+        return Some(s.to_string());
+    }
+    if let Some(s) = data.pointer("/spill/stdout/locator").and_then(Value::as_str) {
+        return Some(s.to_string());
+    }
+    if let Some(s) = data.pointer("/spill/stderr/locator").and_then(Value::as_str) {
+        return Some(s.to_string());
+    }
+    None
 }
 
 #[derive(Debug, Clone, Default)]
@@ -351,61 +455,78 @@ pub struct PendingVerification {
     pub reason: String,
 }
 
-/// Detect any modified file from `workspace_patch` that has not yet been followed by `workspace_verify`.
+/// Detect any modified file from `workspace_patch` / `workspace_write` / `apply_patch`
+/// that has not yet been followed by `workspace_verify`.
 pub fn find_pending_workspace_verification(
     history: &[RoundObservation],
     seen_tool_calls: &HashSet<String>,
 ) -> Option<PendingVerification> {
     for (idx, obs) in history.iter().enumerate().rev() {
-        if obs.tool != "workspace_patch" || !obs.protocol.ok {
+        if !matches!(
+            obs.tool.as_str(),
+            "workspace_patch" | "workspace_write" | "apply_patch"
+        ) || !obs.protocol.ok
+        {
             continue;
         }
         if obs.data.get("changed").and_then(Value::as_bool) == Some(false) {
             continue;
         }
-        let path = obs
-            .data
-            .pointer("/facts/path")
-            .or_else(|| obs.data.get("path"))
-            .or_else(|| obs.args.get("path"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if path.is_empty() {
-            continue;
-        }
-        let verified_later = history[idx + 1..].iter().any(|later| {
-            if later.tool != "workspace_verify" || !later.protocol.ok {
-                return false;
+        let mut candidate_paths: Vec<String> = Vec::new();
+        if let Some(arr) = obs.data.get("modifiedPaths").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(p) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    candidate_paths.push(p.to_string());
+                }
             }
-            let vp = later
+        }
+        if candidate_paths.is_empty() {
+            let path = obs
                 .data
                 .pointer("/facts/path")
-                .or_else(|| later.data.get("path"))
-                .or_else(|| later.args.get("path"))
+                .or_else(|| obs.data.get("path"))
+                .or_else(|| obs.args.get("path"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            vp == path && later.data.get("verified").and_then(Value::as_bool) != Some(false)
-        });
-        if verified_later {
-            continue;
+            if !path.is_empty() {
+                candidate_paths.push(path.to_string());
+            }
         }
-        let call = ToolCall {
-            name: "workspace_verify".into(),
-            args: json!({
-                "path": path,
-                "include_git_diff": true,
-                "verification_token": format!("patch_{}", idx + 1)
-            }),
-        };
-        if seen_tool_calls.contains(&agent_tool_call_key(&call)) {
-            continue;
+        for path in candidate_paths {
+            let verified_later = history[idx + 1..].iter().any(|later| {
+                if later.tool != "workspace_verify" || !later.protocol.ok {
+                    return false;
+                }
+                let vp = later
+                    .data
+                    .pointer("/facts/path")
+                    .or_else(|| later.data.get("path"))
+                    .or_else(|| later.args.get("path"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                vp == path && later.data.get("verified").and_then(Value::as_bool) != Some(false)
+            });
+            if verified_later {
+                continue;
+            }
+            let call = ToolCall {
+                name: "workspace_verify".into(),
+                args: json!({
+                    "path": path,
+                    "include_git_diff": true,
+                    "verification_token": format!("patch_{}", idx + 1)
+                }),
+            };
+            if seen_tool_calls.contains(&agent_tool_call_key(&call)) {
+                continue;
+            }
+            return Some(PendingVerification {
+                call,
+                reason: format!("检测到 {path} 已被修改但尚未完成确定性静态校验"),
+            });
         }
-        return Some(PendingVerification {
-            call,
-            reason: format!("检测到 {path} 已被修改但尚未完成确定性静态校验"),
-        });
     }
     None
 }
@@ -567,16 +688,13 @@ pub async fn verify_agent_round(
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            let preview: String = item.text.chars().take(2400).collect();
+            let preview = head_tail_truncate(&item.text, 3200, "\n…[中间省略]…\n");
             format!(
                 "{}. {} [{}]\n参数：{}\n协议：ok={} verified={} pending={} recoverable={}\n结果：{}",
                 i + 1,
                 item.tool,
                 item.status,
-                stable_agent_stringify(&item.args)
-                    .chars()
-                    .take(500)
-                    .collect::<String>(),
+                head_tail_truncate(&stable_agent_stringify(&item.args), 500, "…"),
                 item.protocol.ok,
                 item.protocol.verified,
                 item.protocol.pending,

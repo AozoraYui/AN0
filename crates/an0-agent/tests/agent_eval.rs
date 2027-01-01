@@ -261,6 +261,11 @@ agent_max_tool_calls: 16
         approved_private_origins: Vec::new(),
         allow_private_network: false,
         allowed_workspace_roots: vec![root.to_path_buf()],
+        allowed_read_only_roots: Vec::new(),
+        observed_state: Arc::new(an0_tools::ObservedStateGate::new()),
+        spill_store: None,
+        todo_state: an0_tools::TodoState::new(),
+        todo_step_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         mobile_images: Vec::new(),
         extra_inline_images: Vec::new(),
         model_group: ModelGroup::Flash,
@@ -403,6 +408,7 @@ async fn agent_fsm_defers_patch_runs_mandatory_verify_and_persists_task() {
 
     // Also directly verify adversarial downgrade (`unsatisfied_criteria` / `contradictions` -> `continue`)
     let fake_obs = vec![RoundObservation {
+        round: 1,
         tool: "system_info".into(),
         args: json!({}),
         status: "ok".into(),
@@ -589,4 +595,54 @@ async fn agent_fsm_wraps_up_on_120s_time_budget_and_summarizer_chunks_128_turns(
     assert_eq!(cp.0, "2027-01-01");
     assert!(!cp.1.is_empty());
     assert!(ctx.db.get_user_profile("u_sum").await.unwrap().is_some());
+}
+
+#[test]
+fn stage_a_12k_truncation_blindness_is_fixed_for_latest_round_and_tail_errors() {
+    // Reproduce the legacy 12K head-truncation blindness bug:
+    // Round 1 produced 15K chars of logs, Round 2 produced an error at the very tail of 10K chars.
+    // Under the old `truncate_chars(accumulated_obs, 12_000)`, Round 2 was 100% invisible!
+    let r1_text = format!("ROUND1_HEADER\n{}\nROUND1_END", "a".repeat(15_000));
+    let r2_text = format!(
+        "ROUND2_BUILD_LOG\n{}\nerror[E0425]: cannot find value `missing_sym` in this scope",
+        "b".repeat(10_000)
+    );
+    let history = vec![
+        RoundObservation {
+            round: 1,
+            tool: "workspace_read".into(),
+            args: json!({ "path": "src/main.rs" }),
+            status: "ok".into(),
+            data: json!({ "ok": true }),
+            protocol: an0_tools::normalize_tool_result(
+                "workspace_read",
+                &json!({ "ok": true, "summary": "已读取 src/main.rs 第 1-160 行" }),
+                10,
+                1,
+            ),
+            text: r1_text,
+        },
+        RoundObservation {
+            round: 2,
+            tool: "shell_exec".into(),
+            args: json!({ "command": "cargo check" }),
+            status: "tool_failed".into(),
+            data: json!({ "ok": false }),
+            protocol: an0_tools::normalize_tool_result(
+                "shell_exec",
+                &json!({ "ok": false, "error": "cargo check failed" }),
+                25,
+                1,
+            ),
+            text: r2_text,
+        },
+    ];
+
+    let view = an0_agent::format_observations_for_planner(&history, 3, 12_000);
+    assert!(view.chars().count() <= 12_500);
+    // Round 2 head AND tail compiler error MUST both survive for Round 3 planner!
+    assert!(view.contains("ROUND2_BUILD_LOG"));
+    assert!(view.contains("error[E0425]: cannot find value `missing_sym`"));
+    // Round 1 compact summary must also survive
+    assert!(view.contains("已读取 src/main.rs"));
 }

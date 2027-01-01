@@ -210,7 +210,7 @@ impl Tool for SystemEventsQueryTool {
             format!("查询到 {} 条系统事件{alert_note}。", items.len())
         };
 
-        Ok(ToolRawResult::Json(json!({
+        let payload_val = json!({
             "ok": true,
             "status": "success_verified",
             "verified": true,
@@ -222,6 +222,36 @@ impl Tool for SystemEventsQueryTool {
                 "stats": stats,
                 "events": items,
             }
-        })))
+        });
+        let raw_pretty = serde_json::to_string_pretty(&payload_val).unwrap_or_default();
+        let spill_budget = ctx.config.get().models.features.agent_spill_inline_chars;
+        let spill_out = ctx.effective_spill_store().spill_if_oversized(
+            &ctx.user_id,
+            &ctx.spill_scope_key(),
+            "system_events_query",
+            &raw_pretty,
+            spill_budget,
+        );
+        let mut final_val = payload_val;
+        if let Some(obj) = final_val.as_object_mut() {
+            obj.insert("_formatted".into(), Value::String(spill_out.inline_text));
+            if let Some(sp) = spill_out.spilled {
+                obj.insert("next_hints".into(), json!([sp.retrieval_hint]));
+                obj.insert("spill".into(), serde_json::to_value(sp).unwrap_or(Value::Null));
+            }
+        }
+        Ok(ToolRawResult::Json(final_val))
+    }
+
+    fn is_concurrency_safe(&self, _args: &Value) -> bool {
+        true
+    }
+
+    fn format_result(&self, raw: &ToolRawResult) -> String {
+        let v = raw.as_value();
+        if let Some(fmt) = v.get("_formatted").and_then(Value::as_str) {
+            return fmt.to_string();
+        }
+        serde_json::to_string_pretty(&v).unwrap_or_default()
     }
 }

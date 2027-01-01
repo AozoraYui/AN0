@@ -1283,6 +1283,7 @@ impl Tool for FileSendTool {
                 enforce_workspace_roots: true,
                 block_sensitive: true,
                 allowed_roots: roots,
+                allowed_read_only_roots: Vec::new(),
             },
         );
         if !check.allowed {
@@ -1396,6 +1397,7 @@ async fn download_url_to_workspace(
             enforce_workspace_roots: true,
             block_sensitive: true,
             allowed_roots: roots,
+            allowed_read_only_roots: Vec::new(),
         },
     );
     if !check.allowed {

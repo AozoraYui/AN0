@@ -365,6 +365,13 @@ pub struct RuntimeFeatureConfig {
     pub shell_exec_max_buffer: usize,
     pub agent_loop_max_rounds: usize,
     pub agent_max_tool_calls: usize,
+    pub agent_max_parallel_tool_calls: usize,
+    pub agent_verifier_model_group: Option<ModelGroup>,
+    pub agent_spill_inline_chars: usize,
+    pub agent_spill_max_age_hours: u64,
+    pub agent_repeat_warn_threshold: usize,
+    pub agent_repeat_abort_threshold: usize,
+    pub agent_todo_reminder_steps: usize,
     pub shell_session_name: String,
     pub shell_session_capture_lines: usize,
     pub shell_session_max_output_chars: usize,
@@ -438,6 +445,13 @@ impl Default for RuntimeFeatureConfig {
             shell_exec_max_buffer: 20 * 1024 * 1024,
             agent_loop_max_rounds: 8,
             agent_max_tool_calls: 32,
+            agent_max_parallel_tool_calls: 6,
+            agent_verifier_model_group: Some(ModelGroup::Flash),
+            agent_spill_inline_chars: 12_000,
+            agent_spill_max_age_hours: 24,
+            agent_repeat_warn_threshold: 2,
+            agent_repeat_abort_threshold: 5,
+            agent_todo_reminder_steps: 5,
             shell_session_name: "ai-shell".to_string(),
             shell_session_capture_lines: 200,
             shell_session_max_output_chars: 24_000,
@@ -988,6 +1002,33 @@ pub fn parse_models_config_yaml(yaml_content: &str) -> Result<ModelsDocumentBund
             parse_zero_or_clamped_usize(map_get(fdoc, "AGENT_LOOP_MAX_ROUNDS"), 8, 1, 64);
         features.agent_max_tool_calls =
             parse_zero_or_clamped_usize(map_get(fdoc, "AGENT_MAX_TOOL_CALLS"), 32, 1, 512);
+        features.agent_max_parallel_tool_calls =
+            parse_clamped_i64(map_get(fdoc, "AGENT_MAX_PARALLEL_TOOL_CALLS"), 6, 1, 16) as usize;
+        if let Some(raw_group) = parse_string(map_get(fdoc, "AGENT_VERIFIER_MODEL_GROUP")) {
+            let lower = raw_group.to_ascii_lowercase();
+            if lower == "inherit" || lower == "same" || lower == "none" {
+                features.agent_verifier_model_group = None;
+            } else if let Some(g) = ModelGroup::parse(&raw_group) {
+                features.agent_verifier_model_group = Some(g);
+            }
+        }
+        features.agent_spill_inline_chars = parse_clamped_i64(
+            map_get(fdoc, "AGENT_SPILL_INLINE_CHARS"),
+            12_000,
+            2_000,
+            64_000,
+        ) as usize;
+        features.agent_spill_max_age_hours =
+            parse_clamped_i64(map_get(fdoc, "AGENT_SPILL_MAX_AGE_HOURS"), 24, 1, 168) as u64;
+        features.agent_repeat_warn_threshold =
+            parse_clamped_i64(map_get(fdoc, "AGENT_REPEAT_WARN_THRESHOLD"), 2, 1, 10) as usize;
+        features.agent_repeat_abort_threshold =
+            parse_clamped_i64(map_get(fdoc, "AGENT_REPEAT_ABORT_THRESHOLD"), 5, 2, 20) as usize;
+        if features.agent_repeat_abort_threshold <= features.agent_repeat_warn_threshold {
+            features.agent_repeat_abort_threshold = features.agent_repeat_warn_threshold + 1;
+        }
+        features.agent_todo_reminder_steps =
+            parse_clamped_i64(map_get(fdoc, "AGENT_TODO_REMINDER_STEPS"), 5, 1, 30) as usize;
 
         if let Some(name) = parse_string(map_get(fdoc, "SHELL_SESSION_NAME")) {
             features.shell_session_name = name;

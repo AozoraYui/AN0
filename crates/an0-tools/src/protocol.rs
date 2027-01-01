@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use an0_config::{ConfigStore, ModelGroup, RuntimePaths};
 use an0_llm::{InlineImage, LlmBackend};
@@ -14,6 +15,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
+
+use crate::observed_state::ObservedStateGate;
+use crate::spill::SpillStore;
+use crate::todo::TodoState;
 
 #[derive(Debug, Error)]
 pub enum ToolError {
@@ -565,6 +570,17 @@ pub struct ToolContext {
 
     // Workspace root overrides (mainly for tests or custom mounts)
     pub allowed_workspace_roots: Vec<PathBuf>,
+    /// Additional session-scoped read-only roots (e.g. SpillStore session directory).
+    /// Readable by `workspace_read` / `workspace_search`, NEVER writable by patch/write tools.
+    pub allowed_read_only_roots: Vec<PathBuf>,
+    /// Session-scoped read-before-write & CAS guard shared across tool calls.
+    pub observed_state: Arc<ObservedStateGate>,
+    /// Optional session spill store for oversized tool outputs.
+    pub spill_store: Option<Arc<SpillStore>>,
+    /// Session-scoped lightweight todo list state.
+    pub todo_state: TodoState,
+    /// Current step counter (used by `todo_write` stale-reminder tracking).
+    pub todo_step_counter: Arc<AtomicUsize>,
 
     // Image / draw context
     pub mobile_images: Vec<MobileReferenceImage>,
@@ -604,6 +620,41 @@ impl ToolContext {
             Ok(())
         }
     }
+
+    /// Spill scope key isolating spill files per user & scope/group.
+    pub fn spill_scope_key(&self) -> String {
+        if let Some(ref gid) = self.group_id
+            && !gid.is_empty()
+        {
+            return format!("{}:{gid}", self.platform);
+        }
+        if !self.agent_task_id.is_empty() {
+            return format!("{}:{}", self.platform, self.agent_task_id);
+        }
+        self.platform.clone()
+    }
+
+    /// Build or return an active `SpillStore` rooted under `<data_dir>/spill/`.
+    pub fn effective_spill_store(&self) -> SpillStore {
+        if let Some(ref s) = self.spill_store {
+            return (**s).clone();
+        }
+        let max_age_hours = self.config.get().models.features.agent_spill_max_age_hours;
+        SpillStore::from_data_dir(&self.paths.data_dir, max_age_hours)
+    }
+
+    /// Compute read-only roots including any configured `allowed_read_only_roots` plus this
+    /// session's spill directory (if it already exists on disk).
+    pub fn effective_read_only_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.allowed_read_only_roots.clone();
+        let spill_dir = self
+            .effective_spill_store()
+            .session_dir(&self.user_id, &self.spill_scope_key());
+        if spill_dir.is_dir() && !roots.contains(&spill_dir) {
+            roots.push(spill_dir);
+        }
+        roots
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -627,6 +678,12 @@ pub trait Tool: Send + Sync {
 
     fn validate_args(&self, _args: &Value) -> bool {
         true
+    }
+
+    /// Returns `true` if this tool call has no write side effects and may run concurrently
+    /// alongside other read-only calls in the same batch. Default `false` (fail-closed).
+    fn is_concurrency_safe(&self, _args: &Value) -> bool {
+        false
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolRawResult, ToolError>;

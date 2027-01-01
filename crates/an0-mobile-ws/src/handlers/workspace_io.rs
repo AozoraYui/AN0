@@ -28,6 +28,7 @@ fn strict_path_opts() -> PathCheckOptions {
         enforce_workspace_roots: true,
         block_sensitive: true,
         allowed_roots: Vec::new(),
+        allowed_read_only_roots: Vec::new(),
     }
 }
 

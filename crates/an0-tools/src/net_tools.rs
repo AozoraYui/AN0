@@ -23,6 +23,10 @@ impl Tool for WebSearchTool {
         "web_search"
     }
 
+    fn is_concurrency_safe(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn permission(&self) -> ToolPermission {
         ToolPermission::All
     }
@@ -189,6 +193,10 @@ impl Tool for WebFetchTool {
         "web_fetch"
     }
 
+    fn is_concurrency_safe(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn permission(&self) -> ToolPermission {
         ToolPermission::Master
     }
@@ -277,13 +285,25 @@ impl Tool for WebFetchTool {
 
         match ctx.web_fetcher.execute(&exec_args, &exec_ctx).await {
             Ok(assessed) => {
-                let formatted = format_web_fetch_tool_result(&assessed);
+                let raw_formatted = format_web_fetch_tool_result(&assessed);
+                let spill_budget = feat.agent_spill_inline_chars;
+                let spill_out = ctx.effective_spill_store().spill_if_oversized(
+                    &ctx.user_id,
+                    &ctx.spill_scope_key(),
+                    "web_fetch",
+                    &raw_formatted,
+                    spill_budget,
+                );
                 let mut payload = serde_json::to_value(&assessed).unwrap_or_else(|_| json!({}));
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("ok".into(), Value::Bool(assessed.ok));
                     obj.insert("verified".into(), Value::Bool(assessed.usable_evidence));
                     obj.insert("recoverable".into(), Value::Bool(!assessed.ok));
-                    obj.insert("_formatted".into(), Value::String(formatted));
+                    obj.insert("_formatted".into(), Value::String(spill_out.inline_text));
+                    if let Some(sp) = spill_out.spilled {
+                        obj.insert("next_hints".into(), json!([sp.retrieval_hint]));
+                        obj.insert("spill".into(), serde_json::to_value(sp).unwrap_or(Value::Null));
+                    }
                 }
                 Ok(ToolRawResult::Json(payload))
             }
@@ -323,6 +343,10 @@ pub struct WeatherTool;
 impl Tool for WeatherTool {
     fn name(&self) -> &'static str {
         "weather"
+    }
+
+    fn is_concurrency_safe(&self, _args: &Value) -> bool {
+        true
     }
 
     fn permission(&self) -> ToolPermission {

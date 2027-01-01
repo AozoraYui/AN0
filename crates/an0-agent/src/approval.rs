@@ -14,6 +14,8 @@ const ASK_APPROVAL_TOOLS: &[&str] = &[
     "shell_exec",
     "shell_session",
     "workspace_patch",
+    "workspace_write",
+    "apply_patch",
     "web_search",
     "web_fetch",
     "weather",
@@ -94,7 +96,11 @@ pub fn build_approval_preview(
         "workspace_search" => "搜索工作区代码",
         "workspace_read" => "读取工作区文件",
         "workspace_patch" => "修改工作区文件",
+        "workspace_write" => "写入工作区文件",
+        "apply_patch" => "应用多文件补丁",
         "workspace_verify" => "校验工作区改动",
+        "skill_read" => "读取 Skill 规范",
+        "todo_write" => "更新任务清单",
         "config_manage" => "读取/修改配置",
         "system_info" => "查看系统状态",
         "system_events_query" => "查询系统运行事件",
@@ -177,9 +183,27 @@ pub fn build_approval_preview(
             let p = args.get("path").and_then(Value::as_str).unwrap_or(".");
             (title, p.chars().take(300).collect(), None)
         }
-        "workspace_patch" => {
+        "workspace_patch" | "workspace_write" => {
             let p = args.get("path").and_then(Value::as_str).unwrap_or("");
-            let preview = format!("修改文件：{p}");
+            let preview = format!("修改/写入文件：{p}");
+            (title, preview, None)
+        }
+        "apply_patch" => {
+            let patch = args.get("patch").and_then(Value::as_str).unwrap_or("");
+            let files: Vec<&str> = patch
+                .lines()
+                .filter_map(|l| {
+                    l.strip_prefix("*** Add File: ")
+                        .or_else(|| l.strip_prefix("*** Update File: "))
+                        .or_else(|| l.strip_prefix("*** Delete File: "))
+                })
+                .take(5)
+                .collect();
+            let preview = if files.is_empty() {
+                "应用工作区补丁".to_string()
+            } else {
+                format!("多文件补丁：{}", files.join(", "))
+            };
             (title, preview, None)
         }
         "config_manage" => {
@@ -395,7 +419,7 @@ pub fn evaluate_tool_approval(
             cwd,
         };
     }
-    if tool_name == "workspace_patch" {
+    if matches!(tool_name, "workspace_patch" | "workspace_write" | "apply_patch") {
         return ApprovalEvaluation {
             needs_approval: true,
             risk: ToolRisk::Medium,
