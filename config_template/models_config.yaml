@@ -192,8 +192,10 @@ web_fetch_allowed_private_origins: []
 # MODEL_CHAT_REQUEST_TIMEOUT_MS: 90000
 # MODEL_IMAGE_REQUEST_TIMEOUT_MS: 600000
 # MODEL_LONG_REQUEST_TIMEOUT_MS: 600000
-# MODEL_MAX_ATTEMPTS: 4
-#   单轮模型组最多尝试多少个候选模型，范围 1-32；供应商级故障/空响应会优先切换到其他供应商
+# MODEL_MAX_ATTEMPTS: 0
+#   单轮模型组最多尝试多少个候选模型（0 = 不限次数，按组内顺序配合总时间预算扫完；1-32 = 显式上限）
+# MODEL_FAILOVER_BUDGET_MS: 90000
+#   单轮容灾总时间预算（毫秒，默认 90000，0 = 不限）；预算内快失败会自动一路向下扫完，供应商级故障会先沉底并短时冷却降权
 
 # ================================================
 # Shell 工具配置

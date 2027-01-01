@@ -37,6 +37,12 @@ const DEFAULT_GIF_FRAME_DURATION_MS: u32 = 200;
 const LOCAL_PROXY_PORTS: &[u16] = &[7897, 7890, 7891, 10809, 1080];
 const LOCAL_PROXY_PROBE_TIMEOUT_MS: u64 = 180;
 const AUTO_PROXY_CACHE_TTL_MS: u64 = 60_000;
+/// Short-term circuit-breaker cooldowns (demote only, never permanently blacklist).
+const PROVIDER_COOLDOWN_TRIGGER: u32 = 2;
+const PROVIDER_COOLDOWN_STEPS_SECS: &[u64] = &[60, 180, 300];
+const MODEL_COOLDOWN_STEPS_SECS: &[u64] = &[30, 60, 120];
+/// Minimum per-attempt timeout floor when clamping against the failover budget.
+const MIN_BUDGET_ATTEMPT_TIMEOUT_MS: u64 = 5_000;
 
 #[derive(Debug, Clone)]
 pub struct ModelPoolView {
@@ -155,10 +161,88 @@ struct ProxyClientCache {
     last_logged_proxy: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct CooldownEntry {
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+}
+
+#[derive(Default)]
+struct CooldownTracker {
+    providers: BTreeMap<String, CooldownEntry>,
+    models: BTreeMap<String, CooldownEntry>,
+}
+
+impl CooldownTracker {
+    fn active_cooldown_until(&self, provider_id: &str, model_key: &str, now: Instant) -> Option<Instant> {
+        let p_until = self
+            .providers
+            .get(provider_id)
+            .and_then(|e| e.cooldown_until)
+            .filter(|&t| t > now);
+        let m_until = self
+            .models
+            .get(model_key)
+            .and_then(|e| e.cooldown_until)
+            .filter(|&t| t > now);
+        match (p_until, m_until) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn record_success(&mut self, provider_id: &str, model_key: &str) {
+        self.providers.remove(provider_id);
+        self.models.remove(model_key);
+    }
+
+    /// Returns newly entered cooldown duration (seconds) if this failure triggered or extended cooldown.
+    fn record_failure(&mut self, provider_id: &str, model_key: &str, scope: ErrorScope, now: Instant) -> Option<u64> {
+        match scope {
+            ErrorScope::Provider => {
+                let entry = self.providers.entry(provider_id.to_string()).or_default();
+                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                if entry.consecutive_failures >= PROVIDER_COOLDOWN_TRIGGER {
+                    let step = (entry.consecutive_failures - PROVIDER_COOLDOWN_TRIGGER) as usize;
+                    let secs = PROVIDER_COOLDOWN_STEPS_SECS[step.min(PROVIDER_COOLDOWN_STEPS_SECS.len() - 1)];
+                    entry.cooldown_until = Some(now + Duration::from_secs(secs));
+                    return Some(secs);
+                }
+                None
+            }
+            ErrorScope::Model => {
+                let entry = self.models.entry(model_key.to_string()).or_default();
+                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                let step = entry.consecutive_failures.saturating_sub(1) as usize;
+                let secs = MODEL_COOLDOWN_STEPS_SECS[step.min(MODEL_COOLDOWN_STEPS_SECS.len() - 1)];
+                entry.cooldown_until = Some(now + Duration::from_secs(secs));
+                Some(secs)
+            }
+        }
+    }
+
+    fn remaining_secs_provider(&self, provider_id: &str, now: Instant) -> u64 {
+        self.providers
+            .get(provider_id)
+            .and_then(|e| e.cooldown_until)
+            .and_then(|t| t.checked_duration_since(now))
+            .map_or(0, |d| d.as_secs())
+    }
+
+    fn remaining_secs_model(&self, model_key: &str, now: Instant) -> u64 {
+        self.models
+            .get(model_key)
+            .and_then(|e| e.cooldown_until)
+            .and_then(|t| t.checked_duration_since(now))
+            .map_or(0, |d| d.as_secs())
+    }
+}
+
 pub struct AiClient {
     config_store: Arc<ConfigStore>,
     direct_http: reqwest::Client,
     proxy_cache: Arc<Mutex<ProxyClientCache>>,
+    cooldowns: Arc<Mutex<CooldownTracker>>,
     status: Arc<Mutex<ModelStatusFile>>,
     save_pending: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -280,6 +364,7 @@ impl AiClient {
             config_store,
             direct_http,
             proxy_cache: Arc::new(Mutex::new(ProxyClientCache::default())),
+            cooldowns: Arc::new(Mutex::new(CooldownTracker::default())),
             status: Arc::new(Mutex::new(initial_status)),
             save_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
@@ -1232,17 +1317,45 @@ fn compute_model_score(entry: &ModelStatusEntry) -> f64 {
     success_rate * 0.7 + latency_score * 0.3
 }
 
-fn prioritize_provider_fallback(pool: &mut [PoolCandidate], failed_provider_id: &str) -> bool {
-    let Some(idx) = pool.iter().position(|c| c.provider.id != failed_provider_id) else {
-        return false;
-    };
-    if idx == 0 {
+/// Stable-order candidates by health: healthy/half-open candidates stay in exact config order;
+/// cooling candidates are demoted behind them sorted by earliest cooldown expiry (never dropped).
+fn order_pool_by_cooldown(pool: Vec<PoolCandidate>, tracker: &CooldownTracker, now: Instant) -> Vec<PoolCandidate> {
+    let mut healthy = Vec::with_capacity(pool.len());
+    let mut cooling: Vec<(Instant, usize, PoolCandidate)> = Vec::new();
+    for (idx, cand) in pool.into_iter().enumerate() {
+        if let Some(until) = tracker.active_cooldown_until(&cand.provider.id, &cand.status_key, now) {
+            cooling.push((until, idx, cand));
+        } else {
+            healthy.push(cand);
+        }
+    }
+    cooling.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    healthy.extend(cooling.into_iter().map(|(_, _, c)| c));
+    healthy
+}
+
+/// Demote every remaining candidate from a provider that just suffered a provider-scope failure
+/// to the tail of the current request's pool, while preserving relative order among healthy
+/// providers first so every distinct provider gets a turn before retrying any degraded provider.
+fn demote_provider_in_pool(pool: &mut Vec<PoolCandidate>, failed_provider_id: &str) -> bool {
+    let had_other = pool.iter().any(|c| c.provider.id != failed_provider_id);
+    if !had_other {
         return false;
     }
-    let candidate = pool[idx].clone();
-    pool[1..=idx].rotate_right(1);
-    pool[0] = candidate;
-    true
+    let first_was_same = pool.first().is_some_and(|c| c.provider.id == failed_provider_id);
+    let mut others = Vec::with_capacity(pool.len());
+    let mut same = Vec::new();
+    for cand in pool.drain(..) {
+        if cand.provider.id == failed_provider_id {
+            same.push(cand);
+        } else {
+            others.push(cand);
+        }
+    }
+    let moved = first_was_same || !same.is_empty();
+    others.extend(same);
+    *pool = others;
+    moved
 }
 
 fn backoff_delay_ms(attempt: usize) -> u64 {
@@ -1305,6 +1418,12 @@ impl LlmBackend for AiClient {
             )));
         }
 
+        let now = Instant::now();
+        {
+            let cd = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+            pool = order_pool_by_cooldown(pool, &cd, now);
+        }
+
         let candidate_count = pool.len();
         let timeout_ms = Self::resolve_timeout_ms(
             &cfg,
@@ -1313,11 +1432,27 @@ impl LlmBackend for AiClient {
             opts.model_group,
             has_images,
         );
-        let configured_max = cfg.models.features.model_max_attempts.max(1);
+        // `MODEL_MAX_ATTEMPTS: 0` means unlimited (scan all candidates within time budget).
+        let configured_max = if cfg.models.features.model_max_attempts == 0 {
+            candidate_count
+        } else {
+            cfg.models.features.model_max_attempts
+        };
         let max_attempts = opts
             .max_attempts
             .filter(|&n| n > 0)
             .map_or(configured_max, |n| n.min(configured_max));
+
+        // Failover total budget only applies to normal chat/tool calls (long/image requests use their own long timeouts).
+        let is_long_or_image = opts.request_type == LlmRequestType::Image
+            || opts.max_tokens > 16_384
+            || opts.model_group == ModelGroup::Ultra;
+        let budget_ms = if is_long_or_image {
+            0
+        } else {
+            cfg.models.features.model_failover_budget_ms
+        };
+        let failover_started = Instant::now();
 
         let attempt_opts = AttemptOptions {
             response_format_json: opts.response_format_json,
@@ -1326,8 +1461,19 @@ impl LlmBackend for AiClient {
         };
 
         let mut attempt = 0usize;
+        let mut stopped_by_budget = false;
         let mut last_errors = Vec::new();
         while !pool.is_empty() && attempt < max_attempts {
+            let mut effective_timeout_ms = timeout_ms;
+            if attempt > 0 && budget_ms > 0 {
+                let elapsed_total = failover_started.elapsed().as_millis() as u64;
+                let remaining_budget = budget_ms.saturating_sub(elapsed_total);
+                if remaining_budget < MIN_BUDGET_ATTEMPT_TIMEOUT_MS {
+                    stopped_by_budget = true;
+                    break;
+                }
+                effective_timeout_ms = timeout_ms.min(remaining_budget);
+            }
             if attempt > 0
                 && wait_with_cancel(backoff_delay_ms(attempt), &opts.cancel)
                     .await
@@ -1346,13 +1492,17 @@ impl LlmBackend for AiClient {
                     &cand.provider,
                     &cand.model,
                     opts.max_tokens,
-                    timeout_ms,
+                    effective_timeout_ms,
                     &attempt_opts,
                 )
                 .await
             {
                 Ok(resp) => {
                     let elapsed = started.elapsed().as_millis() as u64;
+                    {
+                        let mut cd = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+                        cd.record_success(&cand.provider.id, &cand.status_key);
+                    }
                     self.record_model_success(&cand.status_key, elapsed);
                     self.record_provider_success(&cand.provider.id);
                     self.schedule_model_status_save();
@@ -1377,8 +1527,12 @@ impl LlmBackend for AiClient {
                 Err(AttemptError::Failed { message, status }) => {
                     let elapsed = started.elapsed().as_millis() as u64;
                     let classified = classify_request_error(&message, status);
+                    let cooled_secs = {
+                        let mut cd = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+                        cd.record_failure(&cand.provider.id, &cand.status_key, classified.scope, Instant::now())
+                    };
                     if classified.scope == ErrorScope::Provider
-                        && prioritize_provider_fallback(&mut pool, &cand.provider.id)
+                        && demote_provider_in_pool(&mut pool, &cand.provider.id)
                     {
                         if let (Some(next), Some(tracker)) = (pool.first(), current_usage_tracker()) {
                             tracker.emit_failover(FailoverEvent {
@@ -1413,8 +1567,11 @@ impl LlmBackend for AiClient {
                     self.record_provider_fail(&cand.provider.id, &message);
                     self.schedule_model_status_save();
                     let safe_err = sanitize_log_text(&message);
+                    let cooldown_note = cooled_secs
+                        .map(|s| format!(" · 冷却{s}s"))
+                        .unwrap_or_default();
                     warn!(
-                        "• 模型容灾 [{}] | {}/{} 第{}次失败 ({:.2}s · {:?} · score={:.2}): {}",
+                        "• 模型容灾 [{}] | {}/{} 第{}次失败 ({:.2}s · {:?} · score={:.2}{}): {}",
                         opts.stage,
                         cand.provider.name,
                         cand.model.model_id,
@@ -1422,6 +1579,7 @@ impl LlmBackend for AiClient {
                         elapsed as f64 / 1000.0,
                         classified.scope,
                         cand.score,
+                        cooldown_note,
                         safe_err,
                     );
                     if opts.suppress_error_details {
@@ -1434,7 +1592,11 @@ impl LlmBackend for AiClient {
         }
 
         let remaining = candidate_count.saturating_sub(attempt);
-        let summary = if remaining > 0 {
+        let summary = if stopped_by_budget && remaining > 0 {
+            format!(
+                "本轮已尝试 {attempt}/{candidate_count} 个候选模型，受容灾总时间预算 MODEL_FAILOVER_BUDGET_MS={budget_ms}ms 限制提前结束，仍有 {remaining} 个候选未尝试。"
+            )
+        } else if remaining > 0 {
             format!(
                 "本轮已尝试 {attempt}/{candidate_count} 个候选模型，受 MODEL_MAX_ATTEMPTS={max_attempts} 限制，仍有 {remaining} 个候选未尝试。"
             )
@@ -1630,6 +1792,8 @@ impl LlmBackend for AiClient {
     fn model_group_status_snapshot(&self) -> Value {
         let cfg = self.config_store.get();
         let status_guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let cd_guard = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
         let mut groups = serde_json::Map::new();
 
         for g in ModelGroup::all() {
@@ -1647,6 +1811,9 @@ impl LlmBackend for AiClient {
                             .map_or(m.provider_id.as_str(), |p| p.name.as_str());
                         let st = status_guard.models.get(&key).cloned().unwrap_or_default();
                         let disabled = cfg.disabled_models.contains(&key);
+                        let cooldown_remaining_secs = cd_guard
+                            .remaining_secs_model(&key, now)
+                            .max(cd_guard.remaining_secs_provider(&m.provider_id, now));
                         json!({
                             "id": m.id,
                             "model_id": m.model_id,
@@ -1657,6 +1824,7 @@ impl LlmBackend for AiClient {
                             "multimodal": m.multimodal,
                             "per_call": m.per_call,
                             "disabled": disabled,
+                            "cooldown_remaining_secs": cooldown_remaining_secs,
                             "success_count": st.success_count,
                             "fail_count": st.fail_count,
                             "avg_latency_ms": st.avg_latency_ms.round() as u64,
@@ -1680,9 +1848,11 @@ impl LlmBackend for AiClient {
             .iter()
             .map(|p| {
                 let st: ProviderStatusEntry = status_guard.providers.get(&p.id).cloned().unwrap_or_default();
+                let cooldown_remaining_secs = cd_guard.remaining_secs_provider(&p.id, now);
                 json!({
                     "id": p.id,
                     "name": p.name,
+                    "cooldown_remaining_secs": cooldown_remaining_secs,
                     "success_count": st.success_count,
                     "fail_count": st.fail_count,
                     "last_used": st.last_used,
@@ -2295,5 +2465,97 @@ model_groups:
             Some("http://127.0.0.1:7897/")
         );
         assert_eq!(normalize_http_proxy_url("socks5://127.0.0.1:7897"), None);
+    }
+
+    #[test]
+    fn cooldown_demotes_cooling_candidates_and_recovers_on_expiry_or_success() {
+        let make_cand = |pid: &str, mid: &str| PoolCandidate {
+            provider: ProviderConfig {
+                id: pid.to_string(),
+                name: pid.to_string(),
+                base_url: "http://127.0.0.1:1".to_string(),
+                api_key: String::new(),
+            },
+            model: ModelDefinition {
+                id: mid.to_string(),
+                model_id: mid.to_string(),
+                alias: mid.to_string(),
+                provider_id: pid.to_string(),
+                multimodal: false,
+                per_call: false,
+                supports_gif_input: false,
+                supports_gif_output: false,
+                gif_frame_count: None,
+                gif_frame_duration_ms: None,
+            },
+            status_key: format!("{pid}::{mid}"),
+            score: 0.0,
+        };
+
+        let mut tracker = CooldownTracker::default();
+        let t0 = Instant::now();
+
+        // 1st provider failure does not cool down yet; 2nd triggers 60s provider cooldown.
+        assert_eq!(tracker.record_failure("p1", "p1::m1", ErrorScope::Provider, t0), None);
+        assert_eq!(tracker.record_failure("p1", "p1::m1", ErrorScope::Provider, t0), Some(60));
+        // 1st model failure triggers 30s model cooldown.
+        assert_eq!(tracker.record_failure("p2", "p2::m3", ErrorScope::Model, t0), Some(30));
+
+        let pool = vec![
+            make_cand("p1", "m1"),
+            make_cand("p1", "m2"),
+            make_cand("p2", "m3"),
+            make_cand("p2", "m4"),
+        ];
+        // Healthy p2::m4 goes first; cooling p2::m3 (30s) precedes cooling p1 (60s).
+        let ordered = order_pool_by_cooldown(pool.clone(), &tracker, t0 + Duration::from_secs(1));
+        let ids: Vec<&str> = ordered.iter().map(|c| c.model.id.as_str()).collect();
+        assert_eq!(ids, vec!["m4", "m3", "m1", "m2"]);
+
+        // After 61s, all cooldowns expired -> original config order restored (half-open probe).
+        let recovered = order_pool_by_cooldown(pool.clone(), &tracker, t0 + Duration::from_secs(61));
+        let rec_ids: Vec<&str> = recovered.iter().map(|c| c.model.id.as_str()).collect();
+        assert_eq!(rec_ids, vec!["m1", "m2", "m3", "m4"]);
+
+        // Recording success clears both provider and model cooldowns immediately.
+        tracker.record_success("p1", "p1::m1");
+        assert_eq!(tracker.active_cooldown_until("p1", "p1::m1", t0 + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn demote_provider_pushes_all_same_provider_candidates_to_tail() {
+        let make_cand = |pid: &str, mid: &str| PoolCandidate {
+            provider: ProviderConfig {
+                id: pid.to_string(),
+                name: pid.to_string(),
+                base_url: "http://127.0.0.1:1".to_string(),
+                api_key: String::new(),
+            },
+            model: ModelDefinition {
+                id: mid.to_string(),
+                model_id: mid.to_string(),
+                alias: mid.to_string(),
+                provider_id: pid.to_string(),
+                multimodal: false,
+                per_call: false,
+                supports_gif_input: false,
+                supports_gif_output: false,
+                gif_frame_count: None,
+                gif_frame_duration_ms: None,
+            },
+            status_key: format!("{pid}::{mid}"),
+            score: 0.0,
+        };
+
+        let mut pool = vec![
+            make_cand("p1", "a2"),
+            make_cand("p1", "a3"),
+            make_cand("p2", "b1"),
+            make_cand("p1", "a4"),
+            make_cand("p3", "c1"),
+        ];
+        assert!(demote_provider_in_pool(&mut pool, "p1"));
+        let ids: Vec<&str> = pool.iter().map(|c| c.model.id.as_str()).collect();
+        assert_eq!(ids, vec!["b1", "c1", "a2", "a3", "a4"]);
     }
 }

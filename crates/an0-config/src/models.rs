@@ -374,7 +374,10 @@ pub struct RuntimeFeatureConfig {
     pub model_chat_request_timeout_ms: u64,
     pub model_image_request_timeout_ms: u64,
     pub model_long_request_timeout_ms: u64,
+    /// `0` = unlimited (scan whole group within failover time budget); `1..=32` = explicit cap.
     pub model_max_attempts: usize,
+    /// Total failover time budget (ms) for a single `make_request` call (`0` = disabled).
+    pub model_failover_budget_ms: u64,
     pub vector_memory: VectorMemoryConfig,
     pub user_profile_max_chars: usize,
     pub user_profile_output_max_tokens: u32,
@@ -442,7 +445,8 @@ impl Default for RuntimeFeatureConfig {
             model_chat_request_timeout_ms: 90_000,
             model_image_request_timeout_ms: 600_000,
             model_long_request_timeout_ms: 600_000,
-            model_max_attempts: 4,
+            model_max_attempts: 0,
+            model_failover_budget_ms: 90_000,
             vector_memory: VectorMemoryConfig::default(),
             user_profile_max_chars: 24_000,
             user_profile_output_max_tokens: 16_384,
@@ -694,6 +698,7 @@ fn is_feature_doc(map: &Mapping) -> bool {
         "MODEL_IMAGE_REQUEST_TIMEOUT_MS",
         "MODEL_LONG_REQUEST_TIMEOUT_MS",
         "MODEL_MAX_ATTEMPTS",
+        "MODEL_FAILOVER_BUDGET_MS",
         "weather_api_key",
         "openweathermap_api_key",
     ];
@@ -1005,7 +1010,11 @@ pub fn parse_models_config_yaml(yaml_content: &str) -> Result<ModelsDocumentBund
         features.model_long_request_timeout_ms =
             parse_positive_u64(map_get(fdoc, "MODEL_LONG_REQUEST_TIMEOUT_MS"), 600_000);
         features.model_max_attempts =
-            parse_clamped_i64(map_get(fdoc, "MODEL_MAX_ATTEMPTS"), 4, 1, 32) as usize;
+            parse_clamped_i64(map_get(fdoc, "MODEL_MAX_ATTEMPTS"), 0, 0, 32) as usize;
+        features.model_failover_budget_ms = match map_get(fdoc, "MODEL_FAILOVER_BUDGET_MS") {
+            Some(v) => parse_clamped_i64(Some(v), 90_000, 0, 900_000) as u64,
+            None => 90_000,
+        };
 
         // Vector memory (legacy keys + new config-driven dual-mode embedding block)
         let mut vm = VectorMemoryConfig {
