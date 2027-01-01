@@ -153,6 +153,10 @@ NODE_BINARY=/path/to/AN0/target/debug/an0-test-fixture \
 - [指令与功能说明](docs/commands.md)
 - [QQ 官方 Bot 接入说明](docs/qq-official-bot.md)
 
+## 开源协议
+
+本项目基于 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) 开源。任何基于本项目的二次开发、修改版本（包括修改后部署为网络服务的后端实例）均须遵循 AGPL-3.0 协议同步开源。
+
 ## 说明
 
 - 本项目为 AI 辅助开发的产物，如有问题请附上日志提 Issue。
