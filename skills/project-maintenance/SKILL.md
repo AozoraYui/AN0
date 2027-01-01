@@ -23,6 +23,7 @@ tools:
   - workspace_write
   - apply_patch
   - workspace_verify
+  - present_file
   - skill_read
   - todo_write
   - config_manage

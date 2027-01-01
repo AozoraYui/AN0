@@ -26,6 +26,9 @@ tools:
   - system_info
   - shell_exec
   - shell_session
+  - job_list
+  - job_output
+  - job_kill
 priority: 92
 audience: master
 ---

@@ -1,6 +1,7 @@
 pub mod approval;
 pub mod batch;
 pub mod context;
+pub mod context_window;
 pub mod engine;
 pub mod guards;
 pub mod intent;
@@ -15,6 +16,11 @@ pub use approval::{
 };
 pub use batch::{BatchToolCall, BatchToolOutcome, execute_tool_batch};
 pub use context::{CacheSafeContextInput, RuntimeContextTracker, beijing_minute_str};
+pub use context_window::{
+    AtomicToolStep, BalancedStepCompactor, CompactionReport, ContextWindowConfig, PruneReport,
+    TokenEstimator, ToolResultPruner, identify_atomic_tool_steps, is_context_overflow_error,
+    verify_tool_pairing_invariant,
+};
 pub use engine::{
     AUTO_FETCH_MAX_URLS, AgentEngine, AgentProgressSink, AgentRunInput, AgentRunOutput,
     AgentState, FINAL_REPLY_RESERVE_MS, MAX_TOOL_RESULT_CHARS, MAX_TOOLS_PER_ROUND,

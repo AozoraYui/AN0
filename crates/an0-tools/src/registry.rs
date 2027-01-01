@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use crate::config_manage::ConfigManageTool;
+use crate::deliverables::PresentFileTool;
+use crate::jobs::{JobKillTool, JobListTool, JobOutputTool};
 use crate::media_tools::{DrawImageTool, VisionRelayTool};
 use crate::memory_tools::{MemorySearchTool, UserProfileUpdateTool};
 use crate::net_tools::{WeatherTool, WebFetchTool, WebSearchTool};
@@ -30,6 +32,9 @@ pub const MOBILE_ADMIN_READ_ONLY_TOOLS: &[&str] = &[
     "workspace_search",
     "workspace_read",
     "skill_read",
+    "job_list",
+    "job_output",
+    "present_file",
 ];
 
 /// Delegated whitelist for mobile admin accounts.
@@ -48,6 +53,10 @@ pub const MOBILE_ADMIN_DELEGATED_TOOLS: &[&str] = &[
     "workspace_verify",
     "shell_exec",
     "shell_session",
+    "job_list",
+    "job_output",
+    "job_kill",
+    "present_file",
     "skill_read",
     "todo_write",
 ];
@@ -70,6 +79,10 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "workspace_verify",
     "shell_exec",
     "shell_session",
+    "job_list",
+    "job_output",
+    "job_kill",
+    "present_file",
     "memory_search",
     "user_profile_update",
     "draw_image",
@@ -97,6 +110,10 @@ pub const ALL_KNOWN_SKILL_TOOLS: &[&str] = &[
     "workspace_verify",
     "shell_exec",
     "shell_session",
+    "job_list",
+    "job_output",
+    "job_kill",
+    "present_file",
     "memory_search",
     "user_profile_update",
     "draw_image",
@@ -469,6 +486,10 @@ pub fn build_core_tool_registry() -> ToolRegistry {
     reg.register(Arc::new(WorkspaceVerifyTool));
     reg.register(Arc::new(ShellExecTool));
     reg.register(Arc::new(ShellSessionTool));
+    reg.register(Arc::new(JobListTool));
+    reg.register(Arc::new(JobOutputTool));
+    reg.register(Arc::new(JobKillTool));
+    reg.register(Arc::new(PresentFileTool));
     reg.register(Arc::new(MemorySearchTool));
     reg.register(Arc::new(UserProfileUpdateTool));
     reg.register(Arc::new(DrawImageTool));

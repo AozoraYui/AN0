@@ -1,11 +1,14 @@
 pub mod config_manage;
+pub mod deliverables;
 pub mod file_access;
+pub mod jobs;
 pub mod media_tools;
 pub mod memory_tools;
 pub mod net_tools;
 pub mod observed_state;
 pub mod protocol;
 pub mod registry;
+pub mod sandbox;
 pub mod shell;
 pub mod shell_safety;
 pub mod skills;
@@ -16,6 +19,10 @@ pub mod todo;
 pub mod workspace;
 
 pub use config_manage::ConfigManageTool;
+pub use deliverables::{
+    DeliverablesTracker, PresentFileTool, PresentedDeliverable, WorkspaceFileChange,
+    compute_line_delta,
+};
 pub use file_access::{
     PathCheckOptions, PathCheckResult, check_path_allowed, check_path_allowed_for_write,
     get_allowed_workspace_roots, is_path_within_root, is_sensitive_workspace_path,
@@ -45,6 +52,15 @@ pub use registry::{
     ALL_KNOWN_SKILL_TOOLS, CORE_TOOL_NAMES, MOBILE_ADMIN_DELEGATED_TOOLS,
     MOBILE_ADMIN_READ_ONLY_TOOLS, ToolRegistry, build_core_tool_registry,
     check_tool_authorization_scope, is_delegated_mobile_admin_tool, validate_args_against_schema,
+};
+pub use jobs::{
+    DEFAULT_JOB_RING_BUFFER_BYTES, JobKillTool, JobListTool, JobOutputTool, JobRegistry,
+    JobStatus, JobSummary, MAX_JOB_OUTPUT_WAIT_MS,
+};
+pub use sandbox::{
+    HostSandboxCapabilities, PreparedSandboxedCommand, SandboxBackend, SandboxFailureAttribution,
+    SandboxFailureKind, SandboxPolicy, build_sandboxed_bash_command, classify_sandbox_failure,
+    probe_host_sandbox_capabilities,
 };
 pub use shell::{
     ShellExecTool, ShellSessionTool, detect_shell_session_connection_state,

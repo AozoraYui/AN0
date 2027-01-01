@@ -18,7 +18,8 @@ use an0_protocol::{
     ProcessStepStatus,
 };
 use an0_tools::{
-    SkillCatalog, ToolContext, ToolError, ToolRegistry, ToolRisk, head_tail_truncate,
+    PresentedDeliverable, SkillCatalog, ToolContext, ToolError, ToolRegistry, ToolRisk,
+    WorkspaceFileChange, head_tail_truncate,
 };
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -27,6 +28,10 @@ use tracing::{debug, info};
 use crate::approval::{ApprovalMode, ApprovalRequester, evaluate_tool_approval};
 use crate::batch::{BatchToolCall, execute_tool_batch};
 use crate::context::RuntimeContextTracker;
+use crate::context_window::{
+    BalancedStepCompactor, ContextWindowConfig, TokenEstimator, ToolResultPruner,
+    is_context_overflow_error,
+};
 use crate::engine::{
     AgentProgressSink, FINAL_REPLY_RESERVE_MS, MAX_TOOL_RESULT_CHARS, TimeoutBudgetReader,
 };
@@ -84,6 +89,10 @@ pub struct NativeAgentRunOutput {
     pub llm_calls: usize,
     pub policy_profile: PolicyProfile,
     pub final_status: String,
+    /// End-of-turn workspace file changes tracked across `workspace_patch`/`workspace_write`/`apply_patch`.
+    pub workspace_changes: Vec<WorkspaceFileChange>,
+    /// Deliverables explicitly declared via `present_file`.
+    pub presented_deliverables: Vec<PresentedDeliverable>,
     /// Full message transcript (useful for replay assertions & debugging).
     pub final_messages: Vec<ChatTurn>,
 }
@@ -235,6 +244,15 @@ impl NativeAgentEngine {
         }
 
         let mut messages = input.initial_turns;
+        let frozen_prefix_len = messages.len();
+        let ctx_window_cfg = ContextWindowConfig {
+            soft_limit_tokens: f.agent_context_soft_limit_tokens,
+            keep_recent_steps: f.agent_prune_keep_recent_steps,
+            prune_tool_result_chars: f.agent_prune_tool_result_chars,
+            max_overflow_retries: 2,
+            compactor_model_group: f.agent_verifier_model_group.unwrap_or(ModelGroup::Flash),
+        };
+        let mut overflow_retries_used = 0usize;
         let mut ledger = OutcomeLedger::default();
         let mut observations: Vec<RoundObservation> = Vec::new();
         let mut seen_tool_calls: HashSet<String> = HashSet::new();
@@ -294,6 +312,49 @@ impl NativeAgentEngine {
                 hook(&mut messages, step);
             }
 
+            // Stage C.1: Pre-flight deterministic pruning + balanced compaction when over soft token budget.
+            let est_tokens = TokenEstimator::estimate_messages_tokens(&messages);
+            if est_tokens > ctx_window_cfg.soft_limit_tokens {
+                let prune_rep = ToolResultPruner::prune(
+                    &mut messages,
+                    frozen_prefix_len,
+                    ctx_window_cfg.keep_recent_steps,
+                    ctx_window_cfg.prune_tool_result_chars,
+                );
+                if prune_rep.pruned_count > 0 {
+                    info!(
+                        step,
+                        pruned = prune_rep.pruned_count,
+                        chars_saved = prune_rep.chars_saved,
+                        tokens_before = prune_rep.tokens_before,
+                        tokens_after = prune_rep.tokens_after,
+                        "Stage C.1 deterministic ToolResultPruner trimmed old tool results"
+                    );
+                }
+                if prune_rep.tokens_after > ctx_window_cfg.soft_limit_tokens {
+                    let cmp_rep = BalancedStepCompactor::compact(
+                        &mut messages,
+                        frozen_prefix_len,
+                        ctx_window_cfg.keep_recent_steps,
+                        ctx.llm.as_ref(),
+                        ctx_window_cfg.compactor_model_group,
+                        &format!("{}_s{step}", input.stage),
+                        ctx.cancel.clone(),
+                    )
+                    .await;
+                    if cmp_rep.compacted {
+                        info!(
+                            step,
+                            steps_compacted = cmp_rep.steps_compacted,
+                            used_llm = cmp_rep.used_llm_summary,
+                            tokens_before = cmp_rep.tokens_before,
+                            tokens_after = cmp_rep.tokens_after,
+                            "Stage C.1 BalancedStepCompactor compacted earlier atomic steps"
+                        );
+                    }
+                }
+            }
+
             let req_tools = if is_wrap_up_step {
                 Vec::new()
             } else {
@@ -302,26 +363,58 @@ impl NativeAgentEngine {
             let tool_choice = (!req_tools.is_empty()).then_some(ToolChoice::Auto);
             let parallel_tool_calls = (!req_tools.is_empty()).then_some(true);
 
-            let resp = ctx
-                .llm
-                .make_request(
-                    &messages,
-                    &LlmRequestOptions {
-                        request_type: LlmRequestType::Chat,
-                        model_group: input.model_group,
-                        max_tokens: input.max_tokens,
-                        stage: format!("{}_s{step}", input.stage),
-                        request_id: Some(ctx.request_id.clone()),
-                        suppress_error_details: input.suppress_error_details,
-                        stream_delta: input.stream_delta.clone(),
-                        tools: req_tools,
-                        tool_choice,
-                        parallel_tool_calls,
-                        cancel: ctx.cancel.clone(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
+            let resp = loop {
+                let req_opts = LlmRequestOptions {
+                    request_type: LlmRequestType::Chat,
+                    model_group: input.model_group,
+                    max_tokens: input.max_tokens,
+                    stage: format!("{}_s{step}", input.stage),
+                    request_id: Some(ctx.request_id.clone()),
+                    suppress_error_details: input.suppress_error_details,
+                    stream_delta: input.stream_delta.clone(),
+                    tools: req_tools.clone(),
+                    tool_choice: tool_choice.clone(),
+                    parallel_tool_calls,
+                    cancel: ctx.cancel.clone(),
+                    ..Default::default()
+                };
+                match ctx.llm.make_request(&messages, &req_opts).await {
+                    Ok(r) => break r,
+                    Err(err)
+                        if is_context_overflow_error(&err)
+                            && overflow_retries_used < ctx_window_cfg.max_overflow_retries =>
+                    {
+                        overflow_retries_used += 1;
+                        let prune_rep = ToolResultPruner::prune(
+                            &mut messages,
+                            frozen_prefix_len,
+                            ctx_window_cfg.keep_recent_steps.min(1),
+                            ctx_window_cfg.prune_tool_result_chars.min(1_500),
+                        );
+                        let cmp_rep = BalancedStepCompactor::compact(
+                            &mut messages,
+                            frozen_prefix_len,
+                            ctx_window_cfg.keep_recent_steps.min(1),
+                            ctx.llm.as_ref(),
+                            ctx_window_cfg.compactor_model_group,
+                            &format!("{}_s{step}_overflow{overflow_retries_used}", input.stage),
+                            ctx.cancel.clone(),
+                        )
+                        .await;
+                        if prune_rep.pruned_count == 0 && !cmp_rep.compacted {
+                            return Err(err);
+                        }
+                        info!(
+                            step,
+                            attempt = overflow_retries_used,
+                            pruned = prune_rep.pruned_count,
+                            compacted_steps = cmp_rep.steps_compacted,
+                            "Stage C.1 context overflow self-healing succeeded; retrying step transparently"
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
             llm_calls += 1;
 
             let assistant_text = resp.data.clone();
@@ -981,6 +1074,45 @@ impl NativeAgentEngine {
         let pending_mandatory_verification =
             find_pending_workspace_verification(&observations, &seen_tool_calls).is_some();
 
+        // Stage C.4: Emit end-of-turn workspace changes & deliverables summary step if any files changed/presented.
+        let workspace_changes = ctx.deliverables.changes();
+        let presented_deliverables = ctx.deliverables.presented();
+        if let Some(deliv_summary) = ctx.deliverables.format_summary() {
+            let mut entries: Vec<ProcessStepEntry> = workspace_changes
+                .iter()
+                .map(|c| ProcessStepEntry {
+                    label: Some(format!("{} (+{} -{})", c.kind, c.added_lines, c.deleted_lines)),
+                    content: c.path.clone(),
+                    mono: true,
+                })
+                .collect();
+            for d in &presented_deliverables {
+                entries.push(ProcessStepEntry {
+                    label: Some(format!("交付物 · {}", d.title)),
+                    content: if d.description.is_empty() {
+                        format!("{} ({} B)", d.path, d.size_bytes)
+                    } else {
+                        format!("{} ({} B) — {}", d.path, d.size_bytes, d.description)
+                    },
+                    mono: false,
+                });
+            }
+            Self::emit(
+                &input.progress,
+                mk_step(
+                    "native_workspace_changes",
+                    ProcessStepKind::Observer,
+                    ProcessStepStatus::Completed,
+                    Some(steps_executed as u32),
+                    None,
+                    "本轮工作区改动与交付物汇总",
+                    Some(deliv_summary),
+                    entries,
+                    None,
+                ),
+            );
+        }
+
         Ok(NativeAgentRunOutput {
             final_text,
             last_response,
@@ -996,6 +1128,8 @@ impl NativeAgentEngine {
             llm_calls,
             policy_profile: policy,
             final_status,
+            workspace_changes,
+            presented_deliverables,
             final_messages: messages,
         })
     }

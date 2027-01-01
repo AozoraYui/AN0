@@ -404,6 +404,9 @@ async fn run_fixture(path: &Path) {
         spill_store: None,
         todo_state: an0_tools::TodoState::new(),
         todo_step_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        job_registry: Arc::new(an0_tools::JobRegistry::default()),
+        sandbox_mode_override: None,
+        deliverables: an0_tools::DeliverablesTracker::new(),
         mobile_images: Vec::new(),
         extra_inline_images: Vec::new(),
         model_group: ModelGroup::Flash,
@@ -603,4 +606,235 @@ async fn keyless_session_replay_all_fixtures() {
     for path in entries {
         run_fixture(&path).await;
     }
+}
+
+#[tokio::test]
+async fn stage_c_context_overflow_self_healing_retries_step_transparently() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct OverflowOnceLlm {
+        chat_calls: AtomicUsize,
+        compact_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmBackend for OverflowOnceLlm {
+        async fn make_request(
+            &self,
+            turns: &[ChatTurn],
+            opts: &LlmRequestOptions,
+        ) -> Result<LlmResponse, LlmError> {
+            if opts.stage.contains("_compact") {
+                self.compact_calls.fetch_add(1, Ordering::AcqRel);
+                return Ok(LlmResponse {
+                    data: "前序步骤已读取大文件并完成初步定位。".into(),
+                    model_id: "flash-compactor".into(),
+                    provider_id: "mock".into(),
+                    finish_reason: Some("stop".into()),
+                    ..Default::default()
+                });
+            }
+            let n = self.chat_calls.fetch_add(1, Ordering::AcqRel) + 1;
+            match n {
+                1..=3 => Ok(LlmResponse {
+                    data: String::new(),
+                    model_id: "pro-mock".into(),
+                    provider_id: "mock".into(),
+                    finish_reason: Some("tool_calls".into()),
+                    tool_calls: vec![ToolCallBlock {
+                        id: format!("call_ov_{n}"),
+                        name: "workspace_read".into(),
+                        arguments_json: r#"{"path":"big.txt"}"#.into(),
+                        provider_extra: None,
+                    }],
+                    ..Default::default()
+                }),
+                4 => Err(LlmError::RequestFailed(
+                    "HTTP 400: context_length_exceeded: prompt is too long".into(),
+                )),
+                _ => {
+                    // Verify tool-pairing invariant holds after self-healing compaction!
+                    an0_agent::verify_tool_pairing_invariant(turns).unwrap();
+                    Ok(LlmResponse {
+                        data: "上下文溢出后已自动剪枝并平衡压缩，顺利完成最终回复。".into(),
+                        model_id: "pro-mock".into(),
+                        provider_id: "mock".into(),
+                        finish_reason: Some("stop".into()),
+                        ..Default::default()
+                    })
+                }
+            }
+        }
+
+        async fn quick_intent_request(
+            &self,
+            _turns: &[ChatTurn],
+            _opts: &QuickIntentOptions,
+            _validator: Option<&(dyn Fn(&LlmResponse) -> bool + Send + Sync)>,
+        ) -> Result<Option<LlmResponse>, LlmError> {
+            Ok(None)
+        }
+        fn has_intent_models(&self) -> bool {
+            false
+        }
+        fn has_multimodal_intent_model(&self) -> bool {
+            false
+        }
+        fn model_pool_view(&self) -> ModelPoolView {
+            ModelPoolView {
+                default_group: ModelGroup::Pro,
+                available_chat: vec![ModelGroup::Flash, ModelGroup::Pro],
+                available_draw: Vec::new(),
+                supports_gif_output: BTreeMap::new(),
+            }
+        }
+        fn model_group_status_snapshot(&self) -> Value {
+            Value::Null
+        }
+        fn list_model_test_targets(&self) -> Vec<ModelTestTarget> {
+            Vec::new()
+        }
+        async fn test_model(
+            &self,
+            _: &str,
+            _: Option<LlmRequestType>,
+            _: Option<&str>,
+            _: Option<u64>,
+            _: CancellationToken,
+            _: bool,
+        ) -> ModelTestOutcome {
+            unreachable!()
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut paths = RuntimePaths::from_root(tmp.path());
+    paths.config_template_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("config_template");
+    fs::create_dir_all(&paths.config_dir).unwrap();
+    fs::create_dir_all(&paths.workspace_dir).unwrap();
+    fs::write(
+        paths.workspace_dir.join("big.txt"),
+        format!("HEAD_INFO\n{}\nTAIL_INFO\n", "line_payload_0123456789\n".repeat(220)),
+    )
+    .unwrap();
+    fs::write(
+        paths.config_file("models_config.yaml"),
+        r#"
+providers:
+  - id: p1
+    name: Mock
+    base_url: "http://127.0.0.1:1/v1"
+    api_key: "sk-test"
+models:
+  - id: pro-mock
+    provider: p1
+  - id: flash-compactor
+    provider: p1
+model_groups:
+  flash:
+    chat_models: [flash-compactor]
+  pro:
+    chat_models: [pro-mock]
+---
+enable_shell_exec: true
+"#,
+    )
+    .unwrap();
+
+    let config = Arc::new(ConfigStore::load(paths.clone()).unwrap());
+    let db = Arc::new(An0Db::open(paths.data_dir.join("an0.db")).unwrap());
+    let llm = Arc::new(OverflowOnceLlm {
+        chat_calls: AtomicUsize::new(0),
+        compact_calls: AtomicUsize::new(0),
+    });
+    let browser_pool = Arc::new(LocalBrowserPool::new(LocalBrowserConfig::default()));
+    let ctx = ToolContext {
+        paths: paths.clone(),
+        config,
+        db,
+        event_bus: None,
+        llm: llm.clone(),
+        vector: None,
+        web_fetcher: Arc::new(WebFetchClient::new(browser_pool)),
+        web_search: Arc::new(WebSearchClient::new()),
+        image_deliverer: None,
+        last_resolved_paths: Arc::new(DashMap::new()),
+        platform: "mobile_client".into(),
+        channel_mask: ChannelMask::MOBILE,
+        user_id: "admin_ov".into(),
+        group_id: None,
+        is_master: true,
+        mobile_admin: true,
+        content_safety_admin: true,
+        enforce_tool_scope: false,
+        authorized_tool_names: HashSet::new(),
+        authorized_master_tool_names: HashSet::new(),
+        user_message: "读取 big.txt 并总结".into(),
+        original_user_message: "读取 big.txt 并总结".into(),
+        request_id: "req_ov_1".into(),
+        stage: "native_ov".into(),
+        agent_task_id: String::new(),
+        confirmed_pending_action: false,
+        skip_directory_safety: false,
+        approved_private_origins: Vec::new(),
+        allow_private_network: false,
+        allowed_workspace_roots: vec![paths.workspace_dir.clone()],
+        allowed_read_only_roots: Vec::new(),
+        observed_state: Arc::new(an0_tools::ObservedStateGate::new()),
+        spill_store: None,
+        todo_state: an0_tools::TodoState::new(),
+        todo_step_counter: Arc::new(AtomicUsize::new(0)),
+        job_registry: Arc::new(an0_tools::JobRegistry::default()),
+        sandbox_mode_override: None,
+        deliverables: an0_tools::DeliverablesTracker::new(),
+        mobile_images: Vec::new(),
+        extra_inline_images: Vec::new(),
+        model_group: ModelGroup::Pro,
+        draw_model_group: None,
+        allowed_model_groups: None,
+        allowed_draw_model_groups: None,
+        max_generated_image_bytes: 16 * 1024 * 1024,
+        cancel: CancellationToken::new(),
+    };
+
+    let mut tracker = RuntimeContextTracker::new();
+    let initial_turns = tracker.build_initial_turns(CacheSafeContextInput {
+        static_system_prompt: "Static prompt".into(),
+        user_prompt: "读取 big.txt 并总结".into(),
+        ..Default::default()
+    });
+
+    let engine = NativeAgentEngine::new(
+        Arc::new(build_core_tool_registry()),
+        Arc::new(SkillCatalog::new(paths.skills_dir.clone())),
+    );
+    let out = engine
+        .run(NativeAgentRunInput {
+            initial_turns,
+            user_prompt: "读取 big.txt 并总结".into(),
+            has_images: false,
+            allow_draw: false,
+            model_group: ModelGroup::Pro,
+            max_tokens: 2048,
+            approval_mode: ApprovalMode::Auto,
+            interactive_approval: false,
+            tool_context: ctx,
+            approver: None,
+            progress: None,
+            timeout_budget: None,
+            stream_delta: None,
+            policy_override: Some(PolicyProfile::AdminDirect),
+            context_budget_hook: None,
+            stage: "native_ov".into(),
+            suppress_error_details: false,
+        })
+        .await
+        .unwrap();
+
+    assert!(out.final_text.contains("自动剪枝并平衡压缩"));
+    assert_eq!(llm.compact_calls.load(Ordering::Acquire), 1);
+    assert_eq!(llm.chat_calls.load(Ordering::Acquire), 5);
+    an0_agent::verify_tool_pairing_invariant(&out.final_messages).unwrap();
 }

@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use an0_config::ShellSandboxMode;
 use an0_storage::PendingActionRow;
 use async_trait::async_trait;
 use chrono::Utc;
@@ -16,6 +17,7 @@ use uuid::Uuid;
 
 use crate::file_access::normalize_lexically;
 use crate::protocol::{Tool, ToolContext, ToolError, ToolPermission, ToolRawResult, ToolRisk};
+use crate::sandbox::{SandboxPolicy, build_sandboxed_bash_command, classify_sandbox_failure};
 use crate::shell_safety::{
     classify_shell_command_risk, resolve_shell_working_directory, validate_shell_directory_safety,
 };
@@ -155,13 +157,15 @@ impl Tool for ShellExecTool {
             "type": "function",
             "function": {
                 "name": "shell_exec",
-                "description": "在服务器执行一条 bash 命令（独立进程组），支持 cwd、timeout_ms 和输出分页。",
+                "description": "在服务器执行一条 bash 命令（独立进程组 + OS 沙箱），支持 cwd、timeout_ms、run_in_background、detach_on_timeout 和输出分页。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "command": { "type": "string", "description": "要执行的 Shell 命令" },
                         "cwd": { "type": "string", "description": "可选，工作目录" },
                         "timeout_ms": { "type": "integer", "description": "可选，超时毫秒数" },
+                        "run_in_background": { "type": "boolean", "description": "可选，是否立即以后台受管 Job 启动并返回 job_id，默认 false" },
+                        "detach_on_timeout": { "type": "boolean", "description": "可选，前台超时后是否自动转为后台受管 Job 而非强杀，默认跟随配置" },
                         "offset_chars": { "type": "integer", "description": "可选，输出分页起始字符偏移，默认 0" },
                         "max_output_chars": { "type": "integer", "description": "可选，单次返回最大字符数" }
                     },
@@ -260,41 +264,168 @@ impl Tool for ShellExecTool {
             .map(|n| n as usize)
             .unwrap_or(0);
         let max_buffer = feat.shell_exec_max_buffer.clamp(65_536, 32 * 1024 * 1024);
+        let run_in_background = args
+            .get("run_in_background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let detach_on_timeout = args
+            .get("detach_on_timeout")
+            .and_then(Value::as_bool)
+            .unwrap_or(feat.shell_detach_on_timeout);
 
-        let mut child = Command::new("/bin/bash")
-            .arg("-c")
-            .arg(&command)
-            .current_dir(&resolved_dir.directory)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
+        // Resolve effective OS sandbox mode:
+        // - Explicit `ctx.sandbox_mode_override` takes precedence (e.g., ReadOnly for triage/explore,
+        //   or DangerFullAccess for explicit full_access / approved privilege escalation).
+        // - High-risk commands explicitly confirmed by the admin bypass WorkspaceWrite restriction
+        //   (e.g., `systemctl restart`, `dnf`).
+        let effective_sandbox_mode = ctx.sandbox_mode_override.unwrap_or_else(|| {
+            if risk == ToolRisk::High && ctx.confirmed_pending_action {
+                ShellSandboxMode::DangerFullAccess
+            } else {
+                feat.shell_sandbox_mode
+            }
+        });
+        let mut writable_roots = vec![PathBuf::from("/tmp")];
+        writable_roots.push(ctx.paths.data_dir.clone());
+        for extra in &ctx.allowed_workspace_roots {
+            writable_roots.push(extra.clone());
+        }
+        let sandbox_policy = SandboxPolicy {
+            mode: effective_sandbox_mode,
+            workspace_root: ctx.paths.workspace_dir.clone(),
+            additional_writable_roots: writable_roots,
+            allow_unsandboxed_fallback: feat.sandbox_allow_unsandboxed_fallback,
+        };
+
+        let mut prepared = match build_sandboxed_bash_command(
+            &command,
+            &resolved_dir.directory,
+            &sandbox_policy,
+        ) {
+            Ok(p) => p,
+            Err(attr) => {
+                return Ok(ToolRawResult::Json(json!({
+                    "ok": false,
+                    "success": false,
+                    "command": command,
+                    "cwd": resolved_dir.directory.to_string_lossy(),
+                    "code": attr.code,
+                    "sandboxFailure": attr,
+                    "error": attr.message,
+                    "recoverable": false
+                })));
+            }
+        };
+        if let Some(ref note) = prepared.fallback_audit_note {
+            tracing::warn!(%note, command = %command, "sandbox fallback audit");
+        }
+        let sandbox_backend = prepared.backend;
+        let sandbox_mode = prepared.mode;
+
+        let mut child = prepared
+            .command
             .spawn()
             .map_err(|e| ToolError::Failed(format!("启动 bash 失败: {e}")))?;
+
+        let spill_store = ctx.effective_spill_store();
+        let spill_scope = ctx.spill_scope_key();
+
+        // Background mode: immediately hand off child to JobRegistry and return job_id.
+        if run_in_background {
+            let summary = ctx.job_registry.register_child(
+                "shell",
+                ctx.user_id.clone(),
+                command.clone(),
+                resolved_dir.directory.clone(),
+                child,
+                Vec::new(),
+                Some(spill_store),
+                spill_scope,
+            );
+            return Ok(ToolRawResult::Json(json!({
+                "ok": true,
+                "success": true,
+                "background": true,
+                "detached": true,
+                "job_id": summary.job_id,
+                "status": summary.status.as_str(),
+                "command": command,
+                "cwd": resolved_dir.directory.to_string_lossy(),
+                "sandbox": {
+                    "backend": sandbox_backend.as_str(),
+                    "mode": sandbox_mode.as_str()
+                },
+                "summary": format!("命令已转入后台运行（job_id={}），可用 job_output 查看日志或 job_kill 终止。", summary.job_id),
+                "next_hints": [
+                    format!("调用 job_output({{\"job_id\":\"{}\",\"offset_bytes\":0,\"wait_ms\":3000}}) 查看增量输出", summary.job_id)
+                ]
+            })));
+        }
 
         let pid = child.id().map(|id| id as i32);
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
+        let shared_stdout: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let shared_stderr: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let detach_tx_slot: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>> =
+            Arc::new(Mutex::new(None));
 
-        let read_bounded = |pipe: Option<tokio::process::ChildStdout>, limit: usize| async move {
-            let mut buf = Vec::new();
-            if let Some(p) = pipe {
-                let mut reader = p.take(limit as u64);
-                let _ = reader.read_to_end(&mut buf).await;
+        let out_buf_ref = Arc::clone(&shared_stdout);
+        let out_tx_slot = Arc::clone(&detach_tx_slot);
+        let out_handle = tokio::spawn(async move {
+            if let Some(mut p) = stdout_pipe {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match p.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let tx_opt = out_tx_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(tx) = tx_opt {
+                                let _ = tx.send(chunk[..n].to_vec());
+                            } else {
+                                let mut guard =
+                                    out_buf_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                let rem = max_buffer.saturating_sub(guard.len());
+                                if rem > 0 {
+                                    guard.extend_from_slice(&chunk[..n.min(rem)]);
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            buf
-        };
-        let read_bounded_err = |pipe: Option<tokio::process::ChildStderr>, limit: usize| async move {
-            let mut buf = Vec::new();
-            if let Some(p) = pipe {
-                let mut reader = p.take(limit as u64);
-                let _ = reader.read_to_end(&mut buf).await;
+        });
+        let err_buf_ref = Arc::clone(&shared_stderr);
+        let err_tx_slot = Arc::clone(&detach_tx_slot);
+        let err_handle = tokio::spawn(async move {
+            if let Some(mut p) = stderr_pipe {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match p.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let tx_opt = err_tx_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(tx) = tx_opt {
+                                let _ = tx.send(chunk[..n].to_vec());
+                            } else {
+                                let mut guard =
+                                    err_buf_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                let rem = max_buffer.saturating_sub(guard.len());
+                                if rem > 0 {
+                                    guard.extend_from_slice(&chunk[..n.min(rem)]);
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            buf
-        };
-
-        let out_handle = tokio::spawn(read_bounded(stdout_pipe, max_buffer));
-        let err_handle = tokio::spawn(read_bounded_err(stderr_pipe, max_buffer));
+        });
 
         let kill_group = |pid_opt: Option<i32>| {
             if let Some(p) = pid_opt
@@ -322,6 +453,61 @@ impl Tool for ShellExecTool {
                         return Err(ToolError::Failed(format!("等待命令退出失败: {e}")));
                     }
                     Err(_) => {
+                        if detach_on_timeout {
+                            // Auto-detach long-running command into managed background Job instead of killing it,
+                            // switching reader tasks over to live channel forwarding so zero trailing bytes are lost.
+                            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                            *detach_tx_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+                            let mut initial = shared_stdout.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            let err_init = shared_stderr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            if !err_init.is_empty() {
+                                if !initial.is_empty() {
+                                    initial.push(b'\n');
+                                }
+                                initial.extend_from_slice(&err_init);
+                            }
+                            let tail_preview = sanitize_terminal_output(&String::from_utf8_lossy(&initial));
+                            let tail_snippet: String = tail_preview
+                                .chars()
+                                .rev()
+                                .take(2_000)
+                                .collect::<String>()
+                                .chars()
+                                .rev()
+                                .collect();
+                            let summary = ctx.job_registry.register_detached_child(
+                                "shell",
+                                ctx.user_id.clone(),
+                                command.clone(),
+                                resolved_dir.directory.clone(),
+                                child,
+                                initial,
+                                rx,
+                                Some(spill_store),
+                                spill_scope,
+                            );
+                            return Ok(ToolRawResult::Json(json!({
+                                "ok": true,
+                                "success": true,
+                                "partial": true,
+                                "detached": true,
+                                "background": true,
+                                "timedOut": false,
+                                "job_id": summary.job_id,
+                                "status": summary.status.as_str(),
+                                "command": command,
+                                "cwd": resolved_dir.directory.to_string_lossy(),
+                                "sandbox": {
+                                    "backend": sandbox_backend.as_str(),
+                                    "mode": sandbox_mode.as_str()
+                                },
+                                "tailOutput": tail_snippet,
+                                "summary": format!("前台等待 {}ms 未结束，已自动转为后台受管作业（job_id={}）继续运行。", timeout_ms, summary.job_id),
+                                "next_hints": [
+                                    format!("调用 job_output({{\"job_id\":\"{}\",\"offset_bytes\":0,\"wait_ms\":5000}}) 查看后续输出，或调用 job_kill 终止", summary.job_id)
+                                ]
+                            })));
+                        }
                         timed_out = true;
                         kill_group(pid);
                         let _ = child.kill().await;
@@ -332,16 +518,10 @@ impl Tool for ShellExecTool {
             }
         };
 
-        let stdout_bytes = tokio::time::timeout(Duration::from_secs(2), out_handle)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        let stderr_bytes = tokio::time::timeout(Duration::from_secs(2), err_handle)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
+        let _ = tokio::time::timeout(Duration::from_secs(2), out_handle).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), err_handle).await;
+        let stdout_bytes = shared_stdout.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let stderr_bytes = shared_stderr.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
         let stdout_clean = sanitize_terminal_output(&String::from_utf8_lossy(&stdout_bytes));
         let stderr_clean = sanitize_terminal_output(&String::from_utf8_lossy(&stderr_bytes));
@@ -349,8 +529,6 @@ impl Tool for ShellExecTool {
             .agent_spill_inline_chars
             .min(max_output_chars)
             .max(1000);
-        let spill_store = ctx.effective_spill_store();
-        let spill_scope = ctx.spill_scope_key();
 
         let (stdout_page, start_c, end_c, stdout_more, stdout_spill) = if offset_chars > 0 {
             let (s, sc, ec, more) = paginate_chars(&stdout_clean, offset_chars, max_output_chars);
@@ -383,12 +561,21 @@ impl Tool for ShellExecTool {
         let exit_code = exit_status.and_then(|s| s.code());
         let ok = !timed_out && exit_code == Some(0);
         let has_more = stdout_more || stderr_more;
+        let sandbox_failure = classify_sandbox_failure(
+            sandbox_backend,
+            sandbox_mode,
+            exit_code,
+            &stderr_clean,
+        );
         let mut next_hints: Vec<String> = Vec::new();
         if let Some(ref sp) = stdout_spill {
             next_hints.push(sp.retrieval_hint.clone());
         }
         if let Some(ref sp) = stderr_spill {
             next_hints.push(sp.retrieval_hint.clone());
+        }
+        if let Some(ref sf) = sandbox_failure {
+            next_hints.push(sf.message.clone());
         }
 
         Ok(ToolRawResult::Json(json!({
@@ -402,6 +589,11 @@ impl Tool for ShellExecTool {
             "code": exit_code,
             "exitCode": exit_code,
             "timedOut": timed_out,
+            "sandbox": {
+                "backend": sandbox_backend.as_str(),
+                "mode": sandbox_mode.as_str()
+            },
+            "sandboxFailure": sandbox_failure,
             "stdout": stdout_page,
             "stderr": stderr_page,
             "totalChars": stdout_clean.chars().count(),

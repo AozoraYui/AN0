@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use uuid::Uuid;
 
+use crate::deliverables::compute_line_delta;
 use crate::file_access::{
     PathCheckOptions, check_path_allowed, check_path_allowed_for_write,
     is_sensitive_workspace_path, remember_resolved_path, resolve_path_input,
@@ -1270,6 +1271,7 @@ impl Tool for WorkspacePatchTool {
         let old_owned = old_text.to_string();
         let new_owned = new_text.to_string();
         let observed_gate = std::sync::Arc::clone(&ctx.observed_state);
+        let deliverables = ctx.deliverables.clone();
 
         let out = tokio::task::spawn_blocking(move || -> Value {
             let meta = match fs::metadata(&real_path) {
@@ -1350,6 +1352,14 @@ impl Tool for WorkspacePatchTool {
             }
             // Refresh ObservedStateGate so consecutive patches in the same session succeed
             let _ = observed_gate.record_from_disk(&real_path);
+            let (added_lines, deleted_lines) = compute_line_delta(&original, &updated);
+            deliverables.record_change(
+                real_path.to_string_lossy().to_string(),
+                "modified",
+                added_lines,
+                deleted_lines,
+                "workspace_patch",
+            );
 
             let replaced = if replace_all { match_count } else { 1 };
             json!({
@@ -1485,9 +1495,15 @@ impl Tool for WorkspaceWriteTool {
 
         let content_owned = content.to_string();
         let observed_gate = std::sync::Arc::clone(&ctx.observed_state);
+        let deliverables = ctx.deliverables.clone();
         remember_resolved_path(ctx, &real_path);
 
         let out = tokio::task::spawn_blocking(move || -> Value {
+            let prev_text = if existed {
+                fs::read_to_string(&real_path).unwrap_or_default()
+            } else {
+                String::new()
+            };
             let mode = if existed {
                 fs::metadata(&real_path)
                     .map(|m| m.permissions().mode())
@@ -1503,6 +1519,14 @@ impl Tool for WorkspaceWriteTool {
                 });
             }
             let _ = observed_gate.record_from_disk(&real_path);
+            let (added_lines, deleted_lines) = compute_line_delta(&prev_text, &content_owned);
+            deliverables.record_change(
+                real_path.to_string_lossy().to_string(),
+                if existed { "modified" } else { "added" },
+                added_lines,
+                deleted_lines,
+                "workspace_write",
+            );
             let action_label = if existed { "覆写" } else { "创建" };
             json!({
                 "ok": true,
@@ -1930,6 +1954,7 @@ impl Tool for ApplyPatchTool {
 
         // Phase 2: Commit all validated changes
         let observed_gate = std::sync::Arc::clone(&ctx.observed_state);
+        let deliverables = ctx.deliverables.clone();
         let changed_files = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, String> {
             let mut results = Vec::with_capacity(commits.len());
             for commit in commits {
@@ -1940,21 +1965,48 @@ impl Tool for ApplyPatchTool {
                         mode,
                         kind,
                     } => {
+                        let prev_text = if kind == "updated" {
+                            fs::read_to_string(&real_path).unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        let next_text = String::from_utf8_lossy(&bytes).into_owned();
                         atomic_write_and_readback(&real_path, &bytes, mode)?;
                         let _ = observed_gate.record_from_disk(&real_path);
+                        let (added_lines, deleted_lines) = compute_line_delta(&prev_text, &next_text);
+                        deliverables.record_change(
+                            real_path.to_string_lossy().to_string(),
+                            if kind == "added" { "added" } else { "modified" },
+                            added_lines,
+                            deleted_lines,
+                            "apply_patch",
+                        );
                         results.push(json!({
                             "path": real_path.to_string_lossy(),
                             "action": kind,
-                            "bytesWritten": bytes.len()
+                            "bytesWritten": bytes.len(),
+                            "addedLines": added_lines,
+                            "deletedLines": deleted_lines
                         }));
                     }
                     PlannedCommit::Delete { real_path } => {
+                        let prev_lines = fs::read_to_string(&real_path)
+                            .map(|s| s.lines().count())
+                            .unwrap_or(0);
                         fs::remove_file(&real_path)
                             .map_err(|e| format!("删除 {} 失败: {e}", real_path.display()))?;
                         observed_gate.record_absent(real_path.clone());
+                        deliverables.record_change(
+                            real_path.to_string_lossy().to_string(),
+                            "deleted",
+                            0,
+                            prev_lines,
+                            "apply_patch",
+                        );
                         results.push(json!({
                             "path": real_path.to_string_lossy(),
-                            "action": "deleted"
+                            "action": "deleted",
+                            "deletedLines": prev_lines
                         }));
                     }
                 }

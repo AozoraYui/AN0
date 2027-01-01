@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use an0_config::{ConfigStore, ModelGroup, RuntimePaths};
+use an0_config::{ConfigStore, ModelGroup, RuntimePaths, ShellSandboxMode};
 use an0_llm::{InlineImage, LlmBackend};
 use an0_net::{WebFetchClient, WebSearchClient};
 use an0_storage::{An0Db, SystemEventBus};
@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+use crate::deliverables::DeliverablesTracker;
+use crate::jobs::JobRegistry;
 use crate::observed_state::ObservedStateGate;
 use crate::spill::SpillStore;
 use crate::todo::TodoState;
@@ -581,6 +583,13 @@ pub struct ToolContext {
     pub todo_state: TodoState,
     /// Current step counter (used by `todo_write` stale-reminder tracking).
     pub todo_step_counter: Arc<AtomicUsize>,
+    /// Managed background job registry (server-wide or test-scoped).
+    pub job_registry: Arc<JobRegistry>,
+    /// Optional per-turn OS sandbox mode override (e.g., `ReadOnly` for triage/subagent or
+    /// `DangerFullAccess` for explicit full-access mode).
+    pub sandbox_mode_override: Option<ShellSandboxMode>,
+    /// Per-turn tracker recording workspace file modifications and `present_file` deliverables.
+    pub deliverables: DeliverablesTracker,
 
     // Image / draw context
     pub mobile_images: Vec<MobileReferenceImage>,

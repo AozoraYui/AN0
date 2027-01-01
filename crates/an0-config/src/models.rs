@@ -159,6 +159,35 @@ impl AgentEngineMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellSandboxMode {
+    ReadOnly,
+    #[default]
+    WorkspaceWrite,
+    DangerFullAccess,
+}
+
+impl ShellSandboxMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read_only" | "readonly" | "ro" => Self::ReadOnly,
+            "danger_full_access" | "full_access" | "full" | "unrestricted" => {
+                Self::DangerFullAccess
+            }
+            _ => Self::WorkspaceWrite,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::WorkspaceWrite => "workspace_write",
+            Self::DangerFullAccess => "danger_full_access",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelGroupEntry {
     pub chat_models: Vec<String>,
@@ -395,6 +424,12 @@ pub struct RuntimeFeatureConfig {
     pub agent_engine_mode: AgentEngineMode,
     pub agent_admin_unrestricted_readonly: bool,
     pub agent_cache_safe_prompt: bool,
+    pub agent_context_soft_limit_tokens: usize,
+    pub agent_prune_keep_recent_steps: usize,
+    pub agent_prune_tool_result_chars: usize,
+    pub shell_detach_on_timeout: bool,
+    pub shell_sandbox_mode: ShellSandboxMode,
+    pub sandbox_allow_unsandboxed_fallback: bool,
     pub shell_session_name: String,
     pub shell_session_capture_lines: usize,
     pub shell_session_max_output_chars: usize,
@@ -478,6 +513,12 @@ impl Default for RuntimeFeatureConfig {
             agent_engine_mode: AgentEngineMode::Auto,
             agent_admin_unrestricted_readonly: true,
             agent_cache_safe_prompt: true,
+            agent_context_soft_limit_tokens: 64_000,
+            agent_prune_keep_recent_steps: 2,
+            agent_prune_tool_result_chars: 3_000,
+            shell_detach_on_timeout: true,
+            shell_sandbox_mode: ShellSandboxMode::WorkspaceWrite,
+            sandbox_allow_unsandboxed_fallback: false,
             shell_session_name: "ai-shell".to_string(),
             shell_session_capture_lines: 200,
             shell_session_max_output_chars: 24_000,
@@ -1074,6 +1115,42 @@ pub fn parse_models_config_yaml(yaml_content: &str) -> Result<ModelsDocumentBund
             map_get(fdoc, "AGENT_CACHE_SAFE_PROMPT")
                 .or_else(|| map_get(fdoc, "agent_cache_safe_prompt")),
             true,
+        );
+        features.agent_context_soft_limit_tokens = parse_clamped_i64(
+            map_get(fdoc, "AGENT_CONTEXT_SOFT_LIMIT_TOKENS")
+                .or_else(|| map_get(fdoc, "agent_context_soft_limit_tokens")),
+            64_000,
+            4_000,
+            512_000,
+        ) as usize;
+        features.agent_prune_keep_recent_steps = parse_clamped_i64(
+            map_get(fdoc, "AGENT_PRUNE_KEEP_RECENT_STEPS")
+                .or_else(|| map_get(fdoc, "agent_prune_keep_recent_steps")),
+            2,
+            1,
+            16,
+        ) as usize;
+        features.agent_prune_tool_result_chars = parse_clamped_i64(
+            map_get(fdoc, "AGENT_PRUNE_TOOL_RESULT_CHARS")
+                .or_else(|| map_get(fdoc, "agent_prune_tool_result_chars")),
+            3_000,
+            500,
+            64_000,
+        ) as usize;
+        features.shell_detach_on_timeout = parse_bool(
+            map_get(fdoc, "SHELL_DETACH_ON_TIMEOUT")
+                .or_else(|| map_get(fdoc, "shell_detach_on_timeout")),
+            true,
+        );
+        if let Some(raw_sb) = parse_string(
+            map_get(fdoc, "SHELL_SANDBOX_MODE").or_else(|| map_get(fdoc, "shell_sandbox_mode")),
+        ) {
+            features.shell_sandbox_mode = ShellSandboxMode::parse(&raw_sb);
+        }
+        features.sandbox_allow_unsandboxed_fallback = parse_bool(
+            map_get(fdoc, "SANDBOX_ALLOW_UNSANDBOXED_FALLBACK")
+                .or_else(|| map_get(fdoc, "sandbox_allow_unsandboxed_fallback")),
+            false,
         );
 
         if let Some(name) = parse_string(map_get(fdoc, "SHELL_SESSION_NAME")) {

@@ -20,8 +20,8 @@ pub use models::{
     AgentEngineMode, BoundedLimit, EmbeddingConfig, EmbeddingProviderKind,
     LocalOnnxEmbeddingConfig, ModelDefinition, ModelGroup, ModelGroupEntry, ModelGroupsConfig,
     ModelsDocumentBundle, ProviderConfig, RemoteApiEmbeddingConfig, RuntimeFeatureConfig,
-    SearchProviderConfig, SearchProviderMode, VectorMemoryConfig, VisionRelayConfig,
-    parse_models_config_yaml,
+    SearchProviderConfig, SearchProviderMode, ShellSandboxMode, VectorMemoryConfig,
+    VisionRelayConfig, parse_models_config_yaml,
 };
 pub use paths::RuntimePaths;
 pub use store::{AppConfig, ConfigError, ConfigStore};

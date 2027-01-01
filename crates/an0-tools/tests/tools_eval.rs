@@ -191,6 +191,9 @@ shell_exec_max_timeout_ms: 5000
         spill_store: None,
         todo_state: an0_tools::TodoState::new(),
         todo_step_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        job_registry: Arc::new(an0_tools::JobRegistry::default()),
+        sandbox_mode_override: None,
+        deliverables: an0_tools::DeliverablesTracker::new(),
         mobile_images: Vec::new(),
         extra_inline_images: Vec::new(),
         model_group: ModelGroup::Flash,
@@ -207,8 +210,8 @@ shell_exec_max_timeout_ms: 5000
 async fn redline_1_tool_scope_and_mobile_admin_delegation_enforced() {
     let (_dir, mut ctx) = make_test_env("ok");
     let reg = build_core_tool_registry();
-    assert_eq!(reg.tool_names().len(), 22);
-    assert_eq!(MOBILE_ADMIN_DELEGATED_TOOLS.len(), 16);
+    assert_eq!(reg.tool_names().len(), 26);
+    assert_eq!(MOBILE_ADMIN_DELEGATED_TOOLS.len(), 20);
 
     // Layer 3 Redline #1: even master cannot execute a tool outside authorized_tool_names when enforce_tool_scope=true
     ctx.enforce_tool_scope = true;
@@ -444,12 +447,12 @@ async fn shell_exec_process_group_kill_risk_tokenizer_and_system_info_work() {
     assert!(ok.protocol.ok);
     assert_eq!(ok.data["stdout"].as_str(), Some("hello_an0"));
 
-    // Timeout kills process group promptly
+    // Timeout kills process group promptly when detach_on_timeout=false
     ctx.confirmed_pending_action = true;
     let timed = reg
         .execute(
             "shell_exec",
-            json!({ "command": "sleep 30", "timeout_ms": 500 }),
+            json!({ "command": "sleep 30", "timeout_ms": 500, "detach_on_timeout": false }),
             &ctx,
         )
         .await
@@ -775,4 +778,142 @@ async fn stage_a_observed_state_write_apply_patch_verify_spill_skill_todo_and_ft
     assert!(fts_res.protocol.ok);
     assert!(fts_res.data["count"].as_u64().unwrap_or(0) >= 1);
     assert!(fts_res.formatted.contains("ERR_SOCKET_4291"));
+}
+
+#[tokio::test]
+async fn stage_c_jobs_detach_sandbox_and_deliverables_end_to_end() {
+    let (_dir, mut ctx) = make_test_env("ok");
+    let reg = build_core_tool_registry();
+    ctx.confirmed_pending_action = true;
+
+    // 1. Background job lifecycle: shell_exec(run_in_background=true) -> job_list -> job_output -> job_kill
+    let bg = reg
+        .execute(
+            "shell_exec",
+            json!({
+                "command": "echo bg_started; sleep 20",
+                "run_in_background": true
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(bg.protocol.ok);
+    let bg_job_id = bg.data["job_id"].as_str().unwrap().to_string();
+    assert!(bg_job_id.starts_with("shell-"));
+
+    let list = reg.execute("job_list", json!({}), &ctx).await.unwrap();
+    assert!(list.protocol.ok);
+    assert!(list.data["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|j| j["job_id"].as_str() == Some(bg_job_id.as_str())));
+
+    let out = reg
+        .execute(
+            "job_output",
+            json!({ "job_id": bg_job_id, "offset_bytes": 0, "wait_ms": 2000 }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(out.protocol.ok);
+    assert!(out.data["output"].as_str().unwrap_or("").contains("bg_started"));
+
+    let killed = reg
+        .execute(
+            "job_kill",
+            json!({ "job_id": bg_job_id, "reason": "eval_cleanup" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(killed.protocol.ok);
+    assert_eq!(killed.data["job"]["status"].as_str(), Some("killed"));
+
+    // 2. Foreground timeout auto-detach (detach_on_timeout=true)
+    let detached = reg
+        .execute(
+            "shell_exec",
+            json!({
+                "command": "echo detach_step1; sleep 15",
+                "timeout_ms": 500,
+                "detach_on_timeout": true
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(detached.protocol.ok);
+    assert_eq!(detached.data["detached"].as_bool(), Some(true));
+    let detached_id = detached.data["job_id"].as_str().unwrap().to_string();
+    let _ = reg
+        .execute("job_kill", json!({ "job_id": detached_id }), &ctx)
+        .await
+        .unwrap();
+
+    // 3. Linux OS sandbox via shell_exec: ReadOnly blocks write with sandbox_denial
+    if an0_tools::probe_host_sandbox_capabilities().bwrap_path.is_some() {
+        ctx.sandbox_mode_override = Some(an0_config::ShellSandboxMode::ReadOnly);
+        let probe_file = ctx.paths.workspace_dir.join("ro_should_fail.txt");
+        let ro_res = reg
+            .execute(
+                "shell_exec",
+                json!({
+                    "command": format!("touch '{}'", probe_file.display()),
+                    "timeout_ms": 5000
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!ro_res.protocol.ok);
+        assert!(!probe_file.exists());
+        assert_eq!(
+            ro_res.data["sandboxFailure"]["kind"].as_str(),
+            Some("sandbox_denial")
+        );
+        ctx.sandbox_mode_override = None;
+    }
+
+    // 4. Deliverables: workspace_write + present_file populate DeliverablesTracker
+    let report_path = ctx.paths.workspace_dir.join("stage_c_report.md");
+    let wr = reg
+        .execute(
+            "workspace_write",
+            json!({
+                "path": report_path.to_string_lossy(),
+                "content": "# Report\nline 1\nline 2\n"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(wr.protocol.ok);
+
+    let pres = reg
+        .execute(
+            "present_file",
+            json!({
+                "path": report_path.to_string_lossy(),
+                "title": "Stage C 诊断报告",
+                "description": "自动生成的分析报告"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(pres.protocol.ok);
+
+    let changes = ctx.deliverables.changes();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].kind, "added");
+    assert_eq!(changes[0].added_lines, 3);
+    let presented = ctx.deliverables.presented();
+    assert_eq!(presented.len(), 1);
+    assert_eq!(presented[0].title, "Stage C 诊断报告");
+    let summary = ctx.deliverables.format_summary().unwrap();
+    assert!(summary.contains("改动 1 个文件"));
+    assert!(summary.contains("Stage C 诊断报告"));
 }

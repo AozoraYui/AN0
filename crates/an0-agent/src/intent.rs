@@ -70,6 +70,9 @@ const MODEL_PLANNED_READ_ONLY_TOOLS: &[&str] = &[
     "config_manage",
     "skill_read",
     "todo_write",
+    "job_list",
+    "job_output",
+    "present_file",
 ];
 
 const SIDE_EFFECT_TOOLS: &[&str] = &[

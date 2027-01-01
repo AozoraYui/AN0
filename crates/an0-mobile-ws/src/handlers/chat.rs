@@ -2343,6 +2343,13 @@ async fn execute_normal_chat(
             spill_store: None,
             todo_state: an0_tools::TodoState::new(),
             todo_step_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            job_registry: Arc::clone(&server.job_registry),
+            sandbox_mode_override: if task.approval_mode == "full_access" && is_admin {
+                Some(an0_config::ShellSandboxMode::DangerFullAccess)
+            } else {
+                None
+            },
+            deliverables: an0_tools::DeliverablesTracker::new(),
             mobile_images: mobile_ref_images,
             extra_inline_images: inline_images.clone(),
             model_group: task.model_group,
@@ -2539,6 +2546,13 @@ async fn execute_normal_chat(
                 spill_store: None,
                 todo_state: an0_tools::TodoState::new(),
                 todo_step_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                job_registry: Arc::clone(&server.job_registry),
+                sandbox_mode_override: if task.approval_mode == "full_access" && is_admin {
+                    Some(an0_config::ShellSandboxMode::DangerFullAccess)
+                } else {
+                    None
+                },
+                deliverables: an0_tools::DeliverablesTracker::new(),
                 mobile_images: mobile_ref_images,
                 extra_inline_images: inline_images.clone(),
                 model_group: task.model_group,

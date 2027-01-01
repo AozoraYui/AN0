@@ -353,6 +353,12 @@ web_fetch_allowed_private_origins: []
 # agent_engine_mode: auto                    # legacy | native | auto（支持一键无损回滚）
 # agent_admin_unrestricted_readonly: true    # 移动端管理员允许跨领域自由调用只读工具
 # agent_cache_safe_prompt: true              # 冻结 System Prompt 前缀，动态状态走 <system-reminder>
+# agent_context_soft_limit_tokens: 64000     # 触发旧工具结果确定性剪枝/平衡压缩的软上限（tokens）
+# agent_prune_keep_recent_steps: 2           # 剪枝时完整保留的最近工具步骤数
+# agent_prune_tool_result_chars: 3000        # 超过此字符数的旧工具结果执行头尾剪枝（保留 SpillRef）
+# shell_detach_on_timeout: true              # 前台长命令超时后自动转后台受管 Job 而非直接强杀
+# shell_sandbox_mode: workspace_write        # read_only | workspace_write | danger_full_access
+# sandbox_allow_unsandboxed_fallback: false  # 宿主无 Landlock/bwrap 时是否允许降级（默认 fail-closed）
 # MODEL_CHAT_REQUEST_TIMEOUT_MS: 90000       # 普通对话/工具规划/最终回复的单模型超时
 # MODEL_IMAGE_REQUEST_TIMEOUT_MS: 600000     # 绘图请求的单模型超时
 # MODEL_LONG_REQUEST_TIMEOUT_MS: 600000      # 长摘要/大输出请求的单模型超时

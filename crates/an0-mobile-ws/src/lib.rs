@@ -161,6 +161,10 @@ impl MobileWsServer {
         let tool_registry = opts
             .tool_registry
             .unwrap_or_else(|| Arc::new(build_core_tool_registry()));
+        let job_registry = Arc::new(an0_tools::JobRegistry::new(
+            an0_tools::DEFAULT_JOB_RING_BUFFER_BYTES,
+            opts.event_bus.clone(),
+        ));
         let skill_catalog = Arc::new(SkillCatalog::new(config_store.paths().skills_dir.clone()));
         let agent_engine = Arc::new(AgentEngine::new(
             Arc::clone(&tool_registry),
@@ -183,6 +187,7 @@ impl MobileWsServer {
             web_fetcher,
             web_search,
             tool_registry,
+            job_registry,
             agent_engine,
             native_agent_engine,
             enable_agent_tools: opts.enable_agent_tools,
@@ -371,6 +376,7 @@ impl MobileWsServer {
         self.inner.auth_gate.begin_shutdown();
         self.inner.shutdown_token.cancel();
         self.inner.abort_detached_tasks(None, None);
+        self.inner.job_registry.shutdown_all().await;
 
         {
             let tests = self.inner.active_model_tests.lock().unwrap_or_else(|e| e.into_inner());
