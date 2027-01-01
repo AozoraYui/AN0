@@ -89,13 +89,21 @@ pub fn build_approval_preview(
     let title = match tool_name {
         "shell_exec" => "执行服务器命令",
         "shell_session" => "操作持久 Shell 会话",
+        "workspace_list" => "浏览工作区目录",
+        "workspace_survey" => "概览工作区结构",
+        "workspace_search" => "搜索工作区代码",
+        "workspace_read" => "读取工作区文件",
         "workspace_patch" => "修改工作区文件",
-        "config_manage" => "修改配置文件",
-        "web_fetch" => "访问网页地址",
+        "workspace_verify" => "校验工作区改动",
+        "config_manage" => "读取/修改配置",
+        "system_info" => "查看系统状态",
+        "web_fetch" => "读取网页内容",
         "web_search" => "联网搜索",
         "weather" => "查询天气",
+        "memory_search" => "检索语义记忆",
+        "user_profile_update" => "更新个人档案",
         "draw_image" => "调用 AI 绘图",
-        _ => "执行敏感工具",
+        _ => tool_name,
     }
     .to_string();
 
@@ -144,6 +152,30 @@ pub fn build_approval_preview(
                 .map(ToString::to_string);
             (title, preview.chars().take(600).collect(), cwd)
         }
+        "workspace_read" => {
+            let p = args.get("path").and_then(Value::as_str).unwrap_or("");
+            let start = args.get("start_line").and_then(Value::as_u64);
+            let end = args.get("end_line").and_then(Value::as_u64);
+            let range = match (start, end) {
+                (Some(s), Some(e)) => format!(" (L{s}-L{e})"),
+                (Some(s), None) => format!(" (L{s}+)"),
+                _ => String::new(),
+            };
+            (title, format!("{p}{range}"), None)
+        }
+        "workspace_search" => {
+            let q = args
+                .get("query")
+                .or_else(|| args.get("pattern"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let p = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            (title, format!("query={q} · path={p}").chars().take(400).collect(), None)
+        }
+        "workspace_list" | "workspace_survey" | "workspace_verify" => {
+            let p = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            (title, p.chars().take(300).collect(), None)
+        }
         "workspace_patch" => {
             let p = args.get("path").and_then(Value::as_str).unwrap_or("");
             let preview = format!("修改文件：{p}");
@@ -152,8 +184,13 @@ pub fn build_approval_preview(
         "config_manage" => {
             let p = args.get("path").and_then(Value::as_str).unwrap_or("");
             let kp = args.get("key_path").and_then(Value::as_str).unwrap_or("");
-            let op = args.get("operation").and_then(Value::as_str).unwrap_or("");
-            (title, format!("{p} [{op} {kp}]"), None)
+            let op = args.get("operation").and_then(Value::as_str).unwrap_or("read");
+            let t = if op.eq_ignore_ascii_case("update") {
+                "修改配置文件".to_string()
+            } else {
+                "读取配置文件".to_string()
+            };
+            (t, format!("{p} [{op} {kp}]").trim().to_string(), None)
         }
         "web_fetch" => {
             let url = args
@@ -163,6 +200,46 @@ pub fn build_approval_preview(
                 .trim()
                 .to_string();
             (title, url.chars().take(400).collect(), None)
+        }
+        "web_search" => {
+            let preview = if let Some(arr) = args.get("queries").and_then(Value::as_array) {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            } else {
+                args.get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            (title, preview.chars().take(400).collect(), None)
+        }
+        "memory_search" => {
+            let q = args.get("query").and_then(Value::as_str).unwrap_or("").trim();
+            (title, q.chars().take(300).collect(), None)
+        }
+        "weather" => {
+            let city = args
+                .get("city")
+                .or_else(|| args.get("location"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            (title, city.chars().take(120).collect(), None)
+        }
+        "draw_image" => {
+            let pr = args.get("prompt").and_then(Value::as_str).unwrap_or("").trim();
+            (title, pr.chars().take(300).collect(), None)
+        }
+        "system_info" => {
+            let scope = args.get("scope").and_then(Value::as_str).unwrap_or("overview");
+            (title, format!("scope={scope}"), None)
+        }
+        "user_profile_update" => {
+            let mode = args.get("mode").and_then(Value::as_str).unwrap_or("auto");
+            (title, format!("mode={mode}"), None)
         }
         _ => {
             let raw = serde_json::to_string(args).unwrap_or_default();

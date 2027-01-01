@@ -20,7 +20,15 @@ impl EventFormatter {
 
     fn finish(self, target: &str) -> String {
         let mut out = String::new();
-        if !target.is_empty() && target.starts_with("an0_") {
+        let is_structured_cn = self.message.starts_with('▶')
+            || self.message.starts_with('•')
+            || self.message.starts_with('✔')
+            || self.message.starts_with('✖')
+            || self.message.starts_with('⚠')
+            || self.message.starts_with('⚙')
+            || self.message.starts_with("网络请求")
+            || self.message.starts_with("[AN0]");
+        if !is_structured_cn && !target.is_empty() && target.starts_with("an0_") {
             let _ = write!(out, "[{target}] ");
         }
         if !self.message.is_empty() {

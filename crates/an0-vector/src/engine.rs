@@ -10,7 +10,7 @@ use chrono::{NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Asia::Shanghai;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::chunker::{
     VectorDocument, build_checkpoint_row_vector_docs, build_group_message_vector_docs,
@@ -626,7 +626,33 @@ impl VectorMemoryEngine {
             }
         }
         let cfg = self.config_store.get();
-        let built = build_embedder_from_config(&cfg.models.features.vector_memory.embedding)?;
+        let mut emb_cfg = cfg.models.features.vector_memory.embedding.clone();
+        if emb_cfg.provider == an0_config::EmbeddingProviderKind::LocalOnnx
+            && emb_cfg.local_onnx.model_path.trim().is_empty()
+            && emb_cfg.local_onnx.tokenizer_path.trim().is_empty()
+        {
+            let slug = emb_cfg
+                .local_onnx
+                .model_name
+                .rsplit('/')
+                .next()
+                .unwrap_or("text2vec-base-chinese")
+                .trim();
+            let auto_dir = self.config_store.paths().data_dir.join("models").join(slug);
+            let auto_model = auto_dir.join("model.onnx");
+            let auto_tok = auto_dir.join("tokenizer.json");
+            if auto_model.is_file() && auto_tok.is_file() {
+                emb_cfg.local_onnx.model_path = auto_model.to_string_lossy().into_owned();
+                emb_cfg.local_onnx.tokenizer_path = auto_tok.to_string_lossy().into_owned();
+            }
+        }
+        let built = build_embedder_from_config(&emb_cfg)?;
+        info!(
+            "• 向量记忆 | Embedder 就绪: provider={:?} · model={} · dim={:?}",
+            built.provider_kind(),
+            built.model_name(),
+            built.dimension()
+        );
         let mut guard = self.embedder.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(Arc::clone(&built));
         Ok(built)
@@ -663,9 +689,8 @@ impl VectorMemoryEngine {
             if let Some(ref st) = existing {
                 if st.is_auto_resumable(emb.model_name()) {
                     info!(
-                        mode = %st.mode,
-                        updated_at = %st.updated_at,
-                        "detected unfinished vector index checkpoint; scheduling automatic resume"
+                        "• 向量记忆 | 检测到未完成的断点索引 ({})，自动续跑后台回填",
+                        st.mode
                     );
                     let runner = Arc::clone(&this);
                     tokio::spawn(run_with_log_context(None, async move {
@@ -674,9 +699,24 @@ impl VectorMemoryEngine {
                     return Ok(true);
                 }
                 if st.is_incomplete(emb.model_name()) && st.paused_by_user {
-                    info!("detected user-paused vector index checkpoint; skipping startup auto-resume");
+                    info!("• 向量记忆 | 检测到手动暂停的索引断点，跳过启动自动续跑");
                     return Ok(true);
                 }
+            } else if this.store.get_meta().await.map(|m| m.doc_count).unwrap_or(0) == 0 {
+                info!("• 向量记忆 | 检测到全新 vectors.db，自动启动后台全量历史回填");
+                let runner = Arc::clone(&this);
+                tokio::spawn(run_with_log_context(None, async move {
+                    match runner.migrate_from_sqlite(MigrationOptions::default()).await {
+                        Ok(res) => info!(
+                            "• 向量记忆 | 后台全量回填完成: 索引 {} 条文档 ({} 行 · {:.1}s)",
+                            res.docs,
+                            res.rows,
+                            res.elapsed_ms as f64 / 1000.0,
+                        ),
+                        Err(err) => warn!("• 向量记忆 | 后台全量回填异常: {err}"),
+                    }
+                }));
+                return Ok(true);
             }
             let runner = Arc::clone(&this);
             tokio::spawn(run_with_log_context(None, async move {

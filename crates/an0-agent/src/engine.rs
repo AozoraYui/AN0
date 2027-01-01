@@ -570,6 +570,15 @@ impl AgentEngine {
             && let Some((mode, disc_tools, conf, ask, clar)) =
                 self.discover_tool_candidates(&input, &role_tools).await
         {
+            let disc_summary = if disc_tools.is_empty() || mode == "chat" {
+                "无需工具".to_string()
+            } else {
+                format!("候选=[{}]", disc_tools.join(", "))
+            };
+            info!(
+                "• 工具发现 | mode={} · 置信={:.2} · {}",
+                mode, conf, disc_summary
+            );
             if ask && !clar.is_empty() {
                 clarification = format!(
                     "【系统内部意图裁决】当前请求存在会导致不同操作结果的真实歧义。若现有信息仍不足，请只询问用户：{clar}"
@@ -703,6 +712,16 @@ impl AgentEngine {
             .unwrap_or("")
             .trim()
             .to_string();
+        let planned_names: Vec<&str> = tool_calls.iter().map(|c| c.name.as_str()).collect();
+        info!("• 工具规划 | 第 1 轮 · [{}]", planned_names.join(", "));
+        let plan_entries: Vec<ProcessStepEntry> = tool_calls
+            .iter()
+            .map(|c| ProcessStepEntry {
+                label: Some(c.name.clone()),
+                content: serde_json::to_string(&c.args).unwrap_or_else(|_| "{}".into()),
+                mono: true,
+            })
+            .collect();
         Self::emit_step(
             &input.progress,
             mk_step(
@@ -711,20 +730,13 @@ impl AgentEngine {
                 ProcessStepStatus::Completed,
                 Some(1),
                 None,
-                format!(
-                    "第 1 轮规划 · {}",
-                    tool_calls
-                        .iter()
-                        .map(|c| c.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
+                format!("第 1 轮规划 · {}", planned_names.join(", ")),
                 Some(if plan_reason.is_empty() {
                     format!("准备调用 {} 个工具", tool_calls.len())
                 } else {
                     plan_reason
                 }),
-                Vec::new(),
+                plan_entries,
                 None,
             ),
         );
@@ -1064,6 +1076,26 @@ impl AgentEngine {
                         update_web_evidence_state(&web_evidence_state, &call.name, &exec_out.data);
                 }
 
+                let step_summary = if !exec_out.protocol.summary.trim().is_empty() {
+                    exec_out.protocol.summary.clone()
+                } else {
+                    exec_out
+                        .formatted
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or(if succeeded { "执行完成" } else { "执行失败" })
+                        .chars()
+                        .take(180)
+                        .collect()
+                };
+                info!(
+                    "• 工具执行 | {} ({} · {}ms) · {}",
+                    call.name,
+                    status_str,
+                    elapsed,
+                    eval.preview.chars().take(160).collect::<String>(),
+                );
                 let mut done_step = mk_step(
                     &step_id,
                     ProcessStepKind::Tool,
@@ -1077,7 +1109,7 @@ impl AgentEngine {
                     Some(round as u32),
                     Some(call.name.clone()),
                     format!("{} {}", if succeeded { "完成" } else { "失败" }, eval.title),
-                    Some(exec_out.protocol.summary.clone()),
+                    Some(step_summary),
                     Vec::new(),
                     Some(elapsed),
                 );
@@ -1281,6 +1313,17 @@ impl AgentEngine {
                     latest_obs_text = v.last_observation.clone();
                 }
                 if v.from_model {
+                    let obs_desc = if !v.last_observation.is_empty() {
+                        v.last_observation.clone()
+                    } else {
+                        v.summary.clone()
+                    };
+                    info!(
+                        "• 观察评估 | 第 {} 轮 · status={} · {}",
+                        round,
+                        completion_status,
+                        obs_desc.chars().take(160).collect::<String>(),
+                    );
                     Self::emit_step(
                         &input.progress,
                         mk_step(
@@ -1294,11 +1337,7 @@ impl AgentEngine {
                             Some(round as u32),
                             None,
                             format!("第 {round} 轮观察 → {completion_status}"),
-                            Some(if !v.last_observation.is_empty() {
-                                v.last_observation.clone()
-                            } else {
-                                v.summary.clone()
-                            }),
+                            Some(obs_desc),
                             Vec::new(),
                             None,
                         ),

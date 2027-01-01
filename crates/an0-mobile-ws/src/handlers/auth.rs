@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use an0_config::RegistrationMode;
+use an0_observability::{LogContext, format_short_id, run_with_log_context};
 use an0_protocol::{ClientFrame, ErrorCode, MOBILE_WS_PROTOCOL, ServerFrame, SessionInfo, SessionKind};
 use an0_storage::{
     AccountError, AuthenticatedSession, BackupSessionOptions, HandshakeAuth, HandshakeScope,
@@ -341,12 +342,46 @@ pub async fn handle_pre_auth(
                 ttl_seconds: None,
             };
         }
-        info!(
-            account = %auth_res.account.username,
-            conn_id = %conn.conn_id,
-            session_id = %auth_res.session_id,
-            "mobile account authenticated"
-        );
+        let auth_method = match frame {
+            ClientFrame::AccountRegister { .. } => "注册",
+            ClientFrame::AccountLogin { .. } => "密码登录",
+            ClientFrame::AccountSession { .. } => "会话恢复",
+            _ => "认证",
+        };
+        let role_label = if server.is_admin_account(&auth_res.account.id) {
+            "admin"
+        } else {
+            "user"
+        };
+        let qq_part = if auth_res.account.qq_user_id.is_empty() {
+            String::new()
+        } else {
+            format!(" · QQ={}", auth_res.account.qq_user_id)
+        };
+        let dev_label = device_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        let online_conns = server.connections.len();
+        let online_accts = server.online_account_ids().len();
+        let login_ctx = LogContext::new("mobile", &conn.remote_ip, "");
+        run_with_log_context(login_ctx, async {
+            info!(
+                "• 登录成功 | {}({})[{}] · {} · 设备={} · 方式={} · 协议=v3 · conn=#{} · 会话=#{}{} · 在线={}连接/{}账号",
+                auth_res.account.username,
+                format_short_id(&auth_res.account.id, 8),
+                role_label,
+                conn.client_label.as_deref().unwrap_or("unknown"),
+                dev_label,
+                auth_method,
+                conn.conn_id,
+                format_short_id(&auth_res.session_id, 8),
+                qq_part,
+                online_conns,
+                online_accts,
+            );
+        })
+        .await;
         send_auth_reply(server, conn, req_id, &auth_res);
     }
 

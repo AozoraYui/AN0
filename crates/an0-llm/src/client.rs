@@ -163,6 +163,22 @@ pub struct AiClient {
     save_pending: Arc<std::sync::atomic::AtomicBool>,
 }
 
+fn format_token_usage_note(usage: Option<&TokenUsage>) -> String {
+    let Some(u) = usage else {
+        return String::new();
+    };
+    let in_tok = u.prompt_tokens.unwrap_or(0);
+    let out_tok = u.completion_tokens.unwrap_or(0);
+    if in_tok == 0 && out_tok == 0 {
+        return String::new();
+    }
+    if let Some(r) = u.reasoning_tokens.filter(|&n| n > 0) {
+        format!(" · tokens={in_tok}→{out_tok}(思考{r})")
+    } else {
+        format!(" · tokens={in_tok}→{out_tok}")
+    }
+}
+
 fn normalize_http_proxy_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -315,7 +331,7 @@ impl AiClient {
                     Some(Instant::now() + Duration::from_millis(AUTO_PROXY_CACHE_TTL_MS));
                 if guard.last_logged_proxy != found {
                     if let Some(ref p) = found {
-                        info!(proxy = %p, "auto-detected local HTTP proxy for LLM requests");
+                        info!("网络请求自动使用本地代理: {}", p.trim_end_matches('/'));
                     }
                     guard.last_logged_proxy = found.clone();
                 }
@@ -1340,13 +1356,20 @@ impl LlmBackend for AiClient {
                     self.record_model_success(&cand.status_key, elapsed);
                     self.record_provider_success(&cand.provider.id);
                     self.schedule_model_status_save();
+                    let tok_note = format_token_usage_note(resp.usage.as_ref());
+                    let attempt_note = if attempt > 1 {
+                        format!(" · 第{attempt}次尝试")
+                    } else {
+                        String::new()
+                    };
                     info!(
-                        stage = %opts.stage,
-                        provider = %cand.provider.name,
-                        model = %cand.model.model_id,
-                        attempt,
-                        elapsed_ms = elapsed,
-                        "model request succeeded"
+                        "• 模型生成 [{}] | {}/{} ({:.2}s{}{})",
+                        opts.stage,
+                        cand.provider.name,
+                        cand.model.model_id,
+                        elapsed as f64 / 1000.0,
+                        tok_note,
+                        attempt_note,
                     );
                     return Ok(resp);
                 }
@@ -1391,15 +1414,15 @@ impl LlmBackend for AiClient {
                     self.schedule_model_status_save();
                     let safe_err = sanitize_log_text(&message);
                     warn!(
-                        stage = %opts.stage,
-                        provider = %cand.provider.name,
-                        model = %cand.model.model_id,
+                        "• 模型容灾 [{}] | {}/{} 第{}次失败 ({:.2}s · {:?} · score={:.2}): {}",
+                        opts.stage,
+                        cand.provider.name,
+                        cand.model.model_id,
                         attempt,
-                        elapsed_ms = elapsed,
-                        score = cand.score,
-                        scope = ?classified.scope,
-                        error = %safe_err,
-                        "model candidate failed"
+                        elapsed as f64 / 1000.0,
+                        classified.scope,
+                        cand.score,
+                        safe_err,
                     );
                     if opts.suppress_error_details {
                         last_errors.push(format!("[{}-{}]: 上游调用失败", cand.provider.name, cand.model.model_id));
@@ -1535,6 +1558,15 @@ impl LlmBackend for AiClient {
                     self.record_model_success(&status_key, elapsed);
                     self.record_provider_success(&provider.id);
                     self.schedule_model_status_save();
+                    let tok_note = format_token_usage_note(ok_resp.usage.as_ref());
+                    info!(
+                        "• 意图模型 [{}] | {}/{} ({:.2}s{})",
+                        opts.stage,
+                        provider.name,
+                        model.model_id,
+                        elapsed as f64 / 1000.0,
+                        tok_note,
+                    );
                     return Ok(Some(ok_resp));
                 }
                 Err(AttemptError::Cancelled) => {
@@ -1546,12 +1578,12 @@ impl LlmBackend for AiClient {
                     self.record_provider_fail(&provider.id, &message);
                     self.schedule_model_status_save();
                     warn!(
-                        stage = %opts.stage,
-                        provider = %provider.name,
-                        model = %model.model_id,
-                        elapsed_ms = elapsed,
-                        error = %sanitize_log_text(&message),
-                        "intent model candidate failed"
+                        "• 意图模型失败 [{}] | {}/{} ({:.2}s): {}",
+                        opts.stage,
+                        provider.name,
+                        model.model_id,
+                        elapsed as f64 / 1000.0,
+                        sanitize_log_text(&message),
                     );
                 }
             }

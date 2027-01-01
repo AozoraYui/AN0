@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use an0_config::RegistrationMode;
+use an0_observability::{LogContext, format_short_id, run_with_log_context};
 use an0_protocol::{
     ErrorCode, MAX_MOBILE_IMAGE_CHUNK_BYTES, MAX_MOBILE_OUTPUT_IMAGE_BYTES,
     MAX_MOBILE_WS_FRAME_BYTES, MOBILE_AUTH_MAX_IDLE_MS, MOBILE_AUTH_MAX_MISSED_PINGS,
@@ -499,6 +500,8 @@ fn cleanup_connection(server: &Arc<ServerInner>, conn: &ConnState) {
         }
     }
 
+    server.connections.remove(&conn.conn_id);
+
     if let Some(sess) = conn.session_snapshot() {
         server.touch_last_seen(&sess.account.id, true, conn.client_label.as_deref().unwrap_or(""));
         let lower_id = sess.account.id.to_ascii_lowercase();
@@ -506,15 +509,42 @@ fn cleanup_connection(server: &Arc<ServerInner>, conn: &ConnState) {
         if ch.get(&lower_id).is_some_and(|c| c.session_id == sess.session_id) {
             ch.remove(&lower_id);
         }
-        info!(
-            account = %sess.account.username,
-            conn_id = %conn.conn_id,
-            chats = conn.chat_count.load(Ordering::Acquire),
-            "mobile WS connection closed"
+        let role_label = if server.is_admin_account(&sess.account.id) {
+            "admin"
+        } else {
+            "user"
+        };
+        let dev_name = {
+            let d = conn.device_name.lock().unwrap_or_else(|e| e.into_inner());
+            if d.trim().is_empty() { "unknown".to_string() } else { d.clone() }
+        };
+        let online_secs = ((Utc::now().timestamp_millis() - conn.connected_at).max(0) / 1000) as u64;
+        let dur_str = if online_secs >= 60 {
+            format!("{}m{}s", online_secs / 60, online_secs % 60)
+        } else {
+            format!("{online_secs}s")
+        };
+        let rem_conns = server.connections.len();
+        let rem_accts = server.online_account_ids().len();
+        let disc_ctx = LogContext::new("mobile", &conn.remote_ip, "");
+        let msg = format!(
+            "• 连接断开 | {}({})[{}] · {} · 设备={} · conn=#{} · 会话=#{} · 在线={} · 对话={}次 · 剩余={}连接/{}账号",
+            sess.account.username,
+            format_short_id(&sess.account.id, 8),
+            role_label,
+            conn.client_label.as_deref().unwrap_or("unknown"),
+            dev_name,
+            conn.conn_id,
+            format_short_id(&sess.session_id, 8),
+            dur_str,
+            conn.chat_count.load(Ordering::Acquire),
+            rem_conns,
+            rem_accts,
         );
+        tokio::spawn(run_with_log_context(disc_ctx, async move {
+            info!("{msg}");
+        }));
     }
-
-    server.connections.remove(&conn.conn_id);
 }
 
 /// 15s heartbeat sweep matching `mobile_ws.js:_heartbeat`.
