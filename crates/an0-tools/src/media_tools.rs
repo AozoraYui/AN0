@@ -501,6 +501,7 @@ impl Tool for DrawImageTool {
         let turns = vec![ChatTurn {
             role: "user".to_string(),
             parts,
+            reasoning_content: None
         }];
         let resp = match ctx.llm.make_request(&turns, &req_opts).await {
             Ok(r) => r,
@@ -666,6 +667,7 @@ pub async fn relay_images_to_vision(
     let turns = vec![ChatTurn {
         role: "user".to_string(),
         parts,
+        reasoning_content: None
     }];
     let opts = LlmRequestOptions {
         request_type: LlmRequestType::Chat,

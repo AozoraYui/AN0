@@ -606,6 +606,7 @@ fn filter_removed_parts(turns: &[ChatTurn], removed: &HashSet<(usize, usize)>) -
                 .enumerate()
                 .filter_map(|(pi, part)| (!removed.contains(&(ti, pi))).then_some(part.clone()))
                 .collect(),
+            reasoning_content: turn.reasoning_content.clone(),
         })
         .collect()
 }
@@ -686,24 +687,24 @@ mod tests {
     fn trims_oldest_history_images_before_current_turn() {
         let big = "A".repeat(2000);
         let turns = vec![
-            ChatTurn {
-                role: "user".into(),
-                parts: vec![ContentPart::Image(InlineImage {
+            ChatTurn::new(
+                "user",
+                vec![ContentPart::Image(InlineImage {
                     mime_type: "image/png".into(),
                     data_b64: big.clone(),
                     fallback_png_b64: None,
                     gif_metadata: None,
                 })],
-            },
-            ChatTurn {
-                role: "user".into(),
-                parts: vec![ContentPart::Image(InlineImage {
+            ),
+            ChatTurn::new(
+                "user",
+                vec![ContentPart::Image(InlineImage {
                     mime_type: "image/png".into(),
                     data_b64: big,
                     fallback_png_b64: None,
                     gif_metadata: None,
                 })],
-            },
+            ),
         ];
         let (trimmed, removed, _) = trim_inline_images_to_payload_limit(&turns, 2600, 1);
         assert_eq!(removed, 1);

@@ -747,6 +747,7 @@ pub async fn verify_agent_round(
     let turns = vec![ChatTurn {
         role: "user".into(),
         parts: vec![ContentPart::Text(prompt)],
+        reasoning_content: None
     }];
     let resp = match llm.make_request(&turns, &opts).await {
         Ok(r) => r,

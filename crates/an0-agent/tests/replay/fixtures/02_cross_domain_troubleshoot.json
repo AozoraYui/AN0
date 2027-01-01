@@ -1,0 +1,52 @@
+{
+  "name": "02_cross_domain_troubleshoot",
+  "description": "AdminDirect cross-domain troubleshooting: round 1 reads workspace_list, round 2 reads Cargo.toml + checks system_info without round-1 scope freeze.",
+  "user_prompt": "刚才服务怎么了？帮我顺便看看工作区情况。",
+  "is_admin": true,
+  "platform": "mobile_client",
+  "approval_mode": "auto",
+  "workspace_files": {
+    "README.md": "# AN0 Demo\nService status ok.\n"
+  },
+  "scripted_steps": [
+    {
+      "text": "我先查看一下工作区目录。",
+      "stream_chunks": ["我先查看一下工作区目录。"],
+      "tool_calls": [
+        {
+          "id": "call_list_1",
+          "name": "workspace_list",
+          "arguments": { "path": "." }
+        }
+      ]
+    },
+    {
+      "text": "",
+      "tool_calls": [
+        {
+          "id": "call_read_2",
+          "name": "workspace_read",
+          "arguments": { "path": "README.md" }
+        },
+        {
+          "id": "call_sys_3",
+          "name": "system_info",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "text": "排查完成：工作区包含 README.md（Service status ok），主机状态正常。",
+      "tool_calls": []
+    }
+  ],
+  "assertions": {
+    "expected_llm_calls": 3,
+    "expected_successful_tools": 3,
+    "expected_status": "completed",
+    "final_text_contains": ["README.md", "主机状态正常"],
+    "stream_contains": ["我先查看一下工作区目录。\n\n"],
+    "verify_prefix_stability": true,
+    "expected_policy": "admin_direct"
+  }
+}

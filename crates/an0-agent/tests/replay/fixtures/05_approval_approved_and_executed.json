@@ -1,0 +1,29 @@
+{
+  "name": "05_approval_approved_and_executed",
+  "description": "shell_exec in ask mode pauses for approval; admin approves; command executes and returns output.",
+  "user_prompt": "请运行 echo hello_native_agent",
+  "is_admin": true,
+  "platform": "mobile_client",
+  "approval_mode": "ask",
+  "approval_decision": "approve",
+  "approval_wait_ms": 25,
+  "scripted_steps": [
+    {
+      "text": "",
+      "tool_calls": [
+        { "id": "call_sh_ok", "name": "shell_exec", "arguments": { "command": "echo hello_native_agent" } }
+      ]
+    },
+    {
+      "text": "命令已批准并执行完成，输出为 hello_native_agent。",
+      "tool_calls": []
+    }
+  ],
+  "assertions": {
+    "expected_llm_calls": 2,
+    "expected_successful_tools": 1,
+    "expected_status": "completed",
+    "final_text_contains": ["hello_native_agent"],
+    "verify_prefix_stability": true
+  }
+}

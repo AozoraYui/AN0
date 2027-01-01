@@ -36,7 +36,7 @@ impl LlmBackend for DeterministicLlm {
         _turns: &[ChatTurn],
         opts: &LlmRequestOptions,
     ) -> Result<LlmResponse, LlmError> {
-        if self.delay_ms > 0 && opts.stage == "mobile_chat" {
+        if self.delay_ms > 0 && opts.stage.starts_with("mobile_chat") {
             tokio::select! {
                 _ = opts.cancel.cancelled() => return Err(LlmError::Cancelled),
                 _ = tokio::time::sleep(Duration::from_millis(self.delay_ms)) => {}
@@ -50,6 +50,7 @@ impl LlmBackend for DeterministicLlm {
                 finish_reason: Some("stop".into()),
                 usage: None,
                 elapsed_ms: 1,
+                ..Default::default()
             });
         }
         if opts.request_type == LlmRequestType::Image {
@@ -65,6 +66,7 @@ impl LlmBackend for DeterministicLlm {
                     reasoning_tokens: None,
                 }),
                 elapsed_ms: 5,
+                ..Default::default()
             });
         }
         Ok(LlmResponse {
@@ -79,6 +81,7 @@ impl LlmBackend for DeterministicLlm {
                 reasoning_tokens: None,
             }),
             elapsed_ms: 5,
+            ..Default::default()
         })
     }
 
@@ -754,6 +757,7 @@ impl LlmBackend for AgentFlowLlm {
                 reasoning_tokens: None,
             }),
             elapsed_ms: 4,
+            ..Default::default()
         };
         if opts.stage.contains("safety") {
             return Ok(mk(r#"{"decision":"allow","confidence":0.99,"categories":[]}"#.into()));
@@ -776,7 +780,60 @@ impl LlmBackend for AgentFlowLlm {
                     .into(),
             ));
         }
-        // Final chat reply: verify observations & semantic memory were injected!
+        // Native ReAct mode: on step 1 (when tools are offered and no tool_result yet), emit native shell_exec tool_call.
+        if opts.stage.starts_with("mobile_chat_native") {
+            let tool_results: Vec<String> = turns
+                .iter()
+                .flat_map(|t| t.parts.iter())
+                .filter_map(|p| match p {
+                    an0_llm::ContentPart::ToolResult(tr) => Some(tr.content.clone()),
+                    _ => None,
+                })
+                .collect();
+            if tool_results.is_empty() && !opts.tools.is_empty() {
+                let mut r = mk(String::new());
+                r.finish_reason = Some("tool_calls".into());
+                r.tool_calls = vec![an0_llm::ToolCallBlock {
+                    id: "call_m2_shell".into(),
+                    name: "shell_exec".into(),
+                    arguments_json: r#"{"command":"echo m2_ws_ok"}"#.into(),
+                    provider_extra: None,
+                }];
+                return Ok(r);
+            }
+            let joined_tool_results = tool_results.join("\n");
+            let joined_text = turns
+                .iter()
+                .flat_map(|t| t.parts.iter())
+                .filter_map(|p| match p {
+                    an0_llm::ContentPart::Text(s) => Some(s.as_str()),
+                    an0_llm::ContentPart::ToolResult(tr) => Some(tr.content.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if joined_tool_results.contains("m2_ws_ok")
+                && !joined_tool_results.contains("已拒绝")
+                && !joined_tool_results.contains("未批准")
+            {
+                self.final_turn_saw_obs
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            if joined_text.contains("东京机房主节点") {
+                self.final_turn_saw_vector
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            let reply = if joined_tool_results.contains("已拒绝")
+                || joined_tool_results.contains("未批准")
+            {
+                "收到，你已拒绝执行该服务器命令，我已中止操作。".to_string()
+            } else {
+                "命令已执行完成，输出为 `m2_ws_ok`。".to_string()
+            };
+            return Ok(mk(reply));
+        }
+
+        // Final chat reply (legacy mode): verify observations & semantic memory were injected!
         let joined = turns
             .iter()
             .flat_map(|t| t.parts.iter())
@@ -1157,6 +1214,42 @@ async fn m4_multi_device_task_hub_cross_device_approval_draft_sync_and_workspace
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
+            if opts.stage.starts_with("mobile_chat_native") {
+                let has_tool_result = turns.iter().any(|t| {
+                    t.parts
+                        .iter()
+                        .any(|p| matches!(p, an0_llm::ContentPart::ToolResult(_)))
+                });
+                if !has_tool_result && !opts.tools.is_empty() && joined.contains("需要审批") {
+                    return Ok(LlmResponse {
+                        data: String::new(),
+                        model_id: "m4-mock".into(),
+                        provider_id: "mock".into(),
+                        finish_reason: Some("tool_calls".into()),
+                        usage: None,
+                        elapsed_ms: 2,
+                        tool_calls: vec![an0_llm::ToolCallBlock {
+                            id: "call_m4_shell".into(),
+                            name: "shell_exec".into(),
+                            arguments_json: r#"{"command":"echo m4_cross_device_ok"}"#.into(),
+                            provider_extra: None,
+                        }],
+                        reasoning_content: None,
+                    });
+                }
+                if joined.contains(".an0_mobile_io/") && joined.contains("reports/metrics.csv") {
+                    self.saw_workspace_attachment.store(true, Ordering::Release);
+                }
+                return Ok(LlmResponse {
+                    data: "M4 协同与文件 I/O 执行完成。".to_string(),
+                    model_id: "m4-mock".into(),
+                    provider_id: "mock".into(),
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                    elapsed_ms: 2,
+                    ..Default::default()
+                });
+            }
             let data = if opts.stage.contains("safety") {
                 r#"{"decision":"allow","confidence":0.99,"categories":[]}"#.to_string()
             } else if opts.stage.starts_with("tool_discovery") {
@@ -1186,6 +1279,7 @@ async fn m4_multi_device_task_hub_cross_device_approval_draft_sync_and_workspace
                 finish_reason: Some("stop".into()),
                 usage: None,
                 elapsed_ms: 2,
+                ..Default::default()
             })
         }
 

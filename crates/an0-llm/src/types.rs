@@ -34,26 +34,113 @@ pub struct InlineImage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallBlock {
+    pub id: String,
+    pub name: String,
+    /// Preserve raw JSON string so malformed arguments can be diagnosed and self-healed by the tool layer.
+    pub arguments_json: String,
+    /// Passthrough provider-specific extension fields (e.g. Gemini `extra_content.google.thought_signature`),
+    /// echoed back only within the same multi-step ReAct turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_extra: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolResultBlock {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub content: String,
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Named(String),
+}
+
+impl ToolChoice {
+    pub fn to_openai_json(&self) -> Value {
+        match self {
+            Self::Auto => Value::String("auto".into()),
+            Self::None => Value::String("none".into()),
+            Self::Required => Value::String("required".into()),
+            Self::Named(name) => serde_json::json!({
+                "type": "function",
+                "function": { "name": name }
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContentPart {
     Text(String),
     Image(InlineImage),
+    ToolCall(ToolCallBlock),
+    ToolResult(ToolResultBlock),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatTurn {
     pub role: String,
     pub parts: Vec<ContentPart>,
+    /// Optional reasoning/thought trace returned by reasoning models (e.g. DeepSeek-R1) within the
+    /// same multi-step tool loop; never exposed to clients or persisted to conversation history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 impl ChatTurn {
     pub fn system(text: impl Into<String>) -> Self {
-        Self { role: "system".into(), parts: vec![ContentPart::Text(text.into())] }
+        Self {
+            role: "system".into(),
+            parts: vec![ContentPart::Text(text.into())],
+            reasoning_content: None,
+        }
     }
     pub fn user(text: impl Into<String>) -> Self {
-        Self { role: "user".into(), parts: vec![ContentPart::Text(text.into())] }
+        Self {
+            role: "user".into(),
+            parts: vec![ContentPart::Text(text.into())],
+            reasoning_content: None,
+        }
     }
     pub fn model(text: impl Into<String>) -> Self {
-        Self { role: "model".into(), parts: vec![ContentPart::Text(text.into())] }
+        Self {
+            role: "model".into(),
+            parts: vec![ContentPart::Text(text.into())],
+            reasoning_content: None,
+        }
+    }
+    pub fn new(role: impl Into<String>, parts: Vec<ContentPart>) -> Self {
+        Self { role: role.into(), parts, reasoning_content: None }
+    }
+    pub fn assistant_with_tool_calls(
+        text: Option<String>,
+        tool_calls: Vec<ToolCallBlock>,
+        reasoning_content: Option<String>,
+    ) -> Self {
+        let mut parts = Vec::with_capacity(tool_calls.len() + usize::from(text.is_some()));
+        if let Some(t) = text
+            && !t.is_empty()
+        {
+            parts.push(ContentPart::Text(t));
+        }
+        for tc in tool_calls {
+            parts.push(ContentPart::ToolCall(tc));
+        }
+        Self { role: "assistant".into(), parts, reasoning_content }
+    }
+    pub fn tool_result(block: ToolResultBlock) -> Self {
+        Self {
+            role: "tool".into(),
+            parts: vec![ContentPart::ToolResult(block)],
+            reasoning_content: None,
+        }
     }
 }
 
@@ -268,6 +355,10 @@ pub struct LlmRequestOptions {
     pub image_output_format: ImageOutputFormat,
     pub suppress_error_details: bool,
     pub stream_delta: Option<StreamDeltaSink>,
+    /// OpenAI-compatible function tool schemas (`[{ "type": "function", "function": {...} }]`).
+    pub tools: Vec<Value>,
+    pub tool_choice: Option<ToolChoice>,
+    pub parallel_tool_calls: Option<bool>,
     pub cancel: CancellationToken,
 }
 
@@ -284,12 +375,15 @@ impl Default for LlmRequestOptions {
             image_output_format: ImageOutputFormat::Default,
             suppress_error_details: false,
             stream_delta: None,
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: None,
             cancel: CancellationToken::new(),
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LlmResponse {
     pub data: String,
     pub model_id: String,
@@ -297,6 +391,8 @@ pub struct LlmResponse {
     pub finish_reason: Option<String>,
     pub usage: Option<TokenUsage>,
     pub elapsed_ms: u64,
+    pub tool_calls: Vec<ToolCallBlock>,
+    pub reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Error)]

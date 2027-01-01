@@ -332,6 +332,7 @@ pub async fn rewrite_rejected_reply(
     let turns = vec![ChatTurn {
         role: "user".into(),
         parts: vec![ContentPart::Text(prompt)],
+        reasoning_content: None
     }];
     let opts = LlmRequestOptions {
         request_type: LlmRequestType::Chat,

@@ -33,7 +33,7 @@ static MODEL_UNAVAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)content policy|safety|安全策略|参数错误|invalid request|bad request")
+    Regex::new(r"(?i)content policy|safety|安全策略|参数错误|invalid request|bad request|tools?\s+(?:are|is)\s+not\s+supported|does\s+not\s+support\s+(?:tools|function[_ ]calling)|unsupported.*(?:tools|tool_choice|function)")
         .unwrap_or_else(|e| unreachable!("valid regex: {e}"))
 });
 

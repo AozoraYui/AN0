@@ -1,0 +1,23 @@
+{
+  "name": "01_zero_tool_direct_reply",
+  "description": "Zero-tool direct reply: 1 LLM call, streams deltas cleanly, zero tool executions.",
+  "user_prompt": "用一句话解释 Rust 的所有权机制。",
+  "is_admin": true,
+  "platform": "mobile_client",
+  "approval_mode": "ask",
+  "scripted_steps": [
+    {
+      "text": "Rust 的所有权机制通过编译期唯一所有者与借用规则，在不依赖 GC 的前提下保证内存安全。",
+      "stream_chunks": ["Rust 的所有权机制", "通过编译期唯一所有者与借用规则，在不依赖 GC 的前提下保证内存安全。"],
+      "tool_calls": []
+    }
+  ],
+  "assertions": {
+    "expected_llm_calls": 1,
+    "expected_successful_tools": 0,
+    "expected_status": "completed",
+    "final_text_contains": ["所有权机制", "内存安全"],
+    "stream_contains": ["Rust 的所有权机制"],
+    "verify_prefix_stability": true
+  }
+}

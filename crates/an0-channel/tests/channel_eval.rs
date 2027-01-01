@@ -58,6 +58,7 @@ impl LlmBackend for MockLlm {
             finish_reason: Some("stop".into()),
             usage: None,
             elapsed_ms: 1,
+            ..Default::default()
         })
     }
 
@@ -858,6 +859,7 @@ impl LlmBackend for CancellableSlowLlm {
                 finish_reason: Some("stop".into()),
                 usage: None,
                 elapsed_ms: 1,
+                ..Default::default()
             });
         }
         self.started.notify_one();
@@ -874,6 +876,7 @@ impl LlmBackend for CancellableSlowLlm {
                     finish_reason: Some("stop".into()),
                     usage: None,
                     elapsed_ms: 5000,
+                    ..Default::default()
                 })
             }
         }

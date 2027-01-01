@@ -47,6 +47,7 @@ impl LlmBackend for MockLlm {
             finish_reason: Some("stop".into()),
             usage: None,
             elapsed_ms: 1,
+            ..Default::default()
         })
     }
 

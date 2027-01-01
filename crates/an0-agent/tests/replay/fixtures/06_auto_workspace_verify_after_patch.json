@@ -1,0 +1,48 @@
+{
+  "name": "06_auto_workspace_verify_after_patch",
+  "description": "Model reads then patches a file and tries to stop without verifying; engine auto-injects workspace_verify and feeds result back before final answer.",
+  "user_prompt": "把 notes.json 里的 version 改成 2",
+  "is_admin": true,
+  "platform": "mobile_client",
+  "approval_mode": "full_access",
+  "workspace_files": {
+    "notes.json": "{\"version\": 1}\n"
+  },
+  "scripted_steps": [
+    {
+      "text": "",
+      "tool_calls": [
+        { "id": "call_r1", "name": "workspace_read", "arguments": { "path": "notes.json" } }
+      ]
+    },
+    {
+      "text": "",
+      "tool_calls": [
+        {
+          "id": "call_p1",
+          "name": "workspace_patch",
+          "arguments": {
+            "path": "notes.json",
+            "old_text": "\"version\": 1",
+            "new_text": "\"version\": 2"
+          }
+        }
+      ]
+    },
+    {
+      "text": "已修改 notes.json。",
+      "tool_calls": []
+    },
+    {
+      "text": "已修改 notes.json 并通过自动 workspace_verify 语法校验。",
+      "tool_calls": []
+    }
+  ],
+  "assertions": {
+    "expected_llm_calls": 4,
+    "expected_successful_tools": 3,
+    "expected_status": "completed",
+    "final_text_contains": ["workspace_verify", "notes.json"],
+    "verify_prefix_stability": true
+  }
+}

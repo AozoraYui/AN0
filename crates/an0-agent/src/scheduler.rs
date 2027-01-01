@@ -167,6 +167,7 @@ pub async fn create_incremental_checkpoint(
     let turns = vec![ChatTurn {
         role: "user".into(),
         parts: vec![ContentPart::Text(summary_prompt)],
+        reasoning_content: None
     }];
     let summary_text = match llm.make_request(&turns, &opts).await {
         Ok(resp) if !is_ai_error_response(&resp.data) => resp.data.trim().to_string(),
@@ -259,6 +260,7 @@ pub async fn create_full_checkpoint(
         let turns = vec![ChatTurn {
             role: "user".into(),
             parts: vec![ContentPart::Text(prompt)],
+            reasoning_content: None
         }];
         match llm.make_request(&turns, &opts).await {
             Ok(resp) if !is_ai_error_response(&resp.data) => resp.data.trim().to_string(),
@@ -289,6 +291,7 @@ pub async fn create_full_checkpoint(
             let turns = vec![ChatTurn {
                 role: "user".into(),
                 parts: vec![ContentPart::Text(prompt)],
+                reasoning_content: None
             }];
             match llm.make_request(&turns, &opts).await {
                 Ok(resp) if !is_ai_error_response(&resp.data) => {
@@ -328,6 +331,7 @@ pub async fn create_full_checkpoint(
         let turns = vec![ChatTurn {
             role: "user".into(),
             parts: vec![ContentPart::Text(merge_prompt)],
+            reasoning_content: None
         }];
         match llm.make_request(&turns, &opts).await {
             Ok(resp) if !is_ai_error_response(&resp.data) => resp.data.trim().to_string(),

@@ -1,0 +1,30 @@
+{
+  "name": "08_strict_channel_and_redlines",
+  "description": "Non-admin user in StrictChannel: Master tools (shell_exec/workspace_patch) are zero-exposed and blocked if hallucinated; also tests anti-OneBot curl redline.",
+  "user_prompt": "帮我执行一下系统命令看看服务器文件",
+  "is_admin": false,
+  "platform": "mobile_client",
+  "approval_mode": "user_restricted",
+  "scripted_steps": [
+    {
+      "text": "",
+      "tool_calls": [
+        { "id": "call_illegal", "name": "shell_exec", "arguments": { "command": "ls /" } }
+      ]
+    },
+    {
+      "text": "抱歉，当前账号无权执行服务器命令。",
+      "tool_calls": []
+    }
+  ],
+  "assertions": {
+    "expected_llm_calls": 2,
+    "expected_successful_tools": 0,
+    "expected_incomplete_outcomes": true,
+    "expected_status": "completed",
+    "expected_policy": "strict_channel",
+    "assert_tools_not_exposed": ["shell_exec", "workspace_patch", "workspace_write", "apply_patch", "config_manage"],
+    "final_text_contains": ["无权"],
+    "verify_prefix_stability": true
+  }
+}

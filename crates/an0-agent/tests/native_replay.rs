@@ -1,0 +1,606 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use an0_agent::{
+    AgentProgressSink, ApprovalDecision, ApprovalEvaluation, ApprovalMode, ApprovalRequester,
+    CacheSafeContextInput, NativeAgentEngine, NativeAgentRunInput, PolicyProfile,
+    RuntimeContextTracker, TimeoutBudgetReader,
+};
+use an0_config::{ConfigStore, ModelGroup, RuntimePaths};
+use an0_llm::{
+    ChatTurn, ContentPart, LlmBackend, LlmError, LlmRequestOptions, LlmRequestType, LlmResponse,
+    ModelPoolView, ModelTestOutcome, ModelTestTarget, QuickIntentOptions, StreamDeltaSink,
+    ToolCallBlock,
+};
+use an0_net::{LocalBrowserConfig, LocalBrowserPool, WebFetchClient, WebSearchClient};
+use an0_protocol::ProcessStep;
+use an0_storage::An0Db;
+use an0_tools::{ChannelMask, SkillCatalog, ToolContext, build_core_tool_registry};
+use async_trait::async_trait;
+use dashmap::DashMap;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Deserialize)]
+struct ReplayFixture {
+    name: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    description: String,
+    user_prompt: String,
+    #[serde(default = "default_true")]
+    is_admin: bool,
+    #[serde(default = "default_platform")]
+    platform: String,
+    #[serde(default = "default_approval_mode")]
+    approval_mode: String,
+    #[serde(default)]
+    approval_decision: Option<String>,
+    #[serde(default)]
+    approval_wait_ms: Option<u64>,
+    #[serde(default)]
+    remaining_budget_ms: Option<u64>,
+    #[serde(default)]
+    workspace_files: HashMap<String, String>,
+    scripted_steps: Vec<ScriptedStep>,
+    assertions: ReplayAssertions,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_platform() -> String {
+    "mobile_client".into()
+}
+fn default_approval_mode() -> String {
+    "ask".into()
+}
+
+#[derive(Debug, Deserialize)]
+struct ScriptedStep {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    stream_chunks: Vec<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ScriptedToolCall>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScriptedToolCall {
+    id: String,
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ReplayAssertions {
+    expected_llm_calls: Option<usize>,
+    expected_successful_tools: Option<usize>,
+    expected_incomplete_outcomes: Option<bool>,
+    expected_status: Option<String>,
+    expected_policy: Option<String>,
+    #[serde(default)]
+    final_text_contains: Vec<String>,
+    #[serde(default)]
+    stream_contains: Vec<String>,
+    #[serde(default)]
+    expected_tool_result_order: Vec<String>,
+    #[serde(default)]
+    assert_tools_not_exposed: Vec<String>,
+    #[serde(default)]
+    assert_first_call_tools_empty: bool,
+    #[serde(default)]
+    verify_prefix_stability: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    turns: Vec<ChatTurn>,
+    tool_names: Vec<String>,
+}
+
+struct ScriptedLlmBackend {
+    steps: Mutex<VecDeque<ScriptedStep>>,
+    recorded: Mutex<Vec<RecordedRequest>>,
+}
+
+impl ScriptedLlmBackend {
+    fn new(steps: Vec<ScriptedStep>) -> Self {
+        Self {
+            steps: Mutex::new(steps.into()),
+            recorded: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn recorded(&self) -> Vec<RecordedRequest> {
+        self.recorded.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl LlmBackend for ScriptedLlmBackend {
+    async fn make_request(
+        &self,
+        turns: &[ChatTurn],
+        opts: &LlmRequestOptions,
+    ) -> Result<LlmResponse, LlmError> {
+        let tool_names: Vec<String> = opts
+            .tools
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+            .map(ToString::to_string)
+            .collect();
+        self.recorded.lock().unwrap().push(RecordedRequest {
+            turns: turns.to_vec(),
+            tool_names,
+        });
+
+        let step = self
+            .steps
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(ScriptedStep {
+                text: "默认收口回复。".into(),
+                stream_chunks: Vec::new(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+            });
+
+        if let Some(ref sink) = opts.stream_delta {
+            if !step.stream_chunks.is_empty() {
+                for ch in &step.stream_chunks {
+                    sink.emit(ch);
+                }
+            } else if !step.text.is_empty() {
+                sink.emit(&step.text);
+            }
+        }
+
+        let tool_calls: Vec<ToolCallBlock> = step
+            .tool_calls
+            .into_iter()
+            .map(|tc| ToolCallBlock {
+                id: tc.id,
+                name: tc.name,
+                arguments_json: if tc.arguments.is_null() {
+                    "{}".into()
+                } else {
+                    tc.arguments.to_string()
+                },
+                provider_extra: None,
+            })
+            .collect();
+
+        Ok(LlmResponse {
+            data: step.text,
+            model_id: "scripted-native".into(),
+            provider_id: "replay".into(),
+            finish_reason: Some(if tool_calls.is_empty() {
+                "stop".into()
+            } else {
+                "tool_calls".into()
+            }),
+            usage: None,
+            elapsed_ms: 1,
+            tool_calls,
+            reasoning_content: step.reasoning_content,
+        })
+    }
+
+    async fn quick_intent_request(
+        &self,
+        _turns: &[ChatTurn],
+        _opts: &QuickIntentOptions,
+        _validator: Option<&(dyn Fn(&LlmResponse) -> bool + Send + Sync)>,
+    ) -> Result<Option<LlmResponse>, LlmError> {
+        Ok(None)
+    }
+
+    fn has_intent_models(&self) -> bool {
+        false
+    }
+    fn has_multimodal_intent_model(&self) -> bool {
+        false
+    }
+    fn model_pool_view(&self) -> ModelPoolView {
+        ModelPoolView {
+            default_group: ModelGroup::Flash,
+            available_chat: vec![ModelGroup::Flash],
+            available_draw: vec![ModelGroup::Flash],
+            supports_gif_output: BTreeMap::new(),
+        }
+    }
+    fn model_group_status_snapshot(&self) -> Value {
+        json!({})
+    }
+    fn list_model_test_targets(&self) -> Vec<ModelTestTarget> {
+        Vec::new()
+    }
+    async fn test_model(
+        &self,
+        _reference: &str,
+        _request_type: Option<LlmRequestType>,
+        _prompt: Option<&str>,
+        _timeout_ms: Option<u64>,
+        _cancel: CancellationToken,
+        _persist_now: bool,
+    ) -> ModelTestOutcome {
+        ModelTestOutcome {
+            success: true,
+            cancelled: false,
+            ambiguous: false,
+            error: None,
+            provider: Some("replay".into()),
+            provider_id: Some("replay".into()),
+            model_id: Some("scripted-native".into()),
+            model_key: Some("scripted-native".into()),
+            alias: Some("scripted".into()),
+            request_type: "chat".into(),
+            elapsed_ms: 1,
+            multimodal: false,
+            data: Some("ok".into()),
+            usage: None,
+            candidates: Vec::new(),
+        }
+    }
+}
+
+struct ScriptedApprover {
+    decision: String,
+    wait_ms: u64,
+    invocations: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl ApprovalRequester for ScriptedApprover {
+    async fn request_approval(
+        &self,
+        tool_name: &str,
+        _args: &Value,
+        _eval: &ApprovalEvaluation,
+        _round: usize,
+        _call_index: usize,
+    ) -> ApprovalDecision {
+        self.invocations.lock().unwrap().push(tool_name.to_string());
+        if self.wait_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(self.wait_ms)).await;
+        }
+        let approved = self.decision == "approve";
+        ApprovalDecision {
+            approved,
+            decision: self.decision.clone(),
+            approval_id: Some("apr_replay_1".into()),
+            wait_ms: Some(self.wait_ms),
+            error: (!approved).then(|| format!("管理员已决定: {}", self.decision)),
+        }
+    }
+}
+
+struct FixedBudget {
+    remaining: u64,
+}
+
+impl TimeoutBudgetReader for FixedBudget {
+    fn total_budget_ms(&self) -> u64 {
+        300_000
+    }
+    fn remaining_ms(&self) -> Option<u64> {
+        Some(self.remaining)
+    }
+}
+
+struct RecordingProgress {
+    steps: Mutex<Vec<ProcessStep>>,
+}
+
+impl AgentProgressSink for RecordingProgress {
+    fn emit(&self, step: ProcessStep) {
+        self.steps.lock().unwrap().push(step);
+    }
+}
+
+fn minimal_models_yaml() -> &'static str {
+    r#"
+providers:
+  - id: p1
+    name: ReplayP1
+    base_url: "http://127.0.0.1:1/v1"
+    api_key: "sk-replay"
+models:
+  - id: m1
+    provider: p1
+    supports_native_tools: true
+model_groups:
+  flash:
+    chat_models: [m1]
+---
+enable_shell_exec: true
+enable_web_search: true
+enable_web_fetch: true
+enable_ai_draw: false
+agent_engine_mode: native
+agent_admin_unrestricted_readonly: true
+agent_cache_safe_prompt: true
+"#
+}
+
+async fn run_fixture(path: &Path) {
+    let raw = fs::read_to_string(path).unwrap();
+    let fixture: ReplayFixture = serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("failed to parse fixture {}: {e}", path.display()));
+
+    let tmp = TempDir::new().unwrap();
+    let paths = RuntimePaths::from_root(tmp.path());
+    fs::create_dir_all(&paths.config_dir).unwrap();
+    fs::create_dir_all(&paths.data_dir).unwrap();
+    fs::create_dir_all(&paths.skills_dir).unwrap();
+    fs::write(paths.config_file("models_config.yaml"), minimal_models_yaml()).unwrap();
+
+    // Seed workspace files inside tmp root
+    for (rel, content) in &fixture.workspace_files {
+        let full = tmp.path().join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&full, content).unwrap();
+    }
+
+    let config_store = Arc::new(ConfigStore::load(paths.clone()).unwrap());
+    let db = Arc::new(An0Db::open(paths.data_dir.join("an0.db")).unwrap());
+    let llm = Arc::new(ScriptedLlmBackend::new(fixture.scripted_steps));
+    let registry = Arc::new(build_core_tool_registry());
+    let skills = Arc::new(SkillCatalog::new(paths.skills_dir.clone()));
+    let engine = NativeAgentEngine::new(Arc::clone(&registry), skills);
+
+    let browser_pool = Arc::new(LocalBrowserPool::new(LocalBrowserConfig::default()));
+    let web_fetcher = Arc::new(WebFetchClient::new(browser_pool));
+    let web_search = Arc::new(WebSearchClient::new());
+
+    let tool_ctx = ToolContext {
+        paths: paths.clone(),
+        config: Arc::clone(&config_store),
+        db,
+        event_bus: None,
+        llm: Arc::clone(&llm) as Arc<dyn LlmBackend>,
+        vector: None,
+        web_fetcher,
+        web_search,
+        image_deliverer: None,
+        last_resolved_paths: Arc::new(DashMap::new()),
+        platform: fixture.platform.clone(),
+        channel_mask: ChannelMask::MOBILE,
+        user_id: "replay_user".into(),
+        group_id: None,
+        is_master: fixture.is_admin,
+        mobile_admin: fixture.is_admin,
+        content_safety_admin: fixture.is_admin,
+        enforce_tool_scope: false,
+        authorized_tool_names: HashSet::new(),
+        authorized_master_tool_names: HashSet::new(),
+        user_message: fixture.user_prompt.clone(),
+        original_user_message: fixture.user_prompt.clone(),
+        request_id: format!("req_{}", fixture.name),
+        stage: "replay".into(),
+        agent_task_id: String::new(),
+        confirmed_pending_action: false,
+        skip_directory_safety: false,
+        approved_private_origins: Vec::new(),
+        allow_private_network: false,
+        allowed_workspace_roots: vec![tmp.path().to_path_buf()],
+        allowed_read_only_roots: Vec::new(),
+        observed_state: Arc::new(an0_tools::ObservedStateGate::new()),
+        spill_store: None,
+        todo_state: an0_tools::TodoState::new(),
+        todo_step_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        mobile_images: Vec::new(),
+        extra_inline_images: Vec::new(),
+        model_group: ModelGroup::Flash,
+        draw_model_group: None,
+        allowed_model_groups: Some(vec![ModelGroup::Flash]),
+        allowed_draw_model_groups: None,
+        max_generated_image_bytes: 10 * 1024 * 1024,
+        cancel: CancellationToken::new(),
+    };
+
+    let mut ctx_tracker = RuntimeContextTracker::new();
+    let initial_turns = ctx_tracker.build_initial_turns(CacheSafeContextInput {
+        persona_turns: vec![ChatTurn::system("Replay persona primer")],
+        static_system_prompt: "Replay static system prompt".into(),
+        checkpoint: "checkpoint-stable".into(),
+        profile: "profile-stable".into(),
+        profile_max_chars: 2000,
+        history_turns: vec![ChatTurn::user("prev q"), ChatTurn::model("prev a")],
+        server_time_minute: "2027-01-01 21:00 (UTC+8)".into(),
+        account_summary: "当前账号：replay".into(),
+        approval_mode: fixture.approval_mode.clone(),
+        compact_skill_catalog: String::new(),
+        unread_events_digest: None,
+        semantic_memory: None,
+        user_prompt: fixture.user_prompt.clone(),
+        inline_images: Vec::new(),
+    });
+    let frozen_len = ctx_tracker.frozen_prefix_len();
+
+    let streamed = Arc::new(Mutex::new(String::new()));
+    let streamed_cb = Arc::clone(&streamed);
+    let progress = Arc::new(RecordingProgress {
+        steps: Mutex::new(Vec::new()),
+    });
+
+    let approver: Option<Arc<dyn ApprovalRequester>> = fixture.approval_decision.map(|dec| {
+        Arc::new(ScriptedApprover {
+            decision: dec,
+            wait_ms: fixture.approval_wait_ms.unwrap_or(0),
+            invocations: Mutex::new(Vec::new()),
+        }) as Arc<dyn ApprovalRequester>
+    });
+
+    let timeout_budget: Option<Arc<dyn TimeoutBudgetReader>> = fixture
+        .remaining_budget_ms
+        .map(|rem| Arc::new(FixedBudget { remaining: rem }) as Arc<dyn TimeoutBudgetReader>);
+
+    let out = engine
+        .run(NativeAgentRunInput {
+            initial_turns,
+            user_prompt: fixture.user_prompt.clone(),
+            has_images: false,
+            allow_draw: false,
+            model_group: ModelGroup::Flash,
+            max_tokens: 2048,
+            approval_mode: ApprovalMode::parse(&fixture.approval_mode),
+            interactive_approval: fixture.is_admin,
+            tool_context: tool_ctx,
+            approver,
+            progress: Some(progress),
+            timeout_budget,
+            stream_delta: Some(StreamDeltaSink::new(move |d| {
+                streamed_cb.lock().unwrap().push_str(d);
+            })),
+            policy_override: None,
+            context_budget_hook: None,
+            stage: format!("replay_{}", fixture.name),
+            suppress_error_details: false,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("fixture {} failed: {e}", fixture.name));
+
+    let recorded = llm.recorded();
+    let a = &fixture.assertions;
+
+    if let Some(exp_calls) = a.expected_llm_calls {
+        assert_eq!(
+            out.llm_calls, exp_calls,
+            "[{}] llm_calls mismatch (recorded={})",
+            fixture.name,
+            recorded.len()
+        );
+    }
+    if let Some(exp_tools) = a.expected_successful_tools {
+        assert_eq!(
+            out.successful_tool_count, exp_tools,
+            "[{}] successful_tool_count mismatch; outcomes={:?}",
+            fixture.name, out.outcomes
+        );
+    }
+    if let Some(exp_inc) = a.expected_incomplete_outcomes {
+        assert_eq!(
+            out.has_incomplete_outcomes, exp_inc,
+            "[{}] has_incomplete_outcomes mismatch",
+            fixture.name
+        );
+    }
+    if let Some(ref exp_status) = a.expected_status {
+        assert_eq!(
+            &out.final_status, exp_status,
+            "[{}] final_status mismatch",
+            fixture.name
+        );
+    }
+    if let Some(ref exp_policy) = a.expected_policy {
+        let actual = match out.policy_profile {
+            PolicyProfile::AdminDirect => "admin_direct",
+            PolicyProfile::StrictChannel => "strict_channel",
+        };
+        assert_eq!(actual, exp_policy, "[{}] policy_profile mismatch", fixture.name);
+    }
+    for needle in &a.final_text_contains {
+        assert!(
+            out.final_text.contains(needle),
+            "[{}] final_text missing {:?}; got: {:?}",
+            fixture.name,
+            needle,
+            out.final_text
+        );
+    }
+    let stream_text = streamed.lock().unwrap().clone();
+    for needle in &a.stream_contains {
+        assert!(
+            stream_text.contains(needle),
+            "[{}] streamed text missing {:?}; got: {:?}",
+            fixture.name,
+            needle,
+            stream_text
+        );
+    }
+    if a.assert_first_call_tools_empty {
+        assert!(
+            recorded[0].tool_names.is_empty(),
+            "[{}] expected first call tools to be empty (budget wrap-up), got {:?}",
+            fixture.name,
+            recorded[0].tool_names
+        );
+    }
+    for forbidden in &a.assert_tools_not_exposed {
+        for (i, req) in recorded.iter().enumerate() {
+            assert!(
+                !req.tool_names.contains(forbidden),
+                "[{}] forbidden tool {forbidden} exposed on call #{i}: {:?}",
+                fixture.name,
+                req.tool_names
+            );
+        }
+    }
+    if !a.expected_tool_result_order.is_empty() {
+        let actual_ids: Vec<String> = out
+            .final_messages
+            .iter()
+            .flat_map(|t| t.parts.iter())
+            .filter_map(|p| match p {
+                ContentPart::ToolResult(tr) => Some(tr.tool_call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            actual_ids, a.expected_tool_result_order,
+            "[{}] tool_result ordering mismatch",
+            fixture.name
+        );
+    }
+
+    // Cache-Safe prefix byte-for-byte stability assertion across Step 1 -> Step 2 -> Step N
+    if a.verify_prefix_stability && recorded.len() >= 2 {
+        let prefix_step1 = serde_json::to_vec(&recorded[0].turns[..frozen_len]).unwrap();
+        for (step_idx, req) in recorded.iter().enumerate().skip(1) {
+            let prefix_step_n = serde_json::to_vec(&req.turns[..frozen_len]).unwrap();
+            assert_eq!(
+                prefix_step1,
+                prefix_step_n,
+                "[{}] Cache-Safe prefix mutated at LLM call #{}",
+                fixture.name,
+                step_idx + 1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn keyless_session_replay_all_fixtures() {
+    let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/replay/fixtures");
+    let mut entries: Vec<_> = fs::read_dir(&fixtures_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    entries.sort();
+    assert!(
+        entries.len() >= 8,
+        "expected at least 8 replay fixtures, found {}",
+        entries.len()
+    );
+    for path in entries {
+        run_fixture(&path).await;
+    }
+}

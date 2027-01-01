@@ -25,7 +25,7 @@ use crate::prompt_security::APPLICATION_SECURITY_INSTRUCTION;
 use crate::types::{
     ChatTurn, ContentPart, FailoverEvent, ImageOutputFormat, LlmError, LlmRequestOptions,
     LlmRequestType, LlmResponse, LlmTelemetryCallback, LlmTelemetryEvent, StreamDeltaSink,
-    TokenUsage, current_usage_tracker,
+    TokenUsage, ToolCallBlock, ToolChoice, current_usage_tracker,
 };
 
 const EMPTY_INTENT_RETRY_INSTRUCTION: &str = "上次输出为空或不是有效 JSON。请重新判断并直接返回完整 JSON 对象；若无法确定是否安全，decision 必须为 review。";
@@ -716,6 +716,15 @@ impl AiClient {
         if opts.response_format_json {
             body["response_format"] = json!({ "type": "json_object" });
         }
+        if req_type == LlmRequestType::Chat && !opts.tools.is_empty() {
+            body["tools"] = Value::Array(opts.tools.clone());
+            if let Some(ref tc) = opts.tool_choice {
+                body["tool_choice"] = tc.to_openai_json();
+            }
+            if let Some(par) = opts.parallel_tool_calls {
+                body["parallel_tool_calls"] = json!(par);
+            }
+        }
 
         let started = Instant::now();
         let http = self.resolve_http_client(&url).await;
@@ -838,17 +847,19 @@ impl AiClient {
         };
 
         match parse_openai_response(&data, req_type) {
-            Ok((content, finish_reason, usage)) => {
+            Ok(parsed) => {
                 if let Some(tracker) = current_usage_tracker() {
-                    tracker.record_success(usage.as_ref());
+                    tracker.record_success(parsed.usage.as_ref());
                 }
                 Ok(LlmResponse {
-                    data: content,
+                    data: parsed.content,
                     model_id: model.model_id.clone(),
                     provider_id: provider.id.clone(),
-                    finish_reason,
-                    usage,
+                    finish_reason: parsed.finish_reason,
+                    usage: parsed.usage,
                     elapsed_ms: started.elapsed().as_millis() as u64,
+                    tool_calls: parsed.tool_calls,
+                    reasoning_content: parsed.reasoning_content,
                 })
             }
             Err(err_msg) => {
@@ -1015,17 +1026,19 @@ impl AiClient {
             status: Some(status.as_u16()),
         })?;
         match parse_openai_response(&data, LlmRequestType::Image) {
-            Ok((content, finish_reason, usage)) => {
+            Ok(parsed) => {
                 if let Some(tracker) = current_usage_tracker() {
-                    tracker.record_success(usage.as_ref());
+                    tracker.record_success(parsed.usage.as_ref());
                 }
                 Ok(LlmResponse {
-                    data: content,
+                    data: parsed.content,
                     model_id: model.model_id.clone(),
                     provider_id: provider.id.clone(),
-                    finish_reason,
-                    usage,
+                    finish_reason: parsed.finish_reason,
+                    usage: parsed.usage,
                     elapsed_ms: started.elapsed().as_millis() as u64,
+                    tool_calls: Vec::new(),
+                    reasoning_content: None,
                 })
             }
             Err(err_msg) => Err(AttemptError::Failed {
@@ -1041,6 +1054,9 @@ struct AttemptOptions {
     response_format_json: bool,
     image_output_format: ImageOutputFormat,
     stream_delta: Option<StreamDeltaSink>,
+    tools: Vec<Value>,
+    tool_choice: Option<ToolChoice>,
+    parallel_tool_calls: Option<bool>,
     cancel: CancellationToken,
 }
 
@@ -1109,10 +1125,36 @@ fn convert_turns_to_openai_messages(
         let role = match turn.role.as_str() {
             "system" => "system",
             "model" | "assistant" => "assistant",
+            "tool" => "tool",
             _ => "user",
         };
+
+        // Tool result messages map 1:1 to OpenAI `role: "tool"` messages.
+        if role == "tool"
+            || turn
+                .parts
+                .iter()
+                .any(|p| matches!(p, ContentPart::ToolResult(_)))
+        {
+            for part in &turn.parts {
+                if let ContentPart::ToolResult(tr) = part {
+                    let mut msg = json!({
+                        "role": "tool",
+                        "tool_call_id": tr.tool_call_id,
+                        "content": tr.content,
+                    });
+                    if !tr.tool_name.is_empty() {
+                        msg["name"] = json!(tr.tool_name);
+                    }
+                    out.push(msg);
+                }
+            }
+            continue;
+        }
+
         let mut content_parts: Vec<Value> = Vec::new();
         let mut text_parts: Vec<String> = Vec::new();
+        let mut tool_calls_json: Vec<Value> = Vec::new();
         let mut dropped_images = 0usize;
         let mut has_image = false;
 
@@ -1123,6 +1165,21 @@ fn convert_turns_to_openai_messages(
                     content_parts.push(json!({ "type": "text", "text": t }));
                 }
                 ContentPart::Text(_) => {}
+                ContentPart::ToolCall(tc) => {
+                    let mut item = json!({
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": tc.arguments_json,
+                        }
+                    });
+                    if let Some(ref extra) = tc.provider_extra {
+                        item["extra_content"] = extra.clone();
+                    }
+                    tool_calls_json.push(item);
+                }
+                ContentPart::ToolResult(_) => {}
                 ContentPart::Image(img) => {
                     if !allow_images {
                         dropped_images += 1;
@@ -1157,14 +1214,126 @@ fn convert_turns_to_openai_messages(
             text_parts.push(note);
         }
 
+        let joined_text = text_parts.join("\n");
         let content = if has_image {
             Value::Array(content_parts)
+        } else if !tool_calls_json.is_empty() && joined_text.is_empty() {
+            Value::Null
         } else {
-            Value::String(text_parts.join("\n"))
+            Value::String(joined_text)
         };
-        out.push(json!({ "role": role, "content": content }));
+        let mut msg = json!({ "role": role, "content": content });
+        if !tool_calls_json.is_empty() {
+            msg["tool_calls"] = Value::Array(tool_calls_json);
+        }
+        if role == "assistant"
+            && let Some(ref rc) = turn.reasoning_content
+            && !rc.is_empty()
+        {
+            msg["reasoning_content"] = Value::String(rc.clone());
+        }
+        out.push(msg);
     }
     out
+}
+
+/// Incremental reassembler for OpenAI-compatible streamed `delta.tool_calls`.
+/// Handles chunked `id`/`function.name`/`function.arguments`, `extra_content` passthrough,
+/// and relays that omit `index` or send complete tool-call blocks in a single frame.
+#[derive(Default)]
+struct SseToolCallAssembler {
+    entries: BTreeMap<usize, SseToolCallSlot>,
+    next_fallback_idx: usize,
+}
+
+#[derive(Default)]
+struct SseToolCallSlot {
+    id: String,
+    name: String,
+    arguments: String,
+    provider_extra: Option<Value>,
+}
+
+impl SseToolCallAssembler {
+    fn push_delta_array(&mut self, arr: &[Value]) {
+        for item in arr {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let idx = if let Some(i) = obj.get("index").and_then(Value::as_u64) {
+                let u = i as usize;
+                self.next_fallback_idx = self.next_fallback_idx.max(u + 1);
+                u
+            } else {
+                let u = self.next_fallback_idx;
+                self.next_fallback_idx += 1;
+                u
+            };
+            let slot = self.entries.entry(idx).or_default();
+            if let Some(id) = obj.get("id").and_then(Value::as_str)
+                && !id.is_empty()
+            {
+                slot.id = id.to_string();
+            }
+            if let Some(extra) = obj.get("extra_content").filter(|v| !v.is_null()) {
+                slot.provider_extra = Some(extra.clone());
+            }
+            if let Some(func) = obj.get("function").and_then(Value::as_object) {
+                if let Some(name) = func.get("name").and_then(Value::as_str)
+                    && !name.is_empty()
+                {
+                    if slot.name.is_empty() {
+                        slot.name = name.to_string();
+                    } else if !slot.name.ends_with(name) && slot.name != name {
+                        slot.name.push_str(name);
+                    }
+                }
+                if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                    slot.arguments.push_str(args);
+                } else if let Some(args_val) = func.get("arguments").filter(|v| v.is_object()) {
+                    slot.arguments = args_val.to_string();
+                }
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn into_openai_json_array(self) -> Vec<Value> {
+        self.entries
+            .into_iter()
+            .enumerate()
+            .filter_map(|(pos, (_, slot))| {
+                if slot.name.trim().is_empty() {
+                    return None;
+                }
+                let id = if slot.id.trim().is_empty() {
+                    format!("call_sse_{pos}")
+                } else {
+                    slot.id
+                };
+                let args = if slot.arguments.is_empty() {
+                    "{}".to_string()
+                } else {
+                    slot.arguments
+                };
+                let mut item = json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": slot.name,
+                        "arguments": args,
+                    }
+                });
+                if let Some(extra) = slot.provider_extra {
+                    item["extra_content"] = extra;
+                }
+                Some(item)
+            })
+            .collect()
+    }
 }
 
 static MARKDOWN_IMAGE_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
@@ -1284,6 +1453,8 @@ async fn read_sse_or_json_stream(
     let mut line_buf = String::new();
     let mut saw_sse_data = false;
     let mut accumulated = String::new();
+    let mut accumulated_reasoning = String::new();
+    let mut tool_assembler = SseToolCallAssembler::default();
     let mut usage: Option<Value> = None;
     let mut finish_reason: Option<String> = None;
     let mut think_filter = ThinkTagStreamFilter::default();
@@ -1319,16 +1490,21 @@ async fn read_sse_or_json_stream(
             {
                 finish_reason = Some(fr.to_ascii_lowercase());
             }
-            if let Some(dc) = choice
-                .get("delta")
-                .and_then(|d| d.get("content"))
-                .and_then(Value::as_str)
-            {
-                accumulated.push_str(dc);
-                if let Some(sink) = delta_sink {
-                    let visible = think_filter.push(dc);
-                    if !visible.is_empty() {
-                        sink.emit(&visible);
+            if let Some(delta) = choice.get("delta") {
+                if let Some(rc) = delta.get("reasoning_content").and_then(Value::as_str) {
+                    // Never emit reasoning_content to visible stream_delta; keep for same-turn passthrough only.
+                    accumulated_reasoning.push_str(rc);
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                    tool_assembler.push_delta_array(tcs);
+                }
+                if let Some(dc) = delta.get("content").and_then(Value::as_str) {
+                    accumulated.push_str(dc);
+                    if let Some(sink) = delta_sink {
+                        let visible = think_filter.push(dc);
+                        if !visible.is_empty() {
+                            sink.emit(&visible);
+                        }
                     }
                 }
             }
@@ -1365,6 +1541,15 @@ async fn read_sse_or_json_stream(
             }
         }
         let mut message = json!({ "content": accumulated });
+        if !accumulated_reasoning.is_empty() {
+            message["reasoning_content"] = Value::String(accumulated_reasoning);
+        }
+        if !tool_assembler.is_empty() {
+            let tcs = tool_assembler.into_openai_json_array();
+            if !tcs.is_empty() {
+                message["tool_calls"] = Value::Array(tcs);
+            }
+        }
         if req_type == LlmRequestType::Image
             && let Some(cap) = SSE_DATA_IMAGE_RE.captures(&accumulated)
         {
@@ -1387,11 +1572,13 @@ async fn read_sse_or_json_stream(
 
 fn parse_sse_stream_response(stream_text: &str, req_type: LlmRequestType) -> Value {
     let mut accumulated = String::new();
+    let mut accumulated_reasoning = String::new();
+    let mut tool_assembler = SseToolCallAssembler::default();
     let mut usage: Option<Value> = None;
     let mut finish_reason: Option<String> = None;
 
     for line in stream_text.lines() {
-        let Some(rest) = line.strip_prefix("data: ") else {
+        let Some(rest) = line.strip_prefix("data:") else {
             continue;
         };
         let trimmed = rest.trim();
@@ -1416,18 +1603,30 @@ fn parse_sse_stream_response(stream_text: &str, req_type: LlmRequestType) -> Val
             {
                 finish_reason = Some(fr.to_ascii_lowercase());
             }
-            // Deliberately ignore delta.reasoning_content to prevent CoT leakage.
-            if let Some(dc) = choice
-                .get("delta")
-                .and_then(|d| d.get("content"))
-                .and_then(Value::as_str)
-            {
-                accumulated.push_str(dc);
+            if let Some(delta) = choice.get("delta") {
+                if let Some(rc) = delta.get("reasoning_content").and_then(Value::as_str) {
+                    accumulated_reasoning.push_str(rc);
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                    tool_assembler.push_delta_array(tcs);
+                }
+                if let Some(dc) = delta.get("content").and_then(Value::as_str) {
+                    accumulated.push_str(dc);
+                }
             }
         }
     }
 
     let mut message = json!({ "content": accumulated });
+    if !accumulated_reasoning.is_empty() {
+        message["reasoning_content"] = Value::String(accumulated_reasoning);
+    }
+    if !tool_assembler.is_empty() {
+        let tcs = tool_assembler.into_openai_json_array();
+        if !tcs.is_empty() {
+            message["tool_calls"] = Value::Array(tcs);
+        }
+    }
     if req_type == LlmRequestType::Image
         && let Some(cap) = SSE_DATA_IMAGE_RE.captures(&accumulated)
     {
@@ -1445,10 +1644,63 @@ fn parse_sse_stream_response(stream_text: &str, req_type: LlmRequestType) -> Val
     doc
 }
 
+struct ParsedOpenAiResponse {
+    content: String,
+    finish_reason: Option<String>,
+    usage: Option<TokenUsage>,
+    tool_calls: Vec<ToolCallBlock>,
+    reasoning_content: Option<String>,
+}
+
+fn parse_tool_calls_from_message(msg: &Value) -> Vec<ToolCallBlock> {
+    let Some(arr) = msg.get("tool_calls").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let func = obj.get("function").and_then(Value::as_object);
+        let name = func
+            .and_then(|f| f.get("name").and_then(Value::as_str))
+            .or_else(|| obj.get("name").and_then(Value::as_str))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("call_{idx}"));
+        let arguments_json = match func.and_then(|f| f.get("arguments")) {
+            Some(Value::String(s)) => s.clone(),
+            Some(v) if !v.is_null() => v.to_string(),
+            _ => "{}".to_string(),
+        };
+        let provider_extra = obj
+            .get("extra_content")
+            .filter(|v| !v.is_null())
+            .cloned();
+        out.push(ToolCallBlock {
+            id,
+            name,
+            arguments_json,
+            provider_extra,
+        });
+    }
+    out
+}
+
 fn parse_openai_response(
     data: &Value,
     req_type: LlmRequestType,
-) -> Result<(String, Option<String>, Option<TokenUsage>), String> {
+) -> Result<ParsedOpenAiResponse, String> {
     if let Some(err) = data.get("error").filter(|v| !v.is_null()) {
         let msg = err
             .get("message")
@@ -1464,10 +1716,19 @@ fn parse_openai_response(
     match req_type {
         LlmRequestType::Chat => {
             let choice = data.get("choices").and_then(|c| c.get(0));
-            let text = choice
-                .and_then(|c| c.get("message"))
+            let message = choice.and_then(|c| c.get("message"));
+            let text = message
                 .and_then(|m| m.get("content"))
-                .and_then(Value::as_str);
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let reasoning_content = message
+                .and_then(|m| m.get("reasoning_content"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let tool_calls = message
+                .map(parse_tool_calls_from_message)
+                .unwrap_or_default();
             let finish_reason = choice
                 .and_then(|c| c.get("finish_reason").or_else(|| c.get("finishReason")))
                 .or_else(|| {
@@ -1479,14 +1740,26 @@ fn parse_openai_response(
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty());
 
-            if let Some(t) = text
-                && !t.trim().is_empty()
-            {
-                return Ok((t.to_string(), finish_reason, usage));
+            // Content may legitimately be null or empty when the model issues native tool_calls.
+            if !text.trim().is_empty() || !tool_calls.is_empty() {
+                return Ok(ParsedOpenAiResponse {
+                    content: text.to_string(),
+                    finish_reason,
+                    usage,
+                    tool_calls,
+                    reasoning_content,
+                });
             }
             Err("AI返回了空消息。这可能是由于内容安全策略或模型内部错误。".to_string())
         }
         LlmRequestType::Image => {
+            let mk_img = |s: String| ParsedOpenAiResponse {
+                content: s,
+                finish_reason: None,
+                usage: usage.clone(),
+                tool_calls: Vec::new(),
+                reasoning_content: None,
+            };
             // 1. data.data[0].url
             if let Some(url) = data
                 .get("data")
@@ -1495,7 +1768,7 @@ fn parse_openai_response(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                return Ok((url.to_string(), None, usage));
+                return Ok(mk_img(url.to_string()));
             }
             // 2. data.choices[0].message.images[0].image_url.url / .url
             if let Some(img0) = data
@@ -1511,7 +1784,7 @@ fn parse_openai_response(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
             {
-                return Ok((url.to_string(), None, usage));
+                return Ok(mk_img(url.to_string()));
             }
             // 3. Markdown image link in choices[0].message.content
             if let Some(content) = data
@@ -1522,7 +1795,7 @@ fn parse_openai_response(
                 .and_then(Value::as_str)
                 && let Some(cap) = MARKDOWN_IMAGE_RE.captures(content)
             {
-                return Ok((cap[1].to_string(), None, usage));
+                return Ok(mk_img(cap[1].to_string()));
             }
             // 4. data.data[0].b64_json
             if let Some(item) = data.get("data").and_then(|d| d.get(0))
@@ -1556,7 +1829,7 @@ fn parse_openai_response(
                         }
                     })
                     .unwrap_or("image/png");
-                return Ok((format!("data:{mime};base64,{b64}"), None, usage));
+                return Ok(mk_img(format!("data:{mime};base64,{b64}")));
             }
             // 5. Fallback plain text explanation
             if let Some(content) = data
@@ -1567,7 +1840,7 @@ fn parse_openai_response(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             {
-                return Ok((content.to_string(), None, usage));
+                return Ok(mk_img(content.to_string()));
             }
             Err("AI返回了空响应，既未生成图片也未提供文本说明。".to_string())
         }
@@ -1682,6 +1955,20 @@ impl LlmBackend for AiClient {
             pool = mm_pool;
         }
 
+        if opts.request_type == LlmRequestType::Chat && !opts.tools.is_empty() && !pool.is_empty() {
+            let native_pool: Vec<_> = pool
+                .into_iter()
+                .filter(|c| c.model.supports_native_tools)
+                .collect();
+            if native_pool.is_empty() {
+                return Err(LlmError::NoAvailableModels(format!(
+                    "模型组 [{}] 当前没有支持原生 Function Calling 的对话模型。",
+                    opts.model_group
+                )));
+            }
+            pool = native_pool;
+        }
+
         if pool.is_empty() {
             return Err(LlmError::NoAvailableModels(format!(
                 "模型组 [{}] 中没有可用的 [{}] 模型。",
@@ -1729,6 +2016,9 @@ impl LlmBackend for AiClient {
             response_format_json: opts.response_format_json,
             image_output_format: opts.image_output_format,
             stream_delta: opts.stream_delta.clone(),
+            tools: opts.tools.clone(),
+            tool_choice: opts.tool_choice.clone(),
+            parallel_tool_calls: opts.parallel_tool_calls,
             cancel: opts.cancel.clone(),
         };
 
@@ -1951,6 +2241,9 @@ impl LlmBackend for AiClient {
             response_format_json: opts.response_format_json,
             image_output_format: ImageOutputFormat::Default,
             stream_delta: None,
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: None,
             cancel: opts.cancel.clone(),
         };
 
@@ -2401,6 +2694,9 @@ impl LlmBackend for AiClient {
                     response_format_json: false,
                     image_output_format: ImageOutputFormat::Default,
                     stream_delta: None,
+                    tools: Vec::new(),
+                    tool_choice: None,
+                    parallel_tool_calls: None,
                     cancel: cancel.clone(),
                 },
             )
@@ -2494,6 +2790,7 @@ mod tests {
     #[derive(Clone)]
     struct MockState {
         calls: Arc<Mutex<Vec<String>>>,
+        bodies: Arc<Mutex<Vec<Value>>>,
         attempt_counter: Arc<AtomicUsize>,
     }
 
@@ -2503,6 +2800,7 @@ mod tests {
     ) -> (StatusCode, String) {
         let model = body["model"].as_str().unwrap_or("").to_string();
         state.calls.lock().unwrap().push(model.clone());
+        state.bodies.lock().unwrap().push(body.clone());
         let _n = state.attempt_counter.fetch_add(1, Ordering::SeqCst);
 
         // Verify APPLICATION_SECURITY_INSTRUCTION was injected for chat requests,
@@ -2535,6 +2833,42 @@ mod tests {
                  data: {\"choices\":[{\"delta\":{\"content\":\"SSE!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\
                  data: [DONE]\n"
                     .to_string(),
+            ),
+            // SSE chunked delta.tool_calls with content=null, reasoning_content, and extra_content
+            "m-sse-tools" => (
+                StatusCode::OK,
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan step 1\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"call_abc\",\"type\":\"function\",\"extra_content\":{\"google\":{\"thought_signature\":\"sig-xyz\"}},\"function\":{\"name\":\"workspace_\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\
+                 data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"read\",\"arguments\":\"\\\"README.md\\\"}\"}}]}}]}\n\
+                 data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_def\",\"type\":\"function\",\"function\":{\"name\":\"system_info\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":15}}\n\
+                 data: [DONE]\n"
+                    .to_string(),
+            ),
+            // Non-streaming tool_calls with content: null
+            "m-json-tools-null" => (
+                StatusCode::OK,
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "reasoning_content": "deep-thought-1",
+                            "tool_calls": [{
+                                "id": "call_null_1",
+                                "type": "function",
+                                "extra_content": { "google": { "thought_signature": "sig-999" } },
+                                "function": { "name": "system_info", "arguments": "{}" }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": { "prompt_tokens": 18, "completion_tokens": 9 }
+                })
+                .to_string(),
+            ),
+            // HTTP 400 tools unsupported -> must classify as Model scope and fail over to next candidate
+            "m-no-tools-400" => (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"tools are not supported by this model"}}"#.to_string(),
             ),
             _ => (
                 StatusCode::OK,
@@ -2582,6 +2916,7 @@ mod tests {
     async fn spawn_mock_server() -> (String, MockState) {
         let state = MockState {
             calls: Arc::new(Mutex::new(Vec::new())),
+            bodies: Arc::new(Mutex::new(Vec::new())),
             attempt_counter: Arc::new(AtomicUsize::new(0)),
         };
         let app = Router::new()
@@ -2765,9 +3100,9 @@ model_groups:
         // 2. Direct gpt-image-1 with reference image -> /images/edits multipart
         let r2 = client
             .make_request(
-                &[ChatTurn {
-                    role: "user".into(),
-                    parts: vec![
+                &[ChatTurn::new(
+                    "user",
+                    vec![
                         ContentPart::Text("edit cat".into()),
                         ContentPart::Image(crate::types::InlineImage {
                             mime_type: "image/png".into(),
@@ -2776,7 +3111,7 @@ model_groups:
                             gif_metadata: None,
                         }),
                     ],
-                }],
+                )],
                 &LlmRequestOptions {
                     request_type: LlmRequestType::Image,
                     model_group: ModelGroup::Flash,
@@ -2846,6 +3181,7 @@ model_groups:
                 supports_gif_output: false,
                 gif_frame_count: None,
                 gif_frame_duration_ms: None,
+                supports_native_tools: true,
             },
             status_key: format!("{pid}::{mid}"),
             score: 0.0,
@@ -2902,6 +3238,7 @@ model_groups:
                 supports_gif_output: false,
                 gif_frame_count: None,
                 gif_frame_duration_ms: None,
+                supports_native_tools: true,
             },
             status_key: format!("{pid}::{mid}"),
             score: 0.0,
@@ -2967,5 +3304,166 @@ model_groups:
         let joined = deltas.lock().unwrap().join("");
         assert_eq!(joined, "Hello SSE!");
         assert!(!joined.contains("SECRET_THOUGHT"));
+    }
+
+    #[tokio::test]
+    async fn sse_tool_calls_reassembly_content_null_and_extension_passthrough() {
+        let (base_url, mock) = spawn_mock_server().await;
+        let yaml = format!(
+            r#"
+providers:
+  - id: p1
+    name: NativeP1
+    base_url: "{base_url}"
+    api_key: "sk-test"
+models:
+  - id: m-sse-tools
+    provider: p1
+  - id: m-json-tools-null
+    provider: p1
+model_groups:
+  flash:
+    chat_models: [m-sse-tools]
+  pro:
+    chat_models: [m-json-tools-null]
+"#
+        );
+        let (_tmp, client) = make_client_with_yaml(&yaml);
+        let dummy_schema = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "workspace_read",
+                "description": "read file",
+                "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+            }
+        })];
+
+        // 1. Streaming SSE chunked delta.tool_calls with content=null & extra_content
+        let deltas = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deltas_cb = Arc::clone(&deltas);
+        let r1 = client
+            .make_request(
+                &[ChatTurn::user("check readme")],
+                &LlmRequestOptions {
+                    model_group: ModelGroup::Flash,
+                    tools: dummy_schema.clone(),
+                    tool_choice: Some(ToolChoice::Auto),
+                    parallel_tool_calls: Some(true),
+                    stream_delta: Some(StreamDeltaSink::new(move |d| {
+                        deltas_cb.lock().unwrap().push(d.to_string());
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.data, "");
+        assert_eq!(r1.reasoning_content.as_deref(), Some("plan step 1"));
+        assert!(deltas.lock().unwrap().is_empty(), "reasoning_content must never leak to stream_delta");
+        assert_eq!(r1.tool_calls.len(), 2);
+        assert_eq!(r1.tool_calls[0].id, "call_abc");
+        assert_eq!(r1.tool_calls[0].name, "workspace_read");
+        assert_eq!(r1.tool_calls[0].arguments_json, r#"{"path":"README.md"}"#);
+        assert_eq!(
+            r1.tool_calls[0]
+                .provider_extra
+                .as_ref()
+                .and_then(|v| v.pointer("/google/thought_signature"))
+                .and_then(Value::as_str),
+            Some("sig-xyz")
+        );
+        assert_eq!(r1.tool_calls[1].id, "call_def");
+        assert_eq!(r1.tool_calls[1].name, "system_info");
+        assert_eq!(r1.tool_calls[1].arguments_json, "{}");
+
+        // 2. Non-streaming JSON response with content: null + same-turn passthrough of reasoning_content & provider_extra
+        let r2 = client
+            .make_request(
+                &[
+                    ChatTurn::user("check"),
+                    ChatTurn::assistant_with_tool_calls(
+                        None,
+                        r1.tool_calls.clone(),
+                        r1.reasoning_content.clone(),
+                    ),
+                    ChatTurn::tool_result(crate::types::ToolResultBlock {
+                        tool_call_id: "call_abc".into(),
+                        tool_name: "workspace_read".into(),
+                        content: "ok".into(),
+                        is_error: false,
+                    }),
+                ],
+                &LlmRequestOptions {
+                    model_group: ModelGroup::Pro,
+                    tools: dummy_schema,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.tool_calls.len(), 1);
+        assert_eq!(r2.tool_calls[0].id, "call_null_1");
+        assert_eq!(r2.reasoning_content.as_deref(), Some("deep-thought-1"));
+
+        // Verify the outbound HTTP body for r2 echoed reasoning_content, extra_content, and role="tool"
+        let bodies = mock.bodies.lock().unwrap();
+        let req2 = bodies.last().unwrap();
+        let msgs = req2["messages"].as_array().unwrap();
+        let asst = msgs.iter().find(|m| m["role"] == "assistant").unwrap();
+        assert_eq!(asst["reasoning_content"].as_str(), Some("plan step 1"));
+        assert_eq!(
+            asst["tool_calls"][0]["extra_content"]["google"]["thought_signature"].as_str(),
+            Some("sig-xyz")
+        );
+        let tool_msg = msgs.iter().find(|m| m["role"] == "tool").unwrap();
+        assert_eq!(tool_msg["tool_call_id"].as_str(), Some("call_abc"));
+        assert_eq!(tool_msg["name"].as_str(), Some("workspace_read"));
+    }
+
+    #[tokio::test]
+    async fn unsupported_tools_400_fails_over_to_next_candidate_and_skips_non_native_models() {
+        let (base_url, mock) = spawn_mock_server().await;
+        let yaml = format!(
+            r#"
+providers:
+  - id: p1
+    name: MixedP1
+    base_url: "{base_url}"
+    api_key: "sk-test"
+models:
+  - id: m-legacy-only
+    provider: p1
+    supports_native_tools: false
+  - id: m-no-tools-400
+    provider: p1
+    supports_native_tools: true
+  - id: m-json-tools-null
+    provider: p1
+    supports_native_tools: true
+model_groups:
+  flash:
+    chat_models: [m-legacy-only, m-no-tools-400, m-json-tools-null]
+"#
+        );
+        let (_tmp, client) = make_client_with_yaml(&yaml);
+        let resp = client
+            .make_request(
+                &[ChatTurn::user("run tool")],
+                &LlmRequestOptions {
+                    model_group: ModelGroup::Flash,
+                    tools: vec![json!({
+                        "type": "function",
+                        "function": { "name": "system_info", "parameters": { "type": "object" } }
+                    })],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.model_id, "m-json-tools-null");
+        assert_eq!(resp.tool_calls.len(), 1);
+        let calls = mock.calls.lock().unwrap().clone();
+        // m-legacy-only was filtered out up front; m-no-tools-400 returned 400 and failed over to m-json-tools-null.
+        assert_eq!(calls, vec!["m-no-tools-400", "m-json-tools-null"]);
     }
 }

@@ -1,0 +1,23 @@
+{
+  "name": "07_budget_120s_wrap_up",
+  "description": "Remaining timeout budget <= 120s forces engine to clear tools and wrap up cleanly on the next LLM call.",
+  "user_prompt": "帮我全面巡检整个工作区",
+  "is_admin": true,
+  "platform": "mobile_client",
+  "approval_mode": "auto",
+  "remaining_budget_ms": 90000,
+  "scripted_steps": [
+    {
+      "text": "由于剩余时间预算不足，我先基于当前信息为你总结核心结论。",
+      "tool_calls": []
+    }
+  ],
+  "assertions": {
+    "expected_llm_calls": 1,
+    "expected_successful_tools": 0,
+    "expected_status": "wrapped_up_budget",
+    "assert_first_call_tools_empty": true,
+    "final_text_contains": ["剩余时间预算不足"],
+    "verify_prefix_stability": true
+  }
+}

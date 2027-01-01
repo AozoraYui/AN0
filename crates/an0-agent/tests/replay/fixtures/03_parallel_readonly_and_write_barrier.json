@@ -1,0 +1,39 @@
+{
+  "name": "03_parallel_readonly_and_write_barrier",
+  "description": "Single step emits [workspace_read A, workspace_read B, workspace_write C, workspace_read C] -> parallel pool + exclusive barrier, strict 0..3 tool_result ordering.",
+  "user_prompt": "读取 a.txt 和 b.txt，然后创建 c.txt 并回读。",
+  "is_admin": true,
+  "platform": "mobile_client",
+  "approval_mode": "full_access",
+  "workspace_files": {
+    "a.txt": "alpha-content\n",
+    "b.txt": "beta-content\n"
+  },
+  "scripted_steps": [
+    {
+      "text": "",
+      "tool_calls": [
+        { "id": "call_0", "name": "workspace_read", "arguments": { "path": "a.txt" } },
+        { "id": "call_1", "name": "workspace_read", "arguments": { "path": "b.txt" } },
+        { "id": "call_2", "name": "workspace_write", "arguments": { "path": "c.txt", "content": "gamma-content\n" } },
+        { "id": "call_3", "name": "workspace_read", "arguments": { "path": "c.txt" } }
+      ]
+    },
+    {
+      "text": "已并发读取 a.txt 与 b.txt，并成功写入且回读 c.txt。",
+      "tool_calls": []
+    },
+    {
+      "text": "校验通过，所有文件操作已完成：a.txt、b.txt 已读，c.txt 已创建并验证。",
+      "tool_calls": []
+    }
+  ],
+  "assertions": {
+    "expected_llm_calls": 3,
+    "expected_successful_tools": 5,
+    "expected_status": "completed",
+    "expected_tool_result_order": ["call_0", "call_1", "call_2", "call_3"],
+    "final_text_contains": ["c.txt", "校验通过"],
+    "verify_prefix_stability": true
+  }
+}

@@ -42,6 +42,7 @@ impl LlmBackend for DummyLlm {
             finish_reason: None,
             usage: None,
             elapsed_ms: 1,
+            ..Default::default()
         })
     }
     async fn quick_intent_request(

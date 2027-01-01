@@ -131,11 +131,31 @@ pub struct ModelDefinition {
     pub supports_gif_output: bool,
     pub gif_frame_count: Option<u32>,
     pub gif_frame_duration_ms: Option<u32>,
+    pub supports_native_tools: bool,
 }
 
 impl ModelDefinition {
     pub fn status_key(&self) -> String {
         format!("{}-{}", self.provider_id, self.id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentEngineMode {
+    Legacy,
+    Native,
+    #[default]
+    Auto,
+}
+
+impl AgentEngineMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "legacy" => Self::Legacy,
+            "native" => Self::Native,
+            _ => Self::Auto,
+        }
     }
 }
 
@@ -372,6 +392,9 @@ pub struct RuntimeFeatureConfig {
     pub agent_repeat_warn_threshold: usize,
     pub agent_repeat_abort_threshold: usize,
     pub agent_todo_reminder_steps: usize,
+    pub agent_engine_mode: AgentEngineMode,
+    pub agent_admin_unrestricted_readonly: bool,
+    pub agent_cache_safe_prompt: bool,
     pub shell_session_name: String,
     pub shell_session_capture_lines: usize,
     pub shell_session_max_output_chars: usize,
@@ -452,6 +475,9 @@ impl Default for RuntimeFeatureConfig {
             agent_repeat_warn_threshold: 2,
             agent_repeat_abort_threshold: 5,
             agent_todo_reminder_steps: 5,
+            agent_engine_mode: AgentEngineMode::Auto,
+            agent_admin_unrestricted_readonly: true,
+            agent_cache_safe_prompt: true,
             shell_session_name: "ai-shell".to_string(),
             shell_session_capture_lines: 200,
             shell_session_max_output_chars: 24_000,
@@ -708,6 +734,10 @@ fn is_feature_doc(map: &Mapping) -> bool {
         "intent_max_tokens",
         "AGENT_LOOP_MAX_ROUNDS",
         "AGENT_MAX_TOOL_CALLS",
+        "AGENT_ENGINE_MODE",
+        "agent_engine_mode",
+        "agent_admin_unrestricted_readonly",
+        "agent_cache_safe_prompt",
         "GROUP_DIGEST_MAX_LOGS",
         "USER_PROFILE_MAX_CHARS",
         "USER_PROFILE_OUTPUT_MAX_TOKENS",
@@ -823,6 +853,7 @@ pub fn parse_models_config_yaml(yaml_content: &str) -> Result<ModelsDocumentBund
                 50,
                 2000,
             ),
+            supports_native_tools: parse_bool(map_get(mm, "supports_native_tools"), true),
         });
     }
 
@@ -1029,6 +1060,21 @@ pub fn parse_models_config_yaml(yaml_content: &str) -> Result<ModelsDocumentBund
         }
         features.agent_todo_reminder_steps =
             parse_clamped_i64(map_get(fdoc, "AGENT_TODO_REMINDER_STEPS"), 5, 1, 30) as usize;
+        if let Some(raw_mode) = parse_string(
+            map_get(fdoc, "AGENT_ENGINE_MODE").or_else(|| map_get(fdoc, "agent_engine_mode")),
+        ) {
+            features.agent_engine_mode = AgentEngineMode::parse(&raw_mode);
+        }
+        features.agent_admin_unrestricted_readonly = parse_bool(
+            map_get(fdoc, "AGENT_ADMIN_UNRESTRICTED_READONLY")
+                .or_else(|| map_get(fdoc, "agent_admin_unrestricted_readonly")),
+            true,
+        );
+        features.agent_cache_safe_prompt = parse_bool(
+            map_get(fdoc, "AGENT_CACHE_SAFE_PROMPT")
+                .or_else(|| map_get(fdoc, "agent_cache_safe_prompt")),
+            true,
+        );
 
         if let Some(name) = parse_string(map_get(fdoc, "SHELL_SESSION_NAME")) {
             features.shell_session_name = name;

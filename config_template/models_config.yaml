@@ -19,6 +19,7 @@
 #   provider    所属供应商 ID
 #   multimodal  是否支持图片输入，默认 true
 #   per_call    是否按次扣费，默认 false
+#   supports_native_tools 是否支持原生 Function Calling（tools 参数），默认 true；老模型可设 false
 #   supports_gif_input   是否允许把 GIF 原始动画帧提交给该绘图模型，默认 false
 #   supports_gif_output  是否支持通过 gpt-image 直连接口的 output_format=gif 生成动态图，默认 false
 #   gif_frame_count      可选手动覆盖 GIF 输出帧数（2-16）；省略时从参考 GIF 推导，超过 16 帧则省略该参数以避免插件主动降帧。
@@ -344,6 +345,14 @@ web_fetch_allowed_private_origins: []
 # SHELL_EXEC_FOLLOWUP_CONTEXT_CHARS: 24000
 # AGENT_LOOP_MAX_ROUNDS: 8
 # AGENT_MAX_TOOL_CALLS: 32
+# AGENT_MAX_PARALLEL_TOOL_CALLS: 6           # 同轮只读工具最大并发度（1-16）
+# AGENT_VERIFIER_MODEL_GROUP: flash          # 验证器所用模型组（flash/pro/ultra/inherit）
+# AGENT_SPILL_INLINE_CHARS: 12000            # 单条工具结果内联上限，超出首尾保留+落盘 SpillStore
+# AGENT_SPILL_MAX_AGE_HOURS: 24              # 会话 spill 文件自动清理周期（小时）
+# AGENT_TODO_REMINDER_STEPS: 5               # 存在未完成 Todo 且连续 N 步未更新时提醒
+# agent_engine_mode: auto                    # legacy | native | auto（支持一键无损回滚）
+# agent_admin_unrestricted_readonly: true    # 移动端管理员允许跨领域自由调用只读工具
+# agent_cache_safe_prompt: true              # 冻结 System Prompt 前缀，动态状态走 <system-reminder>
 # MODEL_CHAT_REQUEST_TIMEOUT_MS: 90000       # 普通对话/工具规划/最终回复的单模型超时
 # MODEL_IMAGE_REQUEST_TIMEOUT_MS: 600000     # 绘图请求的单模型超时
 # MODEL_LONG_REQUEST_TIMEOUT_MS: 600000      # 长摘要/大输出请求的单模型超时

@@ -1,0 +1,29 @@
+{
+  "name": "04_approval_rejected",
+  "description": "High-risk shell_exec triggers interactive approval; admin rejects; engine records rejection and model wraps up gracefully.",
+  "user_prompt": "帮我执行 echo dangerous_op",
+  "is_admin": true,
+  "platform": "mobile_client",
+  "approval_mode": "ask",
+  "approval_decision": "reject",
+  "scripted_steps": [
+    {
+      "text": "",
+      "tool_calls": [
+        { "id": "call_sh_rej", "name": "shell_exec", "arguments": { "command": "echo dangerous_op" } }
+      ]
+    },
+    {
+      "text": "好的，由于你拒绝了该命令的审批请求，我未执行任何操作。",
+      "tool_calls": []
+    }
+  ],
+  "assertions": {
+    "expected_llm_calls": 2,
+    "expected_successful_tools": 0,
+    "expected_incomplete_outcomes": true,
+    "expected_status": "completed",
+    "final_text_contains": ["拒绝", "未执行"],
+    "verify_prefix_stability": true
+  }
+}

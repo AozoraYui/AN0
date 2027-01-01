@@ -64,6 +64,7 @@ impl LlmBackend for StageLlm {
             finish_reason: Some("stop".into()),
             usage: None,
             elapsed_ms: 1,
+            ..Default::default()
         })
     }
 
@@ -87,6 +88,7 @@ impl LlmBackend for StageLlm {
             finish_reason: Some("stop".into()),
             usage: None,
             elapsed_ms: 1,
+            ..Default::default()
         }))
     }
 

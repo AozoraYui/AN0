@@ -1,8 +1,11 @@
 pub mod approval;
 pub mod batch;
+pub mod context;
 pub mod engine;
 pub mod guards;
 pub mod intent;
+pub mod native_engine;
+pub mod policy;
 pub mod runtime;
 pub mod scheduler;
 
@@ -11,6 +14,7 @@ pub use approval::{
     MOBILE_APPROVAL_TIMEOUT_MS, build_approval_preview, evaluate_tool_approval,
 };
 pub use batch::{BatchToolCall, BatchToolOutcome, execute_tool_batch};
+pub use context::{CacheSafeContextInput, RuntimeContextTracker, beijing_minute_str};
 pub use engine::{
     AUTO_FETCH_MAX_URLS, AgentEngine, AgentProgressSink, AgentRunInput, AgentRunOutput,
     AgentState, FINAL_REPLY_RESERVE_MS, MAX_TOOL_RESULT_CHARS, MAX_TOOLS_PER_ROUND,
@@ -18,6 +22,10 @@ pub use engine::{
     strip_generation_time_markers,
 };
 pub use guards::{RepeatGuardAction, RepeatToolReminder};
+pub use native_engine::{
+    ContextBudgetHook, NativeAgentEngine, NativeAgentRunInput, NativeAgentRunOutput,
+};
+pub use policy::{PolicyDecision, PolicyProfile};
 pub use intent::{
     BlockedToolDetail, IntentFilterOptions, IntentFilterOutcome, ToolCall,
     enabled_tools_for_mobile, extract_urls_from_text, filter_tool_calls_by_intent,

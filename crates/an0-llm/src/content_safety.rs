@@ -376,7 +376,7 @@ pub async fn review_content_for_submission(
     }
     let turns = vec![
         ChatTurn::system(CONTENT_SAFETY_SYSTEM_PROMPT),
-        ChatTurn { role: "user".to_string(), parts: user_parts },
+        ChatTurn::new("user", user_parts),
     ];
 
     let review_max_tokens = input.max_tokens.max(256);

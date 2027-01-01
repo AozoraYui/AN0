@@ -199,6 +199,7 @@ pub async fn update_user_profile_from_summary(
     let turns = vec![ChatTurn {
         role: "user".to_string(),
         parts: vec![ContentPart::Text(prompt)],
+        reasoning_content: None
     }];
 
     let resp = match llm.make_request(&turns, &opts).await {

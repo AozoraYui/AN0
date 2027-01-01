@@ -2296,6 +2296,7 @@ impl WebSearchClient {
                 &[ChatTurn {
                     role: "user".into(),
                     parts,
+                    reasoning_content: None
                 }],
                 &LlmRequestOptions {
                     model_group: ModelGroup::Flash,

@@ -249,6 +249,7 @@ mod tests {
                 finish_reason: Some("stop".into()),
                 usage: None,
                 elapsed_ms: 1,
+                ..Default::default()
             })
         }
         async fn quick_intent_request(

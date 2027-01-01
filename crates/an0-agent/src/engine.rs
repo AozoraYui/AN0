@@ -244,6 +244,7 @@ impl AgentEngine {
         let turns = vec![ChatTurn {
             role: "user".into(),
             parts: vec![ContentPart::Text(prompt)],
+            reasoning_content: None
         }];
         let cfg = input.tool_context.config.get();
         let llm = &input.tool_context.llm;
@@ -437,6 +438,7 @@ impl AgentEngine {
         let turns = vec![ChatTurn {
             role: "user".into(),
             parts: vec![ContentPart::Text(prompt)],
+            reasoning_content: None
         }];
         match input.tool_context.llm.make_request(&turns, &opts).await {
             Ok(resp) => Ok(parse_json_object_from_text(&resp.data)),

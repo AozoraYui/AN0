@@ -164,6 +164,10 @@ impl MobileWsServer {
         let skill_catalog = Arc::new(SkillCatalog::new(config_store.paths().skills_dir.clone()));
         let agent_engine = Arc::new(AgentEngine::new(
             Arc::clone(&tool_registry),
+            Arc::clone(&skill_catalog),
+        ));
+        let native_agent_engine = Arc::new(an0_agent::NativeAgentEngine::new(
+            Arc::clone(&tool_registry),
             skill_catalog,
         ));
 
@@ -180,6 +184,7 @@ impl MobileWsServer {
             web_search,
             tool_registry,
             agent_engine,
+            native_agent_engine,
             enable_agent_tools: opts.enable_agent_tools,
             last_resolved_paths: Arc::new(DashMap::new()),
             mobile_ws_config_file: config_file,

@@ -44,6 +44,7 @@ impl LlmBackend for FixtureLlm {
                 finish_reason: Some("stop".to_string()),
                 usage: None,
                 elapsed_ms: 1,
+                ..Default::default()
             });
         }
         if opts.request_type == LlmRequestType::Image {
@@ -59,6 +60,7 @@ impl LlmBackend for FixtureLlm {
                     reasoning_tokens: None,
                 }),
                 elapsed_ms: 2,
+                ..Default::default()
             });
         }
         Ok(LlmResponse {
@@ -73,6 +75,7 @@ impl LlmBackend for FixtureLlm {
                 reasoning_tokens: None,
             }),
             elapsed_ms: 2,
+            ..Default::default()
         })
     }
 

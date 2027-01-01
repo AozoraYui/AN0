@@ -1049,6 +1049,7 @@ impl ChannelRouter {
             let draw_turns = vec![ChatTurn {
                 role: "user".into(),
                 parts,
+                reasoning_content: None
             }];
             let resp = self
                 .llm
@@ -1267,6 +1268,7 @@ impl ChannelRouter {
             .map(|t| ChatTurn {
                 role: t.role,
                 parts: vec![ContentPart::Text(t.text)],
+                reasoning_content: None
             })
             .collect();
 
@@ -1289,6 +1291,7 @@ impl ChannelRouter {
         turns.push(ChatTurn {
             role: "system".into(),
             parts: sys_parts,
+            reasoning_content: None
         });
 
         if !checkpoint.is_empty() || !profile.is_empty() {
@@ -1321,6 +1324,7 @@ impl ChannelRouter {
                 turns.push(ChatTurn {
                     role: if row.role == "model" { "model" } else { "user" }.into(),
                     parts: vec![ContentPart::Text(clean)],
+                    reasoning_content: None
                 });
             }
         }
@@ -1352,6 +1356,7 @@ impl ChannelRouter {
         turns.push(ChatTurn {
             role: "user".into(),
             parts: user_parts,
+            reasoning_content: None
         });
 
         let llm_resp = self
