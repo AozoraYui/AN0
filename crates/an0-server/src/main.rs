@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use an0_agent::SummaryScheduler;
+use an0_agent::{EventTriageWorker, GoalManager, ScheduleService, SummaryScheduler};
 use an0_channel::{
     ChannelPlugin, ChannelPluginGateway, ChannelRouter, ChannelRouterDeps, MobileControlBridge,
     RemoteToolBinder,
@@ -29,6 +29,7 @@ use an0_storage::{
 };
 use an0_tools::{
     HostResourceSnapshot, build_core_tool_registry, collect_host_resource_snapshot,
+    load_mcp_config, register_mcp_servers_into_registry,
 };
 use an0_vector::{VectorMemoryEngine, VectorStore};
 use chrono::Utc;
@@ -340,6 +341,71 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         event_bus.clone(),
     );
 
+    // Stage D.1: Safe startup recovery for any stale active Goal tasks -> paused(server_restarted)
+    let goal_manager = GoalManager::new(Arc::clone(&db), event_bus.clone());
+    match goal_manager.recover_on_startup().await {
+        Ok(paused) if !paused.is_empty() => {
+            let _ = logger.log(
+                LogLevel::Warn,
+                &format!(
+                    "[AN0] 启动恢复：已将 {} 个未完成 Goal 任务安全置为 paused(server_restarted)",
+                    paused.len()
+                ),
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            let _ = logger.log(
+                LogLevel::Warn,
+                &format!("[AN0] Goal 启动恢复检查异常: {err}"),
+            );
+        }
+    }
+
+    // Stage D.5: Optional external MCP server discovery (config/mcp.yaml)
+    let mut mobile_tool_registry = build_core_tool_registry();
+    if cfg.models.features.agent_mcp_enabled {
+        let mcp_path = paths.config_file("mcp.yaml");
+        match load_mcp_config(&mcp_path) {
+            Ok(mcp_cfg) => {
+                let probe_cancel = CancellationToken::new();
+                let (count, errs) = register_mcp_servers_into_registry(
+                    &mcp_cfg,
+                    &mut mobile_tool_registry,
+                    &probe_cancel,
+                )
+                .await;
+                if count > 0 {
+                    let _ = logger.log(
+                        LogLevel::Info,
+                        &format!("[AN0] MCP 外部工具已加载: {count} 个工具"),
+                    );
+                }
+                for err in errs {
+                    let _ = logger.log(LogLevel::Warn, &format!("[AN0] {err}"));
+                    if let Some(ref bus) = event_bus {
+                        let _ = bus.emit(
+                            NewSystemEvent::new(
+                                EventCategory::System,
+                                EventSeverity::Warn,
+                                "an0-mcp",
+                                err,
+                            )
+                            .with_dedup_key("mcp:discover_failed"),
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = logger.log(
+                    LogLevel::Warn,
+                    &format!("[AN0] 加载 config/mcp.yaml 失败: {err}"),
+                );
+            }
+        }
+    }
+    let mobile_tool_registry = Arc::new(mobile_tool_registry);
+
     let mobile_server = if cfg.mobile_ws.enabled {
         let srv = MobileWsServer::start(
             Arc::clone(&config_store),
@@ -351,6 +417,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                 enable_health_endpoints: true,
                 vector: vector_engine.clone(),
                 event_bus: event_bus.clone(),
+                tool_registry: Some(Arc::clone(&mobile_tool_registry)),
                 ..Default::default()
             },
         )
@@ -540,6 +607,24 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Stage D.1: Event-driven read-only auto-triage worker (checks agent_auto_triage_enabled live)
+    let _triage_worker = event_bus.as_ref().map(|bus| {
+        EventTriageWorker::start(
+            Arc::clone(&config_store),
+            Arc::clone(&ai_client),
+            Arc::clone(bus),
+            channel_shutdown.child_token(),
+        )
+    });
+
+    // Stage D.3: Generic host schedule service (after/at/every/daily/weekly/cron)
+    let schedule_task = if cfg.models.features.agent_schedule_enabled {
+        let svc = Arc::new(ScheduleService::new(Arc::clone(&db), event_bus.clone()));
+        Some(svc.spawn_loop(None, channel_shutdown.child_token()))
+    } else {
+        None
+    };
+
     // Low-frequency host resource watermark monitor (every 5 minutes)
     let host_monitor_task = event_bus.as_ref().map(|bus| {
         let bus_c = Arc::clone(bus);
@@ -572,6 +657,9 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     channel_shutdown.cancel();
+    if let Some(h) = schedule_task {
+        let _ = h.await;
+    }
     if let Some(h) = host_monitor_task {
         let _ = h.await;
     }

@@ -143,6 +143,7 @@ fn build_server_hello(server: &ServerInner, handshake: &HandshakeAuth) -> Server
             draft_sync: true,
             workspace_file_io: true,
             system_events: server.event_bus.is_some(),
+            structured_interaction: true,
         },
     }
 }

@@ -328,7 +328,8 @@ async fn upgrade_security_enforces_401_403_and_trust_proxy() {
     assert_eq!(hello["type"], "server.hello");
     assert_eq!(hello["protocol"], 3);
     assert_eq!(hello["limits"]["max_output_image_bytes"], 16_777_216);
-    assert_eq!(hello["features"].as_object().unwrap().len(), 45);
+    assert_eq!(hello["features"].as_object().unwrap().len(), 46);
+    assert_eq!(hello["features"]["structured_interaction"], true);
 
     h.server.shutdown().await;
 }

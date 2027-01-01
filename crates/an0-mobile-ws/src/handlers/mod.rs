@@ -295,6 +295,27 @@ pub async fn dispatch_text_frame(server: &Arc<ServerInner>, conn: &Arc<ConnState
             workspace_io::handle_workspace_io_frame(server, conn, &session, req_id, env.frame).await;
             Ok(())
         }
+        ClientFrame::ChatQuestionAnswer { question_id, .. } => {
+            // Progressive Stage D structured interaction frame: acknowledge safely if no active prompt matches.
+            if let Some(rid) = req_id {
+                conn.handle.send_frame(&ServerFrame::ChatQuestionResolved {
+                    request_id: rid.to_string(),
+                    question_id,
+                    status: "resolved".to_string(),
+                });
+            }
+            Ok(())
+        }
+        ClientFrame::ChatPlanDecision { plan_id, decision, .. } => {
+            if let Some(rid) = req_id {
+                conn.handle.send_frame(&ServerFrame::ChatPlanResolved {
+                    request_id: rid.to_string(),
+                    plan_id,
+                    decision,
+                });
+            }
+            Ok(())
+        }
         ClientFrame::Ping { .. }
         | ClientFrame::AccountRegister { .. }
         | ClientFrame::AccountLogin { .. }

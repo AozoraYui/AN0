@@ -24,6 +24,8 @@ tools:
   - apply_patch
   - workspace_verify
   - present_file
+  - enter_worktree
+  - exit_worktree
   - skill_read
   - todo_write
   - config_manage

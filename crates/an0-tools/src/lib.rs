@@ -2,6 +2,7 @@ pub mod config_manage;
 pub mod deliverables;
 pub mod file_access;
 pub mod jobs;
+pub mod mcp;
 pub mod media_tools;
 pub mod memory_tools;
 pub mod net_tools;
@@ -17,6 +18,7 @@ pub mod system_events;
 pub mod system_info;
 pub mod todo;
 pub mod workspace;
+pub mod worktree;
 
 pub use config_manage::ConfigManageTool;
 pub use deliverables::{
@@ -57,6 +59,11 @@ pub use jobs::{
     DEFAULT_JOB_RING_BUFFER_BYTES, JobKillTool, JobListTool, JobOutputTool, JobRegistry,
     JobStatus, JobSummary, MAX_JOB_OUTPUT_WAIT_MS,
 };
+pub use mcp::{
+    McpConfigFile, McpDiscoveredTool, McpServerConfig, McpToolAdapter, McpTransport,
+    discover_mcp_tools, load_mcp_config, mcp_qualified_tool_name, mcp_rpc_call,
+    register_mcp_servers_into_registry,
+};
 pub use sandbox::{
     HostSandboxCapabilities, PreparedSandboxedCommand, SandboxBackend, SandboxFailureAttribution,
     SandboxFailureKind, SandboxPolicy, build_sandboxed_bash_command, classify_sandbox_failure,
@@ -91,4 +98,8 @@ pub use todo::{TodoItem, TodoState, TodoStatus, TodoWriteTool};
 pub use workspace::{
     ApplyPatchTool, WorkspaceListTool, WorkspacePatchTool, WorkspaceReadTool, WorkspaceSearchTool,
     WorkspaceSurveyTool, WorkspaceVerifyTool, WorkspaceWriteTool,
+};
+pub use worktree::{
+    EnterWorktreeTool, ExitWorktreeTool, WorktreeHandle, create_isolated_worktree,
+    remove_isolated_worktree,
 };

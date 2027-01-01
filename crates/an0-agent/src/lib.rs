@@ -3,12 +3,17 @@ pub mod batch;
 pub mod context;
 pub mod context_window;
 pub mod engine;
+pub mod goal;
 pub mod guards;
 pub mod intent;
 pub mod native_engine;
+pub mod plan_mode;
 pub mod policy;
 pub mod runtime;
+pub mod schedule;
 pub mod scheduler;
+pub mod subagent;
+pub mod triage;
 
 pub use approval::{
     ApprovalDecision, ApprovalEvaluation, ApprovalMode, ApprovalRequester,
@@ -27,9 +32,16 @@ pub use engine::{
     MAX_TOTAL_OBSERVATION_CHARS, TimeoutBudgetReader, run_vector_and_tools_in_parallel,
     strip_generation_time_markers,
 };
+pub use goal::{GoalManager, GoalPhase, GoalTriggerSource};
 pub use guards::{RepeatGuardAction, RepeatToolReminder};
 pub use native_engine::{
     ContextBudgetHook, NativeAgentEngine, NativeAgentRunInput, NativeAgentRunOutput,
+};
+pub use plan_mode::{
+    PLAN_MODE_ALLOWED_TOOLS, PlanModeState, PlanReviewDecisionKind, PlanReviewOutcome,
+    PlanReviewRequest, StructuredInteractionBridge, StructuredQuestionAnswer,
+    StructuredQuestionRequest, handle_ask_user_question, handle_exit_plan_mode,
+    parse_plan_mode_command,
 };
 pub use policy::{PolicyDecision, PolicyProfile};
 pub use intent::{
@@ -51,8 +63,17 @@ pub use runtime::{
     resolve_persisted_agent_status, retain_agent_continuation_tools, should_continue_agent_round,
     stable_agent_stringify, summarize_deterministic_round, verify_agent_round,
 };
+pub use schedule::{
+    DEFAULT_SCHEDULE_TZ, MIN_SCHEDULE_INTERVAL_SECS, ScheduleFireCallback, ScheduleRuleKind,
+    ScheduleService, compute_next_run_ms, parse_duration_secs, resolve_tz_offset,
+};
 pub use scheduler::{
     AUTO_SUMMARY_TURN_THRESHOLD, FULL_CHECKPOINT_CHUNK_SIZE, SummaryScheduler,
     build_history_text_for_summary, create_full_checkpoint, create_incremental_checkpoint,
     maybe_run_auto_summary, run_daily_incremental_all, run_monthly_full_all,
 };
+pub use subagent::{
+    SUBAGENT_DEFAULT_MAX_STEPS, SUBAGENT_HARD_MAX_STEPS, SUBAGENT_MAX_RESULT_CHARS,
+    SUBAGENT_READ_ONLY_TOOLS, SubagentExploreOutput, SubagentExploreRequest, SubagentExplorer,
+};
+pub use triage::{EventTriageWorker, TRIAGE_READ_ONLY_TOOLS, TriageConfig, run_readonly_triage};

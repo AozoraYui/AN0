@@ -210,8 +210,8 @@ shell_exec_max_timeout_ms: 5000
 async fn redline_1_tool_scope_and_mobile_admin_delegation_enforced() {
     let (_dir, mut ctx) = make_test_env("ok");
     let reg = build_core_tool_registry();
-    assert_eq!(reg.tool_names().len(), 26);
-    assert_eq!(MOBILE_ADMIN_DELEGATED_TOOLS.len(), 20);
+    assert_eq!(reg.tool_names().len(), 28);
+    assert_eq!(MOBILE_ADMIN_DELEGATED_TOOLS.len(), 22);
 
     // Layer 3 Redline #1: even master cannot execute a tool outside authorized_tool_names when enforce_tool_scope=true
     ctx.enforce_tool_scope = true;

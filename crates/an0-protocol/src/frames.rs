@@ -562,6 +562,24 @@ pub enum ClientFrame {
         #[serde(default)]
         category: Option<String>,
     },
+    // Stage D: Structured Interaction (ask_user_question & plan_mode)
+    #[serde(rename = "chat.question.answer")]
+    ChatQuestionAnswer {
+        question_id: String,
+        #[serde(default)]
+        selected_options: Option<Vec<String>>,
+        #[serde(default)]
+        free_text: Option<String>,
+        #[serde(default)]
+        cancelled: Option<bool>,
+    },
+    #[serde(rename = "chat.plan.decision")]
+    ChatPlanDecision {
+        plan_id: String,
+        decision: String,
+        #[serde(default)]
+        feedback: Option<String>,
+    },
 }
 
 impl ClientFrame {
@@ -573,6 +591,8 @@ impl ClientFrame {
                 | Self::ChatSend { .. }
                 | Self::ChatCancel {}
                 | Self::ChatApprovalDecision { .. }
+                | Self::ChatQuestionAnswer { .. }
+                | Self::ChatPlanDecision { .. }
                 | Self::ChatHistory { .. }
                 | Self::ChatHistorySearch { .. }
                 | Self::ChatHistoryAround { .. }
@@ -710,6 +730,8 @@ fn known_client_type_fields(ty: &str) -> Option<&'static [&'static str]> {
             "since_minutes",
         ],
         "admin.events.ack" => &["event_id", "ack_all", "category"],
+        "chat.question.answer" => &["question_id", "selected_options", "free_text", "cancelled"],
+        "chat.plan.decision" => &["plan_id", "decision", "feedback"],
         _ => return None,
     })
 }
@@ -826,6 +848,8 @@ pub struct ServerFeatures {
     pub workspace_file_io: bool,
     #[serde(default)]
     pub system_events: bool,
+    #[serde(default)]
+    pub structured_interaction: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1595,6 +1619,37 @@ pub enum ServerFrame {
         acked_count: usize,
         unacked_total: i64,
         unacked_alert_count: i64,
+    },
+    // Stage D: Structured Interaction (ask_user_question & plan_mode)
+    #[serde(rename = "chat.question.request")]
+    ChatQuestionRequest {
+        request_id: String,
+        question_id: String,
+        question: String,
+        options: Vec<String>,
+        multi_select: bool,
+        allow_free_text: bool,
+        timeout_ms: u64,
+    },
+    #[serde(rename = "chat.question.resolved")]
+    ChatQuestionResolved {
+        request_id: String,
+        question_id: String,
+        status: String,
+    },
+    #[serde(rename = "chat.plan.review")]
+    ChatPlanReview {
+        request_id: String,
+        plan_id: String,
+        title: String,
+        plan_markdown: String,
+        timeout_ms: u64,
+    },
+    #[serde(rename = "chat.plan.resolved")]
+    ChatPlanResolved {
+        request_id: String,
+        plan_id: String,
+        decision: String,
     },
 }
 

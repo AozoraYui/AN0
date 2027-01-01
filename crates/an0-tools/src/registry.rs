@@ -23,6 +23,7 @@ use crate::workspace::{
     ApplyPatchTool, WorkspaceListTool, WorkspacePatchTool, WorkspaceReadTool, WorkspaceSearchTool,
     WorkspaceSurveyTool, WorkspaceVerifyTool, WorkspaceWriteTool,
 };
+use crate::worktree::{EnterWorktreeTool, ExitWorktreeTool};
 
 pub const MOBILE_ADMIN_READ_ONLY_TOOLS: &[&str] = &[
     "web_fetch",
@@ -59,6 +60,8 @@ pub const MOBILE_ADMIN_DELEGATED_TOOLS: &[&str] = &[
     "present_file",
     "skill_read",
     "todo_write",
+    "enter_worktree",
+    "exit_worktree",
 ];
 
 /// Built-in core tools registered by `an0-tools`.
@@ -89,6 +92,8 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "vision_relay",
     "skill_read",
     "todo_write",
+    "enter_worktree",
+    "exit_worktree",
 ];
 
 /// Complete tool catalog (core tools + 20 M3 QQ plugin tools) for skill catalog integrity checks.
@@ -120,6 +125,8 @@ pub const ALL_KNOWN_SKILL_TOOLS: &[&str] = &[
     "vision_relay",
     "skill_read",
     "todo_write",
+    "enter_worktree",
+    "exit_worktree",
     // 20 M3 QQ / channel-plugin tools
     "file_send",
     "file_download",
@@ -496,5 +503,7 @@ pub fn build_core_tool_registry() -> ToolRegistry {
     reg.register(Arc::new(VisionRelayTool));
     reg.register(Arc::new(SkillReadTool));
     reg.register(Arc::new(TodoWriteTool));
+    reg.register(Arc::new(EnterWorktreeTool));
+    reg.register(Arc::new(ExitWorktreeTool));
     reg
 }

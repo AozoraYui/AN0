@@ -240,6 +240,103 @@ pub struct AgentTaskRow {
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
+    // Stage D.1: Goal state machine fields
+    #[serde(default)]
+    pub goal_phase: String,
+    #[serde(default)]
+    pub rounds_started: i64,
+    #[serde(default)]
+    pub max_goal_rounds: i64,
+    #[serde(default)]
+    pub trigger_source: String,
+    #[serde(default)]
+    pub blocked_reason_code: Option<String>,
+    #[serde(default)]
+    pub blocked_reason_message: Option<String>,
+    #[serde(default)]
+    pub checkpoint_messages_json: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GoalTaskCreate<'a> {
+    pub task_id: &'a str,
+    pub user_id: &'a str,
+    pub group_id: Option<&'a str>,
+    pub objective: &'a str,
+    pub risk_level: &'a str,
+    pub max_goal_rounds: i64,
+    pub trigger_source: &'a str,
+    pub plan_json: Option<&'a str>,
+    pub scene_id: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GoalTaskTransition<'a> {
+    pub task_id: &'a str,
+    pub expected_version: i64,
+    pub goal_phase: &'a str,
+    pub rounds_started: i64,
+    pub summary: Option<&'a str>,
+    pub last_observation: Option<&'a str>,
+    pub blocked_reason_code: Option<&'a str>,
+    pub blocked_reason_message: Option<&'a str>,
+    pub checkpoint_messages_json: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledTaskRow {
+    pub schedule_id: String,
+    pub owner_user_id: String,
+    pub name: String,
+    pub prompt: String,
+    pub rule_kind: String,
+    pub rule_expr: String,
+    pub timezone: String,
+    pub enabled: bool,
+    pub read_only: bool,
+    pub next_run_ms: Option<i64>,
+    pub last_run_ms: Option<i64>,
+    pub run_count: i64,
+    pub receipts_json: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewScheduledTask {
+    pub schedule_id: String,
+    pub owner_user_id: String,
+    pub name: String,
+    pub prompt: String,
+    pub rule_kind: String,
+    pub rule_expr: String,
+    pub timezone: String,
+    pub enabled: bool,
+    pub read_only: bool,
+    pub next_run_ms: Option<i64>,
+    pub now_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodicLessonRow {
+    pub id: i64,
+    pub domain: String,
+    pub trigger_pattern: String,
+    pub lesson_text: String,
+    pub evidence_event_id: Option<i64>,
+    pub status: String,
+    pub hit_count: i64,
+    pub reviewed_by: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewEpisodicLesson<'a> {
+    pub domain: &'a str,
+    pub trigger_pattern: &'a str,
+    pub lesson_text: &'a str,
+    pub evidence_event_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1593,7 +1690,10 @@ impl An0Db {
                 conn.query_row(
                     "SELECT task_id, user_id, group_id, objective, status, COALESCE(risk_level, 'low'),
                             summary, last_observation, plan_json, current_step_id, version, scene_id,
-                            COALESCE(created_at, ''), COALESCE(updated_at, ''), completed_at
+                            COALESCE(created_at, ''), COALESCE(updated_at, ''), completed_at,
+                            COALESCE(goal_phase, 'active'), COALESCE(rounds_started, 0),
+                            COALESCE(max_goal_rounds, 6), COALESCE(trigger_source, 'user'),
+                            blocked_reason_code, blocked_reason_message, checkpoint_messages_json
                      FROM agent_tasks
                      WHERE user_id = ?1 AND group_id = ?2 AND status IN ('active', 'waiting')
                      ORDER BY updated_at DESC, rowid DESC LIMIT 1",
@@ -1605,7 +1705,10 @@ impl An0Db {
                 conn.query_row(
                     "SELECT task_id, user_id, group_id, objective, status, COALESCE(risk_level, 'low'),
                             summary, last_observation, plan_json, current_step_id, version, scene_id,
-                            COALESCE(created_at, ''), COALESCE(updated_at, ''), completed_at
+                            COALESCE(created_at, ''), COALESCE(updated_at, ''), completed_at,
+                            COALESCE(goal_phase, 'active'), COALESCE(rounds_started, 0),
+                            COALESCE(max_goal_rounds, 6), COALESCE(trigger_source, 'user'),
+                            blocked_reason_code, blocked_reason_message, checkpoint_messages_json
                      FROM agent_tasks
                      WHERE user_id = ?1 AND status IN ('active', 'waiting')
                      ORDER BY updated_at DESC, rowid DESC LIMIT 1",
@@ -1615,6 +1718,522 @@ impl An0Db {
                 .optional()?
             };
             Ok(row)
+        })
+        .await
+    }
+
+    // ---- Stage D.1: Recoverable Goal State Machine ----
+
+    pub async fn create_goal_task(&self, input: GoalTaskCreate<'_>) -> Result<(), StorageError> {
+        let task_id = input.task_id.to_string();
+        let user_id = input.user_id.to_string();
+        let group_id = input.group_id.map(ToString::to_string);
+        let objective = input.objective.to_string();
+        let risk_level = input.risk_level.to_string();
+        let max_goal_rounds = input.max_goal_rounds.clamp(1, 50);
+        let trigger_source = input.trigger_source.to_string();
+        let plan_json = input.plan_json.map(ToString::to_string);
+        let scene_id = input.scene_id.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            let now = db_utc_timestamp();
+            conn.execute(
+                "INSERT INTO agent_tasks
+                 (task_id, user_id, group_id, objective, status, risk_level, plan_json, version, scene_id,
+                  goal_phase, rounds_started, max_goal_rounds, trigger_source, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, 1, ?7, 'active', 0, ?8, ?9, ?10, ?10)",
+                params![
+                    task_id,
+                    user_id,
+                    group_id,
+                    objective,
+                    risk_level,
+                    plan_json,
+                    scene_id,
+                    max_goal_rounds,
+                    trigger_source,
+                    now
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_agent_task(&self, task_id: &str) -> Result<Option<AgentTaskRow>, StorageError> {
+        let tid = task_id.to_string();
+        self.with_conn(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT task_id, user_id, group_id, objective, status, COALESCE(risk_level, 'low'),
+                            summary, last_observation, plan_json, current_step_id, version, scene_id,
+                            COALESCE(created_at, ''), COALESCE(updated_at, ''), completed_at,
+                            COALESCE(goal_phase, 'active'), COALESCE(rounds_started, 0),
+                            COALESCE(max_goal_rounds, 6), COALESCE(trigger_source, 'user'),
+                            blocked_reason_code, blocked_reason_message, checkpoint_messages_json
+                     FROM agent_tasks
+                     WHERE task_id = ?1",
+                    params![tid],
+                    map_agent_task_row,
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn transition_goal_task_cas(
+        &self,
+        input: GoalTaskTransition<'_>,
+    ) -> Result<i64, StorageError> {
+        let task_id = input.task_id.to_string();
+        let expected_version = input.expected_version;
+        let goal_phase = input.goal_phase.to_string();
+        let status = match goal_phase.as_str() {
+            "complete" => "completed",
+            "blocked" => "blocked",
+            "paused" => "waiting",
+            _ => "active",
+        }
+        .to_string();
+        let rounds_started = input.rounds_started.max(0);
+        let summary = input.summary.map(ToString::to_string);
+        let last_observation = input.last_observation.map(ToString::to_string);
+        let blocked_code = input.blocked_reason_code.map(ToString::to_string);
+        let blocked_msg = input.blocked_reason_message.map(ToString::to_string);
+        let checkpoint_json = input.checkpoint_messages_json.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            let now = db_utc_timestamp();
+            let completed_at = matches!(goal_phase.as_str(), "complete" | "blocked")
+                .then(|| now.clone());
+            let changed = conn.execute(
+                "UPDATE agent_tasks
+                 SET status = ?1, goal_phase = ?2, rounds_started = ?3,
+                     summary = COALESCE(?4, summary),
+                     last_observation = COALESCE(?5, last_observation),
+                     blocked_reason_code = ?6,
+                     blocked_reason_message = ?7,
+                     checkpoint_messages_json = COALESCE(?8, checkpoint_messages_json),
+                     version = version + 1,
+                     updated_at = ?9,
+                     completed_at = COALESCE(?10, completed_at)
+                 WHERE task_id = ?11 AND version = ?12
+                   AND (goal_phase != 'complete' OR ?2 = 'complete')",
+                params![
+                    status,
+                    goal_phase,
+                    rounds_started,
+                    summary,
+                    last_observation,
+                    blocked_code,
+                    blocked_msg,
+                    checkpoint_json,
+                    now,
+                    completed_at,
+                    task_id,
+                    expected_version
+                ],
+            )?;
+            if changed == 0 {
+                return Err(StorageError::OptimisticLockConflict { task_id });
+            }
+            Ok(expected_version + 1)
+        })
+        .await
+    }
+
+    /// On server startup, transition any stale `active` tasks to `paused` with
+    /// `blocked_reason_code = 'server_restarted'` so side-effectful turns are never
+    /// silently replayed without admin confirmation.
+    pub async fn pause_stale_active_goals_on_startup(&self) -> Result<Vec<AgentTaskRow>, StorageError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT task_id, user_id, group_id, objective, status, COALESCE(risk_level, 'low'),
+                        summary, last_observation, plan_json, current_step_id, version, scene_id,
+                        COALESCE(created_at, ''), COALESCE(updated_at, ''), completed_at,
+                        COALESCE(goal_phase, 'active'), COALESCE(rounds_started, 0),
+                        COALESCE(max_goal_rounds, 6), COALESCE(trigger_source, 'user'),
+                        blocked_reason_code, blocked_reason_message, checkpoint_messages_json
+                 FROM agent_tasks
+                 WHERE status = 'active' OR goal_phase = 'active'",
+            )?;
+            let rows: Vec<AgentTaskRow> = stmt
+                .query_map([], map_agent_task_row)?
+                .collect::<Result<_, _>>()?;
+            let now = db_utc_timestamp();
+            for row in &rows {
+                let _ = conn.execute(
+                    "UPDATE agent_tasks
+                     SET status = 'waiting',
+                         goal_phase = 'paused',
+                         blocked_reason_code = 'server_restarted',
+                         blocked_reason_message = '服务端已重启，任务已安全暂停，请确认后手动续跑或关闭',
+                         version = version + 1,
+                         updated_at = ?1
+                     WHERE task_id = ?2 AND version = ?3",
+                    params![now, row.task_id, row.version],
+                );
+            }
+            Ok(rows)
+        })
+        .await
+    }
+
+    // ---- Stage D.3: Generic Host Scheduled Tasks ----
+
+    pub async fn create_scheduled_task(&self, input: NewScheduledTask) -> Result<(), StorageError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO scheduled_tasks
+                 (schedule_id, owner_user_id, name, prompt, rule_kind, rule_expr, timezone,
+                  enabled, read_only, next_run_ms, last_run_ms, run_count, receipts_json,
+                  created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 0, '[]', ?11, ?11)",
+                params![
+                    input.schedule_id,
+                    input.owner_user_id,
+                    input.name,
+                    input.prompt,
+                    input.rule_kind,
+                    input.rule_expr,
+                    input.timezone,
+                    i32::from(input.enabled),
+                    i32::from(input.read_only),
+                    input.next_run_ms,
+                    input.now_ms,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_scheduled_task(
+        &self,
+        schedule_id: &str,
+    ) -> Result<Option<ScheduledTaskRow>, StorageError> {
+        let sid = schedule_id.to_string();
+        self.with_conn(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT schedule_id, owner_user_id, name, prompt, rule_kind, rule_expr, timezone,
+                            enabled, read_only, next_run_ms, last_run_ms, run_count, receipts_json,
+                            created_at_ms, updated_at_ms
+                     FROM scheduled_tasks WHERE schedule_id = ?1",
+                    params![sid],
+                    map_scheduled_task_row,
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn list_scheduled_tasks(
+        &self,
+        owner_user_id: Option<&str>,
+    ) -> Result<Vec<ScheduledTaskRow>, StorageError> {
+        let owner = owner_user_id.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            let mut rows = Vec::new();
+            if let Some(uid) = owner {
+                let mut stmt = conn.prepare(
+                    "SELECT schedule_id, owner_user_id, name, prompt, rule_kind, rule_expr, timezone,
+                            enabled, read_only, next_run_ms, last_run_ms, run_count, receipts_json,
+                            created_at_ms, updated_at_ms
+                     FROM scheduled_tasks
+                     WHERE owner_user_id = ?1
+                     ORDER BY created_at_ms DESC",
+                )?;
+                for r in stmt.query_map(params![uid], map_scheduled_task_row)? {
+                    rows.push(r?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT schedule_id, owner_user_id, name, prompt, rule_kind, rule_expr, timezone,
+                            enabled, read_only, next_run_ms, last_run_ms, run_count, receipts_json,
+                            created_at_ms, updated_at_ms
+                     FROM scheduled_tasks
+                     ORDER BY created_at_ms DESC",
+                )?;
+                for r in stmt.query_map([], map_scheduled_task_row)? {
+                    rows.push(r?);
+                }
+            }
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn list_due_scheduled_tasks(&self, now_ms: i64) -> Result<Vec<ScheduledTaskRow>, StorageError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT schedule_id, owner_user_id, name, prompt, rule_kind, rule_expr, timezone,
+                        enabled, read_only, next_run_ms, last_run_ms, run_count, receipts_json,
+                        created_at_ms, updated_at_ms
+                 FROM scheduled_tasks
+                 WHERE enabled = 1 AND next_run_ms IS NOT NULL AND next_run_ms <= ?1
+                 ORDER BY next_run_ms ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![now_ms], map_scheduled_task_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_scheduled_task(
+        &self,
+        schedule_id: &str,
+        name: Option<&str>,
+        prompt: Option<&str>,
+        rule_kind: Option<&str>,
+        rule_expr: Option<&str>,
+        timezone: Option<&str>,
+        enabled: Option<bool>,
+        read_only: Option<bool>,
+        next_run_ms: Option<Option<i64>>,
+        now_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let sid = schedule_id.to_string();
+        let name = name.map(ToString::to_string);
+        let prompt = prompt.map(ToString::to_string);
+        let rule_kind = rule_kind.map(ToString::to_string);
+        let rule_expr = rule_expr.map(ToString::to_string);
+        let timezone = timezone.map(ToString::to_string);
+        let enabled_int = enabled.map(i32::from);
+        let ro_int = read_only.map(i32::from);
+        self.with_conn(move |conn| {
+            let existing: Option<ScheduledTaskRow> = conn
+                .query_row(
+                    "SELECT schedule_id, owner_user_id, name, prompt, rule_kind, rule_expr, timezone,
+                            enabled, read_only, next_run_ms, last_run_ms, run_count, receipts_json,
+                            created_at_ms, updated_at_ms
+                     FROM scheduled_tasks WHERE schedule_id = ?1",
+                    params![sid],
+                    map_scheduled_task_row,
+                )
+                .optional()?;
+            let Some(cur) = existing else {
+                return Ok(false);
+            };
+            let final_next = match next_run_ms {
+                Some(v) => v,
+                None => cur.next_run_ms,
+            };
+            let changed = conn.execute(
+                "UPDATE scheduled_tasks
+                 SET name = ?1, prompt = ?2, rule_kind = ?3, rule_expr = ?4, timezone = ?5,
+                     enabled = ?6, read_only = ?7, next_run_ms = ?8, updated_at_ms = ?9
+                 WHERE schedule_id = ?10",
+                params![
+                    name.unwrap_or(cur.name),
+                    prompt.unwrap_or(cur.prompt),
+                    rule_kind.unwrap_or(cur.rule_kind),
+                    rule_expr.unwrap_or(cur.rule_expr),
+                    timezone.unwrap_or(cur.timezone),
+                    enabled_int.unwrap_or(i32::from(cur.enabled)),
+                    ro_int.unwrap_or(i32::from(cur.read_only)),
+                    final_next,
+                    now_ms,
+                    cur.schedule_id,
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn record_scheduled_task_delivery(
+        &self,
+        schedule_id: &str,
+        run_ms: i64,
+        next_run_ms: Option<i64>,
+        enabled_after: bool,
+        receipt: Value,
+    ) -> Result<bool, StorageError> {
+        let sid = schedule_id.to_string();
+        self.with_conn(move |conn| {
+            let cur_receipts: Option<String> = conn
+                .query_row(
+                    "SELECT receipts_json FROM scheduled_tasks WHERE schedule_id = ?1",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw) = cur_receipts else {
+                return Ok(false);
+            };
+            let mut list: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
+            list.push(receipt);
+            if list.len() > 50 {
+                let drop_n = list.len() - 50;
+                list.drain(0..drop_n);
+            }
+            let updated_json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
+            let changed = conn.execute(
+                "UPDATE scheduled_tasks
+                 SET last_run_ms = ?1, next_run_ms = ?2, enabled = ?3,
+                     run_count = run_count + 1, receipts_json = ?4, updated_at_ms = ?1
+                 WHERE schedule_id = ?5",
+                params![run_ms, next_run_ms, i32::from(enabled_after), updated_json, sid],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn delete_scheduled_task(&self, schedule_id: &str) -> Result<bool, StorageError> {
+        let sid = schedule_id.to_string();
+        self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "DELETE FROM scheduled_tasks WHERE schedule_id = ?1",
+                params![sid],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    // ---- Stage D.6: Approval-Gated Episodic Lessons ----
+
+    pub async fn propose_episodic_lesson(
+        &self,
+        input: NewEpisodicLesson<'_>,
+    ) -> Result<i64, StorageError> {
+        let domain = input.domain.trim().to_string();
+        let trigger_pattern = input.trigger_pattern.trim().to_string();
+        let lesson_text = input.lesson_text.trim().to_string();
+        let evidence_event_id = input.evidence_event_id;
+        self.with_conn(move |conn| {
+            let now_ms = Utc::now().timestamp_millis();
+            conn.execute(
+                "INSERT INTO episodic_lessons
+                 (domain, trigger_pattern, lesson_text, evidence_event_id, status, hit_count, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, 'proposed', 0, ?5, ?5)",
+                params![domain, trigger_pattern, lesson_text, evidence_event_id, now_ms],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+        .await
+    }
+
+    pub async fn set_episodic_lesson_status(
+        &self,
+        id: i64,
+        status: &str,
+        reviewed_by: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let normalized = match status.trim().to_ascii_lowercase().as_str() {
+            "approved" => "approved",
+            "rejected" => "rejected",
+            "retired" => "retired",
+            _ => "proposed",
+        }
+        .to_string();
+        let reviewer = reviewed_by.map(ToString::to_string);
+        self.with_conn(move |conn| {
+            let now_ms = Utc::now().timestamp_millis();
+            let changed = conn.execute(
+                "UPDATE episodic_lessons
+                 SET status = ?1, reviewed_by = COALESCE(?2, reviewed_by), updated_at_ms = ?3
+                 WHERE id = ?4",
+                params![normalized, reviewer, now_ms, id],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Recall ONLY `approved` episodic lessons matching optional domain/query tokens.
+    pub async fn recall_approved_episodic_lessons(
+        &self,
+        domain: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<EpisodicLessonRow>, StorageError> {
+        let dom = domain.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let q_lower = query.trim().to_ascii_lowercase();
+        let cap = limit.clamp(1, 50);
+        self.with_conn(move |conn| {
+            let mut stmt = if dom.is_some() {
+                conn.prepare(
+                    "SELECT id, domain, trigger_pattern, lesson_text, evidence_event_id,
+                            status, hit_count, reviewed_by, created_at_ms, updated_at_ms
+                     FROM episodic_lessons
+                     WHERE status = 'approved' AND domain = ?1
+                     ORDER BY hit_count DESC, updated_at_ms DESC",
+                )?
+            } else {
+                conn.prepare(
+                    "SELECT id, domain, trigger_pattern, lesson_text, evidence_event_id,
+                            status, hit_count, reviewed_by, created_at_ms, updated_at_ms
+                     FROM episodic_lessons
+                     WHERE status = 'approved'
+                     ORDER BY hit_count DESC, updated_at_ms DESC",
+                )?
+            };
+            let all: Vec<EpisodicLessonRow> = if let Some(d) = dom {
+                stmt.query_map(params![d], map_episodic_lesson_row)?
+                    .collect::<Result<_, _>>()?
+            } else {
+                stmt.query_map([], map_episodic_lesson_row)?
+                    .collect::<Result<_, _>>()?
+            };
+            let matched: Vec<EpisodicLessonRow> = if q_lower.is_empty() {
+                all.into_iter().take(cap).collect()
+            } else {
+                all.into_iter()
+                    .filter(|row| {
+                        let pat = row.trigger_pattern.to_ascii_lowercase();
+                        let txt = row.lesson_text.to_ascii_lowercase();
+                        (!pat.is_empty() && (q_lower.contains(&pat) || pat.contains(&q_lower)))
+                            || txt.contains(&q_lower)
+                    })
+                    .take(cap)
+                    .collect()
+            };
+            for row in &matched {
+                let _ = conn.execute(
+                    "UPDATE episodic_lessons SET hit_count = hit_count + 1 WHERE id = ?1",
+                    params![row.id],
+                );
+            }
+            Ok(matched)
+        })
+        .await
+    }
+
+    pub async fn list_episodic_lessons(
+        &self,
+        status_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EpisodicLessonRow>, StorageError> {
+        let sf = status_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        let cap = limit.clamp(1, 200) as i64;
+        self.with_conn(move |conn| {
+            let rows = if let Some(st) = sf {
+                let mut stmt = conn.prepare(
+                    "SELECT id, domain, trigger_pattern, lesson_text, evidence_event_id,
+                            status, hit_count, reviewed_by, created_at_ms, updated_at_ms
+                     FROM episodic_lessons
+                     WHERE status = ?1
+                     ORDER BY updated_at_ms DESC LIMIT ?2",
+                )?;
+                stmt.query_map(params![st, cap], map_episodic_lesson_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, domain, trigger_pattern, lesson_text, evidence_event_id,
+                            status, hit_count, reviewed_by, created_at_ms, updated_at_ms
+                     FROM episodic_lessons
+                     ORDER BY updated_at_ms DESC LIMIT ?1",
+                )?;
+                stmt.query_map(params![cap], map_episodic_lesson_row)?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            Ok(rows)
         })
         .await
     }
@@ -2348,6 +2967,48 @@ fn map_agent_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTaskRow> {
         created_at: r.get(12)?,
         updated_at: r.get(13)?,
         completed_at: r.get(14)?,
+        goal_phase: r.get(15).unwrap_or_else(|_| "active".to_string()),
+        rounds_started: r.get(16).unwrap_or(0),
+        max_goal_rounds: r.get(17).unwrap_or(6),
+        trigger_source: r.get(18).unwrap_or_else(|_| "user".to_string()),
+        blocked_reason_code: r.get(19).ok().flatten(),
+        blocked_reason_message: r.get(20).ok().flatten(),
+        checkpoint_messages_json: r.get(21).ok().flatten(),
+    })
+}
+
+fn map_scheduled_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTaskRow> {
+    Ok(ScheduledTaskRow {
+        schedule_id: r.get(0)?,
+        owner_user_id: r.get(1)?,
+        name: r.get(2)?,
+        prompt: r.get(3)?,
+        rule_kind: r.get(4)?,
+        rule_expr: r.get(5)?,
+        timezone: r.get(6)?,
+        enabled: r.get::<_, i32>(7)? != 0,
+        read_only: r.get::<_, i32>(8)? != 0,
+        next_run_ms: r.get(9)?,
+        last_run_ms: r.get(10)?,
+        run_count: r.get(11)?,
+        receipts_json: r.get(12)?,
+        created_at_ms: r.get(13)?,
+        updated_at_ms: r.get(14)?,
+    })
+}
+
+fn map_episodic_lesson_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodicLessonRow> {
+    Ok(EpisodicLessonRow {
+        id: r.get(0)?,
+        domain: r.get(1)?,
+        trigger_pattern: r.get(2)?,
+        lesson_text: r.get(3)?,
+        evidence_event_id: r.get(4)?,
+        status: r.get(5)?,
+        hit_count: r.get(6)?,
+        reviewed_by: r.get(7)?,
+        created_at_ms: r.get(8)?,
+        updated_at_ms: r.get(9)?,
     })
 }
 
@@ -2638,6 +3299,52 @@ fn init_an0_tables(conn: &mut Connection) -> Result<(), rusqlite::Error> {
     add_column_if_missing(conn, "agent_tasks", "current_step_id", "TEXT")?;
     add_column_if_missing(conn, "agent_tasks", "version", "INTEGER NOT NULL DEFAULT 1")?;
     add_column_if_missing(conn, "agent_tasks", "scene_id", "TEXT")?;
+    // Stage D.1: Recoverable Goal state machine columns
+    add_column_if_missing(conn, "agent_tasks", "goal_phase", "TEXT NOT NULL DEFAULT 'active'")?;
+    add_column_if_missing(conn, "agent_tasks", "rounds_started", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "agent_tasks", "max_goal_rounds", "INTEGER NOT NULL DEFAULT 6")?;
+    add_column_if_missing(conn, "agent_tasks", "trigger_source", "TEXT NOT NULL DEFAULT 'user'")?;
+    add_column_if_missing(conn, "agent_tasks", "blocked_reason_code", "TEXT")?;
+    add_column_if_missing(conn, "agent_tasks", "blocked_reason_message", "TEXT")?;
+    add_column_if_missing(conn, "agent_tasks", "checkpoint_messages_json", "TEXT")?;
+
+    // Stage D.3: Generic host scheduled_tasks table
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS scheduled_tasks (
+            schedule_id TEXT PRIMARY KEY,
+            owner_user_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            rule_kind TEXT NOT NULL,
+            rule_expr TEXT NOT NULL,
+            timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            read_only INTEGER NOT NULL DEFAULT 1,
+            next_run_ms INTEGER,
+            last_run_ms INTEGER,
+            run_count INTEGER NOT NULL DEFAULT 0,
+            receipts_json TEXT NOT NULL DEFAULT '[]',
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_due ON scheduled_tasks(enabled, next_run_ms);
+        CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_owner ON scheduled_tasks(owner_user_id, created_at_ms);
+
+        -- Stage D.6: Approval-gated episodic lessons
+        CREATE TABLE IF NOT EXISTS episodic_lessons (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            domain TEXT NOT NULL,
+            trigger_pattern TEXT NOT NULL,
+            lesson_text TEXT NOT NULL,
+            evidence_event_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'proposed',
+            hit_count INTEGER NOT NULL DEFAULT 0,
+            reviewed_by TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_episodic_lessons_status_domain ON episodic_lessons(status, domain);",
+    )?;
 
     let has_histories = table_exists(conn, "user_histories")?;
     let has_conversations = table_exists(conn, "conversations")?;
@@ -2908,5 +3615,60 @@ mod tests {
         let res2 = migrate_legacy_database(&target, &[dir.path().to_path_buf()]).unwrap();
         assert!(!res2.migrated);
         assert_eq!(fs::read(&target).unwrap(), b"legacy-bytes");
+    }
+
+    #[tokio::test]
+    async fn episodic_lessons_only_recalls_approved_entries_and_tracks_hits() {
+        let dir = TempDir::new().unwrap();
+        let db = An0Db::open(dir.path().join("an0.db")).unwrap();
+
+        let id_proposed = db
+            .propose_episodic_lesson(NewEpisodicLesson {
+                domain: "ops",
+                trigger_pattern: "disk_full",
+                lesson_text: "清理 /var/log 前先检查 journalctl 大小",
+                evidence_event_id: Some(10),
+            })
+            .await
+            .unwrap();
+        let id_rejected = db
+            .propose_episodic_lesson(NewEpisodicLesson {
+                domain: "ops",
+                trigger_pattern: "disk_full",
+                lesson_text: "错误建议：直接删库",
+                evidence_event_id: None,
+            })
+            .await
+            .unwrap();
+
+        // Proposed lessons must NOT be recalled before admin approval
+        let before = db
+            .recall_approved_episodic_lessons(Some("ops"), "disk_full", 5)
+            .await
+            .unwrap();
+        assert!(before.is_empty());
+
+        assert!(db.set_episodic_lesson_status(id_proposed, "approved", Some("admin")).await.unwrap());
+        assert!(db.set_episodic_lesson_status(id_rejected, "rejected", Some("admin")).await.unwrap());
+
+        let recalled = db
+            .recall_approved_episodic_lessons(Some("ops"), "disk_full alert", 5)
+            .await
+            .unwrap();
+        assert_eq!(recalled.len(), 1);
+        assert_eq!(recalled[0].id, id_proposed);
+        assert_eq!(recalled[0].reviewed_by.as_deref(), Some("admin"));
+
+        // Second recall sees incremented hit_count
+        let all_approved = db.list_episodic_lessons(Some("approved"), 10).await.unwrap();
+        assert_eq!(all_approved[0].hit_count, 1);
+
+        // Retiring removes it from recall
+        assert!(db.set_episodic_lesson_status(id_proposed, "retired", Some("admin")).await.unwrap());
+        let after_retire = db
+            .recall_approved_episodic_lessons(Some("ops"), "disk_full", 5)
+            .await
+            .unwrap();
+        assert!(after_retire.is_empty());
     }
 }

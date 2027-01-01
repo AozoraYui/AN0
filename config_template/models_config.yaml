@@ -359,6 +359,12 @@ web_fetch_allowed_private_origins: []
 # shell_detach_on_timeout: true              # 前台长命令超时后自动转后台受管 Job 而非直接强杀
 # shell_sandbox_mode: workspace_write        # read_only | workspace_write | danger_full_access
 # sandbox_allow_unsandboxed_fallback: false  # 宿主无 Landlock/bwrap 时是否允许降级（默认 fail-closed）
+# agent_auto_triage_enabled: false           # 是否开启 events.db 高优告警自动只读巡检
+# agent_auto_triage_cooldown_mins: 60        # 同 dedup_key 自动巡检冷却时间（分钟）
+# agent_subagent_enabled: true               # 是否向管理员开放只读 subagent_explore
+# agent_subagent_max_concurrency: 2          # 子代理最大并发数（1-8）
+# agent_schedule_enabled: true               # 是否启用通用宿主日程调度器
+# agent_mcp_enabled: false                   # 是否加载 config/mcp.yaml 外部 MCP 服务器
 # MODEL_CHAT_REQUEST_TIMEOUT_MS: 90000       # 普通对话/工具规划/最终回复的单模型超时
 # MODEL_IMAGE_REQUEST_TIMEOUT_MS: 600000     # 绘图请求的单模型超时
 # MODEL_LONG_REQUEST_TIMEOUT_MS: 600000      # 长摘要/大输出请求的单模型超时

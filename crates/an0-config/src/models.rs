@@ -430,6 +430,13 @@ pub struct RuntimeFeatureConfig {
     pub shell_detach_on_timeout: bool,
     pub shell_sandbox_mode: ShellSandboxMode,
     pub sandbox_allow_unsandboxed_fallback: bool,
+    // Stage D: Goal / Triage / Subagent / Schedule / MCP
+    pub agent_auto_triage_enabled: bool,
+    pub agent_auto_triage_cooldown_mins: u64,
+    pub agent_subagent_enabled: bool,
+    pub agent_subagent_max_concurrency: usize,
+    pub agent_schedule_enabled: bool,
+    pub agent_mcp_enabled: bool,
     pub shell_session_name: String,
     pub shell_session_capture_lines: usize,
     pub shell_session_max_output_chars: usize,
@@ -519,6 +526,12 @@ impl Default for RuntimeFeatureConfig {
             shell_detach_on_timeout: true,
             shell_sandbox_mode: ShellSandboxMode::WorkspaceWrite,
             sandbox_allow_unsandboxed_fallback: false,
+            agent_auto_triage_enabled: false,
+            agent_auto_triage_cooldown_mins: 60,
+            agent_subagent_enabled: true,
+            agent_subagent_max_concurrency: 2,
+            agent_schedule_enabled: true,
+            agent_mcp_enabled: false,
             shell_session_name: "ai-shell".to_string(),
             shell_session_capture_lines: 200,
             shell_session_max_output_chars: 24_000,
@@ -1150,6 +1163,40 @@ pub fn parse_models_config_yaml(yaml_content: &str) -> Result<ModelsDocumentBund
         features.sandbox_allow_unsandboxed_fallback = parse_bool(
             map_get(fdoc, "SANDBOX_ALLOW_UNSANDBOXED_FALLBACK")
                 .or_else(|| map_get(fdoc, "sandbox_allow_unsandboxed_fallback")),
+            false,
+        );
+        features.agent_auto_triage_enabled = parse_bool(
+            map_get(fdoc, "AGENT_AUTO_TRIAGE_ENABLED")
+                .or_else(|| map_get(fdoc, "agent_auto_triage_enabled")),
+            false,
+        );
+        features.agent_auto_triage_cooldown_mins = parse_clamped_i64(
+            map_get(fdoc, "AGENT_AUTO_TRIAGE_COOLDOWN_MINS")
+                .or_else(|| map_get(fdoc, "agent_auto_triage_cooldown_mins")),
+            60,
+            1,
+            1440,
+        ) as u64;
+        features.agent_subagent_enabled = parse_bool(
+            map_get(fdoc, "AGENT_SUBAGENT_ENABLED")
+                .or_else(|| map_get(fdoc, "agent_subagent_enabled")),
+            true,
+        );
+        features.agent_subagent_max_concurrency = parse_clamped_i64(
+            map_get(fdoc, "AGENT_SUBAGENT_MAX_CONCURRENCY")
+                .or_else(|| map_get(fdoc, "agent_subagent_max_concurrency")),
+            2,
+            1,
+            8,
+        ) as usize;
+        features.agent_schedule_enabled = parse_bool(
+            map_get(fdoc, "AGENT_SCHEDULE_ENABLED")
+                .or_else(|| map_get(fdoc, "agent_schedule_enabled")),
+            true,
+        );
+        features.agent_mcp_enabled = parse_bool(
+            map_get(fdoc, "AGENT_MCP_ENABLED")
+                .or_else(|| map_get(fdoc, "agent_mcp_enabled")),
             false,
         );
 
