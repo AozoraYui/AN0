@@ -642,6 +642,47 @@ impl HttpResponseData {
     }
 }
 
+const LOCAL_PROXY_PORTS: &[u16] = &[7897, 7890, 7891, 10809, 1080];
+
+type AutoProxyCacheEntry = Option<(std::time::Instant, Option<String>)>;
+
+static AUTO_LOCAL_PROXY_CACHE: std::sync::LazyLock<std::sync::Mutex<AutoProxyCacheEntry>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+async fn detect_local_proxy_cached() -> Option<String> {
+    let now = std::time::Instant::now();
+    {
+        let guard = AUTO_LOCAL_PROXY_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((exp, ref cached)) = *guard
+            && exp > now
+        {
+            return cached.clone();
+        }
+    }
+    let mut found = None;
+    for port in LOCAL_PROXY_PORTS {
+        let addr = format!("127.0.0.1:{port}");
+        if matches!(
+            tokio::time::timeout(
+                Duration::from_millis(180),
+                tokio::net::TcpStream::connect(&addr),
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
+            found = Some(format!("http://127.0.0.1:{port}"));
+            break;
+        }
+    }
+    let mut guard = AUTO_LOCAL_PROXY_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some((std::time::Instant::now() + Duration::from_secs(60), found.clone()));
+    found
+}
+
 fn detect_env_proxy() -> Option<String> {
     for key in [
         "HTTPS_PROXY",
@@ -835,10 +876,16 @@ pub async fn fetch_http_manual_redirects(
         }
         if opts.disable_proxy || resolved.is_private {
             builder = builder.no_proxy();
-        } else if let Some(proxy_url) = detect_env_proxy()
-            && let Ok(p) = reqwest::Proxy::all(&proxy_url)
-        {
-            builder = builder.proxy(p);
+        } else {
+            let proxy_url = match detect_env_proxy() {
+                Some(p) => Some(p),
+                None => detect_local_proxy_cached().await,
+            };
+            if let Some(proxy_url) = proxy_url
+                && let Ok(p) = reqwest::Proxy::all(&proxy_url)
+            {
+                builder = builder.proxy(p);
+            }
         }
 
         let client = builder

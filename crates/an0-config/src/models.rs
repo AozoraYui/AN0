@@ -376,6 +376,8 @@ pub struct RuntimeFeatureConfig {
     pub user_profile_output_max_tokens: u32,
     pub weather_api_key: Option<String>,
     pub openweathermap_api_key: Option<String>,
+    pub use_proxy: bool,
+    pub proxy_url: String,
 }
 
 impl Default for RuntimeFeatureConfig {
@@ -442,6 +444,8 @@ impl Default for RuntimeFeatureConfig {
             user_profile_output_max_tokens: 16_384,
             weather_api_key: None,
             openweathermap_api_key: None,
+            use_proxy: false,
+            proxy_url: "http://127.0.0.1:7890".to_string(),
         }
     }
 }
@@ -668,6 +672,8 @@ fn is_feature_doc(map: &Mapping) -> bool {
         "enable_group_leave",
         "enable_fast_chat",
         "enable_vector_memory",
+        "use_proxy",
+        "proxy_url",
         "vector_memory",
         "show_thinking_notice",
         "draw_review_after_generate",
@@ -837,6 +843,14 @@ pub fn parse_models_config_yaml(yaml_content: &str) -> Result<ModelsDocumentBund
 
     // Feature & Limits doc
     if let Some(fdoc) = docs.iter().find(|m| is_feature_doc(m)) {
+        if let Some(v) = map_get(fdoc, "USE_PROXY").or_else(|| map_get(fdoc, "use_proxy")) {
+            features.use_proxy = parse_bool(Some(v), false);
+        }
+        if let Some(p) = parse_string(
+            map_get(fdoc, "PROXY_URL").or_else(|| map_get(fdoc, "proxy_url")),
+        ) {
+            features.proxy_url = p;
+        }
         let ws_nested = map_get(fdoc, "web_search").and_then(Value::as_mapping);
         if let Some(v) = map_get(fdoc, "enable_web_search")
             .or_else(|| ws_nested.and_then(|n| map_get(n, "enabled")))

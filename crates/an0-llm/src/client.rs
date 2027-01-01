@@ -17,7 +17,7 @@ use reqwest::multipart;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 use crate::error_classify::{ErrorScope, classify_request_error};
 use crate::media::detect_image_mime;
@@ -34,6 +34,9 @@ const LATENCY_SAMPLE_WEIGHT: f64 = 0.3;
 const ULTRA_CHAT_REQUEST_TIMEOUT_MS: u64 = 600_000;
 const DEFAULT_GIF_FRAME_COUNT: u32 = 8;
 const DEFAULT_GIF_FRAME_DURATION_MS: u32 = 200;
+const LOCAL_PROXY_PORTS: &[u16] = &[7897, 7890, 7891, 10809, 1080];
+const LOCAL_PROXY_PROBE_TIMEOUT_MS: u64 = 180;
+const AUTO_PROXY_CACHE_TTL_MS: u64 = 60_000;
 
 #[derive(Debug, Clone)]
 pub struct ModelPoolView {
@@ -144,17 +147,113 @@ struct PoolCandidate {
     score: f64,
 }
 
+#[derive(Default)]
+struct ProxyClientCache {
+    detected_proxy: Option<String>,
+    detected_expires_at: Option<Instant>,
+    client_for_proxy: Option<(String, reqwest::Client)>,
+    last_logged_proxy: Option<String>,
+}
+
 pub struct AiClient {
     config_store: Arc<ConfigStore>,
-    http: reqwest::Client,
+    direct_http: reqwest::Client,
+    proxy_cache: Arc<Mutex<ProxyClientCache>>,
     status: Arc<Mutex<ModelStatusFile>>,
     save_pending: Arc<std::sync::atomic::AtomicBool>,
 }
 
+fn normalize_http_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = url::Url::parse(&with_scheme).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+fn is_direct_bypass_target(target_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(target_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
+}
+
+fn explicit_proxy_from_config_or_env(cfg: &AppConfig) -> Option<String> {
+    if cfg.models.features.use_proxy
+        && let Some(p) = normalize_http_proxy_url(&cfg.models.features.proxy_url)
+    {
+        return Some(p);
+    }
+    for key in [
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key)
+            && let Some(p) = normalize_http_proxy_url(&val)
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+async fn can_connect_proxy(proxy_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(proxy_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addr = format!("{host}:{port}");
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(LOCAL_PROXY_PROBE_TIMEOUT_MS),
+            tokio::net::TcpStream::connect(&addr),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
 impl AiClient {
     pub fn new(config_store: Arc<ConfigStore>) -> Result<Self, LlmError> {
-        let http = reqwest::Client::builder()
+        let direct_http = reqwest::Client::builder()
             .use_rustls_tls()
+            .no_proxy()
             .pool_idle_timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(30))
             .build()
@@ -163,10 +262,93 @@ impl AiClient {
         let initial_status = config_store.get().model_status.clone();
         Ok(Self {
             config_store,
-            http,
+            direct_http,
+            proxy_cache: Arc::new(Mutex::new(ProxyClientCache::default())),
             status: Arc::new(Mutex::new(initial_status)),
             save_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
+    }
+
+    /// Mirrors legacy `common.js:resolveProxyUrl({ autoDetectProxy: true })`:
+    /// bypasses proxy for loopback/private targets, prefers explicit config/env proxy,
+    /// otherwise probes `PROXY_URL` + `[7897, 7890, 7891, 10809, 1080]` (180ms TCP probe, 60s cache).
+    async fn resolve_http_client(&self, target_url: &str) -> reqwest::Client {
+        if is_direct_bypass_target(target_url) {
+            return self.direct_http.clone();
+        }
+        let cfg = self.config_store.get();
+        let proxy_url = if let Some(explicit) = explicit_proxy_from_config_or_env(&cfg) {
+            Some(explicit)
+        } else {
+            let now = Instant::now();
+            let cached = {
+                let guard = self.proxy_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.detected_expires_at.is_some_and(|exp| exp > now) {
+                    Some(guard.detected_proxy.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(hit) = cached {
+                hit
+            } else {
+                let mut candidates = Vec::with_capacity(LOCAL_PROXY_PORTS.len() + 1);
+                if let Some(cfg_p) = normalize_http_proxy_url(&cfg.models.features.proxy_url) {
+                    candidates.push(cfg_p);
+                }
+                for port in LOCAL_PROXY_PORTS {
+                    let cand = format!("http://127.0.0.1:{port}/");
+                    if !candidates.contains(&cand) {
+                        candidates.push(cand);
+                    }
+                }
+                let mut found = None;
+                for cand in candidates {
+                    if can_connect_proxy(&cand).await {
+                        found = Some(cand);
+                        break;
+                    }
+                }
+                let mut guard = self.proxy_cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard.detected_proxy = found.clone();
+                guard.detected_expires_at =
+                    Some(Instant::now() + Duration::from_millis(AUTO_PROXY_CACHE_TTL_MS));
+                if guard.last_logged_proxy != found {
+                    if let Some(ref p) = found {
+                        info!(proxy = %p, "auto-detected local HTTP proxy for LLM requests");
+                    }
+                    guard.last_logged_proxy = found.clone();
+                }
+                found
+            }
+        };
+
+        let Some(proxy_str) = proxy_url else {
+            return self.direct_http.clone();
+        };
+        {
+            let guard = self.proxy_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ref cached_url, ref cli)) = guard.client_for_proxy
+                && cached_url == &proxy_str
+            {
+                return cli.clone();
+            }
+        }
+        let Ok(proxy) = reqwest::Proxy::all(&proxy_str) else {
+            return self.direct_http.clone();
+        };
+        let Ok(cli) = reqwest::Client::builder()
+            .use_rustls_tls()
+            .proxy(proxy)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(30))
+            .build()
+        else {
+            return self.direct_http.clone();
+        };
+        let mut guard = self.proxy_cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.client_for_proxy = Some((proxy_str, cli.clone()));
+        cli
     }
 
     pub fn config(&self) -> Arc<AppConfig> {
@@ -401,9 +583,9 @@ impl AiClient {
         }
 
         let started = Instant::now();
+        let http = self.resolve_http_client(&url).await;
         let send_once = || {
-            self.http
-                .post(&url)
+            http.post(&url)
                 .timeout(Duration::from_millis(timeout_ms.max(1000)))
                 .header("Authorization", format!("Bearer {}", provider.api_key))
                 .header("HTTP-Referer", "https://yuzubot.com")
@@ -598,6 +780,7 @@ impl AiClient {
 
         let base = provider.base_url.trim_end_matches('/');
         let started = Instant::now();
+        let http = self.resolve_http_client(base).await;
 
         let req_builder = if ref_images.is_empty() {
             let url = format!("{base}/images/generations");
@@ -615,7 +798,7 @@ impl AiClient {
                     body["frame_duration_ms"] = json!(fd);
                 }
             }
-            self.http.post(&url).json(&body)
+            http.post(&url).json(&body)
         } else {
             let url = format!("{base}/images/edits");
             let mut form = multipart::Form::new()
@@ -639,7 +822,7 @@ impl AiClient {
                     .map_err(|e| AttemptError::Failed { message: e.to_string(), status: None })?;
                 form = form.part("image", part);
             }
-            self.http.post(&url).multipart(form)
+            http.post(&url).multipart(form)
         };
 
         let resp = tokio::select! {
@@ -1207,13 +1390,16 @@ impl LlmBackend for AiClient {
                     self.record_provider_fail(&cand.provider.id, &message);
                     self.schedule_model_status_save();
                     let safe_err = sanitize_log_text(&message);
-                    debug!(
+                    warn!(
+                        stage = %opts.stage,
                         provider = %cand.provider.name,
                         model = %cand.model.model_id,
+                        attempt,
+                        elapsed_ms = elapsed,
                         score = cand.score,
-                        ?classified.scope,
+                        scope = ?classified.scope,
                         error = %safe_err,
-                        "candidate failed"
+                        "model candidate failed"
                     );
                     if opts.suppress_error_details {
                         last_errors.push(format!("[{}-{}]: 上游调用失败", cand.provider.name, cand.model.model_id));
@@ -1359,6 +1545,14 @@ impl LlmBackend for AiClient {
                     self.record_model_fail(&status_key);
                     self.record_provider_fail(&provider.id, &message);
                     self.schedule_model_status_save();
+                    warn!(
+                        stage = %opts.stage,
+                        provider = %provider.name,
+                        model = %model.model_id,
+                        elapsed_ms = elapsed,
+                        error = %sanitize_log_text(&message),
+                        "intent model candidate failed"
+                    );
                 }
             }
         }
@@ -2056,5 +2250,18 @@ model_groups:
                 "images_gen:m-503-img-redirect"
             ]
         );
+    }
+
+    #[test]
+    fn proxy_bypass_and_normalization_match_legacy() {
+        assert!(is_direct_bypass_target("http://127.0.0.1:8080/v1"));
+        assert!(is_direct_bypass_target("http://localhost:11434/v1"));
+        assert!(is_direct_bypass_target("http://192.168.2.194:3001/v1"));
+        assert!(!is_direct_bypass_target("https://newapi.example.com/v1"));
+        assert_eq!(
+            normalize_http_proxy_url("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897/")
+        );
+        assert_eq!(normalize_http_proxy_url("socks5://127.0.0.1:7897"), None);
     }
 }

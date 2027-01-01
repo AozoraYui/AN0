@@ -147,9 +147,9 @@ fn resolve_paths() -> RuntimePaths {
 
 async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let paths = resolve_paths();
-    let logger = Arc::new(PluginFileLogger::new(PluginFileLoggerOptions::new(
-        paths.log_dir.clone(),
-    ))?);
+    let logger = Arc::new(PluginFileLogger::new(
+        PluginFileLoggerOptions::new(paths.log_dir.clone()).with_console_mirror(true),
+    )?);
     let _ = install_plugin_tracing(Arc::clone(&logger));
     let _ = logger.log(LogLevel::Info, "[AN0] 正在启动独立 Rust 后端...");
 
@@ -229,12 +229,10 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             "[AN0] 移动端服务已就绪: {} (健康检查 /healthz, /readyz)",
             srv.ws_url()
         );
-        println!("{msg}");
         let _ = logger.log(LogLevel::Info, &msg);
         Some(srv)
     } else {
         let msg = "[AN0] mobile_ws.yaml 中 enabled=false，移动端服务未启动（等待退出信号）";
-        println!("{msg}");
         let _ = logger.log(LogLevel::Warn, msg);
         None
     };
@@ -285,7 +283,6 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                     gw.ws_addr(),
                     gw.uds_path()
                 );
-                println!("{msg}");
                 let _ = logger.log(LogLevel::Info, &msg);
                 Some(gw)
             }

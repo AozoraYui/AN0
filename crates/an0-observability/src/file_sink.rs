@@ -112,6 +112,7 @@ pub struct PluginFileLoggerOptions {
     pub min_level: LogLevel,
     pub retention_days: i64,
     pub compress_past_days: bool,
+    pub mirror_to_console: bool,
 }
 
 impl PluginFileLoggerOptions {
@@ -121,7 +122,13 @@ impl PluginFileLoggerOptions {
             min_level: LogLevel::from_env(),
             retention_days: DEFAULT_LOG_RETENTION_DAYS,
             compress_past_days: true,
+            mirror_to_console: false,
         }
+    }
+
+    pub fn with_console_mirror(mut self, enabled: bool) -> Self {
+        self.mirror_to_console = enabled;
+        self
     }
 }
 
@@ -194,6 +201,11 @@ impl PluginFileLogger {
             .open(&file_path)?;
         fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600))?;
         file.write_all(record.as_bytes())?;
+        if self.opts.mirror_to_console {
+            let mut stdout = io::stdout().lock();
+            let _ = stdout.write_all(record.as_bytes());
+            let _ = stdout.flush();
+        }
         drop(guard);
 
         if rolled_over {
@@ -439,6 +451,7 @@ mod tests {
             min_level: LogLevel::Debug,
             retention_days: 180,
             compress_past_days: true,
+            mirror_to_console: false,
         })
         .unwrap();
 
