@@ -70,7 +70,7 @@ struct OnnxRuntimeInner {
 impl OnnxRuntimeInner {
     fn bucket_seq_len(&self, raw_len: usize) -> usize {
         let clamped = raw_len.clamp(1, self.max_seq_len);
-        for &bucket in &[32usize, 64, 128, 256, 512] {
+        for &bucket in &[16usize, 32, 64, 128, 256, 512] {
             if clamped <= bucket {
                 return bucket.min(self.max_seq_len);
             }
@@ -99,7 +99,7 @@ impl OnnxRuntimeInner {
             .and_then(|m| m.into_runnable())
             .map_err(|e| VectorError::Embedding(format!("ONNX compile error: {e}")))?;
         let mut guard = self.plans.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= 16 {
+        if guard.len() >= 48 {
             guard.clear();
         }
         guard.insert((batch, seq_len), Arc::clone(&arc_plan));
@@ -122,27 +122,35 @@ impl OnnxRuntimeInner {
             let enc = batch_enc
                 .pop()
                 .ok_or_else(|| VectorError::Embedding("tokenizer returned empty output".into()))?;
-            max_tokens = max_tokens.max(enc.ids().len());
-            encodings.push(enc);
+            let ids: Vec<i64> = enc.ids().iter().map(|&v| i64::from(v)).collect();
+            let n = ids.len();
+            let mask: Vec<i64> = (0..n)
+                .map(|i| i64::from(enc.attention_mask().and_then(|m| m.get(i).copied()).unwrap_or(1)))
+                .collect();
+            let types: Vec<i64> = (0..n)
+                .map(|i| i64::from(enc.type_ids().and_then(|t| t.get(i).copied()).unwrap_or(0)))
+                .collect();
+            let (ids, mask, types) = truncate_keep_last(ids, mask, types, self.max_seq_len);
+            max_tokens = max_tokens.max(ids.len());
+            encodings.push((ids, mask, types));
         }
-        let batch = encodings.len();
+        let real_batch = encodings.len();
+        // Pad the batch to a power-of-two bucket (duplicating the last row) so the
+        // compiled-plan cache stays small; padded outputs are discarded below.
+        let batch = real_batch.next_power_of_two();
         let seq_len = self.bucket_seq_len(max_tokens);
 
         let mut ids_buf = vec![0i64; batch * seq_len];
         let mut mask_buf = vec![0i64; batch * seq_len];
         let mut type_buf = vec![0i64; batch * seq_len];
 
-        for (b, enc) in encodings.iter().enumerate() {
-            let ids = enc.ids();
-            let mask = enc.attention_mask();
-            let types = enc.type_ids();
+        for b in 0..batch {
+            let (ids, mask, types) = &encodings[b.min(real_batch - 1)];
             let take = ids.len().min(seq_len);
             let base = b * seq_len;
-            for i in 0..take {
-                ids_buf[base + i] = i64::from(ids[i]);
-                mask_buf[base + i] = i64::from(mask.and_then(|m| m.get(i).copied()).unwrap_or(1));
-                type_buf[base + i] = i64::from(types.and_then(|t| t.get(i).copied()).unwrap_or(0));
-            }
+            ids_buf[base..base + take].copy_from_slice(&ids[..take]);
+            mask_buf[base..base + take].copy_from_slice(&mask[..take]);
+            type_buf[base..base + take].copy_from_slice(&types[..take]);
         }
 
         let make_tensor = |buf: Vec<i64>| -> Result<TValue, VectorError> {
@@ -172,10 +180,10 @@ impl OnnxRuntimeInner {
             .map_err(|e| VectorError::Embedding(format!("ONNX output f32 view failed: {e}")))?;
         let shape = view.shape();
 
-        let mut out = Vec::with_capacity(batch);
+        let mut out = Vec::with_capacity(real_batch);
         match shape {
             [b_out, hidden] if *b_out == batch && *hidden > 0 => {
-                for b in 0..batch {
+                for b in 0..real_batch {
                     let mut v = Vec::with_capacity(*hidden);
                     for h in 0..*hidden {
                         v.push(view[[b, h]]);
@@ -187,7 +195,7 @@ impl OnnxRuntimeInner {
                 }
             }
             [b_out, s_out, hidden] if *b_out == batch && *s_out == seq_len && *hidden > 0 => {
-                for b in 0..batch {
+                for b in 0..real_batch {
                     let mut v = vec![0.0f32; *hidden];
                     match self.pooling {
                         PoolingStrategy::Cls => {
@@ -230,6 +238,31 @@ impl OnnxRuntimeInner {
     }
 }
 
+/// Truncate to `max_len` tokens while keeping the final special token (`[SEP]`),
+/// matching sentence-transformers / HF `truncation=True` behaviour.
+fn truncate_keep_last(
+    mut ids: Vec<i64>,
+    mut mask: Vec<i64>,
+    mut types: Vec<i64>,
+    max_len: usize,
+) -> (Vec<i64>, Vec<i64>, Vec<i64>) {
+    let n = ids.len();
+    if n <= max_len || max_len < 2 {
+        ids.truncate(max_len.max(1));
+        mask.truncate(max_len.max(1));
+        types.truncate(max_len.max(1));
+        return (ids, mask, types);
+    }
+    let last = (ids[n - 1], mask[n - 1], types[n - 1]);
+    ids.truncate(max_len);
+    mask.truncate(max_len);
+    types.truncate(max_len);
+    ids[max_len - 1] = last.0;
+    mask[max_len - 1] = last.1;
+    types[max_len - 1] = last.2;
+    (ids, mask, types)
+}
+
 /// Pure-Rust in-process local ONNX embedder (`tract-onnx` + `tokenizers`), zero Python venv.
 pub struct LocalOnnxEmbedder {
     model_name: String,
@@ -268,7 +301,7 @@ impl LocalOnnxEmbedder {
             .map_err(|e| VectorError::Config(format!("读取 ONNX 输入节点失败: {e}")))?
             .len()
             .clamp(1, 3);
-        let concurrency = cfg.intra_threads.clamp(1, 8);
+        let concurrency = cfg.intra_threads.clamp(1, 64);
         let inner = Arc::new(OnnxRuntimeInner {
             tokenizer,
             base_model,
@@ -276,7 +309,7 @@ impl LocalOnnxEmbedder {
             plans: Mutex::new(HashMap::new()),
             pooling: PoolingStrategy::parse(&cfg.pooling),
             normalize: cfg.normalize,
-            max_seq_len: 512,
+            max_seq_len: cfg.max_seq_len.clamp(16, 512),
         });
         let probe = inner.run_batch(&["维度探测".to_string()])?;
         let probed_dim = probe.first().map_or(0, Vec::len);
@@ -317,22 +350,35 @@ impl Embedder for LocalOnnxEmbedder {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let mut all = Vec::with_capacity(texts.len());
-        for chunk in texts.chunks(self.batch_size) {
-            let _permit = self
-                .semaphore
-                .acquire()
+        // Sort by length so each chunk pads to a tight sequence bucket, then run the
+        // chunks concurrently (tract is single-threaded per run) and restore order.
+        let mut order: Vec<usize> = (0..texts.len()).collect();
+        order.sort_by_key(|&i| texts[i].chars().count());
+        let mut handles = Vec::new();
+        for idx_chunk in order.chunks(self.batch_size) {
+            let permit = Arc::clone(&self.semaphore)
+                .acquire_owned()
                 .await
                 .map_err(|_| VectorError::Embedding("ONNX semaphore closed".into()))?;
             let inner = Arc::clone(&self.inner);
-            let batch_vec = chunk.to_vec();
-            let vecs = tokio::task::spawn_blocking(move || inner.run_batch(&batch_vec))
+            let batch_vec: Vec<String> = idx_chunk.iter().map(|&i| texts[i].clone()).collect();
+            let idxs = idx_chunk.to_vec();
+            handles.push(tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                inner.run_batch(&batch_vec).map(|v| (idxs, v))
+            }));
+        }
+        let mut all: Vec<Vec<f32>> = vec![Vec::new(); texts.len()];
+        for h in handles {
+            let (idxs, vecs) = h
                 .await
                 .map_err(|e| VectorError::Embedding(format!("ONNX worker join failed: {e}")))??;
             if let Some(first) = vecs.first() {
                 self.dim.store(first.len(), Ordering::Release);
             }
-            all.extend(vecs);
+            for (i, v) in idxs.into_iter().zip(vecs) {
+                all[i] = v;
+            }
         }
         Ok(all)
     }

@@ -526,7 +526,7 @@ fn cleanup_connection(server: &Arc<ServerInner>, conn: &ConnState) {
         };
         let rem_conns = server.connections.len();
         let rem_accts = server.online_account_ids().len();
-        let disc_ctx = LogContext::new("mobile", &conn.remote_ip, "");
+        let disc_ctx = LogContext::new("mobile", &conn.peer, "");
         let msg = format!(
             "• 连接断开 | {}({})[{}] · {} · 设备={} · conn=#{} · 会话=#{} · 在线={} · 对话={}次 · 剩余={}连接/{}账号",
             sess.account.username,

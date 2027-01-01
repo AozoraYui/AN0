@@ -235,6 +235,9 @@ pub struct LocalOnnxEmbeddingConfig {
     pub pooling: String,
     pub normalize: bool,
     pub intra_threads: usize,
+    /// Token truncation length; must match the model's `sentence_bert_config.json`
+    /// (`text2vec-base-chinese` = 128) so vectors stay compatible with legacy Chroma data.
+    pub max_seq_len: usize,
 }
 
 impl Default for LocalOnnxEmbeddingConfig {
@@ -246,6 +249,7 @@ impl Default for LocalOnnxEmbeddingConfig {
             pooling: "mean".to_string(),
             normalize: true,
             intra_threads: 4,
+            max_seq_len: 128,
         }
     }
 }
@@ -1053,6 +1057,8 @@ pub fn parse_models_config_yaml(yaml_content: &str) -> Result<ModelsDocumentBund
                         parse_bool(map_get(lmap, "normalize"), true);
                     vm.embedding.local_onnx.intra_threads =
                         parse_clamped_i64(map_get(lmap, "intra_threads"), 4, 1, 64) as usize;
+                    vm.embedding.local_onnx.max_seq_len =
+                        parse_clamped_i64(map_get(lmap, "max_seq_len"), 128, 16, 512) as usize;
                 }
                 if let Some(Value::Mapping(rmap)) = map_get(emap, "remote_api") {
                     if let Some(u) = parse_string(map_get(rmap, "base_url")) {

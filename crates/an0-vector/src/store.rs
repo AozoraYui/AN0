@@ -480,38 +480,65 @@ impl VectorStore {
             }
             enforce_model_dim_guardrail(&meta, &model, q_vec.len())?;
 
+            // Phase 1: score-only scan (no text / metadata JSON decoding per row), keep top-k.
             let (where_sql, sql_params) = build_permission_sql_where(&filter);
             let sql = format!(
-                "SELECT doc_id, source, user_id, group_id, role, metadata_json, text, embedding
+                "SELECT rowid, source, user_id, group_id, embedding
                  FROM vector_docs
                  WHERE {where_sql}"
             );
+            let mut top: Vec<(f32, i64)> = Vec::with_capacity(top_k + 1);
+            {
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query(rusqlite::params_from_iter(sql_params))?;
+                while let Some(r) = rows.next()? {
+                    let source = r.get_ref(1)?.as_str().unwrap_or("");
+                    let uid = r.get_ref(2)?.as_str().unwrap_or("");
+                    let gid = r.get_ref(3)?.as_str().unwrap_or("");
+                    if !can_read_hit(source, uid, gid, &filter) {
+                        continue;
+                    }
+                    let blob = r.get_ref(4)?.as_blob().unwrap_or(&[]);
+                    let sim = cosine_similarity_f32(&q_vec, blob);
+                    if top.len() == top_k && top.last().is_some_and(|&(s, _)| sim <= s) {
+                        continue;
+                    }
+                    let rowid: i64 = r.get(0)?;
+                    let pos = top
+                        .iter()
+                        .position(|&(s, _)| sim > s)
+                        .unwrap_or(top.len());
+                    top.insert(pos, (sim, rowid));
+                    top.truncate(top_k);
+                }
+            }
 
-            let mut stmt = conn.prepare(&sql)?;
-            let mut scored: Vec<SearchHit> = Vec::new();
-            let rows = stmt.query_map(rusqlite::params_from_iter(sql_params), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Vec<u8>>(7)?,
-                ))
-            })?;
-
+            // Phase 2: hydrate only the winners.
+            let mut stmt = conn.prepare(
+                "SELECT doc_id, source, group_id, role, metadata_json, text
+                 FROM vector_docs WHERE rowid = ?1",
+            )?;
             let mut seen_ids = HashSet::new();
-            for item in rows {
-                let (doc_id, source, uid, gid, role, meta_raw, text, blob) = item?;
+            let mut scored: Vec<SearchHit> = Vec::with_capacity(top.len());
+            for (sim, rowid) in top {
+                let Some((doc_id, source, gid, role, meta_raw, text)) = stmt
+                    .query_row(params![rowid], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    })
+                    .optional()?
+                else {
+                    continue;
+                };
                 if doc_id.is_empty() || text.is_empty() || !seen_ids.insert(doc_id.clone()) {
                     continue;
                 }
-                if !can_read_hit(&source, &uid, &gid, &filter) {
-                    continue;
-                }
-                let sim = cosine_similarity_f32(&q_vec, &blob);
                 let metadata: Value = serde_json::from_str(&meta_raw)
                     .unwrap_or_else(|_| Value::Object(Default::default()));
                 let label = source_label_from_meta(&source, &gid, &role, &metadata);
@@ -524,14 +551,12 @@ impl VectorStore {
                     label,
                 });
             }
-
             scored.sort_by(|a, b| {
                 b.similarity
                     .partial_cmp(&a.similarity)
                     .unwrap_or(Ordering::Equal)
                     .then_with(|| a.id.cmp(&b.id))
             });
-            scored.truncate(top_k);
             Ok(scored)
         })
         .await

@@ -364,7 +364,7 @@ pub async fn handle_pre_auth(
             .unwrap_or("unknown");
         let online_conns = server.connections.len();
         let online_accts = server.online_account_ids().len();
-        let login_ctx = LogContext::new("mobile", &conn.remote_ip, "");
+        let login_ctx = LogContext::new("mobile", &conn.peer, "");
         run_with_log_context(login_ctx, async {
             info!(
                 "• 登录成功 | {}({})[{}] · {} · 设备={} · 方式={} · 协议=v3 · conn=#{} · 会话=#{}{} · 在线={}连接/{}账号",

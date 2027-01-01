@@ -711,7 +711,7 @@ pub async fn handle_chat_send(
     let task_bg = Arc::clone(&task);
     let owner_bg = owner.clone();
     let rid_owned = rid.to_string();
-    let log_ctx = LogContext::new("mobile", &conn.remote_ip, rid);
+    let log_ctx = LogContext::new("mobile", &conn.peer, rid);
     let role_tag = if is_admin { "admin" } else { "user" };
     let client_ver_tag = conn.client_label.clone().unwrap_or_else(|| "unknown".into());
     let mode_tag = if is_draw_only {
