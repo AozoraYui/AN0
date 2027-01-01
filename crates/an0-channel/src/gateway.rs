@@ -289,6 +289,15 @@ async fn handle_ws_upgrade(
             .map(str::trim)
             .unwrap_or("");
         if !constant_time_token_eq(&state.auth_token, provided) {
+            state.router.emit_channel_event(
+                an0_storage::NewSystemEvent::new(
+                    an0_storage::EventCategory::Security,
+                    an0_storage::EventSeverity::Warn,
+                    "channel-gateway",
+                    "渠道插件网关 Bearer 鉴权失败，已拒绝连接",
+                )
+                .with_dedup_key("channel:gateway:auth_failed"),
+            );
             return StatusCode::UNAUTHORIZED.into_response();
         }
     }

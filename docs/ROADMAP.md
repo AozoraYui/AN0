@@ -29,8 +29,8 @@ AN0 接下来的演进围绕四条主线展开：**运维自感知（Telemetry�
 | 阶段 | 主题 | 涉及仓库 | 优先级 | 状态 |
 |---|---|---|---|---|
 | **Phase 1** | 系统事件总线与运维可观测性（`system_events`） | `AN0` + `AN0-APP` | P0（建议首做） | ✅ 已完成并上线 |
-| **Phase 2** | QQ 渠道插件生产联调与旧版 TRSS-Yunzai 退役 | `AN0` + 服务器运维 | P1 | ⏳ 待启动 |
-| **Phase 3** | 分布式 I/O 终端补全（手机工作区文件 I/O 与多端协同打磨） | `AN0-APP` (+ `AN0` 微调) | P1 | ⏳ 待启动 |
+| **Phase 2** | QQ 渠道插件生产联调与旧版 TRSS-Yunzai 退役 | `AN0` + 服务器运维 | P1 | 🚧 工程与告警就绪（待填密钥实机联调） |
+| **Phase 3** | 分布式 I/O 终端补全（手机工作区文件 I/O 与多端协同打磨） | `AN0-APP` (+ `AN0` 微调) | P1 | ✅ 已完成并发布 `v0.9.0` |
 | **Phase 4** | 受控 RSI L1：基于确定性事实的复盘与 Skill/SOP 自进化 | `AN0` + `AN0-APP` | P2 | ⏳ 待启动 |
 | **Phase 5** | 受控 RSI L2：影子分支代码修复 + 自动化门禁 + PR 审阅 | `AN0` + Gitea CI/PR | P3 | ⏳ 待启动 |
 | **Phase 6** | 工程卫生：一键部署脚本、协议文档同步与 GitHub 清理发布 | `AN0` + `AN0-APP` | 持续推进 | ⏳ 待启动 |
@@ -102,7 +102,7 @@ AN0 接下来的演进围绕四条主线展开：**运维自感知（Telemetry�
 - [ ] 20 个 QQ 专属工具（群消息历史、群员信息、禁言/精华等管理动作）在权限门控下按预期工作；
 - [ ] `user_bindings` 跨端身份打通：同一用户在 QQ 与 `AN0-APP` 共享记忆与画像且无串号风险；
 - [ ] 独立重启 `an0-plugin-napcat.service` 时，移动端进行中的长任务、流式输出与 WS 连接零中断；
-- [ ] 接入 Phase 1 事件总线：插件断连、重连、鉴权失败自动上报 `channel` 事件。
+- [x] 接入 Phase 1 事件总线：插件接入、断连、启动失败与网关 Bearer 鉴权失败自动上报 `channel` / `security` 事件；`an0 plugin <status|start|stop|restart|enable|disable|log> <napcat|qq-official>` 与 `deploy/install.sh --systemd-plugin` 已就绪。
 
 #### 2.3 旧版安全退役（待连续稳定运行后由用户拍板）
 - [ ] 确认旧版 TRSS-Yunzai 与 Python `vector_server.py` 无残留流量后停止服务并取消开机自启；
@@ -114,15 +114,14 @@ AN0 接下来的演进围绕四条主线展开：**运维自感知（Telemetry�
 
 > **核心目标**：兑现 AN0「算力中心化 + 多终端分布式 I/O」的完整体验——把后端 M4 已就绪但移动端尚未露出的能力接上 UI，并打磨多设备协同细节。
 
-#### 3.1 受限工作区文件 I/O（服务端 `workspace.file.*` 已在 M4 实现）
-- **文件浏览与管理**：在 `AN0-APP` 新增工作区文件入口（支持 `workspace` / 用户沙箱视图切换、目录浏览、删除、下载到本地缓存/系统下载目录）；
-- **大文件分块上传（最大 64 MiB）**：对接 `workspace.file.upload.start` / `workspace.file.upload.chunk`，支持进度条与取消，让手机直接把文档、日志、代码包丢给服务器算力处理；
-- **聊天联动**：支持从聊天附件栏直接选取工作区文件（或刚上传的文件）发送给 AN0，结合 Agent 工具读写分析。
+#### 3.1 受限工作区文件 I/O（✅ `AN0-APP v0.9.0` 已完工上线）
+- **文件浏览与管理**：在 `AN0-APP` 新增「工作区文件」页面（`AdminWorkspaceScreen`，支持 `sandbox` 可上传沙箱与 `workspace` 只读项目工作区切换、子目录与上级导航、删除确认弹窗、下载并 SHA-256 校验保存到 `Downloads/AN0/`）；
+- **大文件分块上传（最大 64 MiB）**：对接 `workspace.file.upload.start` / `workspace.file.upload.chunk`，支持实时进度条与取消；
+- **聊天联动**：聊天输入框工具栏新增工作区文件入口（管理员可见）与已引用文件芯片，原生通过 `chat.send.workspace_files` 传递（最多 16 个文件）给后端 Agent 处理。
 
-#### 3.2 流式输出与交互细节打磨
-- 评估并优化长篇 Markdown 流式增量渲染的帧率与滚动跟手度（特别是含大代码块、表格、公式时）；
-- 思考过程/工具调用进度条在流式模式下的过渡衔接优化（工具阶段结束后无缝切换到正文字段流式输出）；
-- 优化手机端重连恢复体验（断网瞬间恢复流式/非流式正在进行的任务状态）。
+#### 3.2 流式输出与交互细节打磨（✅ 已完成）
+- 在流式渲染头部增加平滑脉冲状态指示与 `ProcessTraceBlock` 过渡衔接；
+- 补齐 `AnoSocketTest` 对 `workspace.file.*` 分块上传、分块下载 SHA-256 校验、目录列表、删除及 `chat.send.workspace_files` 的完整协议单测。
 
 #### 3.3 多终端协同实机联调
 - [ ] 两台客户端同时登录同一账号：验证一端发起长任务、另一端实时观看进度与流式结果；
@@ -179,7 +178,7 @@ AN0 接下来的演进围绕四条主线展开：**运维自感知（Telemetry�
 ### Phase 6（持续穿插）：工程卫生、跨发行版部署与文档同步
 
 不单独占大周期，穿插在各阶段收尾时顺手补齐：
-- [x] **跨发行版快捷命令与一键安装脚本**：新增纯 POSIX `deploy/bin/an0`（`an0` / `start` / `stop` / `restart` / `status` / `run` / `log -f` / `deploy`）与 `deploy/install.sh`（自动探测工作目录、systemd/非 systemd 自适应、SELinux `restorecon` 自动探测、重启探活失败自动回滚旧二进制）；
+- [x] **跨发行版快捷命令与一键安装脚本**：纯 POSIX `deploy/bin/an0`（`start [-d]` / `stop` / `restart` / `status` / `run` / `enable|disable` / `log -f` / `events` / `doctor` / `version` / `plugin` / `deploy` / `completion <zsh|bash>`，全面兼容 systemd 与无 systemd PID 后台模式）与 `deploy/install.sh`（自动探测工作目录、systemd/SELinux 自适应、自动安装补全、支持 `--systemd-plugin`、重启探活失败自动回滚）；
 - [ ] **跨发行版静态分发包（按需）**：补充 `x86_64-unknown-linux-musl` 静态编译目标及极简 `Dockerfile`，支持“编译一次、跨任意 Linux（含老 glibc / Alpine）直接运行”；
 - [ ] **协议文档对齐**：更新 `docs/mobile-websocket.md`（补全 `chat.send.stream`、`chat.delta`、`cooldown_remaining_secs`、`system.event` 等增量协议说明）；
 - [ ] **公开仓库同步策略**：按需将清洗确认后的 `an0-rust` 与 `AN0-APP` 同步至 GitHub 远端（同步前执行敏感信息与历史大文件审计）。

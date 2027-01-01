@@ -18,9 +18,9 @@ use an0_protocol::{
     ChannelCapabilities, ChannelEvent, ForwardNode, MessageSegment, OutboundMessage, PlatformSource,
 };
 use an0_storage::{
-    AccountStore, An0Db, GroupJoinRequestRow, GroupMemberJoinRow, HistoryTurnInput,
-    HistoryTurnRow, MediaCategory, HistoryMediaStore, StateStore, beijing_today_str,
-    db_utc_timestamp,
+    AccountStore, An0Db, EventCategory, EventSeverity, GroupJoinRequestRow, GroupMemberJoinRow,
+    HistoryMediaStore, HistoryTurnInput, HistoryTurnRow, MediaCategory, NewSystemEvent, StateStore,
+    SystemEventBus, beijing_today_str, db_utc_timestamp,
 };
 use an0_tools::{
     ChannelMask, ImageDeliverer, SkillCatalog, ToolContext, ToolRegistry, relay_images_to_vision,
@@ -119,6 +119,7 @@ pub struct ChannelRouterDeps {
     pub media_store: Arc<HistoryMediaStore>,
     pub llm: Arc<dyn LlmBackend>,
     pub vector: Option<Arc<VectorMemoryEngine>>,
+    pub event_bus: Option<Arc<SystemEventBus>>,
     pub web_fetcher: Arc<WebFetchClient>,
     pub web_search: Arc<WebSearchClient>,
     pub tool_registry: ToolRegistry,
@@ -138,6 +139,7 @@ pub struct ChannelRouter {
     media_store: Arc<HistoryMediaStore>,
     llm: Arc<dyn LlmBackend>,
     vector: Option<Arc<VectorMemoryEngine>>,
+    event_bus: Option<Arc<SystemEventBus>>,
     web_fetcher: Arc<WebFetchClient>,
     web_search: Arc<WebSearchClient>,
     plugins: Arc<ChannelPluginRegistry>,
@@ -183,6 +185,7 @@ impl ChannelRouter {
             media_store: deps.media_store,
             llm: deps.llm,
             vector: deps.vector,
+            event_bus: deps.event_bus,
             web_fetcher: deps.web_fetcher,
             web_search: deps.web_search,
             plugins: Arc::new(ChannelPluginRegistry::new()),
@@ -205,6 +208,12 @@ impl ChannelRouter {
 
     pub fn delivery(&self) -> &Arc<ChannelDeliveryService> {
         &self.delivery
+    }
+
+    pub fn emit_channel_event(&self, event: NewSystemEvent) {
+        if let Some(ref bus) = self.event_bus {
+            let _ = bus.emit(event);
+        }
     }
 
     /// Registers a plug-and-play `ChannelPlugin` and mounts any channel-scoped tools it provides.
@@ -234,6 +243,24 @@ impl ChannelRouter {
             tools = reg_info.exposed_tools.len(),
             "registered channel plugin"
         );
+        self.emit_channel_event(
+            NewSystemEvent::new(
+                EventCategory::Channel,
+                EventSeverity::Info,
+                "an0-channel",
+                format!(
+                    "渠道插件已接入: {} (bot={}, platform={:?})",
+                    reg_info.plugin_id, reg_info.bot_id, reg_info.platform
+                ),
+            )
+            .with_dedup_key(format!("channel:connected:{}:{}", reg_info.plugin_id, reg_info.bot_id))
+            .with_payload(json!({
+                "plugin_id": reg_info.plugin_id,
+                "bot_id": reg_info.bot_id,
+                "platform": format!("{:?}", reg_info.platform),
+                "tools": reg_info.exposed_tools.len(),
+            })),
+        );
     }
 
     pub async fn unregister_plugin(&self, plugin_id: &str, bot_id: &str) {
@@ -255,6 +282,16 @@ impl ChannelRouter {
             *self.tool_registry.write().await = arc_reg;
             *self.agent_engine.write().await = arc_eng;
             info!(plugin_id, bot_id, "unregistered channel plugin");
+            self.emit_channel_event(
+                NewSystemEvent::new(
+                    EventCategory::Channel,
+                    EventSeverity::Warn,
+                    "an0-channel",
+                    format!("渠道插件已断开: {plugin_id} (bot={bot_id})"),
+                )
+                .with_dedup_key(format!("channel:disconnected:{plugin_id}:{bot_id}"))
+                .with_payload(json!({ "plugin_id": plugin_id, "bot_id": bot_id })),
+            );
         }
     }
 
@@ -780,7 +817,7 @@ impl ChannelRouter {
             paths: self.config_store.paths().clone(),
             config: Arc::clone(&self.config_store),
             db: Arc::clone(&self.db),
-            event_bus: None,
+            event_bus: self.event_bus.clone(),
             llm: Arc::clone(&self.llm),
             vector: self.vector.clone(),
             web_fetcher: Arc::clone(&self.web_fetcher),
@@ -1145,7 +1182,7 @@ impl ChannelRouter {
             paths: self.config_store.paths().clone(),
             config: Arc::clone(&self.config_store),
             db: Arc::clone(&self.db),
-            event_bus: None,
+            event_bus: self.event_bus.clone(),
             llm: Arc::clone(&self.llm),
             vector: self.vector.clone(),
             web_fetcher: Arc::clone(&self.web_fetcher),

@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# AN0 cross-distro service launcher and CLI wrapper (POSIX sh)
+# AN0 cross-distro service launcher and CLI manager (POSIX sh)
 # Works on Fedora/RHEL (with SELinux), Debian/Ubuntu, Arch, Alpine/OpenRC, Docker, and WSL.
 set -eu
 
@@ -73,14 +73,24 @@ has_systemd_runtime() {
     [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
 }
 
-has_systemd_service() {
+has_systemd_unit() {
+    _unit="$1"
     has_systemd_runtime || return 1
-    systemctl cat "$AN0_SERVICE" >/dev/null 2>&1
+    systemctl cat "$_unit" >/dev/null 2>&1
+}
+
+has_systemd_service() {
+    has_systemd_unit "$AN0_SERVICE"
+}
+
+unit_is_active() {
+    _unit="$1"
+    has_systemd_unit "$_unit" || return 1
+    systemctl is-active --quiet "$_unit" 2>/dev/null
 }
 
 service_is_active() {
-    has_systemd_service || return 1
-    systemctl is-active --quiet "$AN0_SERVICE" 2>/dev/null
+    unit_is_active "$AN0_SERVICE"
 }
 
 run_priv() {
@@ -108,7 +118,6 @@ resolve_root() {
         return 0
     fi
 
-    # Check systemd unit's WorkingDirectory if installed.
     if has_systemd_service; then
         _wd="$(systemctl show -p WorkingDirectory "$AN0_SERVICE" 2>/dev/null | sed 's/^WorkingDirectory=//')"
         if is_an0_root "$_wd"; then
@@ -117,13 +126,11 @@ resolve_root() {
         fi
     fi
 
-    # Check /etc/an0/an0.env if present.
     if _env_root="$(read_env_var "$AN0_ENV_FILE" AN0_ROOT 2>/dev/null)" && is_an0_root "$_env_root"; then
         printf '%s\n' "$_env_root"
         return 0
     fi
 
-    # Check script's repo parent (when invoked directly as ./deploy/bin/an0).
     _script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P || true)"
     if [ -n "$_script_dir" ]; then
         _repo_candidate="$(CDPATH= cd -- "$_script_dir/../.." 2>/dev/null && pwd -P || true)"
@@ -133,7 +140,6 @@ resolve_root() {
         fi
     fi
 
-    # Well-known installation locations.
     for _cand in /opt/an0 /root/AN0 "${HOME:-}/AN0" "${HOME:-}/an0"; do
         if is_an0_root "$_cand"; then
             printf '%s\n' "$_cand"
@@ -198,6 +204,19 @@ resolve_log_dir() {
     printf '%s/logs\n' "$_root"
 }
 
+resolve_data_dir() {
+    _root="$1"
+    if [ -n "${AN0_DATA_DIR:-}" ]; then
+        printf '%s\n' "$AN0_DATA_DIR"
+        return 0
+    fi
+    if _env_data="$(read_env_var "$AN0_ENV_FILE" AN0_DATA_DIR 2>/dev/null)" && [ -n "$_env_data" ]; then
+        printf '%s\n' "$_env_data"
+        return 0
+    fi
+    printf '%s/data\n' "$_root"
+}
+
 resolve_config_dir() {
     _root="$1"
     if [ -n "${AN0_CONFIG_DIR:-}" ]; then
@@ -209,6 +228,28 @@ resolve_config_dir() {
         return 0
     fi
     printf '%s/config\n' "$_root"
+}
+
+resolve_pid_file() {
+    _root="$1"
+    if [ -n "${AN0_PID_FILE:-}" ]; then
+        printf '%s\n' "$AN0_PID_FILE"
+        return 0
+    fi
+    printf '%s/an0-server.pid\n' "$(resolve_log_dir "$_root")"
+}
+
+read_alive_pid() {
+    _pid_file="$1"
+    [ -r "$_pid_file" ] || return 1
+    _pid="$(head -n 1 "$_pid_file" 2>/dev/null | tr -cd '0-9')"
+    [ -n "$_pid" ] || return 1
+    if kill -0 "$_pid" 2>/dev/null; then
+        printf '%s\n' "$_pid"
+        return 0
+    fi
+    rm -f "$_pid_file" 2>/dev/null || true
+    return 1
 }
 
 resolve_health_base_url() {
@@ -291,29 +332,48 @@ AN0 独立后端快捷管理命令（跨 Linux 发行版通用）
 
 用法:
   an0                       智能启动服务（systemd 托管时拉起服务，无 systemd 时前台直跑）
-  an0 start                 同上
-  an0 stop                  停止 systemd 托管的服务
-  an0 restart               重启 systemd 托管的服务并探活 /healthz
+  an0 start [-d|--daemon]   启动服务（无 systemd 环境加 -d/--daemon 以后台 PID 模式启动）
+  an0 stop                  停止服务（兼容 systemd 托管与无 systemd 后台 PID 模式）
+  an0 restart               重启服务并探活 /healthz
   an0 status                查看运行模式、目录、进程状态及健康检查
-  an0 run                   强制在前台直接运行 an0-server（若 systemd 在跑会提示冲突）
+  an0 run                   强制在前台直接运行 an0-server（若后台服务在跑会提示冲突）
+  an0 enable | disable      开启或关闭 systemd 开机自启
   an0 log [选项]            查看结构化日志:
                               an0 log -f | --follow       实时跟踪最新日志文件
                               an0 log --journal [-f]      查看 systemd journald 输出
                               an0 log --tail 50 --grep X  其余参数直接透传给 an0-server log
+  an0 events [选项]         终端速查 events.db 系统事件:
+                              an0 events [条数] [--unacked] [--category <cat>] [--severity <sev>]
+  an0 doctor                一键环境与生产健康体检（权限、SELinux、三库、磁盘/内存、探活）
+  an0 version               查看二进制路径、Git 版本与运行状态
+  an0 plugin <操作> <名称>  管理独立 QQ 插件守护进程 (napcat | qq-official):
+                              操作: status | start | stop | restart | enable | disable | log
   an0 deploy [选项]         编译、安全安装（自动适配 SELinux + 失败回滚）并重启探活:
                               --pull                      构建前先执行 git pull --ff-only
                               --all                       同时编译并安装 QQ 插件二进制
+  an0 completion <zsh|bash> 输出 Shell Tab 自动补全脚本
   an0 help                  显示本帮助
 
 常用环境变量:
   AN0_ROOT                  显式指定工作目录（默认自动探测当前目录/systemd/常见路径）
   AN0_BIN                   显式指定 an0-server 可执行文件路径
   AN0_SERVICE               systemd 服务名（默认 an0-server.service）
+  AN0_PID_FILE              无 systemd 后台模式 PID 文件路径
   AN0_NO_SYSTEMD=1          强制忽略 systemd，直接以进程模式运行
 EOF
 }
 
 cmd_start() {
+    _daemon=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -d|--daemon) _daemon=1 ;;
+            -h|--help) print_usage; return 0 ;;
+            *) log_err "未知 start 参数: $1"; exit 1 ;;
+        esac
+        shift
+    done
+
     _root="$(resolve_root)" || {
         log_err "未能自动找到 AN0 工作目录，请在仓库目录下执行或设置 AN0_ROOT=/path/to/AN0"
         exit 1
@@ -345,9 +405,48 @@ cmd_start() {
     fi
 
     _bin="$(resolve_bin "$_root")" || {
-        log_err "未找到可执行的 an0-server，请先执行 'cargo build --release --bin an0-server' 或 'deploy/install.sh --build'"
+        log_err "未找到可执行的 an0-server，请先执行 'cargo build --release --bin an0-server' 或 'sh deploy/install.sh --build'"
         exit 1
     }
+    _pid_file="$(resolve_pid_file "$_root")"
+    if _pid="$(read_alive_pid "$_pid_file")"; then
+        log_info "an0-server 已在后台运行 (pid=$_pid)"
+        return 0
+    fi
+
+    if [ "$_daemon" -eq 1 ]; then
+        _log_dir="$(resolve_log_dir "$_root")"
+        mkdir -p "$_log_dir"
+        _stdout_log="$_log_dir/an0-daemon.stdout.log"
+        _base="$(resolve_health_base_url "$_root")"
+        log_info "正在以后台模式启动: $_bin (AN0_ROOT=$_root)"
+        (
+            cd "$_root"
+            AN0_ROOT="$_root" nohup "$_bin" >>"$_stdout_log" 2>&1 </dev/null &
+            printf '%s\n' "$!" >"$_pid_file"
+        )
+        _pid="$(read_alive_pid "$_pid_file" 2>/dev/null || true)"
+        if [ -z "$_pid" ]; then
+            log_err "后台启动失败，请查看 $_stdout_log"
+            exit 1
+        fi
+        if _hz="$(wait_for_health "$_base" 15)"; then
+            log_info "后台启动成功 (pid=$_pid) · healthz: $_hz"
+        else
+            _rc=$?
+            if [ "$_rc" -eq 127 ] && kill -0 "$_pid" 2>/dev/null; then
+                log_info "后台进程已启动 (pid=$_pid；未安装 curl/wget，跳过 HTTP 探活)"
+            elif kill -0 "$_pid" 2>/dev/null; then
+                log_warn "进程已启动 (pid=$_pid)，但 $_base/healthz 暂未响应，请用 'an0 log -f' 查看"
+            else
+                log_err "进程启动后异常退出，请查看 $_stdout_log"
+                rm -f "$_pid_file"
+                exit 1
+            fi
+        fi
+        return 0
+    fi
+
     log_info "未检测到已注册的 $AN0_SERVICE，直接在前台启动: $_bin (AN0_ROOT=$_root)"
     cd "$_root"
     AN0_ROOT="$_root" exec "$_bin"
@@ -362,6 +461,11 @@ cmd_run() {
         log_err "$AN0_SERVICE 正在后台运行，为避免端口冲突请先执行 'an0 stop' 再前台运行 'an0 run'"
         exit 1
     fi
+    _pid_file="$(resolve_pid_file "$_root")"
+    if _pid="$(read_alive_pid "$_pid_file")"; then
+        log_err "后台进程 an0-server (pid=$_pid) 正在运行，请先执行 'an0 stop' 再前台运行 'an0 run'"
+        exit 1
+    fi
     _bin="$(resolve_bin "$_root")" || {
         log_err "未找到可执行的 an0-server"
         exit 1
@@ -369,6 +473,25 @@ cmd_run() {
     log_info "前台运行: $_bin (AN0_ROOT=$_root)"
     cd "$_root"
     AN0_ROOT="$_root" exec "$_bin" "$@"
+}
+
+stop_pid_process() {
+    _pid_file="$1"
+    _pid="$(read_alive_pid "$_pid_file")" || return 1
+    log_info "正在发送 SIGTERM 优雅停止 an0-server (pid=$_pid) ..."
+    kill -TERM "$_pid" 2>/dev/null || true
+    _i=0
+    while [ "$_i" -lt 15 ]; do
+        if ! kill -0 "$_pid" 2>/dev/null; then
+            rm -f "$_pid_file"
+            log_info "an0-server (pid=$_pid) 已优雅停止"
+            return 0
+        fi
+        sleep 1
+        _i=$((_i + 1))
+    done
+    log_warn "等待 15s 后进程 $_pid 仍未退出，请人工检查或发送 SIGKILL"
+    return 1
 }
 
 cmd_stop() {
@@ -382,7 +505,16 @@ cmd_stop() {
         log_info "$AN0_SERVICE 已停止"
         return 0
     fi
-    log_warn "当前环境未注册 systemd 服务 $AN0_SERVICE；若在前台运行请直接按 Ctrl+C 结束"
+
+    _root="$(resolve_root 2>/dev/null || true)"
+    if [ -n "$_root" ]; then
+        _pid_file="$(resolve_pid_file "$_root")"
+        if stop_pid_process "$_pid_file"; then
+            return 0
+        fi
+    fi
+
+    log_warn "未检测到运行中的 systemd 服务或后台 PID 进程（若在前台运行请直接按 Ctrl+C）"
     exit 1
 }
 
@@ -391,24 +523,39 @@ cmd_restart() {
         log_err "未能自动找到 AN0 工作目录，请设置 AN0_ROOT=/path/to/AN0"
         exit 1
     }
+    if has_systemd_service; then
+        _base="$(resolve_health_base_url "$_root")"
+        log_info "正在重启 $AN0_SERVICE ..."
+        run_priv systemctl restart "$AN0_SERVICE"
+        if _hz="$(wait_for_health "$_base" 15)"; then
+            log_info "重启成功 · healthz: $_hz"
+        else
+            _rc=$?
+            if [ "$_rc" -eq 127 ] && service_is_active; then
+                log_info "服务已重启并处于 active 状态（系统未安装 curl/wget，跳过 HTTP 探活）"
+            else
+                log_err "重启后健康检查未通过，请执行 'an0 log --journal' 排查"
+                exit 1
+            fi
+        fi
+        return 0
+    fi
+
+    _pid_file="$(resolve_pid_file "$_root")"
+    if read_alive_pid "$_pid_file" >/dev/null 2>&1; then
+        stop_pid_process "$_pid_file"
+    fi
+    cmd_start --daemon
+}
+
+cmd_enable_disable() {
+    _action="$1"
     if ! has_systemd_service; then
-        log_warn "当前环境未注册 systemd 服务 $AN0_SERVICE，请重新执行 'an0'"
+        log_err "当前环境未注册 systemd 服务 $AN0_SERVICE（可先运行 'sh deploy/install.sh --systemd'）"
         exit 1
     fi
-    _base="$(resolve_health_base_url "$_root")"
-    log_info "正在重启 $AN0_SERVICE ..."
-    run_priv systemctl restart "$AN0_SERVICE"
-    if _hz="$(wait_for_health "$_base" 15)"; then
-        log_info "重启成功 · healthz: $_hz"
-    else
-        _rc=$?
-        if [ "$_rc" -eq 127 ] && service_is_active; then
-            log_info "服务已重启并处于 active 状态（系统未安装 curl/wget，跳过 HTTP 探活）"
-        else
-            log_err "重启后健康检查未通过，请执行 'an0 log --journal' 排查"
-            exit 1
-        fi
-    fi
+    run_priv systemctl "$_action" "$AN0_SERVICE"
+    log_info "已执行 systemctl $_action $AN0_SERVICE"
 }
 
 cmd_status() {
@@ -429,6 +576,9 @@ cmd_status() {
         _pid="$(systemctl show -p MainPID "$AN0_SERVICE" 2>/dev/null | sed 's/^MainPID=//')"
         printf 'Mode     : systemd (%s)\n' "$AN0_SERVICE"
         printf 'State    : %s (enabled=%s, pid=%s)\n' "${_state:-unknown}" "${_enabled:-unknown}" "${_pid:-0}"
+    elif [ -n "$_root" ] && _pid="$(read_alive_pid "$(resolve_pid_file "$_root")" 2>/dev/null)"; then
+        printf 'Mode     : daemon (pidfile)\n'
+        printf 'State    : active (pid=%s)\n' "$_pid"
     else
         printf 'Mode     : direct (no registered systemd unit)\n'
     fi
@@ -499,6 +649,360 @@ cmd_log() {
     AN0_ROOT="$_root" exec "$_bin" log "$@"
 }
 
+cmd_events() {
+    _root="$(resolve_root)" || {
+        log_err "未能自动找到 AN0 工作目录，请设置 AN0_ROOT=/path/to/AN0"
+        exit 1
+    }
+    _db="$(resolve_data_dir "$_root")/database/events.db"
+    if [ ! -f "$_db" ]; then
+        log_warn "尚未发现事件库: $_db（请确认服务端已升级并启动）"
+        return 0
+    fi
+
+    _limit=20
+    _unacked=0
+    _cat=""
+    _sev=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --unacked) _unacked=1 ;;
+            --category)
+                [ "$#" -ge 2 ] || { log_err "--category 缺少参数"; exit 1; }
+                _cat="$2"
+                shift
+                ;;
+            --severity)
+                [ "$#" -ge 2 ] || { log_err "--severity 缺少参数"; exit 1; }
+                _sev="$2"
+                shift
+                ;;
+            --limit|-n)
+                [ "$#" -ge 2 ] || { log_err "$1 缺少参数"; exit 1; }
+                _limit="$2"
+                shift
+                ;;
+            [0-9]*)
+                _limit="$1"
+                ;;
+            -h|--help)
+                print_usage
+                return 0
+                ;;
+            *)
+                log_err "未知 events 参数: $1"
+                exit 1
+                ;;
+        esac
+        shift
+    done
+
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$_db" "$_limit" "$_unacked" "$_cat" "$_sev" <<'PY'
+import datetime, sqlite3, sys
+
+db_path, limit_s, unacked_s, cat, sev = sys.argv[1:6]
+limit = max(1, min(200, int(limit_s)))
+unacked_only = unacked_s == "1"
+
+conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+cur = conn.cursor()
+total, unacked_total, unacked_alerts = cur.execute(
+    """SELECT COUNT(*),
+              COALESCE(SUM(CASE WHEN acked_at_ms IS NULL THEN 1 ELSE 0 END), 0),
+              COALESCE(SUM(CASE WHEN acked_at_ms IS NULL AND severity_rank >= 2 THEN 1 ELSE 0 END), 0)
+       FROM system_events"""
+).fetchone()
+print(f"events.db: 共 {total} 条 · 未读 {unacked_total} · 未读告警 {unacked_alerts}")
+
+clauses, params = [], []
+if unacked_only:
+    clauses.append("acked_at_ms IS NULL")
+if cat:
+    clauses.append("category = ?")
+    params.append(cat)
+if sev:
+    clauses.append("severity = ?")
+    params.append(sev)
+where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+rows = cur.execute(
+    f"SELECT id, last_ts_ms, severity, category, count, summary, acked_at_ms FROM system_events{where} ORDER BY last_ts_ms DESC, id DESC LIMIT ?",
+    (*params, limit),
+).fetchall()
+tz = datetime.timezone(datetime.timedelta(hours=8))
+if not rows:
+    print("(无匹配事件)")
+for eid, ts_ms, severity, category, cnt, summary, acked in rows:
+    dt = datetime.datetime.fromtimestamp(ts_ms / 1000.0, tz=tz).strftime("%m-%d %H:%M:%S")
+    ack_tag = "✓" if acked is not None else "•"
+    cnt_tag = f" (×{cnt})" if cnt > 1 else ""
+    print(f"{ack_tag} #{eid:<4} {dt} [{severity.upper():<8}][{category}] {summary}{cnt_tag}")
+PY
+    elif command -v sqlite3 >/dev/null 2>&1; then
+        sqlite3 -header -column "$_db" \
+            "SELECT id, datetime(last_ts_ms/1000, 'unixepoch', '+8 hours') AS time_bj, severity, category, count, summary FROM system_events ORDER BY last_ts_ms DESC, id DESC LIMIT $_limit;"
+    else
+        log_err "系统未安装 python3 或 sqlite3，无法读取 $_db"
+        exit 1
+    fi
+}
+
+cmd_version() {
+    _root="$(resolve_root 2>/dev/null || true)"
+    _bin=""
+    [ -n "$_root" ] && _bin="$(resolve_bin "$_root" 2>/dev/null || true)"
+    printf 'CLI      : %s\n' "$0"
+    printf 'Binary   : %s\n' "${_bin:-(未找到)}"
+    printf 'AN0 Root : %s\n' "${_root:-(未定位)}"
+    if [ -n "$_root" ] && [ -d "$_root/.git" ] && command -v git >/dev/null 2>&1; then
+        _branch="$(git -C "$_root" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+        _commit="$(git -C "$_root" log -1 --format='%h %ci %s' 2>/dev/null || true)"
+        printf 'Git      : %s @ %s\n' "${_branch:-unknown}" "${_commit:-unknown}"
+    fi
+}
+
+cmd_doctor() {
+    _root="$(resolve_root 2>/dev/null || true)"
+    _issues=0
+
+    printf '=== AN0 环境与生产健康体检 ===\n'
+    if [ -n "$_root" ]; then
+        printf '[OK]   工作目录: %s\n' "$_root"
+    else
+        printf '[FAIL] 未能定位 AN0 工作目录\n'
+        _issues=$((_issues + 1))
+    fi
+
+    _bin=""
+    if [ -n "$_root" ]; then
+        _bin="$(resolve_bin "$_root" 2>/dev/null || true)"
+    fi
+    if [ -n "$_bin" ] && [ -x "$_bin" ]; then
+        printf '[OK]   服务端二进制: %s\n' "$_bin"
+    else
+        printf '[FAIL] 未找到可执行的 an0-server\n'
+        _issues=$((_issues + 1))
+    fi
+
+    if has_systemd_runtime; then
+        if has_systemd_service; then
+            _st="$(systemctl is-active "$AN0_SERVICE" 2>/dev/null || true)"
+            _en="$(systemctl is-enabled "$AN0_SERVICE" 2>/dev/null || true)"
+            printf '[OK]   systemd: %s (state=%s, enabled=%s)\n' "$AN0_SERVICE" "${_st:-unknown}" "${_en:-unknown}"
+        else
+            printf '[WARN] 检测到 systemd，但尚未注册 %s\n' "$AN0_SERVICE"
+        fi
+    else
+        printf '[INFO] 运行在无 systemd 环境（Docker / WSL / OpenRC / 开发机）\n'
+    fi
+
+    if command -v getenforce >/dev/null 2>&1; then
+        _se="$(getenforce 2>/dev/null || true)"
+        printf '[INFO] SELinux: %s\n' "${_se:-unknown}"
+    fi
+
+    if [ -n "$_root" ]; then
+        _cfg_dir="$(resolve_config_dir "$_root")"
+        for _cf in models_config.yaml mobile_ws.yaml; do
+            if [ -r "$_cfg_dir/$_cf" ]; then
+                printf '[OK]   配置就绪: %s/%s\n' "$_cfg_dir" "$_cf"
+            else
+                printf '[WARN] 缺少配置: %s/%s\n' "$_cfg_dir" "$_cf"
+            fi
+        done
+
+        _data_dir="$(resolve_data_dir "$_root")"
+        for _dbf in \
+            "$_data_dir/database/an0.db" \
+            "$_data_dir/mobile_client_db/account.db" \
+            "$_data_dir/database/vectors.db" \
+            "$_data_dir/database/events.db"
+        do
+            if [ -f "$_dbf" ]; then
+                _sz="$(ls -lh "$_dbf" 2>/dev/null | awk '{print $5}')"
+                printf '[OK]   数据库: %s (%s)\n' "$_dbf" "${_sz:-?}"
+            else
+                printf '[INFO] 数据库尚未生成: %s\n' "$_dbf"
+            fi
+        done
+
+        _base="$(resolve_health_base_url "$_root")"
+        if _hz="$(http_get "$_base/healthz")"; then
+            printf '[OK]   健康检查 %s/healthz -> %s\n' "$_base" "$_hz"
+        else
+            printf '[WARN] 健康检查不可达: %s/healthz\n' "$_base"
+            _issues=$((_issues + 1))
+        fi
+    fi
+
+    if command -v df >/dev/null 2>&1; then
+        _disk_line="$(df -P / 2>/dev/null | awk 'NR==2 {print $5 " used (" $4 " KB avail)"}')"
+        _disk_pct="$(df -P / 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5}')"
+        if [ -n "$_disk_pct" ] && [ "$_disk_pct" -ge 90 ] 2>/dev/null; then
+            printf '[WARN] 根分区 / 空间偏紧: %s\n' "$_disk_line"
+        else
+            printf '[OK]   根分区 / 磁盘: %s\n' "${_disk_line:-unknown}"
+        fi
+    fi
+
+    if [ "$_issues" -eq 0 ]; then
+        printf '=== 体检完成：核心项全部正常 ===\n'
+    else
+        printf '=== 体检完成：发现 %d 项需要关注 ===\n' "$_issues"
+        return 1
+    fi
+}
+
+resolve_plugin_unit() {
+    case "$1" in
+        napcat|onebot) printf 'an0-plugin-napcat.service\n' ;;
+        qq-official|qq_official|official) printf 'an0-plugin-qq-official.service\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+cmd_plugin() {
+    _act="${1:-}"
+    _name="${2:-}"
+    if [ -z "$_act" ] || [ -z "$_name" ]; then
+        log_err "用法: an0 plugin <status|start|stop|restart|enable|disable|log> <napcat|qq-official>"
+        exit 1
+    fi
+    _unit="$(resolve_plugin_unit "$_name")" || {
+        log_err "不支持的插件名: $_name（可选: napcat | qq-official）"
+        exit 1
+    }
+
+    case "$_act" in
+        status)
+            if has_systemd_unit "$_unit"; then
+                _st="$(systemctl is-active "$_unit" 2>/dev/null || true)"
+                _en="$(systemctl is-enabled "$_unit" 2>/dev/null || true)"
+                _pid="$(systemctl show -p MainPID "$_unit" 2>/dev/null | sed 's/^MainPID=//')"
+                printf 'Plugin  : %s\nState   : %s (enabled=%s, pid=%s)\n' "$_unit" "${_st:-unknown}" "${_en:-unknown}" "${_pid:-0}"
+            else
+                printf 'Plugin  : %s (未注册 systemd 单元，可运行 sh deploy/install.sh --build --bins all --systemd-plugin %s)\n' "$_unit" "$_name"
+            fi
+            ;;
+        start|stop|restart|enable|disable)
+            if ! has_systemd_unit "$_unit"; then
+                log_err "未找到 systemd 单元 $_unit，请先运行: sh deploy/install.sh --build --bins all --systemd-plugin $_name"
+                exit 1
+            fi
+            run_priv systemctl "$_act" "$_unit"
+            log_info "已执行 systemctl $_act $_unit"
+            ;;
+        log|logs)
+            if ! command -v journalctl >/dev/null 2>&1; then
+                log_err "当前系统未安装 journalctl"
+                exit 1
+            fi
+            shift 2
+            if [ "${1:-}" = "-f" ] || [ "${1:-}" = "--follow" ]; then
+                exec journalctl -u "$_unit" -f -n 50 --no-pager
+            fi
+            exec journalctl -u "$_unit" -n 80 --no-pager "$@"
+            ;;
+        *)
+            log_err "不支持的 plugin 操作: $_act（可选: status|start|stop|restart|enable|disable|log）"
+            exit 1
+            ;;
+    esac
+}
+
+cmd_completion() {
+    _shell="${1:-}"
+    case "$_shell" in
+        zsh)
+            cat <<'EOF'
+#compdef an0
+
+_an0() {
+    local -a commands
+    commands=(
+        'start:智能启动服务（支持 -d/--daemon）'
+        'stop:停止服务'
+        'restart:重启服务并探活'
+        'status:查看运行状态与健康检查'
+        'run:前台直跑调试'
+        'enable:开启 systemd 开机自启'
+        'disable:关闭 systemd 开机自启'
+        'log:查看或实时跟踪结构化日志'
+        'events:终端查看 events.db 系统事件'
+        'doctor:一键环境与生产健康体检'
+        'version:查看二进制与 Git 版本信息'
+        'plugin:管理独立 QQ 插件守护进程'
+        'deploy:拉取代码、编译安装并重启探活'
+        'help:显示帮助'
+    )
+    if (( CURRENT == 2 )); then
+        _describe 'command' commands
+        return
+    fi
+    case "${words[2]}" in
+        start)
+            _arguments '-d[后台 PID 模式启动]' '--daemon[后台 PID 模式启动]'
+            ;;
+        log|logs)
+            _arguments '-f[实时跟踪最新日志文件]' '--follow[实时跟踪最新日志文件]' '--journal[查看 journald]' '--tail[输出尾部 N 条]:count:' '--level[最低日志级别]:level:(trace debug info warn error)' '--grep[关键词过滤]:pattern:' '--list[列出日志文件]'
+            ;;
+        events)
+            _arguments '--unacked[仅看未读]' '--category[事件类别]:category:(auth llm_failover runtime_error vector scheduler channel security system)' '--severity[事件级别]:severity:(info warn error critical)' '--limit[返回条数]:count:'
+            ;;
+        plugin)
+            if (( CURRENT == 3 )); then
+                _values 'action' status start stop restart enable disable log
+            elif (( CURRENT == 4 )); then
+                _values 'plugin' napcat qq-official
+            fi
+            ;;
+        deploy|update)
+            _arguments '--pull[先执行 git pull --ff-only]' '--all[同时编译安装 QQ 插件二进制]'
+            ;;
+        completion)
+            _values 'shell' zsh bash
+            ;;
+    esac
+}
+
+_an0 "$@"
+EOF
+            ;;
+        bash)
+            cat <<'EOF'
+_an0_completions() {
+    local cur prev
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    if [[ ${COMP_CWORD} -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "start stop restart status run enable disable log events doctor version plugin deploy completion help" -- "${cur}") )
+        return 0
+    fi
+    case "${COMP_WORDS[1]}" in
+        start) COMPREPLY=( $(compgen -W "-d --daemon" -- "${cur}") ) ;;
+        log|logs) COMPREPLY=( $(compgen -W "-f --follow --journal --tail --level --grep --date --source --list" -- "${cur}") ) ;;
+        events) COMPREPLY=( $(compgen -W "--unacked --category --severity --limit" -- "${cur}") ) ;;
+        plugin)
+            if [[ ${COMP_CWORD} -eq 2 ]]; then
+                COMPREPLY=( $(compgen -W "status start stop restart enable disable log" -- "${cur}") )
+            elif [[ ${COMP_CWORD} -eq 3 ]]; then
+                COMPREPLY=( $(compgen -W "napcat qq-official" -- "${cur}") )
+            fi
+            ;;
+        deploy|update) COMPREPLY=( $(compgen -W "--pull --all" -- "${cur}") ) ;;
+        completion) COMPREPLY=( $(compgen -W "zsh bash" -- "${cur}") ) ;;
+    esac
+}
+complete -F _an0_completions an0
+EOF
+            ;;
+        *)
+            log_err "用法: an0 completion <zsh|bash>"
+            exit 1
+            ;;
+    esac
+}
+
 cmd_deploy() {
     _root="$(resolve_root)" || {
         log_err "未能自动找到 AN0 源码目录，请设置 AN0_ROOT=/path/to/AN0"
@@ -556,8 +1060,15 @@ case "$_cmd" in
     restart) cmd_restart "$@" ;;
     status) cmd_status "$@" ;;
     run) cmd_run "$@" ;;
+    enable) cmd_enable_disable enable ;;
+    disable) cmd_enable_disable disable ;;
     log|logs) cmd_log "$@" ;;
+    events|event) cmd_events "$@" ;;
+    doctor|check) cmd_doctor "$@" ;;
+    version|-v|--version) cmd_version ;;
+    plugin|plugins) cmd_plugin "$@" ;;
     deploy|update) cmd_deploy "$@" ;;
+    completion) cmd_completion "$@" ;;
     help|-h|--help) print_usage ;;
     *)
         log_err "未知子命令: $_cmd"

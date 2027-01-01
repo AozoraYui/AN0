@@ -396,6 +396,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         media_store: Arc::clone(&media_store),
         llm: Arc::clone(&ai_client),
         vector: vector_engine.clone(),
+        event_bus: event_bus.clone(),
         web_fetcher: Arc::new(WebFetchClient::new(browser_pool)),
         web_search: Arc::new(WebSearchClient::new()),
         tool_registry: build_core_tool_registry(),
@@ -486,6 +487,17 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                     LogLevel::Warn,
                     &format!("[AN0] NapCat 插件 {} 启动失败: {err}", inst.plugin_id),
                 );
+                if let Some(ref bus) = event_bus {
+                    bus.emit(
+                        NewSystemEvent::new(
+                            EventCategory::Channel,
+                            EventSeverity::Error,
+                            "an0-plugin-napcat",
+                            format!("NapCat 插件 {} 启动失败: {err}", inst.plugin_id),
+                        )
+                        .with_dedup_key(format!("channel:napcat:start_fail:{}", inst.plugin_id)),
+                    );
+                }
             }
         }
     }
@@ -513,6 +525,17 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                     LogLevel::Warn,
                     &format!("[AN0] QQ 官方 Bot 插件 {} 启动失败: {err}", inst.plugin_id),
                 );
+                if let Some(ref bus) = event_bus {
+                    bus.emit(
+                        NewSystemEvent::new(
+                            EventCategory::Channel,
+                            EventSeverity::Error,
+                            "an0-plugin-qq-official",
+                            format!("QQ 官方 Bot 插件 {} 启动失败: {err}", inst.plugin_id),
+                        )
+                        .with_dedup_key(format!("channel:qq_official:start_fail:{}", inst.plugin_id)),
+                    );
+                }
             }
         }
     }

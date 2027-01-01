@@ -57,10 +57,14 @@ skills/                    # 9 个标准 Skill 引导文件（统一覆盖移动
 sh deploy/install.sh --build --systemd
 
 # 之后即可用简短命令管理服务端：
-an0                 # 智能启动（systemd 环境拉起服务，无 systemd 时直接前台启动）
+an0                 # 智能启动（systemd 环境拉起服务，无 systemd 时支持 -d 后台 PID 启动）
+an0 stop            # 优雅停止服务（兼容 systemd 与无 systemd PID 模式）
 an0 status          # 查看运行模式、目录、进程状态与 /healthz /readyz
 an0 restart         # 重启服务并自动探活
 an0 log -f          # 实时跟踪当日结构化日志
+an0 events          # 终端速查 events.db 系统事件与未读告警
+an0 doctor          # 一键环境与生产健康体检（配置、SELinux、三库、磁盘/内存、探活）
+an0 plugin status napcat  # 管理独立 QQ 插件守护进程（napcat | qq-official）
 an0 deploy --pull   # 拉取最新代码、重新编译安装并重启探活（失败自动回滚）
 ```
 
