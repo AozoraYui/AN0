@@ -742,7 +742,7 @@ pub async fn handle_chat_send(
     let req_acct_short = format_short_id(&session.account.id, 8);
     let req_approval = task.approval_mode.clone();
     let req_group_str = resolved_group.as_str().to_string();
-    let req_input_preview = format_log_preview(text_str.trim(), Some(240));
+    let req_input_preview = format_log_preview(text_str.trim(), None);
     tokio::spawn(run_with_log_context(log_ctx, async move {
         if req_input_preview.is_empty() {
             info!(
@@ -2867,7 +2867,7 @@ async fn execute_normal_chat(
                     (Some(i), Some(o)) => format!(" · tokens={i}→{o}"),
                     _ => String::new(),
                 };
-                let out_preview = format_log_preview(&bounded_output, Some(320));
+                let out_preview = format_log_preview(&bounded_output, None);
                 info!(
                     "✔ 回复完成 | {:.2}s · {} ({}){}\n                        └─ 输出: {}",
                     elapsed_ms as f64 / 1000.0,

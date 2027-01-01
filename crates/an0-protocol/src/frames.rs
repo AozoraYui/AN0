@@ -886,6 +886,8 @@ pub struct ModelStatusEntry {
     pub success_rate: Option<f64>,
     pub avg_latency_ms: Option<u64>,
     pub last_used_ms: Option<i64>,
+    #[serde(default)]
+    pub cooldown_remaining_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

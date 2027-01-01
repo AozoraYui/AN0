@@ -213,6 +213,7 @@ fn build_model_group_status_maps(
                     success_rate,
                     avg_latency_ms,
                     last_used_ms,
+                    cooldown_remaining_secs: item["cooldown_remaining_secs"].as_u64().unwrap_or(0),
                 }
             })
             .collect()
