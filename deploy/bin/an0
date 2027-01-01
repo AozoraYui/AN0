@@ -1,0 +1,568 @@
+#!/usr/bin/env sh
+# AN0 cross-distro service launcher and CLI wrapper (POSIX sh)
+# Works on Fedora/RHEL (with SELinux), Debian/Ubuntu, Arch, Alpine/OpenRC, Docker, and WSL.
+set -eu
+
+AN0_SERVICE="${AN0_SERVICE:-an0-server.service}"
+AN0_ENV_FILE="${AN0_ENV_FILE:-/etc/an0/an0.env}"
+AN0_BIN_DIR="${AN0_BIN_DIR:-/usr/local/bin}"
+
+log_info() {
+    printf '[an0] %s\n' "$*"
+}
+
+log_warn() {
+    printf '[an0] WARN: %s\n' "$*" >&2
+}
+
+log_err() {
+    printf '[an0] ERROR: %s\n' "$*" >&2
+}
+
+# Read a simple KEY=VALUE entry from an env file without executing shell code.
+read_env_var() {
+    _file="$1"
+    _key="$2"
+    [ -r "$_file" ] || return 1
+    awk -v k="$_key" '
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        {
+            line = $0
+            sub(/^[[:space:]]*export[[:space:]]+/, "", line)
+            idx = index(line, "=")
+            if (idx == 0) next
+            name = substr(line, 1, idx - 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", name)
+            if (name != k) next
+            val = substr(line, idx + 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+            if ((substr(val, 1, 1) == "\"" && substr(val, length(val), 1) == "\"") ||
+                (substr(val, 1, 1) == "\047" && substr(val, length(val), 1) == "\047")) {
+                val = substr(val, 2, length(val) - 2)
+            }
+            out = val
+            found = 1
+        }
+        END {
+            if (found) {
+                print out
+                exit 0
+            }
+            exit 1
+        }
+    ' "$_file"
+}
+
+is_an0_root() {
+    _dir="$1"
+    [ -n "$_dir" ] && [ -d "$_dir" ] || return 1
+    if [ -f "$_dir/Cargo.toml" ] && [ -d "$_dir/crates/an0-server" ]; then
+        return 0
+    fi
+    if [ -d "$_dir/config" ] && [ -d "$_dir/data" ]; then
+        return 0
+    fi
+    if [ -d "$_dir/config_template" ] && [ -f "$_dir/config_template/mobile_ws.yaml" ]; then
+        return 0
+    fi
+    return 1
+}
+
+has_systemd_runtime() {
+    [ "${AN0_NO_SYSTEMD:-0}" = "1" ] && return 1
+    [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
+}
+
+has_systemd_service() {
+    has_systemd_runtime || return 1
+    systemctl cat "$AN0_SERVICE" >/dev/null 2>&1
+}
+
+service_is_active() {
+    has_systemd_service || return 1
+    systemctl is-active --quiet "$AN0_SERVICE" 2>/dev/null
+}
+
+run_priv() {
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+    else
+        log_err "需要 root 权限执行: $*（未检测到 sudo，请切换 root 后重试）"
+        return 1
+    fi
+}
+
+resolve_root() {
+    if [ -n "${AN0_ROOT:-}" ]; then
+        if [ -d "$AN0_ROOT" ]; then
+            printf '%s\n' "$AN0_ROOT"
+            return 0
+        fi
+        log_warn "环境变量 AN0_ROOT 指向的目录不存在: $AN0_ROOT，尝试自动探测"
+    fi
+
+    if is_an0_root "$PWD"; then
+        printf '%s\n' "$PWD"
+        return 0
+    fi
+
+    # Check systemd unit's WorkingDirectory if installed.
+    if has_systemd_service; then
+        _wd="$(systemctl show -p WorkingDirectory "$AN0_SERVICE" 2>/dev/null | sed 's/^WorkingDirectory=//')"
+        if is_an0_root "$_wd"; then
+            printf '%s\n' "$_wd"
+            return 0
+        fi
+    fi
+
+    # Check /etc/an0/an0.env if present.
+    if _env_root="$(read_env_var "$AN0_ENV_FILE" AN0_ROOT 2>/dev/null)" && is_an0_root "$_env_root"; then
+        printf '%s\n' "$_env_root"
+        return 0
+    fi
+
+    # Check script's repo parent (when invoked directly as ./deploy/bin/an0).
+    _script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P || true)"
+    if [ -n "$_script_dir" ]; then
+        _repo_candidate="$(CDPATH= cd -- "$_script_dir/../.." 2>/dev/null && pwd -P || true)"
+        if is_an0_root "$_repo_candidate"; then
+            printf '%s\n' "$_repo_candidate"
+            return 0
+        fi
+    fi
+
+    # Well-known installation locations.
+    for _cand in /opt/an0 /root/AN0 "${HOME:-}/AN0" "${HOME:-}/an0"; do
+        if is_an0_root "$_cand"; then
+            printf '%s\n' "$_cand"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+resolve_bin() {
+    _root="$1"
+
+    if [ -n "${AN0_BIN:-}" ]; then
+        if [ -x "$AN0_BIN" ]; then
+            printf '%s\n' "$AN0_BIN"
+            return 0
+        fi
+        log_err "环境变量 AN0_BIN 不可执行: $AN0_BIN"
+        return 1
+    fi
+
+    if has_systemd_service; then
+        _exec_bin="$(systemctl show -p ExecStart "$AN0_SERVICE" 2>/dev/null \
+            | sed -n 's/.*path=\([^ ;]*\).*/\1/p' | head -n 1 || true)"
+        if [ -n "$_exec_bin" ] && [ -x "$_exec_bin" ]; then
+            printf '%s\n' "$_exec_bin"
+            return 0
+        fi
+    fi
+
+    if _found="$(command -v an0-server 2>/dev/null)" && [ -x "$_found" ]; then
+        printf '%s\n' "$_found"
+        return 0
+    fi
+
+    for _cand in \
+        "$AN0_BIN_DIR/an0-server" \
+        "$_root/bin/an0-server" \
+        "$_root/target/release/an0-server" \
+        "$_root/target/debug/an0-server"
+    do
+        if [ -x "$_cand" ]; then
+            printf '%s\n' "$_cand"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+resolve_log_dir() {
+    _root="$1"
+    if [ -n "${AN0_LOG_DIR:-}" ]; then
+        printf '%s\n' "$AN0_LOG_DIR"
+        return 0
+    fi
+    if _env_log="$(read_env_var "$AN0_ENV_FILE" AN0_LOG_DIR 2>/dev/null)" && [ -n "$_env_log" ]; then
+        printf '%s\n' "$_env_log"
+        return 0
+    fi
+    printf '%s/logs\n' "$_root"
+}
+
+resolve_config_dir() {
+    _root="$1"
+    if [ -n "${AN0_CONFIG_DIR:-}" ]; then
+        printf '%s\n' "$AN0_CONFIG_DIR"
+        return 0
+    fi
+    if _env_cfg="$(read_env_var "$AN0_ENV_FILE" AN0_CONFIG_DIR 2>/dev/null)" && [ -n "$_env_cfg" ]; then
+        printf '%s\n' "$_env_cfg"
+        return 0
+    fi
+    printf '%s/config\n' "$_root"
+}
+
+resolve_health_base_url() {
+    _root="$1"
+    if [ -n "${AN0_HEALTH_URL:-}" ]; then
+        printf '%s\n' "${AN0_HEALTH_URL%/healthz}"
+        return 0
+    fi
+
+    _cfg_dir="$(resolve_config_dir "$_root")"
+    _ws_cfg="$_cfg_dir/mobile_ws.yaml"
+    _host="127.0.0.1"
+    _port="8700"
+
+    if [ -r "$_ws_cfg" ]; then
+        _parsed_host="$(awk '
+            /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+            /^host[[:space:]]*:/ {
+                sub(/^host[[:space:]]*:[[:space:]]*/, "")
+                sub(/[[:space:]]*#.*$/, "")
+                gsub(/^["\047]|["\047]$|[[:space:]]/, "")
+                if (length($0) > 0) { print $0; exit }
+            }
+        ' "$_ws_cfg" 2>/dev/null || true)"
+        _parsed_port="$(awk '
+            /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+            /^port[[:space:]]*:/ {
+                sub(/^port[[:space:]]*:[[:space:]]*/, "")
+                sub(/[[:space:]]*#.*$/, "")
+                gsub(/^["\047]|["\047]$|[[:space:]]/, "")
+                if ($0 ~ /^[0-9]+$/) { print $0; exit }
+            }
+        ' "$_ws_cfg" 2>/dev/null || true)"
+
+        [ -n "$_parsed_host" ] && _host="$_parsed_host"
+        [ -n "$_parsed_port" ] && _port="$_parsed_port"
+    fi
+
+    case "$_host" in
+        0.0.0.0|"::"|"[::]"|"*") _host="127.0.0.1" ;;
+    esac
+
+    printf 'http://%s:%s\n' "$_host" "$_port"
+}
+
+http_get() {
+    _url="$1"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsS --max-time 3 "$_url" 2>/dev/null
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO- -T 3 "$_url" 2>/dev/null
+    else
+        return 127
+    fi
+}
+
+wait_for_health() {
+    _base="$1"
+    _max_secs="${2:-12}"
+    _i=0
+    while [ "$_i" -lt "$_max_secs" ]; do
+        if _resp="$(http_get "$_base/healthz")"; then
+            printf '%s\n' "$_resp"
+            return 0
+        else
+            _rc=$?
+            if [ "$_rc" -eq 127 ]; then
+                return 127
+            fi
+        fi
+        sleep 1
+        _i=$((_i + 1))
+    done
+    return 1
+}
+
+print_usage() {
+    cat <<'EOF'
+AN0 独立后端快捷管理命令（跨 Linux 发行版通用）
+
+用法:
+  an0                       智能启动服务（systemd 托管时拉起服务，无 systemd 时前台直跑）
+  an0 start                 同上
+  an0 stop                  停止 systemd 托管的服务
+  an0 restart               重启 systemd 托管的服务并探活 /healthz
+  an0 status                查看运行模式、目录、进程状态及健康检查
+  an0 run                   强制在前台直接运行 an0-server（若 systemd 在跑会提示冲突）
+  an0 log [选项]            查看结构化日志:
+                              an0 log -f | --follow       实时跟踪最新日志文件
+                              an0 log --journal [-f]      查看 systemd journald 输出
+                              an0 log --tail 50 --grep X  其余参数直接透传给 an0-server log
+  an0 deploy [选项]         编译、安全安装（自动适配 SELinux + 失败回滚）并重启探活:
+                              --pull                      构建前先执行 git pull --ff-only
+                              --all                       同时编译并安装 QQ 插件二进制
+  an0 help                  显示本帮助
+
+常用环境变量:
+  AN0_ROOT                  显式指定工作目录（默认自动探测当前目录/systemd/常见路径）
+  AN0_BIN                   显式指定 an0-server 可执行文件路径
+  AN0_SERVICE               systemd 服务名（默认 an0-server.service）
+  AN0_NO_SYSTEMD=1          强制忽略 systemd，直接以进程模式运行
+EOF
+}
+
+cmd_start() {
+    _root="$(resolve_root)" || {
+        log_err "未能自动找到 AN0 工作目录，请在仓库目录下执行或设置 AN0_ROOT=/path/to/AN0"
+        exit 1
+    }
+
+    if has_systemd_service; then
+        _base="$(resolve_health_base_url "$_root")"
+        if service_is_active; then
+            log_info "$AN0_SERVICE 已在运行中"
+            if _hz="$(http_get "$_base/healthz")"; then
+                log_info "healthz: $_hz"
+            fi
+            return 0
+        fi
+        log_info "正在通过 systemd 启动 $AN0_SERVICE ..."
+        run_priv systemctl start "$AN0_SERVICE"
+        if _hz="$(wait_for_health "$_base" 15)"; then
+            log_info "启动成功 · healthz: $_hz"
+        else
+            _rc=$?
+            if [ "$_rc" -eq 127 ] && service_is_active; then
+                log_info "服务已激活（系统未安装 curl/wget，跳过 HTTP 探活）"
+            else
+                log_err "服务启动后健康检查未通过，请执行 'an0 log --journal' 或 'an0 status' 排查"
+                exit 1
+            fi
+        fi
+        return 0
+    fi
+
+    _bin="$(resolve_bin "$_root")" || {
+        log_err "未找到可执行的 an0-server，请先执行 'cargo build --release --bin an0-server' 或 'deploy/install.sh --build'"
+        exit 1
+    }
+    log_info "未检测到已注册的 $AN0_SERVICE，直接在前台启动: $_bin (AN0_ROOT=$_root)"
+    cd "$_root"
+    AN0_ROOT="$_root" exec "$_bin"
+}
+
+cmd_run() {
+    _root="$(resolve_root)" || {
+        log_err "未能自动找到 AN0 工作目录，请设置 AN0_ROOT=/path/to/AN0"
+        exit 1
+    }
+    if service_is_active; then
+        log_err "$AN0_SERVICE 正在后台运行，为避免端口冲突请先执行 'an0 stop' 再前台运行 'an0 run'"
+        exit 1
+    fi
+    _bin="$(resolve_bin "$_root")" || {
+        log_err "未找到可执行的 an0-server"
+        exit 1
+    }
+    log_info "前台运行: $_bin (AN0_ROOT=$_root)"
+    cd "$_root"
+    AN0_ROOT="$_root" exec "$_bin" "$@"
+}
+
+cmd_stop() {
+    if has_systemd_service; then
+        if ! service_is_active; then
+            log_info "$AN0_SERVICE 当前未运行"
+            return 0
+        fi
+        log_info "正在停止 $AN0_SERVICE ..."
+        run_priv systemctl stop "$AN0_SERVICE"
+        log_info "$AN0_SERVICE 已停止"
+        return 0
+    fi
+    log_warn "当前环境未注册 systemd 服务 $AN0_SERVICE；若在前台运行请直接按 Ctrl+C 结束"
+    exit 1
+}
+
+cmd_restart() {
+    _root="$(resolve_root)" || {
+        log_err "未能自动找到 AN0 工作目录，请设置 AN0_ROOT=/path/to/AN0"
+        exit 1
+    }
+    if ! has_systemd_service; then
+        log_warn "当前环境未注册 systemd 服务 $AN0_SERVICE，请重新执行 'an0'"
+        exit 1
+    fi
+    _base="$(resolve_health_base_url "$_root")"
+    log_info "正在重启 $AN0_SERVICE ..."
+    run_priv systemctl restart "$AN0_SERVICE"
+    if _hz="$(wait_for_health "$_base" 15)"; then
+        log_info "重启成功 · healthz: $_hz"
+    else
+        _rc=$?
+        if [ "$_rc" -eq 127 ] && service_is_active; then
+            log_info "服务已重启并处于 active 状态（系统未安装 curl/wget，跳过 HTTP 探活）"
+        else
+            log_err "重启后健康检查未通过，请执行 'an0 log --journal' 排查"
+            exit 1
+        fi
+    fi
+}
+
+cmd_status() {
+    _root="$(resolve_root 2>/dev/null || true)"
+    _bin=""
+    if [ -n "$_root" ]; then
+        _bin="$(resolve_bin "$_root" 2>/dev/null || true)"
+    else
+        _bin="$(command -v an0-server 2>/dev/null || true)"
+    fi
+
+    printf 'AN0 Root : %s\n' "${_root:-(未定位，可通过 AN0_ROOT 指定)}"
+    printf 'Binary   : %s\n' "${_bin:-(未找到)}"
+
+    if has_systemd_service; then
+        _state="$(systemctl is-active "$AN0_SERVICE" 2>/dev/null || true)"
+        _enabled="$(systemctl is-enabled "$AN0_SERVICE" 2>/dev/null || true)"
+        _pid="$(systemctl show -p MainPID "$AN0_SERVICE" 2>/dev/null | sed 's/^MainPID=//')"
+        printf 'Mode     : systemd (%s)\n' "$AN0_SERVICE"
+        printf 'State    : %s (enabled=%s, pid=%s)\n' "${_state:-unknown}" "${_enabled:-unknown}" "${_pid:-0}"
+    else
+        printf 'Mode     : direct (no registered systemd unit)\n'
+    fi
+
+    if [ -n "$_root" ]; then
+        _base="$(resolve_health_base_url "$_root")"
+        if _hz="$(http_get "$_base/healthz")"; then
+            printf 'Healthz  : %s\n' "$_hz"
+        else
+            _rc=$?
+            if [ "$_rc" -eq 127 ]; then
+                printf 'Healthz  : (跳过：未安装 curl 或 wget)\n'
+            else
+                printf 'Healthz  : unreachable (%s/healthz)\n' "$_base"
+            fi
+        fi
+        if _rz="$(http_get "$_base/readyz")"; then
+            printf 'Readyz   : %s\n' "$_rz"
+        fi
+    fi
+}
+
+cmd_log() {
+    _root="$(resolve_root)" || {
+        log_err "未能自动找到 AN0 工作目录，请设置 AN0_ROOT=/path/to/AN0"
+        exit 1
+    }
+
+    if [ "${1:-}" = "--journal" ]; then
+        shift
+        if ! command -v journalctl >/dev/null 2>&1; then
+            log_err "当前系统未安装 journalctl"
+            exit 1
+        fi
+        if [ "${1:-}" = "-f" ] || [ "${1:-}" = "--follow" ]; then
+            exec journalctl -u "$AN0_SERVICE" -f -n 50 --no-pager
+        fi
+        exec journalctl -u "$AN0_SERVICE" -n 80 --no-pager "$@"
+    fi
+
+    if [ "${1:-}" = "-f" ] || [ "${1:-}" = "--follow" ]; then
+        _log_dir="$(resolve_log_dir "$_root")"
+        if [ ! -d "$_log_dir" ]; then
+            log_err "日志目录不存在: $_log_dir"
+            exit 1
+        fi
+        _today="$(TZ=Asia/Shanghai date +%Y-%m-%d 2>/dev/null || date +%Y-%m-%d)"
+        _target="$_log_dir/an0.${_today}.log"
+        if [ ! -f "$_target" ]; then
+            _target="$(ls -1t "$_log_dir"/an0.*.log 2>/dev/null | head -n 1 || true)"
+        fi
+        if [ -z "$_target" ] || [ ! -f "$_target" ]; then
+            log_err "未在 $_log_dir 下找到可跟踪的 an0.*.log 文件"
+            exit 1
+        fi
+        log_info "正在实时跟踪日志: $_target"
+        if tail --version >/dev/null 2>&1; then
+            exec tail -n 50 -F "$_target"
+        else
+            exec tail -n 50 -f "$_target"
+        fi
+    fi
+
+    _bin="$(resolve_bin "$_root")" || {
+        log_err "未找到可执行的 an0-server"
+        exit 1
+    }
+    AN0_ROOT="$_root" exec "$_bin" log "$@"
+}
+
+cmd_deploy() {
+    _root="$(resolve_root)" || {
+        log_err "未能自动找到 AN0 源码目录，请设置 AN0_ROOT=/path/to/AN0"
+        exit 1
+    }
+    _do_pull=0
+    _bins_mode="server"
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --pull) _do_pull=1 ;;
+            --all) _bins_mode="all" ;;
+            -h|--help)
+                print_usage
+                return 0
+                ;;
+            *)
+                log_err "未知 deploy 参数: $1"
+                exit 1
+                ;;
+        esac
+        shift
+    done
+
+    if [ "$_do_pull" -eq 1 ]; then
+        if ! command -v git >/dev/null 2>&1 || [ ! -d "$_root/.git" ]; then
+            log_err "$_root 不是 git 仓库或未安装 git，无法执行 --pull"
+            exit 1
+        fi
+        log_info "正在拉取最新代码 (git pull --ff-only) ..."
+        git -C "$_root" pull --ff-only
+    fi
+
+    _installer="$_root/deploy/install.sh"
+    if [ ! -f "$_installer" ]; then
+        log_err "未找到安装脚本: $_installer"
+        exit 1
+    fi
+
+    if has_systemd_service; then
+        exec sh "$_installer" --root "$_root" --bin-dir "$AN0_BIN_DIR" --build --bins "$_bins_mode" --restart
+    else
+        exec sh "$_installer" --root "$_root" --bin-dir "$AN0_BIN_DIR" --build --bins "$_bins_mode" --no-restart
+    fi
+}
+
+_cmd="${1:-start}"
+if [ "$#" -gt 0 ]; then
+    shift
+fi
+
+case "$_cmd" in
+    start) cmd_start "$@" ;;
+    stop) cmd_stop "$@" ;;
+    restart) cmd_restart "$@" ;;
+    status) cmd_status "$@" ;;
+    run) cmd_run "$@" ;;
+    log|logs) cmd_log "$@" ;;
+    deploy|update) cmd_deploy "$@" ;;
+    help|-h|--help) print_usage ;;
+    *)
+        log_err "未知子命令: $_cmd"
+        printf '\n' >&2
+        print_usage >&2
+        exit 1
+        ;;
+esac

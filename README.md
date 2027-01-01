@@ -13,11 +13,13 @@
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| **M0** | 工程骨架：配置、日志、协议类型、`an0.db` / `account.db` 双库兼容 | ✅ 完成 |
-| **M1** | LLM 网关、Mobile WS v3 服务端、独立主程序；AN0-APP 零改动直连 | ✅ 完成（实机冒烟待确认） |
-| **M2** | 纯 Rust 向量检索（本地 ONNX / 云端 API 双模）、联网工具、17 个核心工具、Agent 引擎、定时总结 | ✅ 完成（实机灰度待确认） |
-| **M3** | `ChannelPlugin` 网关 + NapCat（OneBot 11 & 20 QQ 工具）+ QQ 官方 Bot 适配器 | ✅ 完成（实机联调待确认） |
-| **M4** | `TaskHub` 多终端协同与跨设备审批、受限工作区文件 I/O、`deploy/` 生产模板、清理旧 JS 残留 | ✅ 完成（生产灰度切换待执行） |
+| **M0** | 工程骨架：配置、日志、协议类型、`an0.db` / `account.db` 双库兼容 | ✅ 已完成 |
+| **M1** | LLM 网关、Mobile WS v3 服务端、独立主程序；AN0-APP 零改动直连 | ✅ 已完成并上线 |
+| **M2** | 纯 Rust 向量检索（本地 ONNX / 云端 API 双模 + 内存 int8 并行加速）、联网工具、17 核心工具、Agent 引擎、定时总结 | ✅ 已完成并上线（75.9 万历史向量零重算迁移） |
+| **M3** | `ChannelPlugin` 网关 + NapCat（OneBot 11 & 20 QQ 工具）+ QQ 官方 Bot 适配器 | ✅ 代码完成（生产联调见后续路线图 Phase 2） |
+| **M4** | `TaskHub` 多终端协同与跨设备审批、受限工作区文件 I/O、SSE 增量流式、熔断冷却、`deploy/` 生产模板与 `an0` 快捷命令 | ✅ 已完成并上线（`systemd` 托管） |
+
+后续演进规划（系统事件总线 `system_events`、QQ 生产联调、移动端工作区文件 I/O、受控 RSI 等）详见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
 ## 工作区结构
 
@@ -39,14 +41,30 @@ crates/
   an0-plugin-qq-official/  # QQ 开放平台 OAuth2/WS/Webhook（Ed25519 验签）、msg_seq 被动计数、富媒体上传 + 独立守护进程二进制
   an0-server/              # 独立主程序（移动端 + 渠道网关 + 向量 + 定时总结）+ an0-test-fixture（AN0-APP 联调夹具）
 config_template/           # 默认配置模板（首次启动自动复制到 config/，含 channels.yaml）
-deploy/                    # 生产部署模板（systemd 单元、Nginx/FRP 配置示例、无损迁移 SOP）
+deploy/                    # 跨发行版安装与运维工具（bin/an0 快捷命令、install.sh、systemd/Nginx/FRP 模板、迁移 SOP）
 data/qq_face_map.json      # 静态 QQ 表情映射表（零网络本地解析）
 skills/                    # 9 个标准 Skill 引导文件（统一覆盖移动端与 QQ 渠道 37 个注册工具）
 ```
 
 ## 构建与运行
 
-需要 Rust **1.85+**。
+需要 Rust **1.91+**（核心依赖均已纯 Rust 或内置静态编译，仅动态链接基础 `libc` / `libm` / `libgcc_s`，适配主流 Linux 发行版）。
+
+### 一键编译与安装（推荐，跨 Linux 发行版）
+
+```bash
+# 编译并安装 `an0` 快捷命令与 `an0-server` 至 /usr/local/bin（自动适配 systemd 与 SELinux）
+sh deploy/install.sh --build --systemd
+
+# 之后即可用简短命令管理服务端：
+an0                 # 智能启动（systemd 环境拉起服务，无 systemd 时直接前台启动）
+an0 status          # 查看运行模式、目录、进程状态与 /healthz /readyz
+an0 restart         # 重启服务并自动探活
+an0 log -f          # 实时跟踪当日结构化日志
+an0 deploy --pull   # 拉取最新代码、重新编译安装并重启探活（失败自动回滚）
+```
+
+### 手动构建运行
 
 ```bash
 cargo build --release --bin an0-server
@@ -95,9 +113,11 @@ Rust 后端直接读取旧版生成的 `data/` 数据库（含旧路径自动迁
 ### 日志查看
 
 ```bash
-an0-server log --help              # 查看全部选项
-an0-server log --source mobile_client --level warn --tail 50
-an0-server log --date 2026-12-31 --grep 超时
+an0 log -f                         # 实时跟踪当日结构化日志
+an0 log --journal -f               # 实时跟踪 systemd journald 输出
+an0 log --help                     # 查看全部过滤选项（透传给 an0-server log）
+an0 log --source mobile_client --level warn --tail 50
+an0 log --date 2027-01-01 --grep 冷却
 ```
 
 ## 测试
