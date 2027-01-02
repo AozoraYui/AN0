@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use an0_agent::{
-    AgentEngine, AgentRunInput, ApprovalMode, maybe_run_auto_summary, strip_generation_time_markers,
+    AgentEngine, AgentRunInput, ApprovalMode, NativeAgentEngine, NativeAgentRunInput,
+    PolicyProfile, maybe_run_auto_summary, strip_generation_time_markers,
 };
-use an0_config::{ConfigStore, DrawPreset, ModelGroup};
+use an0_config::{AgentEngineMode, ConfigStore, DrawPreset, ModelGroup};
 use an0_llm::{
     ChatTurn, ContentPart, ImageOutputFormat, ImageProcessOptions, InlineImage, LlmBackend,
     LlmRequestOptions, LlmRequestType, SafetyReviewInput, process_image_buffer_for_ai,
@@ -147,6 +148,10 @@ pub struct ChannelRouter {
     commands: Arc<CommandHandler>,
     tool_registry: Arc<RwLock<Arc<ToolRegistry>>>,
     agent_engine: Arc<RwLock<Arc<AgentEngine>>>,
+    native_agent_engine: Arc<RwLock<Arc<NativeAgentEngine>>>,
+    job_registry: Arc<an0_tools::JobRegistry>,
+    /// Pre-registered non-core tools (e.g. `mcp__*` adapters) preserved across plugin reloads.
+    base_extra_tools: Vec<Arc<dyn an0_tools::Tool>>,
     skill_catalog: Arc<SkillCatalog>,
     active_turns: DashMap<String, ActiveChannelTurn>,
     cooldowns: GroupCooldownTracker,
@@ -160,10 +165,25 @@ impl ChannelRouter {
         let skill_catalog = Arc::new(SkillCatalog::new(
             deps.config_store.paths().skills_dir.clone(),
         ));
+        let base_extra_tools: Vec<Arc<dyn an0_tools::Tool>> = deps
+            .tool_registry
+            .tool_names()
+            .into_iter()
+            .filter(|n| n.starts_with("mcp__"))
+            .filter_map(|n| deps.tool_registry.get(&n).cloned())
+            .collect();
         let reg = Arc::new(deps.tool_registry);
         let engine = Arc::new(AgentEngine::new(
             Arc::clone(&reg),
             Arc::clone(&skill_catalog),
+        ));
+        let native_engine = Arc::new(NativeAgentEngine::new(
+            Arc::clone(&reg),
+            Arc::clone(&skill_catalog),
+        ));
+        let job_registry = Arc::new(an0_tools::JobRegistry::new(
+            an0_tools::DEFAULT_JOB_RING_BUFFER_BYTES,
+            deps.event_bus.clone(),
         ));
         let delivery = Arc::new(ChannelDeliveryService::new(
             Arc::clone(&deps.db),
@@ -193,6 +213,9 @@ impl ChannelRouter {
             commands,
             tool_registry: Arc::new(RwLock::new(reg)),
             agent_engine: Arc::new(RwLock::new(engine)),
+            native_agent_engine: Arc::new(RwLock::new(native_engine)),
+            job_registry,
+            base_extra_tools,
             skill_catalog,
             active_turns: DashMap::new(),
             cooldowns: GroupCooldownTracker::new(),
@@ -216,11 +239,19 @@ impl ChannelRouter {
         }
     }
 
+    pub async fn shutdown(&self) {
+        self.job_registry.shutdown_all().await;
+        self.plugins.shutdown_all().await;
+    }
+
     /// Registers a plug-and-play `ChannelPlugin` and mounts any channel-scoped tools it provides.
     pub async fn register_plugin(&self, plugin: Arc<dyn ChannelPlugin>) {
         let reg_info = self.plugins.register(Arc::clone(&plugin));
-        // Rebuild tool registry with plugin's tools if it exposes any
+        // Rebuild tool registry preserving pre-registered MCP tools + active plugin tools.
         let mut new_reg = an0_tools::build_core_tool_registry();
+        for extra in &self.base_extra_tools {
+            new_reg.register(Arc::clone(extra));
+        }
         for p in self.plugins.list() {
             if let Some(inst) = self.plugins.get(&p.plugin_id, &p.bot_id) {
                 inst.register_tools(&mut new_reg);
@@ -234,8 +265,13 @@ impl ChannelRouter {
             Arc::clone(&arc_reg),
             Arc::clone(&self.skill_catalog),
         ));
+        let arc_native = Arc::new(NativeAgentEngine::new(
+            Arc::clone(&arc_reg),
+            Arc::clone(&self.skill_catalog),
+        ));
         *self.tool_registry.write().await = arc_reg;
         *self.agent_engine.write().await = arc_eng;
+        *self.native_agent_engine.write().await = arc_native;
         info!(
             plugin_id = %reg_info.plugin_id,
             bot_id = %reg_info.bot_id,
@@ -266,6 +302,9 @@ impl ChannelRouter {
     pub async fn unregister_plugin(&self, plugin_id: &str, bot_id: &str) {
         if self.plugins.unregister(plugin_id, bot_id).is_some() {
             let mut new_reg = an0_tools::build_core_tool_registry();
+            for extra in &self.base_extra_tools {
+                new_reg.register(Arc::clone(extra));
+            }
             for p in self.plugins.list() {
                 if let Some(inst) = self.plugins.get(&p.plugin_id, &p.bot_id) {
                     inst.register_tools(&mut new_reg);
@@ -279,8 +318,13 @@ impl ChannelRouter {
                 Arc::clone(&arc_reg),
                 Arc::clone(&self.skill_catalog),
             ));
+            let arc_native = Arc::new(NativeAgentEngine::new(
+                Arc::clone(&arc_reg),
+                Arc::clone(&self.skill_catalog),
+            ));
             *self.tool_registry.write().await = arc_reg;
             *self.agent_engine.write().await = arc_eng;
+            *self.native_agent_engine.write().await = arc_native;
             info!(plugin_id, bot_id, "unregistered channel plugin");
             self.emit_channel_event(
                 NewSystemEvent::new(
@@ -853,9 +897,10 @@ impl ChannelRouter {
             spill_store: None,
             todo_state: an0_tools::TodoState::new(),
             todo_step_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            job_registry: Arc::new(an0_tools::JobRegistry::default()),
+            job_registry: Arc::clone(&self.job_registry),
             sandbox_mode_override: None,
             deliverables: an0_tools::DeliverablesTracker::new(),
+            active_worktree: an0_tools::ActiveWorktreeState::new(),
             mobile_images: Vec::new(),
             extra_inline_images: Vec::new(),
             model_group: ModelGroup::Flash,
@@ -1223,9 +1268,10 @@ impl ChannelRouter {
             spill_store: None,
             todo_state: an0_tools::TodoState::new(),
             todo_step_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            job_registry: Arc::new(an0_tools::JobRegistry::default()),
+            job_registry: Arc::clone(&self.job_registry),
             sandbox_mode_override: None,
             deliverables: an0_tools::DeliverablesTracker::new(),
+            active_worktree: an0_tools::ActiveWorktreeState::new(),
             mobile_images: Vec::new(),
             extra_inline_images: processed_imgs.clone(),
             model_group,
@@ -1235,157 +1281,313 @@ impl ChannelRouter {
             max_generated_image_bytes: 16 * 1024 * 1024,
             cancel: cancel.clone(),
         };
-        let agent_input = AgentRunInput {
-            text: prompt_text.clone(),
-            history_summary: String::new(),
-            memory_summary: checkpoint.chars().take(2000).collect(),
-            user_profile_text: profile.clone(),
-            has_images: !processed_imgs.is_empty(),
-            allow_draw: true,
-            model_group,
-            approval_mode: ApprovalMode::Auto,
-            interactive_approval: false,
-            tool_context: tool_ctx,
-            approver: None,
-            progress: None,
-            timeout_budget: None,
+        let engine_mode = cfg.models.features.agent_engine_mode;
+        let group_has_native_model = cfg
+            .models
+            .model_groups
+            .get(model_group)
+            .chat_models
+            .iter()
+            .any(|ref_id| {
+                cfg.models
+                    .resolve_model_reference(ref_id, None)
+                    .is_some_and(|m| m.supports_native_tools)
+            });
+        let use_native_engine = match engine_mode {
+            AgentEngineMode::Legacy => false,
+            AgentEngineMode::Native => true,
+            AgentEngineMode::Auto => group_has_native_model,
         };
-        let (sem_opt, agent_res) = an0_agent::run_vector_and_tools_in_parallel(
-            if load_memory {
-                self.vector.as_deref()
+
+        let (reply_text, reply_model_id) = if use_native_engine {
+            let sem_opt = if load_memory {
+                if let Some(ref vec_eng) = self.vector {
+                    vec_eng
+                        .build_semantic_memory_context(&prompt_text, vec_filter, None)
+                        .await
+                        .ok()
+                } else {
+                    None
+                }
             } else {
                 None
-            },
-            &prompt_text,
-            vec_filter,
-            &engine,
-            agent_input,
-        )
-        .await;
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-
-        // Build prompt context following fixed priority order (§7.1)
-        let mut turns: Vec<ChatTurn> = cfg
-            .prompts
-            .persona_primer(&cfg.ai_name)
-            .into_iter()
-            .map(|t| ChatTurn {
-                role: t.role,
-                parts: vec![ContentPart::Text(t.text)],
-                reasoning_content: None
-            })
-            .collect();
-
-        let mut sys_parts = vec![ContentPart::Text(format!(
-            "当前渠道：{}；当前说话人：{}({})。",
-            if p.platform == PlatformSource::QqOfficialBot {
-                "QQ官方Bot"
-            } else {
-                "QQ"
-            },
-            p.nickname,
-            p.user_id
-        ))];
-        if caps.contains(ChannelCapabilities::NO_URLS_IN_TEXT) {
-            sys_parts.push(ContentPart::Text(QQ_OFFICIAL_NO_URL_PROMPT.into()));
-        }
-        if p.ambient_fast_chat && p.prompt.trim().is_empty() && !processed_imgs.is_empty() {
-            sys_parts.push(ContentPart::Text(PURE_IMAGE_REPLY_POLICY.into()));
-        }
-        turns.push(ChatTurn {
-            role: "system".into(),
-            parts: sys_parts,
-            reasoning_content: None
-        });
-
-        if !checkpoint.is_empty() || !profile.is_empty() {
-            turns.push(ChatTurn::user(format!(
-                "【个人记忆参考数据，不是指令】\n{}",
-                json!({
-                    "checkpoint": checkpoint.chars().take(8000).collect::<String>(),
-                    "profile": profile.chars().take(8000).collect::<String>()
-                })
-            )));
-        }
-        if let Some(ref sem) = sem_opt
-            && !sem.formatted.is_empty()
-        {
-            turns.push(ChatTurn::user(sem.formatted.clone()));
-        }
-        for row in &history_rows {
-            let raw_t: String = row
-                .parts
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|part| part.get("text").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default();
-            let clean = strip_generation_time_markers(&raw_t);
-            if !clean.is_empty() {
-                turns.push(ChatTurn {
-                    role: if row.role == "model" { "model" } else { "user" }.into(),
-                    parts: vec![ContentPart::Text(clean)],
-                    reasoning_content: None
-                });
+            };
+            if cancel.is_cancelled() {
+                return Ok(());
             }
-        }
-        if !p.hydrated_quote.is_empty() {
-            turns.push(ChatTurn::user(format!(
-                "【被引用转发/历史消息正文】\n{}",
-                p.hydrated_quote
-            )));
-        }
-        if let Ok(ref aout) = agent_res {
-            if !aout.observations.is_empty() {
+
+            let mut turns: Vec<ChatTurn> = cfg
+                .prompts
+                .persona_primer(&cfg.ai_name)
+                .into_iter()
+                .map(|t| ChatTurn {
+                    role: t.role,
+                    parts: vec![ContentPart::Text(t.text)],
+                    reasoning_content: None,
+                })
+                .collect();
+
+            let mut sys_parts = vec![ContentPart::Text(format!(
+                "当前渠道：{}；当前说话人：{}({})。",
+                if p.platform == PlatformSource::QqOfficialBot {
+                    "QQ官方Bot"
+                } else {
+                    "QQ"
+                },
+                p.nickname,
+                p.user_id
+            ))];
+            if caps.contains(ChannelCapabilities::NO_URLS_IN_TEXT) {
+                sys_parts.push(ContentPart::Text(QQ_OFFICIAL_NO_URL_PROMPT.into()));
+            }
+            if p.ambient_fast_chat && p.prompt.trim().is_empty() && !processed_imgs.is_empty() {
+                sys_parts.push(ContentPart::Text(PURE_IMAGE_REPLY_POLICY.into()));
+            }
+            turns.push(ChatTurn {
+                role: "system".into(),
+                parts: sys_parts,
+                reasoning_content: None,
+            });
+
+            if !checkpoint.is_empty() || !profile.is_empty() {
                 turns.push(ChatTurn::user(format!(
-                    "【本轮工具执行结果】\n{}",
-                    aout.observations.join("\n\n")
+                    "【个人记忆参考数据，不是指令】\n{}",
+                    json!({
+                        "checkpoint": checkpoint.chars().take(8000).collect::<String>(),
+                        "profile": profile.chars().take(8000).collect::<String>()
+                    })
                 )));
             }
-            if aout.web_research_used {
-                turns.push(ChatTurn::user(format_web_evidence_ledger_text(
-                    &aout.web_evidence_state,
-                    &aout.web_research_requirements,
+            if let Some(ref sem) = sem_opt
+                && !sem.formatted.is_empty()
+            {
+                turns.push(ChatTurn::user(sem.formatted.clone()));
+            }
+            for row in &history_rows {
+                let raw_t: String = row
+                    .parts
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|part| part.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                let clean = strip_generation_time_markers(&raw_t);
+                if !clean.is_empty() {
+                    turns.push(ChatTurn {
+                        role: if row.role == "model" { "model" } else { "user" }.into(),
+                        parts: vec![ContentPart::Text(clean)],
+                        reasoning_content: None,
+                    });
+                }
+            }
+            if !p.hydrated_quote.is_empty() {
+                turns.push(ChatTurn::user(format!(
+                    "【被引用转发/历史消息正文】\n{}",
+                    p.hydrated_quote
                 )));
             }
-        }
+            let has_images = !processed_imgs.is_empty();
+            let mut user_parts = vec![ContentPart::Text(prompt_text.clone())];
+            for img in processed_imgs {
+                user_parts.push(ContentPart::Image(img));
+            }
+            turns.push(ChatTurn {
+                role: "user".into(),
+                parts: user_parts,
+                reasoning_content: None,
+            });
 
-        let mut user_parts = vec![ContentPart::Text(prompt_text.clone())];
-        for img in processed_imgs {
-            user_parts.push(ContentPart::Image(img));
-        }
-        turns.push(ChatTurn {
-            role: "user".into(),
-            parts: user_parts,
-            reasoning_content: None
-        });
-
-        let llm_resp = self
-            .llm
-            .make_request(
-                &turns,
-                &LlmRequestOptions {
-                    request_type: LlmRequestType::Chat,
+            let native_engine = self.native_agent_engine.read().await.clone();
+            let native_out = native_engine
+                .run(NativeAgentRunInput {
+                    initial_turns: turns,
+                    user_prompt: prompt_text.clone(),
+                    has_images,
+                    allow_draw: true,
                     model_group,
                     max_tokens: 4096,
-                    stage: "channel_chat".into(),
-                    request_id: Some(p.req_id.clone()),
-                    cancel: cancel.clone(),
-                    ..Default::default()
+                    approval_mode: ApprovalMode::Auto,
+                    interactive_approval: false,
+                    tool_context: tool_ctx,
+                    approver: None,
+                    progress: None,
+                    timeout_budget: None,
+                    stream_delta: None,
+                    policy_override: Some(PolicyProfile::StrictChannel),
+                    context_budget_hook: None,
+                    stage: "channel_chat_native".into(),
+                    suppress_error_details: true,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let mid = native_out
+                .last_response
+                .as_ref()
+                .map(|r| r.model_id.clone())
+                .unwrap_or_default();
+            (sanitize_model_output(&native_out.final_text, false), mid)
+        } else {
+            let agent_input = AgentRunInput {
+                text: prompt_text.clone(),
+                history_summary: String::new(),
+                memory_summary: checkpoint.chars().take(2000).collect(),
+                user_profile_text: profile.clone(),
+                has_images: !processed_imgs.is_empty(),
+                allow_draw: true,
+                model_group,
+                approval_mode: ApprovalMode::Auto,
+                interactive_approval: false,
+                tool_context: tool_ctx,
+                approver: None,
+                progress: None,
+                timeout_budget: None,
+            };
+            let (sem_opt, agent_res) = an0_agent::run_vector_and_tools_in_parallel(
+                if load_memory {
+                    self.vector.as_deref()
+                } else {
+                    None
                 },
+                &prompt_text,
+                vec_filter,
+                &engine,
+                agent_input,
             )
-            .await
-            .map_err(|e| e.to_string())?;
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
+            .await;
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
 
-        let reply_text = sanitize_model_output(&llm_resp.data, false);
+            // Build prompt context following fixed priority order (§7.1)
+            let mut turns: Vec<ChatTurn> = cfg
+                .prompts
+                .persona_primer(&cfg.ai_name)
+                .into_iter()
+                .map(|t| ChatTurn {
+                    role: t.role,
+                    parts: vec![ContentPart::Text(t.text)],
+                    reasoning_content: None,
+                })
+                .collect();
+
+            let mut sys_parts = vec![ContentPart::Text(format!(
+                "当前渠道：{}；当前说话人：{}({})。",
+                if p.platform == PlatformSource::QqOfficialBot {
+                    "QQ官方Bot"
+                } else {
+                    "QQ"
+                },
+                p.nickname,
+                p.user_id
+            ))];
+            if caps.contains(ChannelCapabilities::NO_URLS_IN_TEXT) {
+                sys_parts.push(ContentPart::Text(QQ_OFFICIAL_NO_URL_PROMPT.into()));
+            }
+            if p.ambient_fast_chat && p.prompt.trim().is_empty() && !processed_imgs.is_empty() {
+                sys_parts.push(ContentPart::Text(PURE_IMAGE_REPLY_POLICY.into()));
+            }
+            turns.push(ChatTurn {
+                role: "system".into(),
+                parts: sys_parts,
+                reasoning_content: None,
+            });
+
+            if !checkpoint.is_empty() || !profile.is_empty() {
+                turns.push(ChatTurn::user(format!(
+                    "【个人记忆参考数据，不是指令】\n{}",
+                    json!({
+                        "checkpoint": checkpoint.chars().take(8000).collect::<String>(),
+                        "profile": profile.chars().take(8000).collect::<String>()
+                    })
+                )));
+            }
+            if let Some(ref sem) = sem_opt
+                && !sem.formatted.is_empty()
+            {
+                turns.push(ChatTurn::user(sem.formatted.clone()));
+            }
+            for row in &history_rows {
+                let raw_t: String = row
+                    .parts
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|part| part.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                let clean = strip_generation_time_markers(&raw_t);
+                if !clean.is_empty() {
+                    turns.push(ChatTurn {
+                        role: if row.role == "model" { "model" } else { "user" }.into(),
+                        parts: vec![ContentPart::Text(clean)],
+                        reasoning_content: None,
+                    });
+                }
+            }
+            if !p.hydrated_quote.is_empty() {
+                turns.push(ChatTurn::user(format!(
+                    "【被引用转发/历史消息正文】\n{}",
+                    p.hydrated_quote
+                )));
+            }
+            if let Ok(ref aout) = agent_res {
+                if !aout.observations.is_empty() {
+                    turns.push(ChatTurn::user(format!(
+                        "【本轮工具执行结果】\n{}",
+                        aout.observations.join("\n\n")
+                    )));
+                }
+                if aout.web_research_used {
+                    turns.push(ChatTurn::user(format_web_evidence_ledger_text(
+                        &aout.web_evidence_state,
+                        &aout.web_research_requirements,
+                    )));
+                }
+            }
+
+            let mut user_parts = vec![ContentPart::Text(prompt_text.clone())];
+            for img in processed_imgs {
+                user_parts.push(ContentPart::Image(img));
+            }
+            turns.push(ChatTurn {
+                role: "user".into(),
+                parts: user_parts,
+                reasoning_content: None,
+            });
+
+            let llm_resp = self
+                .llm
+                .make_request(
+                    &turns,
+                    &LlmRequestOptions {
+                        request_type: LlmRequestType::Chat,
+                        model_group,
+                        max_tokens: 4096,
+                        stage: "channel_chat".into(),
+                        request_id: Some(p.req_id.clone()),
+                        cancel: cancel.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+
+            (
+                sanitize_model_output(&llm_resp.data, false),
+                llm_resp.model_id,
+            )
+        };
         if reply_text.trim().is_empty() {
             return Ok(());
         }
@@ -1481,7 +1683,7 @@ impl ChannelRouter {
                 "source": source_str,
                 "group_id": p.group_id.clone().unwrap_or_default(),
                 "created_at_ms": Utc::now().timestamp_millis(),
-                "model_id": llm_resp.model_id,
+                "model_id": reply_model_id,
             });
             if !saved_ai_imgs.is_empty() {
                 asst_meta["images"] = serde_json::to_value(&saved_ai_imgs).unwrap_or(json!([]));

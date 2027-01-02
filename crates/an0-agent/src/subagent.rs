@@ -411,6 +411,7 @@ mod tests {
             job_registry: Arc::new(JobRegistry::new(an0_tools::DEFAULT_JOB_RING_BUFFER_BYTES, None)),
             sandbox_mode_override: None,
             deliverables: DeliverablesTracker::new(),
+            active_worktree: an0_tools::ActiveWorktreeState::new(),
             mobile_images: Vec::new(),
             extra_inline_images: Vec::new(),
             model_group: ModelGroup::Flash,

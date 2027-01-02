@@ -1355,12 +1355,19 @@ impl An0Db {
             let now = db_utc_timestamp();
             let completed_at = matches!(status.as_str(), "completed" | "blocked" | "cancelled")
                 .then(|| now.clone());
+            let goal_phase = match status.as_str() {
+                "completed" => "complete",
+                "blocked" | "failed" | "cancelled" => "blocked",
+                "waiting" => "paused",
+                _ => "active",
+            };
             // Enforce optimistic version check AND refuse overwriting terminal states with a different status
             let changed = conn.execute(
                 "UPDATE agent_tasks
                  SET status = ?1, risk_level = ?2, summary = ?3, last_observation = ?4,
                      plan_json = ?5, current_step_id = ?6, version = version + 1,
-                     updated_at = ?7, completed_at = COALESCE(?8, completed_at)
+                     updated_at = ?7, completed_at = COALESCE(?8, completed_at),
+                     goal_phase = ?11
                  WHERE task_id = ?9 AND version = ?10
                    AND (status NOT IN ('completed', 'blocked', 'cancelled') OR status = ?1)",
                 params![
@@ -1373,7 +1380,8 @@ impl An0Db {
                     now,
                     completed_at,
                     task_id,
-                    expected_version
+                    expected_version,
+                    goal_phase
                 ],
             )?;
             if changed == 0 {
@@ -1854,7 +1862,7 @@ impl An0Db {
                         COALESCE(max_goal_rounds, 6), COALESCE(trigger_source, 'user'),
                         blocked_reason_code, blocked_reason_message, checkpoint_messages_json
                  FROM agent_tasks
-                 WHERE status = 'active' OR goal_phase = 'active'",
+                 WHERE status = 'active' AND COALESCE(goal_phase, 'active') = 'active'",
             )?;
             let rows: Vec<AgentTaskRow> = stmt
                 .query_map([], map_agent_task_row)?
@@ -3307,6 +3315,13 @@ fn init_an0_tables(conn: &mut Connection) -> Result<(), rusqlite::Error> {
     add_column_if_missing(conn, "agent_tasks", "blocked_reason_code", "TEXT")?;
     add_column_if_missing(conn, "agent_tasks", "blocked_reason_message", "TEXT")?;
     add_column_if_missing(conn, "agent_tasks", "checkpoint_messages_json", "TEXT")?;
+    // Backfill legacy terminal rows whose default `goal_phase` stayed `'active'` on column migration,
+    // so startup recovery never corrupts completed/failed/cancelled historical tasks.
+    conn.execute_batch(
+        "UPDATE agent_tasks SET goal_phase = 'complete' WHERE status = 'completed' AND goal_phase = 'active';
+         UPDATE agent_tasks SET goal_phase = 'blocked' WHERE status IN ('failed', 'cancelled') AND goal_phase = 'active';
+         UPDATE agent_tasks SET goal_phase = 'paused' WHERE status = 'waiting' AND goal_phase = 'active';",
+    )?;
 
     // Stage D.3: Generic host scheduled_tasks table
     conn.execute_batch(
@@ -3671,5 +3686,65 @@ mod tests {
             .await
             .unwrap();
         assert!(after_retire.is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_goal_recovery_does_not_corrupt_completed_legacy_tasks() {
+        let dir = TempDir::new().unwrap();
+        let db = An0Db::open(dir.path().join("an0.db")).unwrap();
+
+        // Create and complete a legacy task via `create_agent_task` + `update_agent_task_optimistic`
+        db.create_agent_task(NewAgentTask {
+            task_id: "legacy-done",
+            user_id: "u1",
+            group_id: None,
+            objective: "old completed task",
+            risk_level: "low",
+            plan_json: None,
+            scene_id: None,
+        })
+        .await
+        .unwrap();
+        db.update_agent_task_optimistic(AgentTaskUpdate {
+            task_id: "legacy-done",
+            expected_version: 1,
+            status: "completed",
+            risk_level: "low",
+            summary: Some("done"),
+            last_observation: None,
+            plan_json: None,
+            current_step_id: None,
+        })
+        .await
+        .unwrap();
+
+        // Create a genuinely active Goal task
+        db.create_goal_task(GoalTaskCreate {
+            task_id: "active-goal",
+            user_id: "u1",
+            group_id: None,
+            objective: "still running",
+            risk_level: "low",
+            max_goal_rounds: 6,
+            trigger_source: "user",
+            plan_json: None,
+            scene_id: None,
+        })
+        .await
+        .unwrap();
+
+        let paused = db.pause_stale_active_goals_on_startup().await.unwrap();
+        assert_eq!(paused.len(), 1);
+        assert_eq!(paused[0].task_id, "active-goal");
+
+        // Legacy completed task MUST stay completed and uncorrupted!
+        let legacy = db.get_agent_task("legacy-done").await.unwrap().unwrap();
+        assert_eq!(legacy.status, "completed");
+        assert_eq!(legacy.goal_phase, "complete");
+        assert!(legacy.blocked_reason_code.is_none());
+
+        let active = db.get_agent_task("active-goal").await.unwrap().unwrap();
+        assert_eq!(active.goal_phase, "paused");
+        assert_eq!(active.blocked_reason_code.as_deref(), Some("server_restarted"));
     }
 }

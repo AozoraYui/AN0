@@ -72,7 +72,7 @@ fn check_opts(ctx: &ToolContext) -> PathCheckOptions {
     PathCheckOptions {
         enforce_workspace_roots: true,
         block_sensitive: true,
-        allowed_roots: ctx.allowed_workspace_roots.clone(),
+        allowed_roots: ctx.effective_allowed_workspace_roots(),
         allowed_read_only_roots: Vec::new(),
     }
 }
@@ -81,7 +81,7 @@ fn check_read_opts(ctx: &ToolContext) -> PathCheckOptions {
     PathCheckOptions {
         enforce_workspace_roots: true,
         block_sensitive: true,
-        allowed_roots: ctx.allowed_workspace_roots.clone(),
+        allowed_roots: ctx.effective_allowed_workspace_roots(),
         allowed_read_only_roots: ctx.effective_read_only_roots(),
     }
 }
@@ -2087,22 +2087,44 @@ impl Tool for ApplyPatchTool {
 
 pub struct WorkspaceVerifyTool;
 
+enum CheckCmdError {
+    /// Target checker binary (e.g. `tsc`, `node`) is not installed on host.
+    MissingBinary(String),
+    /// Checker timed out, was cancelled, or failed to execute/sandbox.
+    Failed(String),
+}
+
 async fn run_check_cmd_with_timeout(
     program: &str,
     args: &[&str],
     cwd: &Path,
     timeout_secs: u64,
+    sandbox_policy: Option<&crate::sandbox::SandboxPolicy>,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<(bool, String), String> {
-    let child = Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("无法启动 {program}: {e}"))?;
+) -> Result<(bool, String), CheckCmdError> {
+    let mut cmd = if let Some(policy) = sandbox_policy {
+        match crate::sandbox::build_sandboxed_program_command(program, args, cwd, policy) {
+            Ok(prepared) => prepared.command,
+            Err(attr) => return Err(CheckCmdError::Failed(attr.message)),
+        }
+    } else {
+        let mut c = Command::new(program);
+        c.args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        c
+    };
+
+    let child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CheckCmdError::MissingBinary(format!("未安装校验工具 {program}: {e}"))
+        } else {
+            CheckCmdError::Failed(format!("无法启动 {program}: {e}"))
+        }
+    })?;
 
     let pid = child.id().map(|id| id as i32);
     let kill_pg = |pid_opt: Option<i32>| {
@@ -2119,18 +2141,18 @@ async fn run_check_cmd_with_timeout(
     let output = tokio::select! {
         _ = cancel.cancelled() => {
             kill_pg(pid);
-            return Err("校验已取消".into());
+            return Err(CheckCmdError::Failed("校验已取消".into()));
         }
         res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()) => {
             match res {
                 Ok(Ok(o)) => o,
                 Ok(Err(e)) => {
                     kill_pg(pid);
-                    return Err(format!("等待 {program} 失败: {e}"));
+                    return Err(CheckCmdError::Failed(format!("等待 {program} 失败: {e}")));
                 }
                 Err(_) => {
                     kill_pg(pid);
-                    return Err(format!("{program} 校验超时（{timeout_secs}s）"));
+                    return Err(CheckCmdError::Failed(format!("{program} 校验超时（{timeout_secs}s）")));
                 }
             }
         }
@@ -2142,6 +2164,15 @@ async fn run_check_cmd_with_timeout(
         String::from_utf8_lossy(&output.stderr)
     );
     let trimmed = combined.trim();
+    // When running inside bwrap, a missing checker binary produces bwrap execvp ENOENT.
+    if !output.status.success()
+        && trimmed.contains("bwrap: execvp")
+        && (trimmed.contains("No such file or directory") || trimmed.contains("没有那个文件或目录"))
+    {
+        return Err(CheckCmdError::MissingBinary(format!(
+            "未安装校验工具 {program}"
+        )));
+    }
     // Preserve both head and tail so compiler errors at the end are NEVER clipped!
     let retained = head_tail_truncate(trimmed, 3000, DEFAULT_SPILL_MARKER);
     Ok((output.status.success(), retained))
@@ -2288,39 +2319,83 @@ impl Tool for WorkspaceVerifyTool {
         let mut checks: Vec<Value> = Vec::new();
         let mut all_ok = true;
 
+        let feat = &ctx.config.get().models.features;
+        let has_bwrap = crate::sandbox::probe_host_sandbox_capabilities()
+            .bwrap_path
+            .is_some();
+        let ro_sandbox = has_bwrap.then(|| {
+            crate::sandbox::SandboxPolicy::for_runtime_paths(
+                an0_config::ShellSandboxMode::ReadOnly,
+                &ctx.paths,
+                ctx.effective_workspace_dir(),
+                Vec::new(),
+                false,
+                feat.sandbox_allow_unsandboxed_fallback,
+            )
+        });
+        let ww_sandbox = has_bwrap.then(|| {
+            crate::sandbox::SandboxPolicy::for_runtime_paths(
+                an0_config::ShellSandboxMode::WorkspaceWrite,
+                &ctx.paths,
+                ctx.effective_workspace_dir(),
+                ctx.effective_allowed_workspace_roots(),
+                false,
+                feat.sandbox_allow_unsandboxed_fallback,
+            )
+        });
+        let mut any_tool_missing = false;
+        let mut any_real_check_passed = false;
+
         match ext.as_str() {
             "rs" => {
                 if let Some(cargo_toml) = find_nearest_ancestor_file(&parent_dir, "Cargo.toml", 6) {
                     let cargo_dir = cargo_toml.parent().unwrap_or(&parent_dir).to_path_buf();
                     let pkg_name = parse_cargo_package_name(&cargo_toml);
-                    let mut cmd_args: Vec<&str> = vec!["check", "--message-format=short"];
+                    let mut cmd_args: Vec<&str> = vec!["check", "--offline", "--message-format=short"];
                     let pkg_owned;
                     if let Some(pkg) = pkg_name {
                         pkg_owned = pkg;
                         cmd_args.push("-p");
                         cmd_args.push(&pkg_owned);
                     }
-                    match run_check_cmd_with_timeout("cargo", &cmd_args, &cargo_dir, 45, &ctx.cancel).await {
+                    match run_check_cmd_with_timeout(
+                        "cargo",
+                        &cmd_args,
+                        &cargo_dir,
+                        45,
+                        ww_sandbox.as_ref(),
+                        &ctx.cancel,
+                    )
+                    .await
+                    {
                         Ok((ok, out)) => {
                             if !ok {
                                 all_ok = false;
+                            } else {
+                                any_real_check_passed = true;
                             }
                             checks.push(json!({ "name": "cargo_check", "ok": ok, "output": out }));
                         }
-                        Err(err) => {
-                            checks.push(json!({ "name": "cargo_check", "ok": true, "skipped": err }));
+                        Err(CheckCmdError::MissingBinary(err)) => {
+                            any_tool_missing = true;
+                            checks.push(json!({ "name": "cargo_check", "ok": true, "status": "skipped_tool_missing", "skipped": err }));
+                        }
+                        Err(CheckCmdError::Failed(err)) => {
+                            all_ok = false;
+                            checks.push(json!({ "name": "cargo_check", "ok": false, "error": err }));
                         }
                     }
                 } else {
                     let p_str = real_path.to_string_lossy().into_owned();
-                    let tmp_meta = std::env::temp_dir()
-                        .join(format!("an0_rustc_{}.rmeta", Uuid::new_v4().simple()));
+                    let tmp_meta = parent_dir
+                        .join(format!(".an0_rustc_{}.rmeta", Uuid::new_v4().simple()));
                     let tmp_meta_str = tmp_meta.to_string_lossy().into_owned();
                     let res = run_check_cmd_with_timeout(
                         "rustc",
                         &["--crate-type", "lib", "--emit=metadata", "-o", &tmp_meta_str, &p_str],
                         &parent_dir,
                         25,
+                        ww_sandbox.as_ref(),
                         &ctx.cancel,
                     )
                     .await;
@@ -2329,11 +2404,18 @@ impl Tool for WorkspaceVerifyTool {
                         Ok((ok, out)) => {
                             if !ok {
                                 all_ok = false;
+                            } else {
+                                any_real_check_passed = true;
                             }
                             checks.push(json!({ "name": "rustc_check", "ok": ok, "output": out }));
                         }
-                        Err(err) => {
-                            checks.push(json!({ "name": "rustc_check", "ok": true, "skipped": err }));
+                        Err(CheckCmdError::MissingBinary(err)) => {
+                            any_tool_missing = true;
+                            checks.push(json!({ "name": "rustc_check", "ok": true, "status": "skipped_tool_missing", "skipped": err }));
+                        }
+                        Err(CheckCmdError::Failed(err)) => {
+                            all_ok = false;
+                            checks.push(json!({ "name": "rustc_check", "ok": false, "error": err }));
                         }
                     }
                 }
@@ -2350,6 +2432,7 @@ impl Tool for WorkspaceVerifyTool {
                     ],
                     &parent_dir,
                     10,
+                    ro_sandbox.as_ref(),
                     &ctx.cancel,
                 )
                 .await
@@ -2357,12 +2440,17 @@ impl Tool for WorkspaceVerifyTool {
                     parsed_ok = true;
                     if !ok {
                         all_ok = false;
+                    } else {
+                        any_real_check_passed = true;
                     }
                     checks.push(json!({ "name": "toml_parse", "ok": ok, "output": out }));
                 }
                 if !parsed_ok {
                     match validate_toml_basic(&content) {
-                        Ok(()) => checks.push(json!({ "name": "toml_basic", "ok": true })),
+                        Ok(()) => {
+                            any_real_check_passed = true;
+                            checks.push(json!({ "name": "toml_basic", "ok": true }));
+                        }
                         Err(e) => {
                             all_ok = false;
                             checks.push(json!({ "name": "toml_basic", "ok": false, "error": e }));
@@ -2379,6 +2467,7 @@ impl Tool for WorkspaceVerifyTool {
                         &["--console=plain", "compileDebugKotlin", "--offline"],
                         &gradle_dir,
                         45,
+                        ww_sandbox.as_ref(),
                         &ctx.cancel,
                     )
                     .await
@@ -2386,20 +2475,30 @@ impl Tool for WorkspaceVerifyTool {
                         Ok((ok, out)) => {
                             if !ok {
                                 all_ok = false;
+                            } else {
+                                any_real_check_passed = true;
                             }
                             checks.push(json!({ "name": "gradle_kotlin_check", "ok": ok, "output": out }));
                         }
-                        Err(err) => {
-                            checks.push(json!({ "name": "gradle_kotlin_check", "ok": true, "skipped": err }));
+                        Err(CheckCmdError::MissingBinary(err)) => {
+                            any_tool_missing = true;
+                            checks.push(json!({ "name": "gradle_kotlin_check", "ok": true, "status": "skipped_tool_missing", "skipped": err }));
+                        }
+                        Err(CheckCmdError::Failed(err)) => {
+                            all_ok = false;
+                            checks.push(json!({ "name": "gradle_kotlin_check", "ok": false, "error": err }));
                         }
                     }
                 } else {
                     match fs::read_to_string(&real_path) {
-                        Ok(_) => checks.push(json!({
-                            "name": "kotlin_utf8_read",
-                            "ok": true,
-                            "skipped": "未检测到 gradlew，已执行 UTF-8 可读性校验"
-                        })),
+                        Ok(_) => {
+                            any_real_check_passed = true;
+                            checks.push(json!({
+                                "name": "kotlin_utf8_read",
+                                "ok": true,
+                                "skipped": "未检测到 gradlew，已执行 UTF-8 可读性校验"
+                            }));
+                        }
                         Err(e) => {
                             all_ok = false;
                             checks.push(json!({ "name": "kotlin_utf8_read", "ok": false, "error": e.to_string() }));
@@ -2414,6 +2513,7 @@ impl Tool for WorkspaceVerifyTool {
                     &["--noEmit", "--allowJs", &p_str],
                     &parent_dir,
                     25,
+                    ro_sandbox.as_ref(),
                     &ctx.cancel,
                 )
                 .await
@@ -2421,18 +2521,28 @@ impl Tool for WorkspaceVerifyTool {
                     Ok((ok, out)) => {
                         if !ok {
                             all_ok = false;
+                        } else {
+                            any_real_check_passed = true;
                         }
                         checks.push(json!({ "name": "tsc_check", "ok": ok, "output": out }));
                     }
-                    Err(err) => {
-                        checks.push(json!({ "name": "tsc_check", "ok": true, "skipped": err }));
+                    Err(CheckCmdError::MissingBinary(err)) => {
+                        any_tool_missing = true;
+                        checks.push(json!({ "name": "tsc_check", "ok": true, "status": "skipped_tool_missing", "skipped": err }));
+                    }
+                    Err(CheckCmdError::Failed(err)) => {
+                        all_ok = false;
+                        checks.push(json!({ "name": "tsc_check", "ok": false, "error": err }));
                     }
                 }
             }
             "json" => {
                 let content = fs::read_to_string(&real_path).unwrap_or_default();
                 match serde_json::from_str::<Value>(&content) {
-                    Ok(_) => checks.push(json!({ "name": "json_parse", "ok": true })),
+                    Ok(_) => {
+                        any_real_check_passed = true;
+                        checks.push(json!({ "name": "json_parse", "ok": true }));
+                    }
                     Err(e) => {
                         all_ok = false;
                         checks.push(json!({ "name": "json_parse", "ok": false, "error": e.to_string() }));
@@ -2442,7 +2552,10 @@ impl Tool for WorkspaceVerifyTool {
             "yaml" | "yml" => {
                 let content = fs::read_to_string(&real_path).unwrap_or_default();
                 match serde_yaml_ng::from_str::<Value>(&content) {
-                    Ok(_) => checks.push(json!({ "name": "yaml_parse", "ok": true })),
+                    Ok(_) => {
+                        any_real_check_passed = true;
+                        checks.push(json!({ "name": "yaml_parse", "ok": true }));
+                    }
                     Err(e) => {
                         all_ok = false;
                         checks.push(json!({ "name": "yaml_parse", "ok": false, "error": e.to_string() }));
@@ -2451,50 +2564,101 @@ impl Tool for WorkspaceVerifyTool {
             }
             "js" | "mjs" | "cjs" => {
                 let p_str = real_path.to_string_lossy().into_owned();
-                match run_check_cmd_with_timeout("node", &["--check", &p_str], &parent_dir, 15, &ctx.cancel).await {
+                match run_check_cmd_with_timeout(
+                    "node",
+                    &["--check", &p_str],
+                    &parent_dir,
+                    15,
+                    ro_sandbox.as_ref(),
+                    &ctx.cancel,
+                )
+                .await
+                {
                     Ok((ok, out)) => {
                         if !ok {
                             all_ok = false;
+                        } else {
+                            any_real_check_passed = true;
                         }
                         checks.push(json!({ "name": "node_check", "ok": ok, "output": out }));
                     }
-                    Err(err) => {
-                        checks.push(json!({ "name": "node_check", "ok": true, "skipped": err }));
+                    Err(CheckCmdError::MissingBinary(err)) => {
+                        any_tool_missing = true;
+                        checks.push(json!({ "name": "node_check", "ok": true, "status": "skipped_tool_missing", "skipped": err }));
+                    }
+                    Err(CheckCmdError::Failed(err)) => {
+                        all_ok = false;
+                        checks.push(json!({ "name": "node_check", "ok": false, "error": err }));
                     }
                 }
             }
             "py" => {
                 let p_str = real_path.to_string_lossy().into_owned();
-                match run_check_cmd_with_timeout("python3", &["-m", "py_compile", &p_str], &parent_dir, 15, &ctx.cancel).await {
+                match run_check_cmd_with_timeout(
+                    "python3",
+                    &["-m", "py_compile", &p_str],
+                    &parent_dir,
+                    15,
+                    ww_sandbox.as_ref(),
+                    &ctx.cancel,
+                )
+                .await
+                {
                     Ok((ok, out)) => {
                         if !ok {
                             all_ok = false;
+                        } else {
+                            any_real_check_passed = true;
                         }
                         checks.push(json!({ "name": "py_compile", "ok": ok, "output": out }));
                     }
-                    Err(err) => {
-                        checks.push(json!({ "name": "py_compile", "ok": true, "skipped": err }));
+                    Err(CheckCmdError::MissingBinary(err)) => {
+                        any_tool_missing = true;
+                        checks.push(json!({ "name": "py_compile", "ok": true, "status": "skipped_tool_missing", "skipped": err }));
+                    }
+                    Err(CheckCmdError::Failed(err)) => {
+                        all_ok = false;
+                        checks.push(json!({ "name": "py_compile", "ok": false, "error": err }));
                     }
                 }
             }
             "sh" | "bash" => {
                 let p_str = real_path.to_string_lossy().into_owned();
-                match run_check_cmd_with_timeout("bash", &["-n", &p_str], &parent_dir, 15, &ctx.cancel).await {
+                match run_check_cmd_with_timeout(
+                    "bash",
+                    &["-n", &p_str],
+                    &parent_dir,
+                    15,
+                    ro_sandbox.as_ref(),
+                    &ctx.cancel,
+                )
+                .await
+                {
                     Ok((ok, out)) => {
                         if !ok {
                             all_ok = false;
+                        } else {
+                            any_real_check_passed = true;
                         }
                         checks.push(json!({ "name": "bash_syntax", "ok": ok, "output": out }));
                     }
-                    Err(err) => {
-                        checks.push(json!({ "name": "bash_syntax", "ok": true, "skipped": err }));
+                    Err(CheckCmdError::MissingBinary(err)) => {
+                        any_tool_missing = true;
+                        checks.push(json!({ "name": "bash_syntax", "ok": true, "status": "skipped_tool_missing", "skipped": err }));
+                    }
+                    Err(CheckCmdError::Failed(err)) => {
+                        all_ok = false;
+                        checks.push(json!({ "name": "bash_syntax", "ok": false, "error": err }));
                     }
                 }
             }
             _ => {
                 // Plain UTF-8 readability verification
                 match fs::read_to_string(&real_path) {
-                    Ok(_) => checks.push(json!({ "name": "utf8_read", "ok": true })),
+                    Ok(_) => {
+                        any_real_check_passed = true;
+                        checks.push(json!({ "name": "utf8_read", "ok": true }));
+                    }
                     Err(e) => {
                         all_ok = false;
                         checks.push(json!({ "name": "utf8_read", "ok": false, "error": e.to_string() }));
@@ -2504,13 +2668,27 @@ impl Tool for WorkspaceVerifyTool {
         }
 
         if include_git_diff
-            && let Ok((true, out)) =
-                run_check_cmd_with_timeout("git", &["rev-parse", "--is-inside-work-tree"], &parent_dir, 10, &ctx.cancel).await
+            && let Ok((true, out)) = run_check_cmd_with_timeout(
+                "git",
+                &["rev-parse", "--is-inside-work-tree"],
+                &parent_dir,
+                10,
+                ro_sandbox.as_ref(),
+                &ctx.cancel,
+            )
+            .await
             && out.trim() == "true"
         {
             let p_str = real_path.to_string_lossy().into_owned();
-            if let Ok((ok, diff_out)) =
-                run_check_cmd_with_timeout("git", &["diff", "--check", "--", &p_str], &parent_dir, 10, &ctx.cancel).await
+            if let Ok((ok, diff_out)) = run_check_cmd_with_timeout(
+                "git",
+                &["diff", "--check", "--", &p_str],
+                &parent_dir,
+                10,
+                ro_sandbox.as_ref(),
+                &ctx.cancel,
+            )
+            .await
             {
                 if !ok {
                     all_ok = false;
@@ -2519,20 +2697,23 @@ impl Tool for WorkspaceVerifyTool {
             }
         }
 
+        let verified = all_ok && (any_real_check_passed || !any_tool_missing);
         Ok(ToolRawResult::Json(json!({
             "ok": all_ok,
-            "verified": all_ok,
+            "verified": verified,
             "recoverable": !all_ok,
             "path": real_path.to_string_lossy(),
             "checks": checks,
-            "summary": if all_ok {
-                format!("静态校验通过：{}", real_path.display())
-            } else {
+            "summary": if !all_ok {
                 format!("静态校验未通过：{}", real_path.display())
+            } else if !verified {
+                format!("目标语言校验工具未安装，未能完成静态校验：{}", real_path.display())
+            } else {
+                format!("静态校验通过：{}", real_path.display())
             },
             "facts": {
                 "path": real_path.to_string_lossy(),
-                "verified": all_ok,
+                "verified": verified,
                 "checkCount": checks.len()
             }
         })))

@@ -583,6 +583,7 @@ pub async fn handle_chat_send(
         draw_model_group: resolved_draw_group,
         approval_mode: effective_approval_mode,
         stream: stream.unwrap_or(false),
+        started_at_ms: Utc::now().timestamp_millis(),
         tracer: Mutex::new(ProcessTracer::new()),
         timeout_timer: Mutex::new(PausableTimer::new(timeout_secs.saturating_mul(1000))),
         timeout_notify: Arc::new(Notify::new()),
@@ -2350,6 +2351,7 @@ async fn execute_normal_chat(
                 None
             },
             deliverables: an0_tools::DeliverablesTracker::new(),
+            active_worktree: an0_tools::ActiveWorktreeState::new(),
             mobile_images: mobile_ref_images,
             extra_inline_images: inline_images.clone(),
             model_group: task.model_group,
@@ -2376,47 +2378,62 @@ async fn execute_normal_chat(
             None
         };
 
-        let native_res = {
-            let _guard = PendingSubmissionGuard::enter(server);
-            server
-                .native_agent_engine
-                .run(NativeAgentRunInput {
-                    initial_turns: initial_turns.clone(),
-                    user_prompt: prompt_text.to_string(),
-                    has_images: !inline_images.is_empty(),
-                    allow_draw: task.allow_draw,
-                    model_group: task.model_group,
-                    max_tokens: cfg.max_tokens,
-                    approval_mode: ApprovalMode::parse(&task.approval_mode),
-                    interactive_approval: is_admin,
-                    tool_context: tool_ctx,
-                    approver: is_admin.then(|| {
-                        Arc::new(MobileApprovalRequester {
-                            server: Arc::clone(server),
-                            task: Arc::clone(task),
-                        }) as Arc<dyn ApprovalRequester>
-                    }),
-                    progress: Some(Arc::new(MobileProgressSink {
+        // Redline #5: Do NOT wrap the entire NativeAgentEngine loop in `PendingSubmissionGuard`;
+        // `TrackedLlmBackend` already holds a submission slot strictly during real upstream LLM calls
+        // (never across 180s interactive admin approval waits or local tool execution).
+        let native_res = server
+            .native_agent_engine
+            .run(NativeAgentRunInput {
+                initial_turns: initial_turns.clone(),
+                user_prompt: prompt_text.to_string(),
+                has_images: !inline_images.is_empty(),
+                allow_draw: task.allow_draw,
+                model_group: task.model_group,
+                max_tokens: cfg.max_tokens,
+                approval_mode: ApprovalMode::parse(&task.approval_mode),
+                interactive_approval: is_admin,
+                tool_context: tool_ctx,
+                approver: is_admin.then(|| {
+                    Arc::new(MobileApprovalRequester {
                         server: Arc::clone(server),
                         task: Arc::clone(task),
-                    })),
-                    timeout_budget: Some(Arc::new(MobileTimeoutBudget {
-                        task: Arc::clone(task),
-                    })),
-                    stream_delta,
-                    policy_override: None,
-                    context_budget_hook: None,
-                    stage: "mobile_chat_native".into(),
-                    suppress_error_details: true,
-                })
-                .await
-        };
+                    }) as Arc<dyn ApprovalRequester>
+                }),
+                progress: Some(Arc::new(MobileProgressSink {
+                    server: Arc::clone(server),
+                    task: Arc::clone(task),
+                })),
+                timeout_budget: Some(Arc::new(MobileTimeoutBudget {
+                    task: Arc::clone(task),
+                })),
+                stream_delta,
+                policy_override: None,
+                context_budget_hook: None,
+                stage: "mobile_chat_native".into(),
+                suppress_error_details: true,
+            })
+            .await;
         if task.cancel.is_cancelled() {
             return;
         }
         let native_out = match native_res {
             Ok(out) if !out.final_text.trim().is_empty() => out,
             Err(LlmError::Cancelled) => return,
+            Err(LlmError::ContextLengthExceeded(_)) => {
+                warn!(trace_id = %task.trace_id, "native agent engine exhausted context overflow retries");
+                server.send_for_task(
+                    task,
+                    &ServerFrame::ChatError {
+                        code: ErrorCode::GenerationFailed,
+                        request_id: Some(task.request_id.clone()),
+                        message: Some(
+                            "当前对话上下文过长，自动压缩后仍超出模型窗口上限，请精简问题或稍后重试"
+                                .into(),
+                        ),
+                    },
+                );
+                return;
+            }
             Err(err) => {
                 warn!(trace_id = %task.trace_id, error = %err, "native agent engine failed");
                 server.send_for_task(
@@ -2553,6 +2570,7 @@ async fn execute_normal_chat(
                     None
                 },
                 deliverables: an0_tools::DeliverablesTracker::new(),
+                active_worktree: an0_tools::ActiveWorktreeState::new(),
                 mobile_images: mobile_ref_images,
                 extra_inline_images: inline_images.clone(),
                 model_group: task.model_group,

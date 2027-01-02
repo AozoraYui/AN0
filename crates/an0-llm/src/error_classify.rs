@@ -13,8 +13,21 @@ pub struct ClassifiedError {
     pub retryable: bool,
     pub is_timeout: bool,
     pub quota_exhausted: bool,
+    pub is_context_overflow: bool,
     pub scope: ErrorScope,
     pub status: Option<u16>,
+}
+
+static CONTEXT_OVERFLOW_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)context_length_exceeded|maximum\s+context\s+length|context\s+window\s+(?:exceeded|limit)|too\s+many\s+tokens|prompt\s+is\s+too\s+long|exceeds?\s+the\s+maximum\s+(?:number\s+of\s+)?tokens|input\s+is\s+too\s+long|token\s+limit\s+exceeded|上下文(?:长度|窗口)?超限|超出最大(?:上下文|令牌|token)",
+    )
+    .unwrap_or_else(|e| unreachable!("valid regex: {e}"))
+});
+
+/// Detect whether an upstream provider error text indicates context length / token window overflow.
+pub fn is_context_length_exceeded_message(message: &str) -> bool {
+    CONTEXT_OVERFLOW_RE.is_match(message)
 }
 
 static HTTP_STATUS_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -78,17 +91,29 @@ pub fn classify_request_error(message: &str, explicit_status: Option<u16>) -> Cl
             .and_then(|c| c[1].parse::<u16>().ok())
     });
 
+    // 0. Context window / token length overflow -> caller must prune/compact (do NOT cool down model!)
+    if is_context_length_exceeded_message(message) {
+        return ClassifiedError {
+            retryable: false,
+            is_timeout: false,
+            quota_exhausted: false,
+            is_context_overflow: true,
+            scope: ErrorScope::Model,
+            status,
+        };
+    }
+
     // 1. Billing / Auth -> Provider
     if matches!(status, Some(401..=403)) || BILLING_RE.is_match(message) {
-        return ClassifiedError { retryable: false, is_timeout: false, quota_exhausted: false, scope: ErrorScope::Provider, status };
+        return ClassifiedError { retryable: false, is_timeout: false, quota_exhausted: false, is_context_overflow: false, scope: ErrorScope::Provider, status };
     }
     // 2. Model Unavailable -> Model
     if status == Some(404) || MODEL_UNAVAIL_RE.is_match(message) {
-        return ClassifiedError { retryable: false, is_timeout: false, quota_exhausted: false, scope: ErrorScope::Model, status };
+        return ClassifiedError { retryable: false, is_timeout: false, quota_exhausted: false, is_context_overflow: false, scope: ErrorScope::Model, status };
     }
     // 3. Content / Parameter -> Model
     if status == Some(400) || PARAM_RE.is_match(message) {
-        return ClassifiedError { retryable: false, is_timeout: false, quota_exhausted: false, scope: ErrorScope::Model, status };
+        return ClassifiedError { retryable: false, is_timeout: false, quota_exhausted: false, is_context_overflow: false, scope: ErrorScope::Model, status };
     }
     // 4. Single-Model Capacity / Overload / Daily Quota -> Model (stays on aggregator's next model!)
     if MODEL_CAPACITY_RE.is_match(message)
@@ -98,17 +123,18 @@ pub fn classify_request_error(message: &str, explicit_status: Option<u16>) -> Cl
             retryable: true,
             is_timeout: false,
             quota_exhausted: MODEL_QUOTA_EXHAUSTED_RE.is_match(message),
+            is_context_overflow: false,
             scope: ErrorScope::Model,
             status,
         };
     }
     // 5. Empty Response -> Provider
     if EMPTY_RE.is_match(message) {
-        return ClassifiedError { retryable: true, is_timeout: false, quota_exhausted: false, scope: ErrorScope::Provider, status };
+        return ClassifiedError { retryable: true, is_timeout: false, quota_exhausted: false, is_context_overflow: false, scope: ErrorScope::Provider, status };
     }
     // 6. Timeout -> Provider
     if matches!(status, Some(408 | 504)) || TIMEOUT_RE.is_match(message) {
-        return ClassifiedError { retryable: true, is_timeout: true, quota_exhausted: false, scope: ErrorScope::Provider, status };
+        return ClassifiedError { retryable: true, is_timeout: true, quota_exhausted: false, is_context_overflow: false, scope: ErrorScope::Provider, status };
     }
     // 7. Transient / Default
     let is_transient = matches!(status, Some(409 | 425 | 429))
@@ -118,6 +144,7 @@ pub fn classify_request_error(message: &str, explicit_status: Option<u16>) -> Cl
         retryable: true,
         is_timeout: false,
         quota_exhausted: false,
+        is_context_overflow: false,
         scope: if is_transient { ErrorScope::Provider } else { ErrorScope::Model },
         status,
     }

@@ -9,10 +9,13 @@ pub const MAX_MOBILE_WS_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_MOBILE_IMAGE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// Max decoded bytes per uploaded workspace file chunk (4 MiB).
 pub const MAX_MOBILE_WORKSPACE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-/// Max size of a single file uploaded/downloaded via mobile workspace I/O (64 MiB).
-pub const MAX_MOBILE_WORKSPACE_FILE_BYTES: u64 = 64 * 1024 * 1024;
-/// Raw chunk size for streaming workspace file downloads (64 KiB).
-pub const MOBILE_WORKSPACE_DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
+/// Workspace file upload/download has no fixed per-file cap (`0` = unlimited, bounded only by host
+/// free disk watermark `MOBILE_WORKSPACE_MIN_FREE_DISK_BYTES`).
+pub const MAX_MOBILE_WORKSPACE_FILE_BYTES: u64 = 0;
+/// Minimum free disk space reserved on the target volume during mobile workspace uploads (512 MiB).
+pub const MOBILE_WORKSPACE_MIN_FREE_DISK_BYTES: u64 = 512 * 1024 * 1024;
+/// Raw chunk size for streaming workspace file downloads (256 KiB).
+pub const MOBILE_WORKSPACE_DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024;
 /// Inactivity TTL for chunked workspace file uploads (5 min).
 pub const MOBILE_WORKSPACE_UPLOAD_TTL_MS: u64 = 5 * 60 * 1000;
 /// Max characters allowed in a cross-device synced draft payload.

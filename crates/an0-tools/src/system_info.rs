@@ -93,6 +93,29 @@ pub fn collect_host_resource_snapshot() -> HostResourceSnapshot {
     snap
 }
 
+/// Returns available disk space (bytes) on the filesystem mounted at or above `path`.
+pub fn available_disk_bytes_for_path(path: &std::path::Path) -> Option<u64> {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            break;
+        }
+    }
+    let canon = std::fs::canonicalize(&probe).unwrap_or(probe);
+    let disks = Disks::new_with_refreshed_list().ok()?;
+    let mut best_match: Option<(usize, u64)> = None;
+    for d in &disks {
+        let mp = d.mount_point();
+        if canon.starts_with(mp) {
+            let len = mp.as_os_str().len();
+            if best_match.is_none_or(|(best_len, _)| len > best_len) {
+                best_match = Some((len, d.available_space()));
+            }
+        }
+    }
+    best_match.map(|(_, avail)| avail)
+}
+
 pub fn collect_native_system_info() -> Value {
     let sys = System::new_all().ok();
     let hostname = System::host_name().unwrap_or_else(|_| "unknown".into());

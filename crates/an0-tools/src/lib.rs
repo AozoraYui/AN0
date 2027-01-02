@@ -66,8 +66,8 @@ pub use mcp::{
 };
 pub use sandbox::{
     HostSandboxCapabilities, PreparedSandboxedCommand, SandboxBackend, SandboxFailureAttribution,
-    SandboxFailureKind, SandboxPolicy, build_sandboxed_bash_command, classify_sandbox_failure,
-    probe_host_sandbox_capabilities,
+    SandboxFailureKind, SandboxPolicy, build_sandboxed_bash_command,
+    build_sandboxed_program_command, classify_sandbox_failure, probe_host_sandbox_capabilities,
 };
 pub use shell::{
     ShellExecTool, ShellSessionTool, detect_shell_session_connection_state,
@@ -91,8 +91,8 @@ pub use spill::{
 };
 pub use system_events::SystemEventsQueryTool;
 pub use system_info::{
-    HostResourceSnapshot, SystemInfoTool, collect_host_resource_snapshot,
-    collect_native_system_info,
+    HostResourceSnapshot, SystemInfoTool, available_disk_bytes_for_path,
+    collect_host_resource_snapshot, collect_native_system_info,
 };
 pub use todo::{TodoItem, TodoState, TodoStatus, TodoWriteTool};
 pub use workspace::{
@@ -100,6 +100,6 @@ pub use workspace::{
     WorkspaceSurveyTool, WorkspaceVerifyTool, WorkspaceWriteTool,
 };
 pub use worktree::{
-    EnterWorktreeTool, ExitWorktreeTool, WorktreeHandle, create_isolated_worktree,
-    remove_isolated_worktree,
+    ActiveWorktreeState, EnterWorktreeTool, ExitWorktreeTool, WorktreeHandle,
+    create_isolated_worktree, remove_isolated_worktree,
 };

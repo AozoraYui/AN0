@@ -6,7 +6,7 @@
 ## 定位与架构
 
 - **算力与状态中心（`an0-server`）**：单二进制统一承载账号与会话、跨平台身份映射、SQLite 持久化记忆（`an0.db` / `account.db` / `vectors.db` / `events.db`）、FTS5 + 向量混合检索、多模型组容灾、Native ReAct Agent 引擎与 48 个注册工具（28 核心工具 + 20 渠道工具）。
-- **原生移动端终端（[AN0-APP](https://github.com/AozoraYui/AN0-APP)）**：Android 客户端作为首要交互入口，通过 Mobile WebSocket v3/v4 协议直连，支持实时流式回复、处理流程可视化、`TaskHub` 多终端任务订阅、跨设备管理员审批、输入草稿同步、受限工作区 64 MiB 分块文件 I/O 与渐进式结构化交互协商。
+- **原生移动端终端（[AN0-APP](https://github.com/AozoraYui/AN0-APP)）**：Android 客户端作为首要交互入口，通过 Mobile WebSocket v3/v4 协议直连，支持实时流式回复、处理流程可视化、`TaskHub` 多终端任务订阅、跨设备管理员审批、输入草稿同步、受限工作区无固定体积上限流式分块文件 I/O 与渐进式结构化交互协商。
 - **即插即用渠道网关（`ChannelPlugin` Gateway）**：通过 `0o600` Unix Domain Socket / 回环 WS JSON-RPC 2.0 接入外部聊天平台，内置 `an0-plugin-napcat`（OneBot 11 正/反向 WS + 20 个 QQ 专属工具）与 `an0-plugin-qq-official`（QQ 官方 Bot WS/Webhook + OpenAPI v2），支持同进程挂载或独立守护进程运行，与移动端完全故障隔离。
 
 ## 核心能力
@@ -146,6 +146,7 @@ NODE_BINARY=/path/to/AN0/target/debug/an0-test-fixture \
 
 ## 文档索引
 
+- [Agent V3 现状审计与分阶段演进规划（当前权威蓝图）](docs/AGENT_V3_PLAN.md)
 - [Agent V2 架构设计与分阶段落地规划](docs/AGENT_V2_PLAN.md)
 - [长期演进路线图](docs/ROADMAP.md)
 - [移动客户端与服务端部署指南](docs/mobile-deployment.md)

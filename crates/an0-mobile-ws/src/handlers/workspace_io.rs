@@ -5,11 +5,14 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use an0_protocol::{
-    ClientFrame, ErrorCode, MAX_MOBILE_WORKSPACE_CHUNK_BYTES, MAX_MOBILE_WORKSPACE_FILE_BYTES,
-    MOBILE_CHUNK_YIELD_BYTES, MOBILE_WORKSPACE_DOWNLOAD_CHUNK_BYTES,
+    ClientFrame, ErrorCode, MAX_MOBILE_WORKSPACE_CHUNK_BYTES, MOBILE_CHUNK_YIELD_BYTES,
+    MOBILE_WORKSPACE_DOWNLOAD_CHUNK_BYTES, MOBILE_WORKSPACE_MIN_FREE_DISK_BYTES,
     MOBILE_WORKSPACE_UPLOAD_TTL_MS, ServerFrame, WorkspaceFileEntry, compute_owner_key,
 };
-use an0_tools::{PathCheckOptions, check_path_allowed, check_path_allowed_for_write};
+use an0_tools::{
+    PathCheckOptions, available_disk_bytes_for_path, check_path_allowed,
+    check_path_allowed_for_write,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use sha2::{Digest, Sha256};
@@ -19,7 +22,6 @@ use uuid::Uuid;
 use crate::handlers::upload::decode_canonical_base64;
 use crate::state::{ConnSession, ConnState, ServerInner, WorkspaceFileUploadSession};
 
-const MAX_GLOBAL_WORKSPACE_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_LIST_ENTRIES: usize = 500;
 const MAX_CHAT_WORKSPACE_FILES: usize = 16;
 
@@ -139,9 +141,6 @@ pub fn resolve_authorized_chat_workspace_files(
         let meta = fs::symlink_metadata(&candidate).map_err(|_| ErrorCode::WorkspaceFileNotFound)?;
         if !meta.file_type().is_file() || meta.file_type().is_symlink() {
             return Err(ErrorCode::InvalidWorkspacePath);
-        }
-        if meta.len() > MAX_MOBILE_WORKSPACE_FILE_BYTES {
-            return Err(ErrorCode::WorkspaceFileTooLarge);
         }
         let check = check_path_allowed(&candidate, paths_cfg, &strict_path_opts());
         if !check.allowed {
@@ -291,17 +290,13 @@ async fn handle_upload_start(
         server.send_error(&conn.handle, false, Some(rid), ErrorCode::RateLimited, None);
         return;
     }
-    if size_bytes == 0 || size_bytes > MAX_MOBILE_WORKSPACE_FILE_BYTES {
+    if size_bytes == 0 {
         server.send_error(
             &conn.handle,
             false,
             Some(rid),
-            if size_bytes == 0 {
-                ErrorCode::InvalidFieldValue
-            } else {
-                ErrorCode::WorkspaceFileTooLarge
-            },
-            Some("文件大小须在 1 字节至 64 MiB 之间"),
+            ErrorCode::InvalidFieldValue,
+            Some("不能上传空文件（文件大小须大于 0 字节）"),
         );
         return;
     }
@@ -370,15 +365,24 @@ async fn handle_upload_start(
         }
     }
 
-    // Reserve per-account & global upload byte capacity
+    // Reserve in-flight upload byte counter and guard against filling host disk below watermark
+    // (no fixed per-file or global size cap).
+    let avail_disk = {
+        let sb_disk = sandbox_root.clone();
+        tokio::task::spawn_blocking(move || available_disk_bytes_for_path(&sb_disk))
+            .await
+            .ok()
+            .flatten()
+    };
     {
         let mut res = server
             .reserved_workspace_upload_bytes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let acct_res = res.1.get(&session.account.id).copied().unwrap_or(0);
-        if acct_res.saturating_add(size_bytes) > MAX_MOBILE_WORKSPACE_FILE_BYTES
-            || res.0.saturating_add(size_bytes) > MAX_GLOBAL_WORKSPACE_UPLOAD_BYTES
+        let projected_total = res.0.saturating_add(size_bytes);
+        if let Some(avail) = avail_disk
+            && projected_total.saturating_add(MOBILE_WORKSPACE_MIN_FREE_DISK_BYTES) > avail
         {
             let _ = fs::remove_file(&temp_path);
             server.send_error(
@@ -386,11 +390,11 @@ async fn handle_upload_start(
                 false,
                 Some(rid),
                 ErrorCode::WorkspaceFileCapacity,
-                Some("服务端文件上传缓冲额度已满，请稍后重试"),
+                Some("宿主机目标磁盘剩余空间不足（需至少保留 512 MiB 安全水位），无法上传该文件"),
             );
             return;
         }
-        res.0 = res.0.saturating_add(size_bytes);
+        res.0 = projected_total;
         res.1
             .insert(session.account.id.clone(), acct_res.saturating_add(size_bytes));
     }
@@ -804,9 +808,6 @@ async fn handle_file_download(
         if !meta.file_type().is_file() || meta.file_type().is_symlink() {
             return Err(ErrorCode::InvalidWorkspacePath);
         }
-        if meta.len() > MAX_MOBILE_WORKSPACE_FILE_BYTES {
-            return Err(ErrorCode::WorkspaceFileTooLarge);
-        }
         let check = check_path_allowed(&tgt_c, &paths_cfg, &strict_path_opts());
         if !check.allowed {
             return Err(ErrorCode::InvalidWorkspacePath);
@@ -959,9 +960,10 @@ async fn handle_file_delete(
         );
         return;
     };
-    let (sb_root, sb_rel) = account_mobile_io_root(server, &session.account.id);
+    let (sb_root, _) = account_mobile_io_root(server, &session.account.id);
     let target = sb_root.join(&rel);
-    let workspace_rel = format!("{sb_rel}/{}", format_rel_posix(&rel));
+    // Return the same sandbox-relative path format as `workspace.file.list` so clients match & clean attachments cleanly.
+    let rel_posix = format_rel_posix(&rel);
     let paths_cfg = server.config_store.paths().clone();
 
     let res = tokio::task::spawn_blocking(move || -> Result<(), ErrorCode> {
@@ -987,7 +989,7 @@ async fn handle_file_delete(
         Ok(Ok(())) => {
             conn.handle.send_frame(&ServerFrame::WorkspaceFileDeleted {
                 request_id: rid.to_string(),
-                path: workspace_rel,
+                path: rel_posix,
             });
         }
         Ok(Err(code)) => {

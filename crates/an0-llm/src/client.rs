@@ -1254,16 +1254,49 @@ struct SseToolCallSlot {
     provider_extra: Option<Value>,
 }
 
+fn merge_json_value(dst: &mut Value, src: &Value) {
+    match (dst, src) {
+        (Value::Object(dst_map), Value::Object(src_map)) => {
+            for (k, v) in src_map {
+                if let Some(existing) = dst_map.get_mut(k) {
+                    merge_json_value(existing, v);
+                } else {
+                    dst_map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        (dst_slot, src_val) => {
+            *dst_slot = src_val.clone();
+        }
+    }
+}
+
 impl SseToolCallAssembler {
     fn push_delta_array(&mut self, arr: &[Value]) {
         for item in arr {
             let Some(obj) = item.as_object() else {
                 continue;
             };
+            let has_id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let has_name = obj
+                .get("function")
+                .and_then(Value::as_object)
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
             let idx = if let Some(i) = obj.get("index").and_then(Value::as_u64) {
                 let u = i as usize;
                 self.next_fallback_idx = self.next_fallback_idx.max(u + 1);
                 u
+            } else if !has_id
+                && !has_name
+                && let Some(&last_idx) = self.entries.keys().next_back()
+            {
+                // Continuation chunk without `index` (arguments/extra_content only): attach to last slot.
+                last_idx
             } else {
                 let u = self.next_fallback_idx;
                 self.next_fallback_idx += 1;
@@ -1276,7 +1309,11 @@ impl SseToolCallAssembler {
                 slot.id = id.to_string();
             }
             if let Some(extra) = obj.get("extra_content").filter(|v| !v.is_null()) {
-                slot.provider_extra = Some(extra.clone());
+                if let Some(existing) = slot.provider_extra.as_mut() {
+                    merge_json_value(existing, extra);
+                } else {
+                    slot.provider_extra = Some(extra.clone());
+                }
             }
             if let Some(func) = obj.get("function").and_then(Value::as_object) {
                 if let Some(name) = func.get("name").and_then(Value::as_str)
@@ -2089,6 +2126,26 @@ impl LlmBackend for AiClient {
                 Err(AttemptError::Failed { message, status }) => {
                     let elapsed = started.elapsed().as_millis() as u64;
                     let classified = classify_request_error(&message, status);
+                    if classified.is_context_overflow {
+                        // Context window overflow is a prompt-size condition, not a broken model/provider.
+                        // Return structured `LlmError::ContextLengthExceeded` immediately (even when
+                        // `suppress_error_details` is enabled) so `NativeAgentEngine` can prune/compact
+                        // and transparently retry without cooling down the healthy model pool.
+                        let safe_err = sanitize_log_text(&message);
+                        warn!(
+                            "• 上下文超限 [{}] | {}/{} ({:.2}s): {}",
+                            opts.stage,
+                            cand.provider.name,
+                            cand.model.model_id,
+                            elapsed as f64 / 1000.0,
+                            safe_err,
+                        );
+                        return Err(LlmError::ContextLengthExceeded(if opts.suppress_error_details {
+                            "当前会话上下文超出模型窗口上限".to_string()
+                        } else {
+                            safe_err
+                        }));
+                    }
                     let cooled_secs = {
                         let mut cd = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
                         cd.record_failure(

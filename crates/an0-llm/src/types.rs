@@ -403,6 +403,8 @@ pub enum LlmError {
     GifOutputUnsupported(String),
     #[error("no_available_models: {0}")]
     NoAvailableModels(String),
+    #[error("context_length_exceeded: {0}")]
+    ContextLengthExceeded(String),
     #[error("{0}")]
     RequestFailed(String),
 }

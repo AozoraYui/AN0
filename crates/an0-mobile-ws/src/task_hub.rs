@@ -258,6 +258,7 @@ impl TaskHub {
                 model_group: task.model_group.as_str().to_string(),
                 draw_only: task.draw_only,
                 detached: task.detached.load(std::sync::atomic::Ordering::Acquire),
+                started_at: task.started_at_ms,
                 step_count: steps.len(),
                 steps,
                 pending_approvals: approvals_by_req

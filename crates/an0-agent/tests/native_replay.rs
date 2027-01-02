@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -294,7 +295,7 @@ struct FixedBudget {
 
 impl TimeoutBudgetReader for FixedBudget {
     fn total_budget_ms(&self) -> u64 {
-        300_000
+        600_000
     }
     fn remaining_ms(&self) -> Option<u64> {
         Some(self.remaining)
@@ -407,6 +408,7 @@ async fn run_fixture(path: &Path) {
         job_registry: Arc::new(an0_tools::JobRegistry::default()),
         sandbox_mode_override: None,
         deliverables: an0_tools::DeliverablesTracker::new(),
+        active_worktree: an0_tools::ActiveWorktreeState::new(),
         mobile_images: Vec::new(),
         extra_inline_images: Vec::new(),
         model_group: ModelGroup::Flash,
@@ -789,6 +791,7 @@ enable_shell_exec: true
         job_registry: Arc::new(an0_tools::JobRegistry::default()),
         sandbox_mode_override: None,
         deliverables: an0_tools::DeliverablesTracker::new(),
+        active_worktree: an0_tools::ActiveWorktreeState::new(),
         mobile_images: Vec::new(),
         extra_inline_images: Vec::new(),
         model_group: ModelGroup::Pro,
@@ -837,4 +840,581 @@ enable_shell_exec: true
     assert_eq!(llm.compact_calls.load(Ordering::Acquire), 1);
     assert_eq!(llm.chat_calls.load(Ordering::Acquire), 5);
     an0_agent::verify_tool_pairing_invariant(&out.final_messages).unwrap();
+}
+
+/// Phase V3-0 Regression #1: Multi-tool step where call 0 fails pre-flight (malformed JSON)
+/// while call 1 enters `execute_tool_batch` MUST NOT panic on `ordered[out.index]` and MUST
+/// preserve strict `[0, 1]` tool_result ordering.
+#[tokio::test]
+async fn phase_v3_0_partial_preflight_block_does_not_panic_and_preserves_order() {
+    struct TwoCallPartialFailLlm {
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl LlmBackend for TwoCallPartialFailLlm {
+        async fn make_request(
+            &self,
+            turns: &[ChatTurn],
+            _opts: &LlmRequestOptions,
+        ) -> Result<LlmResponse, LlmError> {
+            let n = self.calls.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                Ok(LlmResponse {
+                    data: String::new(),
+                    model_id: "m1".into(),
+                    provider_id: "p1".into(),
+                    tool_calls: vec![
+                        ToolCallBlock {
+                            id: "tc_bad_0".into(),
+                            name: "workspace_read".into(),
+                            arguments_json: "{malformed_json".into(),
+                            provider_extra: None,
+                        },
+                        ToolCallBlock {
+                            id: "tc_good_1".into(),
+                            name: "workspace_read".into(),
+                            arguments_json: r#"{"path":"hello.txt"}"#.into(),
+                            provider_extra: None,
+                        },
+                    ],
+                    ..Default::default()
+                })
+            } else {
+                // Verify both tool_result blocks arrived in strict [0, 1] order
+                let trs: Vec<(&str, bool, &str)> = turns
+                    .iter()
+                    .flat_map(|t| t.parts.iter())
+                    .filter_map(|p| match p {
+                        an0_llm::ContentPart::ToolResult(tr) => {
+                            Some((tr.tool_call_id.as_str(), tr.is_error, tr.content.as_str()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(trs.len(), 2);
+                assert_eq!(trs[0].0, "tc_bad_0");
+                assert!(trs[0].1);
+                assert_eq!(trs[1].0, "tc_good_1");
+                assert!(!trs[1].1);
+                assert!(trs[1].2.contains("HELLO_FROM_FILE"));
+                Ok(LlmResponse {
+                    data: "读取完成：HELLO_FROM_FILE".into(),
+                    model_id: "m1".into(),
+                    provider_id: "p1".into(),
+                    ..Default::default()
+                })
+            }
+        }
+        async fn quick_intent_request(
+            &self,
+            _turns: &[ChatTurn],
+            _opts: &QuickIntentOptions,
+            _validator: Option<&(dyn Fn(&LlmResponse) -> bool + Send + Sync)>,
+        ) -> Result<Option<LlmResponse>, LlmError> {
+            Ok(None)
+        }
+        fn has_intent_models(&self) -> bool { false }
+        fn has_multimodal_intent_model(&self) -> bool { false }
+        fn model_pool_view(&self) -> ModelPoolView {
+            ModelPoolView {
+                default_group: ModelGroup::Flash,
+                available_chat: vec![ModelGroup::Flash],
+                available_draw: vec![],
+                supports_gif_output: BTreeMap::new(),
+            }
+        }
+        fn model_group_status_snapshot(&self) -> Value { json!({}) }
+        fn list_model_test_targets(&self) -> Vec<ModelTestTarget> { Vec::new() }
+        async fn test_model(
+            &self,
+            r: &str,
+            _: Option<LlmRequestType>,
+            _: Option<&str>,
+            _: Option<u64>,
+            _: CancellationToken,
+            _: bool,
+        ) -> ModelTestOutcome {
+            ModelTestOutcome {
+                success: true,
+                cancelled: false,
+                ambiguous: false,
+                error: None,
+                provider: None,
+                provider_id: None,
+                model_id: Some(r.into()),
+                model_key: None,
+                alias: None,
+                request_type: "chat".into(),
+                elapsed_ms: 0,
+                multimodal: false,
+                data: None,
+                usage: None,
+                candidates: Vec::new(),
+            }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let paths = RuntimePaths::from_root(tmp.path());
+    fs::create_dir_all(&paths.config_dir).unwrap();
+    fs::create_dir_all(&paths.data_dir).unwrap();
+    fs::create_dir_all(&paths.skills_dir).unwrap();
+    fs::write(paths.config_file("models_config.yaml"), minimal_models_yaml()).unwrap();
+    fs::write(paths.workspace_dir.join("hello.txt"), "HELLO_FROM_FILE\n").unwrap();
+
+    let cfg_store = Arc::new(ConfigStore::load(paths.clone()).unwrap());
+    let db = Arc::new(An0Db::open(paths.data_dir.join("an0.db")).unwrap());
+    let llm = Arc::new(TwoCallPartialFailLlm { calls: AtomicUsize::new(0) });
+    let browser = Arc::new(LocalBrowserPool::new(LocalBrowserConfig::default()));
+    let ctx = ToolContext {
+        paths: paths.clone(),
+        config: cfg_store,
+        db,
+        event_bus: None,
+        llm: llm.clone(),
+        vector: None,
+        web_fetcher: Arc::new(WebFetchClient::new(browser)),
+        web_search: Arc::new(WebSearchClient::new()),
+        image_deliverer: None,
+        last_resolved_paths: Arc::new(DashMap::new()),
+        platform: "mobile_client".into(),
+        channel_mask: ChannelMask::MOBILE,
+        user_id: "admin-1".into(),
+        group_id: None,
+        is_master: true,
+        mobile_admin: true,
+        content_safety_admin: true,
+        enforce_tool_scope: false,
+        authorized_tool_names: HashSet::new(),
+        authorized_master_tool_names: HashSet::new(),
+        user_message: "读 hello.txt".into(),
+        original_user_message: "读 hello.txt".into(),
+        request_id: "req-v3-batch".into(),
+        stage: "native_v3_batch".into(),
+        agent_task_id: String::new(),
+        confirmed_pending_action: false,
+        skip_directory_safety: false,
+        approved_private_origins: Vec::new(),
+        allow_private_network: false,
+        allowed_workspace_roots: vec![paths.workspace_dir.clone()],
+        allowed_read_only_roots: Vec::new(),
+        observed_state: Arc::new(an0_tools::ObservedStateGate::new()),
+        spill_store: None,
+        todo_state: an0_tools::TodoState::new(),
+        todo_step_counter: Arc::new(AtomicUsize::new(0)),
+        job_registry: Arc::new(an0_tools::JobRegistry::default()),
+        sandbox_mode_override: None,
+        deliverables: an0_tools::DeliverablesTracker::new(),
+        active_worktree: an0_tools::ActiveWorktreeState::new(),
+        mobile_images: Vec::new(),
+        extra_inline_images: Vec::new(),
+        model_group: ModelGroup::Flash,
+        draw_model_group: None,
+        allowed_model_groups: None,
+        allowed_draw_model_groups: None,
+        max_generated_image_bytes: 16 * 1024 * 1024,
+        cancel: CancellationToken::new(),
+    };
+    let mut tracker = RuntimeContextTracker::new();
+    let initial_turns = tracker.build_initial_turns(CacheSafeContextInput {
+        static_system_prompt: "Static".into(),
+        user_prompt: "读 hello.txt".into(),
+        ..Default::default()
+    });
+    let engine = NativeAgentEngine::new(
+        Arc::new(build_core_tool_registry()),
+        Arc::new(SkillCatalog::new(paths.skills_dir.clone())),
+    );
+    let out = engine
+        .run(NativeAgentRunInput {
+            initial_turns,
+            user_prompt: "读 hello.txt".into(),
+            has_images: false,
+            allow_draw: false,
+            model_group: ModelGroup::Flash,
+            max_tokens: 1024,
+            approval_mode: ApprovalMode::Auto,
+            interactive_approval: false,
+            tool_context: ctx,
+            approver: None,
+            progress: None,
+            timeout_budget: None,
+            stream_delta: None,
+            policy_override: Some(PolicyProfile::AdminDirect),
+            context_budget_hook: None,
+            stage: "v3_batch".into(),
+            suppress_error_details: true,
+        })
+        .await
+        .unwrap();
+    assert!(out.final_text.contains("HELLO_FROM_FILE"));
+    an0_agent::verify_tool_pairing_invariant(&out.final_messages).unwrap();
+}
+
+/// Phase V3-0 Regression #2: Real `AiClient` with `suppress_error_details: true` MUST return
+/// structured `LlmError::ContextLengthExceeded` without cooling down the model pool, allowing
+/// `NativeAgentEngine` to prune/compact and transparently retry on the same healthy model.
+#[tokio::test]
+async fn phase_v3_0_overflow_self_healing_works_with_real_aiclient_and_suppress_error_details() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hit_counter = Arc::new(AtomicUsize::new(0));
+    let hit_c = Arc::clone(&hit_counter);
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let hc = Arc::clone(&hit_c);
+            tokio::spawn(async move {
+                let mut req_buf = vec![0u8; 65536];
+                let _ = sock.read(&mut req_buf).await;
+                let step = hc.fetch_add(1, Ordering::AcqRel);
+                let (status_line, body) = match step {
+                    0 => (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "call_read_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "workspace_read",
+                                            "arguments": "{\"path\":\"big_v3.txt\"}"
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        })
+                        .to_string(),
+                    ),
+                    1 => (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "call_read_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "workspace_read",
+                                            "arguments": "{\"path\":\"big_v3.txt\"}"
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        })
+                        .to_string(),
+                    ),
+                    2 => (
+                        "HTTP/1.1 400 Bad Request",
+                        json!({
+                            "error": {
+                                "message": "This model's maximum context length is 8192 tokens (context_length_exceeded)."
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    3 => (
+                        // Compactor summary call (or direct retry if pruning alone sufficed)
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "自愈重试成功：已读完 big_v3.txt。"
+                                },
+                                "finish_reason": "stop"
+                            }]
+                        })
+                        .to_string(),
+                    ),
+                    _ => (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "自愈重试成功：已读完 big_v3.txt。"
+                                },
+                                "finish_reason": "stop"
+                            }]
+                        })
+                        .to_string(),
+                    ),
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let paths = RuntimePaths::from_root(tmp.path());
+    fs::create_dir_all(&paths.config_dir).unwrap();
+    fs::create_dir_all(&paths.data_dir).unwrap();
+    fs::create_dir_all(&paths.skills_dir).unwrap();
+    let yaml = format!(
+        r#"
+providers:
+  - id: local
+    name: LocalMock
+    base_url: "http://127.0.0.1:{}/v1"
+    api_key: "sk-local"
+models:
+  - id: m-flash
+    provider: local
+    supports_native_tools: true
+model_groups:
+  flash:
+    chat_models: [m-flash]
+---
+agent_engine_mode: native
+agent_context_soft_limit_tokens: 200000
+agent_prune_keep_recent_steps: 2
+agent_prune_tool_result_chars: 1500
+"#,
+        addr.port()
+    );
+    fs::write(paths.config_file("models_config.yaml"), yaml).unwrap();
+    fs::write(paths.workspace_dir.join("big_v3.txt"), "X".repeat(6_000)).unwrap();
+
+    let cfg_store = Arc::new(ConfigStore::load(paths.clone()).unwrap());
+    let db = Arc::new(An0Db::open(paths.data_dir.join("an0.db")).unwrap());
+    let real_llm: Arc<dyn LlmBackend> = Arc::new(an0_llm::AiClient::new(Arc::clone(&cfg_store)).unwrap());
+    let browser = Arc::new(LocalBrowserPool::new(LocalBrowserConfig::default()));
+    let ctx = ToolContext {
+        paths: paths.clone(),
+        config: cfg_store,
+        db,
+        event_bus: None,
+        llm: Arc::clone(&real_llm),
+        vector: None,
+        web_fetcher: Arc::new(WebFetchClient::new(browser)),
+        web_search: Arc::new(WebSearchClient::new()),
+        image_deliverer: None,
+        last_resolved_paths: Arc::new(DashMap::new()),
+        platform: "mobile_client".into(),
+        channel_mask: ChannelMask::MOBILE,
+        user_id: "admin-1".into(),
+        group_id: None,
+        is_master: true,
+        mobile_admin: true,
+        content_safety_admin: true,
+        enforce_tool_scope: false,
+        authorized_tool_names: HashSet::new(),
+        authorized_master_tool_names: HashSet::new(),
+        user_message: "读 big_v3.txt".into(),
+        original_user_message: "读 big_v3.txt".into(),
+        request_id: "req-v3-ov".into(),
+        stage: "mobile_chat_native".into(),
+        agent_task_id: String::new(),
+        confirmed_pending_action: false,
+        skip_directory_safety: false,
+        approved_private_origins: Vec::new(),
+        allow_private_network: false,
+        allowed_workspace_roots: vec![paths.workspace_dir.clone()],
+        allowed_read_only_roots: Vec::new(),
+        observed_state: Arc::new(an0_tools::ObservedStateGate::new()),
+        spill_store: None,
+        todo_state: an0_tools::TodoState::new(),
+        todo_step_counter: Arc::new(AtomicUsize::new(0)),
+        job_registry: Arc::new(an0_tools::JobRegistry::default()),
+        sandbox_mode_override: None,
+        deliverables: an0_tools::DeliverablesTracker::new(),
+        active_worktree: an0_tools::ActiveWorktreeState::new(),
+        mobile_images: Vec::new(),
+        extra_inline_images: Vec::new(),
+        model_group: ModelGroup::Flash,
+        draw_model_group: None,
+        allowed_model_groups: None,
+        allowed_draw_model_groups: None,
+        max_generated_image_bytes: 16 * 1024 * 1024,
+        cancel: CancellationToken::new(),
+    };
+    let mut tracker = RuntimeContextTracker::new();
+    let initial_turns = tracker.build_initial_turns(CacheSafeContextInput {
+        static_system_prompt: "Static".into(),
+        user_prompt: "读 big_v3.txt".into(),
+        ..Default::default()
+    });
+    let engine = NativeAgentEngine::new(
+        Arc::new(build_core_tool_registry()),
+        Arc::new(SkillCatalog::new(paths.skills_dir.clone())),
+    );
+    let out = engine
+        .run(NativeAgentRunInput {
+            initial_turns,
+            user_prompt: "读 big_v3.txt".into(),
+            has_images: false,
+            allow_draw: false,
+            model_group: ModelGroup::Flash,
+            max_tokens: 1024,
+            approval_mode: ApprovalMode::Auto,
+            interactive_approval: false,
+            tool_context: ctx,
+            approver: None,
+            progress: None,
+            timeout_budget: None,
+            stream_delta: None,
+            policy_override: Some(PolicyProfile::AdminDirect),
+            context_budget_hook: None,
+            stage: "mobile_chat_native".into(),
+            // CRITICAL: production Mobile WS always passes `suppress_error_details: true`!
+            suppress_error_details: true,
+        })
+        .await
+        .unwrap();
+    srv.abort();
+    assert!(out.final_text.contains("自愈重试成功"));
+    an0_agent::verify_tool_pairing_invariant(&out.final_messages).unwrap();
+}
+
+/// Phase V3-0 Regression #3: Mobile admin visibility covers Stage C/D tools + dynamic `mcp__*`
+/// AND enforces approval gating for non-read-only MCP, `job_kill`, and destructive `exit_worktree`.
+#[test]
+fn phase_v3_0_mobile_admin_sees_stage_cd_and_mcp_tools_with_approval_gating() {
+    let tmp = TempDir::new().unwrap();
+    let paths = RuntimePaths::from_root(tmp.path());
+    fs::create_dir_all(&paths.config_dir).unwrap();
+    fs::write(
+        paths.config_file("models_config.yaml"),
+        format!("{}\nagent_mcp_enabled: true\n", minimal_models_yaml()),
+    )
+    .unwrap();
+    let cfg_store = Arc::new(ConfigStore::load(paths.clone()).unwrap());
+    let cfg = cfg_store.get();
+
+    let mut reg = build_core_tool_registry();
+    let srv = Arc::new(an0_tools::McpServerConfig {
+        name: "demo".into(),
+        transport: an0_tools::McpTransport::Stdio,
+        command: Some("/bin/true".into()),
+        args: Vec::new(),
+        url: None,
+        env: HashMap::new(),
+        timeout_ms: 5000,
+        read_only_tools: vec!["lookup".into()],
+        enabled: true,
+    });
+    reg.register(Arc::new(an0_tools::McpToolAdapter::new(
+        Arc::clone(&srv),
+        an0_tools::McpDiscoveredTool {
+            name: "lookup".into(),
+            description: "ro".into(),
+            input_schema: json!({"type": "object"}),
+        },
+    )));
+    reg.register(Arc::new(an0_tools::McpToolAdapter::new(
+        Arc::clone(&srv),
+        an0_tools::McpDiscoveredTool {
+            name: "mutate".into(),
+            description: "rw".into(),
+            input_schema: json!({"type": "object"}),
+        },
+    )));
+
+    let admin_tools = an0_agent::enabled_tools_for_mobile(&cfg, &reg, true, false);
+    for expected in [
+        "job_list",
+        "job_output",
+        "job_kill",
+        "present_file",
+        "enter_worktree",
+        "exit_worktree",
+        "memory_search",
+        "mcp__demo__lookup",
+        "mcp__demo__mutate",
+    ] {
+        assert!(
+            admin_tools.iter().any(|t| t == expected),
+            "mobile admin must see {expected}"
+        );
+    }
+
+    let user_tools = an0_agent::enabled_tools_for_mobile(&cfg, &reg, false, false);
+    for forbidden in [
+        "job_list",
+        "job_kill",
+        "present_file",
+        "enter_worktree",
+        "mcp__demo__lookup",
+        "mcp__demo__mutate",
+    ] {
+        assert!(
+            !user_tools.iter().any(|t| t == forbidden),
+            "non-admin must NOT see {forbidden}"
+        );
+    }
+
+    // Approval gating in Auto mode:
+    let ro_risk = reg.get("mcp__demo__lookup").unwrap().default_risk(&json!({}));
+    let rw_risk = reg.get("mcp__demo__mutate").unwrap().default_risk(&json!({}));
+    let empty_set = HashSet::new();
+    let ro_eval = an0_agent::approval::evaluate_tool_approval_with_risk_override(
+        "mcp__demo__lookup",
+        &json!({}),
+        Some(ro_risk),
+        ApprovalMode::Auto,
+        "",
+        &[],
+        &empty_set,
+        &paths,
+    );
+    assert!(!ro_eval.needs_approval);
+    let rw_eval = an0_agent::approval::evaluate_tool_approval_with_risk_override(
+        "mcp__demo__mutate",
+        &json!({}),
+        Some(rw_risk),
+        ApprovalMode::Auto,
+        "",
+        &[],
+        &empty_set,
+        &paths,
+    );
+    assert!(rw_eval.needs_approval);
+
+    let kill_eval = an0_agent::evaluate_tool_approval(
+        "job_kill",
+        &json!({"job_id": "shell-1"}),
+        ApprovalMode::Auto,
+        "",
+        &[],
+        &empty_set,
+        &paths,
+    );
+    assert!(kill_eval.needs_approval);
+
+    let wt_force_eval = an0_agent::evaluate_tool_approval(
+        "exit_worktree",
+        &json!({"name": "wt1", "force": true}),
+        ApprovalMode::Auto,
+        "",
+        &[],
+        &empty_set,
+        &paths,
+    );
+    assert!(wt_force_eval.needs_approval);
+    assert_eq!(wt_force_eval.risk, an0_tools::ToolRisk::High);
+
+    // Config manage approval preview reads `action` properly
+    let (title, _, _) = an0_agent::build_approval_preview(
+        "config_manage",
+        &json!({"action": "update", "path": "models_config.yaml"}),
+        "",
+        &paths,
+    );
+    assert_eq!(title, "修改配置文件");
 }

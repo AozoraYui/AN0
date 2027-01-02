@@ -335,6 +335,14 @@ impl Tool for McpToolAdapter {
         self.read_only
     }
 
+    fn default_risk(&self, _args: &Value) -> crate::protocol::ToolRisk {
+        if self.read_only {
+            crate::protocol::ToolRisk::Low
+        } else {
+            crate::protocol::ToolRisk::Medium
+        }
+    }
+
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolRawResult, ToolError> {
         let params = json!({
             "name": self.remote_tool_name,
@@ -350,13 +358,12 @@ impl Tool for McpToolAdapter {
                     .features
                     .agent_spill_inline_chars
                     .max(2_000);
-                if raw_text.chars().count() > inline_limit
-                    && let Some(ref store) = ctx.spill_store
-                {
-                    let scope_id = ctx.group_id.as_deref().unwrap_or("private");
+                if raw_text.chars().count() > inline_limit {
+                    let store = ctx.effective_spill_store();
+                    let scope_id = ctx.spill_scope_key();
                     let outcome = store.spill_if_oversized(
                         &ctx.user_id,
-                        scope_id,
+                        &scope_id,
                         self.qualified_name,
                         &raw_text,
                         inline_limit,

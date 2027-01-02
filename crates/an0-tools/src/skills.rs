@@ -375,7 +375,13 @@ impl crate::protocol::Tool for SkillReadTool {
                 "recoverable": true
             })));
         }
-        let catalog = SkillCatalog::new(ctx.paths.skills_dir.clone());
+        static SHARED_SKILL_CATALOGS: std::sync::LazyLock<
+            dashmap::DashMap<PathBuf, std::sync::Arc<SkillCatalog>>,
+        > = std::sync::LazyLock::new(dashmap::DashMap::new);
+        let catalog = SHARED_SKILL_CATALOGS
+            .entry(ctx.paths.skills_dir.clone())
+            .or_insert_with(|| std::sync::Arc::new(SkillCatalog::new(ctx.paths.skills_dir.clone())))
+            .clone();
         let Some(skill) = catalog.find_by_name(name) else {
             return Ok(crate::protocol::ToolRawResult::Json(serde_json::json!({
                 "ok": false,

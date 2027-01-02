@@ -329,7 +329,7 @@ async fn upgrade_security_enforces_401_403_and_trust_proxy() {
     assert_eq!(hello["protocol"], 3);
     assert_eq!(hello["limits"]["max_output_image_bytes"], 16_777_216);
     assert_eq!(hello["features"].as_object().unwrap().len(), 46);
-    assert_eq!(hello["features"]["structured_interaction"], true);
+    assert_eq!(hello["features"]["structured_interaction"], false);
 
     h.server.shutdown().await;
 }
@@ -1811,7 +1811,7 @@ enable_shell_exec: true
     assert_eq!(dl_bytes, payload);
     assert_eq!(dl_sha, expected_sha);
 
-    // Delete file cleanly
+    // Delete file cleanly — server returns sandbox-relative path matching `workspace.file.list`
     ws_a.send(Message::Text(
         json!({
             "type": "workspace.file.delete",
@@ -1825,6 +1825,24 @@ enable_shell_exec: true
     .unwrap();
     let del = recv_json(&mut ws_a).await;
     assert_eq!(del["type"], "workspace.file.deleted");
+    assert_eq!(del["path"], "reports/metrics.csv");
+
+    // Phase V3-0: No fixed 64 MiB upload cap — >64 MiB upload handshake succeeds when disk has space
+    ws_a.send(Message::Text(
+        json!({
+            "type": "workspace.file.upload.start",
+            "request_id": "m4-up-large",
+            "path": "big_archive.tar.zst",
+            "size_bytes": 100_u64 * 1024 * 1024,
+            "overwrite": true
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let large_ready = recv_json(&mut ws_a).await;
+    assert_eq!(large_ready["type"], "workspace.file.upload.ready");
 
     server.shutdown().await;
 }

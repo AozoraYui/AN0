@@ -29,6 +29,7 @@ static CONTEXT_OVERFLOW_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Detect whether an upstream `LlmError` indicates context length / token window overflow.
 pub fn is_context_overflow_error(err: &LlmError) -> bool {
     match err {
+        LlmError::ContextLengthExceeded(_) => true,
         LlmError::RequestFailed(msg) => CONTEXT_OVERFLOW_RE.is_match(msg),
         _ => false,
     }

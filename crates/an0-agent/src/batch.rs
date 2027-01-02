@@ -79,6 +79,14 @@ where
         return Vec::new();
     }
     let concurrency = max_parallel.clamp(1, 16);
+    // Map each caller-provided `call.index` (which may be sparse when earlier tool calls
+    // failed pre-flight validation) to a contiguous slot in `0..total`.
+    let slot_indices: Vec<usize> = calls.iter().map(|c| c.index).collect();
+    let index_to_slot: std::collections::HashMap<usize, usize> = slot_indices
+        .iter()
+        .enumerate()
+        .map(|(slot, &orig_idx)| (orig_idx, slot))
+        .collect();
     let segments = partition_segments(&registry, calls);
     let mut ordered: Vec<Option<BatchToolOutcome>> = (0..total).map(|_| None).collect();
 
@@ -95,7 +103,9 @@ where
                         };
                         let idx = out.index;
                         on_done(&out);
-                        ordered[idx] = Some(out);
+                        if let Some(&slot) = index_to_slot.get(&idx) {
+                            ordered[slot] = Some(out);
+                        }
                     }
                     continue;
                 }
@@ -113,7 +123,9 @@ where
                         };
                         let idx = out.index;
                         on_done(&out);
-                        ordered[idx] = Some(out);
+                        if let Some(&slot) = index_to_slot.get(&idx) {
+                            ordered[slot] = Some(out);
+                        }
                         continue;
                     }
                     on_start(&call);
@@ -155,7 +167,9 @@ where
                         Ok(out) => {
                             on_done(&out);
                             let idx = out.index;
-                            ordered[idx] = Some(out);
+                            if let Some(&slot) = index_to_slot.get(&idx) {
+                                ordered[slot] = Some(out);
+                            }
                         }
                         Err(join_err) => {
                             // Extremely unlikely panic guard: log and leave slot for fallback below.
@@ -174,7 +188,9 @@ where
                     };
                     let idx = out.index;
                     on_done(&out);
-                    ordered[idx] = Some(out);
+                    if let Some(&slot) = index_to_slot.get(&idx) {
+                        ordered[slot] = Some(out);
+                    }
                     continue;
                 }
                 on_start(&call);
@@ -189,7 +205,9 @@ where
                 };
                 let idx = out.index;
                 on_done(&out);
-                ordered[idx] = Some(out);
+                if let Some(&slot) = index_to_slot.get(&idx) {
+                    ordered[slot] = Some(out);
+                }
             }
         }
     }
@@ -197,9 +215,10 @@ where
     ordered
         .into_iter()
         .enumerate()
-        .map(|(idx, slot)| {
+        .map(|(slot_idx, slot)| {
+            let orig_idx = slot_indices.get(slot_idx).copied().unwrap_or(slot_idx);
             slot.unwrap_or_else(|| BatchToolOutcome {
-                index: idx,
+                index: orig_idx,
                 tool_name: "unknown".into(),
                 args: Value::Null,
                 result: Err(ToolError::Failed("工具批调度任务异常中止".into())),
@@ -403,6 +422,7 @@ mod tests {
             job_registry: Arc::new(an0_tools::JobRegistry::default()),
             sandbox_mode_override: None,
             deliverables: an0_tools::DeliverablesTracker::new(),
+            active_worktree: an0_tools::ActiveWorktreeState::new(),
             mobile_images: Vec::new(),
             extra_inline_images: Vec::new(),
             model_group: ModelGroup::Flash,

@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::file_access::{PathCheckOptions, check_path_allowed};
+use crate::file_access::{PathCheckOptions, check_path_allowed, resolve_path_input};
 use crate::protocol::{Tool, ToolContext, ToolError, ToolPermission, ToolRawResult};
 
 /// Record of a workspace file modification performed during a turn.
@@ -228,13 +228,14 @@ impl Tool for PresentFileTool {
         }
 
         let ro_roots = ctx.effective_read_only_roots();
+        let resolved_path = resolve_path_input(raw_path, ctx);
         let check = check_path_allowed(
-            std::path::Path::new(raw_path),
+            &resolved_path,
             &ctx.paths,
             &PathCheckOptions {
                 enforce_workspace_roots: true,
                 block_sensitive: true,
-                allowed_roots: ctx.allowed_workspace_roots.clone(),
+                allowed_roots: ctx.effective_allowed_workspace_roots(),
                 allowed_read_only_roots: ro_roots,
             },
         );

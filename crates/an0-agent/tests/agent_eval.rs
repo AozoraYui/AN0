@@ -271,6 +271,7 @@ agent_max_tool_calls: 16
         job_registry: Arc::new(an0_tools::JobRegistry::default()),
         sandbox_mode_override: None,
         deliverables: an0_tools::DeliverablesTracker::new(),
+        active_worktree: an0_tools::ActiveWorktreeState::new(),
         mobile_images: Vec::new(),
         extra_inline_images: Vec::new(),
         model_group: ModelGroup::Flash,

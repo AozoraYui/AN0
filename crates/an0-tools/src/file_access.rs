@@ -453,8 +453,9 @@ pub fn check_path_allowed_for_write(
 
 pub fn resolve_path_input(input_path: &str, ctx: &ToolContext) -> PathBuf {
     let raw = input_path.trim();
+    let effective_ws = ctx.effective_workspace_dir();
     if raw.is_empty() {
-        return ctx.paths.workspace_dir.clone();
+        return effective_ws;
     }
     let p = Path::new(raw);
     if p.is_absolute() {
@@ -500,7 +501,7 @@ pub fn resolve_path_input(input_path: &str, ctx: &ToolContext) -> PathBuf {
         let base_dir = if last.is_dir() {
             last.as_path()
         } else {
-            last.parent().unwrap_or(&ctx.paths.workspace_dir)
+            last.parent().unwrap_or(&effective_ws)
         };
         let from_last = normalize_lexically(&base_dir.join(raw));
         if from_last.exists() {
@@ -508,7 +509,7 @@ pub fn resolve_path_input(input_path: &str, ctx: &ToolContext) -> PathBuf {
         }
     }
 
-    normalize_lexically(&ctx.paths.workspace_dir.join(raw))
+    normalize_lexically(&effective_ws.join(raw))
 }
 
 pub fn remember_resolved_path(ctx: &ToolContext, path: &Path) {

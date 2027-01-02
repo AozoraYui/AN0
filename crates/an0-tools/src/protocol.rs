@@ -21,6 +21,7 @@ use crate::jobs::JobRegistry;
 use crate::observed_state::ObservedStateGate;
 use crate::spill::SpillStore;
 use crate::todo::TodoState;
+use crate::worktree::ActiveWorktreeState;
 
 #[derive(Debug, Error)]
 pub enum ToolError {
@@ -590,6 +591,8 @@ pub struct ToolContext {
     pub sandbox_mode_override: Option<ShellSandboxMode>,
     /// Per-turn tracker recording workspace file modifications and `present_file` deliverables.
     pub deliverables: DeliverablesTracker,
+    /// Active isolated Git worktree for this session (updated by `enter_worktree`/`exit_worktree`).
+    pub active_worktree: ActiveWorktreeState,
 
     // Image / draw context
     pub mobile_images: Vec<MobileReferenceImage>,
@@ -652,6 +655,26 @@ impl ToolContext {
         SpillStore::from_data_dir(&self.paths.data_dir, max_age_hours)
     }
 
+    /// Effective workspace root for relative paths and shell commands:
+    /// points to the active isolated worktree when `enter_worktree` is active,
+    /// otherwise falls back to `self.paths.workspace_dir`.
+    pub fn effective_workspace_dir(&self) -> PathBuf {
+        self.active_worktree
+            .current_path()
+            .unwrap_or_else(|| self.paths.workspace_dir.clone())
+    }
+
+    /// Effective allowed workspace roots including any active isolated worktree path.
+    pub fn effective_allowed_workspace_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.allowed_workspace_roots.clone();
+        if let Some(wt) = self.active_worktree.current_path()
+            && !roots.contains(&wt)
+        {
+            roots.push(wt);
+        }
+        roots
+    }
+
     /// Compute read-only roots including any configured `allowed_read_only_roots` plus this
     /// session's spill directory (if it already exists on disk).
     pub fn effective_read_only_roots(&self) -> Vec<PathBuf> {
@@ -693,6 +716,11 @@ pub trait Tool: Send + Sync {
     /// alongside other read-only calls in the same batch. Default `false` (fail-closed).
     fn is_concurrency_safe(&self, _args: &Value) -> bool {
         false
+    }
+
+    /// Declarative default risk level for this tool call (used by dynamic tools like `mcp__*`).
+    fn default_risk(&self, args: &Value) -> ToolRisk {
+        crate::shell_safety::classify_tool_call_risk(self.name(), args)
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolRawResult, ToolError>;

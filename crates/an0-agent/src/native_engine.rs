@@ -25,7 +25,9 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use tracing::{debug, info};
 
-use crate::approval::{ApprovalMode, ApprovalRequester, evaluate_tool_approval};
+use crate::approval::{
+    ApprovalMode, ApprovalRequester, evaluate_tool_approval_with_risk_override,
+};
 use crate::batch::{BatchToolCall, execute_tool_batch};
 use crate::context::RuntimeContextTracker;
 use crate::context_window::{
@@ -266,7 +268,8 @@ impl NativeAgentEngine {
         let mut total_tool_calls = 0usize;
         let mut llm_calls = 0usize;
         let mut steps_executed = 0usize;
-        let mut auto_verify_attempted = false;
+        let mut auto_verify_runs = 0usize;
+        const MAX_AUTO_VERIFY_RUNS: usize = 4;
         let mut last_response: Option<LlmResponse> = None;
         let mut final_text = String::new();
         let mut final_status = "completed".to_string();
@@ -287,12 +290,16 @@ impl NativeAgentEngine {
             steps_executed = step;
             ctx.todo_step_counter.store(step, Ordering::Relaxed);
 
-            // Check 120s final-reply time budget reserve.
-            let budget_low = input
-                .timeout_budget
-                .as_ref()
-                .and_then(|b| b.remaining_ms())
-                .is_some_and(|rem| rem <= FINAL_REPLY_RESERVE_MS);
+            // Check final-reply time budget reserve (aligned with legacy: min(120s, total / 4)).
+            let budget_low = input.timeout_budget.as_ref().is_some_and(|b| {
+                let total_ms = b.total_budget_ms();
+                let reserve_ms = if total_ms > 0 {
+                    FINAL_REPLY_RESERVE_MS.min(total_ms / 4)
+                } else {
+                    FINAL_REPLY_RESERVE_MS
+                };
+                b.remaining_ms().is_some_and(|rem| rem <= reserve_ms)
+            });
             if budget_low && !force_wrap_up {
                 force_wrap_up = true;
                 if let Some(rem_turn) = RuntimeContextTracker::format_step_reminder(&[
@@ -430,18 +437,18 @@ impl NativeAgentEngine {
                 reasoning_content,
             ));
 
-            // Case 1: Model emitted no tool calls -> check mandatory workspace_verify, then finish.
+            // Case 1: Model emitted no tool calls -> check mandatory workspace_verify (supports multi-file edits), then finish.
             if tool_calls.is_empty() {
                 let pending_verify =
                     find_pending_workspace_verification(&observations, &seen_tool_calls);
                 if let Some(pending) = pending_verify
-                    && !auto_verify_attempted
+                    && auto_verify_runs < MAX_AUTO_VERIFY_RUNS
                     && !is_wrap_up_step
                     && !budget_low
                     && allowed_set.contains("workspace_verify")
                     && step < max_rounds
                 {
-                    auto_verify_attempted = true;
+                    auto_verify_runs += 1;
                     let verify_call = pending.call.clone();
                     let verify_path = verify_call
                         .args
@@ -724,12 +731,17 @@ impl NativeAgentEngine {
                     }
                 }
 
-                // 4. Interactive approval evaluation
+                // 4. Interactive approval evaluation (respects tool-declared `default_risk`, e.g. read-only MCP whitelist)
                 let turn_approved_set: HashSet<String> =
                     ctx.approved_private_origins.iter().cloned().collect();
-                let eval = evaluate_tool_approval(
+                let declared_risk = self
+                    .registry
+                    .get(&tc.name)
+                    .map(|t| t.default_risk(&parsed_args));
+                let eval = evaluate_tool_approval_with_risk_override(
                     &tc.name,
                     &parsed_args,
+                    declared_risk,
                     input.approval_mode,
                     &input.user_prompt,
                     &cfg.models.features.web_fetch_allowed_private_origins,

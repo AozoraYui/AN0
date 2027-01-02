@@ -13,9 +13,12 @@ pub const MOBILE_APPROVAL_TIMEOUT_MS: u64 = 180_000;
 const ASK_APPROVAL_TOOLS: &[&str] = &[
     "shell_exec",
     "shell_session",
+    "job_kill",
     "workspace_patch",
     "workspace_write",
     "apply_patch",
+    "enter_worktree",
+    "exit_worktree",
     "web_search",
     "web_fetch",
     "weather",
@@ -99,6 +102,12 @@ pub fn build_approval_preview(
         "workspace_write" => "写入工作区文件",
         "apply_patch" => "应用多文件补丁",
         "workspace_verify" => "校验工作区改动",
+        "job_list" => "查看后台任务列表",
+        "job_output" => "读取后台任务输出",
+        "job_kill" => "终止后台任务",
+        "present_file" => "声明工作区交付文件",
+        "enter_worktree" => "创建隔离 Git Worktree",
+        "exit_worktree" => "退出并清理 Git Worktree",
         "skill_read" => "读取 Skill 规范",
         "todo_write" => "更新任务清单",
         "config_manage" => "读取/修改配置",
@@ -110,6 +119,7 @@ pub fn build_approval_preview(
         "memory_search" => "检索语义记忆",
         "user_profile_update" => "更新个人档案",
         "draw_image" => "调用 AI 绘图",
+        name if name.starts_with("mcp__") => "调用外部 MCP 工具",
         _ => tool_name,
     }
     .to_string();
@@ -209,8 +219,15 @@ pub fn build_approval_preview(
         "config_manage" => {
             let p = args.get("path").and_then(Value::as_str).unwrap_or("");
             let kp = args.get("key_path").and_then(Value::as_str).unwrap_or("");
-            let op = args.get("operation").and_then(Value::as_str).unwrap_or("read");
-            let t = if op.eq_ignore_ascii_case("update") {
+            let op = args
+                .get("action")
+                .or_else(|| args.get("operation"))
+                .and_then(Value::as_str)
+                .unwrap_or("read");
+            let t = if matches!(
+                op.trim().to_ascii_lowercase().as_str(),
+                "update" | "set" | "delete" | "patch" | "merge" | "write"
+            ) {
                 "修改配置文件".to_string()
             } else {
                 "读取配置文件".to_string()
@@ -288,7 +305,30 @@ pub fn evaluate_tool_approval(
     turn_approved_private_origins: &HashSet<String>,
     paths: &RuntimePaths,
 ) -> ApprovalEvaluation {
-    let risk = classify_tool_call_risk(tool_name, args);
+    evaluate_tool_approval_with_risk_override(
+        tool_name,
+        args,
+        None,
+        mode,
+        user_message,
+        configured_private_origins,
+        turn_approved_private_origins,
+        paths,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_tool_approval_with_risk_override(
+    tool_name: &str,
+    args: &Value,
+    risk_override: Option<ToolRisk>,
+    mode: ApprovalMode,
+    user_message: &str,
+    configured_private_origins: &[String],
+    turn_approved_private_origins: &HashSet<String>,
+    paths: &RuntimePaths,
+) -> ApprovalEvaluation {
+    let risk = risk_override.unwrap_or_else(|| classify_tool_call_risk(tool_name, args));
     let (title, preview, cwd) = build_approval_preview(tool_name, args, user_message, paths);
 
     // Redline #3 & #4: Private-origin `web_fetch` interactive approval & cloud metadata hard-exclusion
@@ -435,6 +475,28 @@ pub fn evaluate_tool_approval(
             needs_approval: true,
             risk: ToolRisk::Medium,
             reason: "即将修改服务器配置文件，需要管理员批准".into(),
+            approved_private_origin: None,
+            title,
+            preview,
+            cwd,
+        };
+    }
+    if tool_name == "job_kill" {
+        return ApprovalEvaluation {
+            needs_approval: true,
+            risk: ToolRisk::Medium,
+            reason: "即将终止后台运行中的受管进程，需要管理员批准".into(),
+            approved_private_origin: None,
+            title,
+            preview,
+            cwd,
+        };
+    }
+    if tool_name.starts_with("mcp__") && risk != ToolRisk::Low {
+        return ApprovalEvaluation {
+            needs_approval: true,
+            risk,
+            reason: format!("即将调用非只读外部 MCP 工具 `{tool_name}`，需要管理员批准"),
             approved_private_origin: None,
             title,
             preview,

@@ -374,7 +374,9 @@ pub fn enabled_tools_for_mobile(
         if cond && registry.has(name) {
             if let Some(t) = registry.get(name)
                 && t.permission() == ToolPermission::Master
-                && (!is_admin || !MOBILE_ADMIN_DELEGATED_TOOLS.contains(&name))
+                && (!is_admin
+                    || (!MOBILE_ADMIN_DELEGATED_TOOLS.contains(&name)
+                        && !name.starts_with("mcp__")))
             {
                 return;
             }
@@ -386,7 +388,8 @@ pub fn enabled_tools_for_mobile(
 
     push_if("web_search", feat.enable_web_search);
     push_if("weather", feat.weather_api_key.is_some() || feat.openweathermap_api_key.is_some());
-    push_if("memory_search", feat.vector_memory.enabled);
+    // Always available: runs Hybrid Vector+FTS5 when vector memory is enabled, or FTS5-only fallback.
+    push_if("memory_search", true);
     push_if("user_profile_update", true);
     push_if("draw_image", allow_draw && feat.enable_ai_draw);
     push_if("skill_read", true);
@@ -405,8 +408,25 @@ pub fn enabled_tools_for_mobile(
         push_if("workspace_write", true);
         push_if("apply_patch", true);
         push_if("workspace_verify", true);
+        push_if("present_file", true);
+        push_if("enter_worktree", true);
+        push_if("exit_worktree", true);
         push_if("shell_exec", feat.enable_shell_exec);
         push_if("shell_session", feat.enable_shell_session);
+        push_if("job_list", feat.enable_shell_exec);
+        push_if("job_output", feat.enable_shell_exec);
+        push_if("job_kill", feat.enable_shell_exec);
+
+        if feat.agent_mcp_enabled {
+            let mcp_names: Vec<String> = registry
+                .tool_names()
+                .into_iter()
+                .filter(|n| n.starts_with("mcp__"))
+                .collect();
+            for mcp_name in mcp_names {
+                push_if(&mcp_name, true);
+            }
+        }
     }
     out
 }

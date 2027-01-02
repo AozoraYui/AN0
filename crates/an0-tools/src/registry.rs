@@ -155,7 +155,7 @@ pub fn is_delegated_mobile_admin_tool(tool_name: &str, ctx: &ToolContext) -> boo
     if name.is_empty() || !ctx.is_mobile() || !ctx.mobile_admin {
         return false;
     }
-    MOBILE_ADMIN_DELEGATED_TOOLS.contains(&name)
+    (MOBILE_ADMIN_DELEGATED_TOOLS.contains(&name) || name.starts_with("mcp__"))
         && ctx.authorized_master_tool_names.contains(name)
 }
 

@@ -205,9 +205,10 @@ impl Tool for ShellExecTool {
         } else {
             ctx.user_message.as_str()
         };
+        let effective_ws = ctx.effective_workspace_dir();
         let resolved_dir = resolve_shell_working_directory(
             requested_cwd,
-            &ctx.paths.workspace_dir,
+            &effective_ws,
             &ctx.paths,
             &command,
             user_msg,
@@ -285,17 +286,18 @@ impl Tool for ShellExecTool {
                 feat.shell_sandbox_mode
             }
         });
-        let mut writable_roots = vec![PathBuf::from("/tmp")];
-        writable_roots.push(ctx.paths.data_dir.clone());
-        for extra in &ctx.allowed_workspace_roots {
-            writable_roots.push(extra.clone());
-        }
-        let sandbox_policy = SandboxPolicy {
-            mode: effective_sandbox_mode,
-            workspace_root: ctx.paths.workspace_dir.clone(),
-            additional_writable_roots: writable_roots,
-            allow_unsandboxed_fallback: feat.sandbox_allow_unsandboxed_fallback,
-        };
+        // SECURITY: NEVER expose `ctx.paths.data_dir` or `config_dir` as writable in WorkspaceWrite!
+        // `SandboxPolicy::for_runtime_paths` seals nested `data/database`, `data/mobile_client_db`,
+        // `data/backup`, `config/`, and `~/.ssh` via post-bind `--ro-bind`/`--tmpfs`.
+        let extra_writable_roots = ctx.effective_allowed_workspace_roots();
+        let sandbox_policy = SandboxPolicy::for_runtime_paths(
+            effective_sandbox_mode,
+            &ctx.paths,
+            effective_ws.clone(),
+            extra_writable_roots,
+            true,
+            feat.sandbox_allow_unsandboxed_fallback,
+        );
 
         let mut prepared = match build_sandboxed_bash_command(
             &command,
@@ -892,6 +894,20 @@ impl Tool for ShellSessionTool {
             .to_ascii_lowercase();
         let cfg = ctx.config.get();
         let feat = &cfg.models.features;
+        // Enforce ReadOnly sandbox guard on tmux sessions (tmux runs outside bwrap).
+        let effective_sandbox_mode = ctx
+            .sandbox_mode_override
+            .unwrap_or(feat.shell_sandbox_mode);
+        if effective_sandbox_mode == ShellSandboxMode::ReadOnly
+            && !matches!(action.as_str(), "status" | "read" | "capture")
+        {
+            return Ok(ToolRawResult::Json(json!({
+                "ok": false,
+                "code": "SANDBOX_READ_ONLY_DENIED",
+                "error": format!("当前会话处于 ReadOnly 沙箱模式，禁止通过 shell_session 执行写操作 `{action}`。"),
+                "recoverable": false
+            })));
+        }
         let session = match normalize_session_name(
             args.get("session_name").and_then(Value::as_str),
             &feat.shell_session_name,
@@ -903,7 +919,7 @@ impl Tool for ShellSessionTool {
             .get("cwd")
             .and_then(Value::as_str)
             .map(PathBuf::from)
-            .unwrap_or_else(|| ctx.paths.workspace_dir.clone());
+            .unwrap_or_else(|| ctx.effective_workspace_dir());
         let lines = args
             .get("lines")
             .and_then(Value::as_u64)
@@ -911,6 +927,25 @@ impl Tool for ShellSessionTool {
             .unwrap_or(feat.shell_session_capture_lines)
             .clamp(20, 2000);
         let max_chars = feat.shell_session_max_output_chars.max(1000);
+
+        // In ReadOnly mode, do NOT auto-create a new tmux session; only inspect an existing one.
+        if effective_sandbox_mode == ShellSandboxMode::ReadOnly
+            && matches!(action.as_str(), "status" | "read" | "capture")
+        {
+            match exec_tmux(&["has-session", "-t", &session], ctx).await {
+                Ok((0, _, _)) => {}
+                _ => {
+                    return Ok(ToolRawResult::Json(json!({
+                        "ok": true,
+                        "verified": true,
+                        "action": action,
+                        "sessionName": session,
+                        "exists": false,
+                        "summary": format!("ReadOnly 模式下未检测到已存在的 tmux 会话 {session}（未自动创建）。")
+                    })));
+                }
+            }
+        }
 
         match action.as_str() {
             "status" => match ensure_tmux_session(&session, &cwd, ctx).await {

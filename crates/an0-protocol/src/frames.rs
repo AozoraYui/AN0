@@ -1009,6 +1009,8 @@ pub struct ActiveTaskSummary {
     pub model_group: String,
     pub draw_only: bool,
     pub detached: bool,
+    #[serde(default)]
+    pub started_at: i64,
     pub step_count: usize,
     pub steps: Vec<ProcessStep>,
     pub pending_approvals: Vec<PendingApprovalSnapshot>,

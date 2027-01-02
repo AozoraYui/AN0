@@ -824,13 +824,29 @@ pub fn classify_tool_call_risk(tool_name: &str, args: &Value) -> ToolRisk {
             }
         }
         "workspace_patch" | "workspace_write" | "apply_patch" => ToolRisk::Medium,
+        "job_kill" | "enter_worktree" => ToolRisk::Medium,
+        "exit_worktree" => {
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let del = args
+                .get("delete_branch")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if force || del {
+                ToolRisk::High
+            } else {
+                ToolRisk::Medium
+            }
+        }
         "workspace_list"
         | "workspace_survey"
         | "workspace_search"
         | "workspace_read"
         | "workspace_verify"
         | "skill_read"
-        | "todo_write" => ToolRisk::Low,
+        | "todo_write"
+        | "job_list"
+        | "job_output"
+        | "present_file" => ToolRisk::Low,
         "group_leave" | "group_kick" | "group_whole_mute" | "group_mute" => ToolRisk::High,
         "group_request_handle"
         | "group_send_message"
@@ -841,6 +857,7 @@ pub fn classify_tool_call_risk(tool_name: &str, args: &Value) -> ToolRisk {
         | "file_download"
         | "group_file_download"
         | "user_profile_update" => ToolRisk::Medium,
+        name if name.starts_with("mcp__") => ToolRisk::Medium,
         _ => ToolRisk::Low,
     }
 }

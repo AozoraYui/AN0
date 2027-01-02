@@ -5,6 +5,7 @@
 //! exit/cleanup with branch preservation options.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,40 @@ pub struct WorktreeHandle {
     pub base_commit: String,
     pub worktree_path: PathBuf,
     pub repo_root: PathBuf,
+}
+
+/// Session-scoped active Git worktree tracker shared across tool calls in a turn.
+#[derive(Debug, Clone, Default)]
+pub struct ActiveWorktreeState {
+    inner: Arc<RwLock<Option<WorktreeHandle>>>,
+}
+
+impl ActiveWorktreeState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, handle: WorktreeHandle) {
+        if let Ok(mut guard) = self.inner.write() {
+            *guard = Some(handle);
+        }
+    }
+
+    pub fn clear_if_matches(&self, name: &str) {
+        if let Ok(mut guard) = self.inner.write()
+            && guard.as_ref().is_some_and(|h| h.name == name)
+        {
+            *guard = None;
+        }
+    }
+
+    pub fn current(&self) -> Option<WorktreeHandle> {
+        self.inner.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn current_path(&self) -> Option<PathBuf> {
+        self.current().map(|h| h.worktree_path)
+    }
 }
 
 fn validate_worktree_name(raw: &str) -> Result<String, String> {
@@ -182,16 +217,20 @@ impl Tool for EnterWorktreeTool {
             .allowed_workspace_roots
             .first()
             .cloned()
-            .unwrap_or_else(|| ctx.config.paths().root_dir.clone());
+            .unwrap_or_else(|| ctx.paths.workspace_dir.clone());
         match create_isolated_worktree(&repo_root, name, base_ref).await {
-            Ok(h) => Ok(ToolRawResult::Json(json!({
-                "ok": true,
-                "name": h.name,
-                "branch": h.branch,
-                "base_commit": h.base_commit,
-                "worktree_path": h.worktree_path.to_string_lossy(),
-                "summary": format!("已创建隔离 worktree '{}' (分支 {})", h.name, h.branch),
-            }))),
+            Ok(h) => {
+                ctx.active_worktree.set(h.clone());
+                Ok(ToolRawResult::Json(json!({
+                    "ok": true,
+                    "name": h.name,
+                    "branch": h.branch,
+                    "base_commit": h.base_commit,
+                    "worktree_path": h.worktree_path.to_string_lossy(),
+                    "active": true,
+                    "summary": format!("已创建并切换至隔离 worktree '{}' (分支 {})", h.name, h.branch),
+                })))
+            }
             Err(err) => Ok(ToolRawResult::Json(json!({
                 "ok": false,
                 "error": err,
@@ -250,12 +289,16 @@ impl Tool for ExitWorktreeTool {
             .unwrap_or(false);
         let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
         let repo_root = ctx
-            .allowed_workspace_roots
-            .first()
-            .cloned()
-            .unwrap_or_else(|| ctx.config.paths().root_dir.clone());
+            .active_worktree
+            .current()
+            .map(|h| h.repo_root)
+            .or_else(|| ctx.allowed_workspace_roots.first().cloned())
+            .unwrap_or_else(|| ctx.paths.workspace_dir.clone());
         match remove_isolated_worktree(&repo_root, name, delete_branch, force).await {
-            Ok(v) => Ok(ToolRawResult::Json(v)),
+            Ok(v) => {
+                ctx.active_worktree.clear_if_matches(name);
+                Ok(ToolRawResult::Json(v))
+            }
             Err(err) => Ok(ToolRawResult::Json(json!({
                 "ok": false,
                 "error": err,

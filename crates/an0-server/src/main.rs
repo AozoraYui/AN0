@@ -457,6 +457,17 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             register_napcat_qq_tools(registry, bridge);
         }
     });
+    // Share discovered MCP tools with ChannelRouter as well (strict channel policy still guards access).
+    let mut channel_tool_registry = build_core_tool_registry();
+    for mcp_name in mobile_tool_registry
+        .tool_names()
+        .into_iter()
+        .filter(|n| n.starts_with("mcp__"))
+    {
+        if let Some(tool) = mobile_tool_registry.get(&mcp_name) {
+            channel_tool_registry.register(Arc::clone(tool));
+        }
+    }
     let channel_router = Arc::new(ChannelRouter::new(ChannelRouterDeps {
         config_store: Arc::clone(&config_store),
         db: Arc::clone(&db),
@@ -468,7 +479,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         event_bus: event_bus.clone(),
         web_fetcher: Arc::new(WebFetchClient::new(browser_pool)),
         web_search: Arc::new(WebSearchClient::new()),
-        tool_registry: build_core_tool_registry(),
+        tool_registry: channel_tool_registry,
         mobile_bridge: Some(mobile_bridge),
         remote_tool_binder: Some(remote_tool_binder),
         shutdown_token: channel_shutdown.clone(),
@@ -667,7 +678,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     }
     drop(ch_ev_tx);
     let _ = ev_dispatch_task.await;
-    channel_router.plugins().shutdown_all().await;
+    channel_router.shutdown().await;
     if let Some(gw) = channel_gateway {
         gw.shutdown().await;
     }

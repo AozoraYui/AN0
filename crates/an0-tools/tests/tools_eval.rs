@@ -194,6 +194,7 @@ shell_exec_max_timeout_ms: 5000
         job_registry: Arc::new(an0_tools::JobRegistry::default()),
         sandbox_mode_override: None,
         deliverables: an0_tools::DeliverablesTracker::new(),
+        active_worktree: an0_tools::ActiveWorktreeState::new(),
         mobile_images: Vec::new(),
         extra_inline_images: Vec::new(),
         model_group: ModelGroup::Flash,
@@ -916,4 +917,95 @@ async fn stage_c_jobs_detach_sandbox_and_deliverables_end_to_end() {
     let summary = ctx.deliverables.format_summary().unwrap();
     assert!(summary.contains("改动 1 个文件"));
     assert!(summary.contains("Stage C 诊断报告"));
+}
+
+#[tokio::test]
+async fn phase_v3_0_present_file_relative_readonly_tmux_and_worktree_session_switch() {
+    let (_dir, mut ctx) = make_test_env("ok");
+    let reg = build_core_tool_registry();
+
+    // 1. Relative path in `present_file` MUST resolve against workspace_dir
+    std::fs::write(ctx.paths.workspace_dir.join("rel_report.md"), "hello").unwrap();
+    let pres_rel = reg
+        .execute(
+            "present_file",
+            json!({ "path": "rel_report.md", "title": "相对路径交付物" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(pres_rel.protocol.ok, "present_file relative path failed: {:?}", pres_rel.data);
+
+    // 2. `shell_session` MUST block mutating actions when ReadOnly sandbox override is set
+    ctx.sandbox_mode_override = Some(an0_config::ShellSandboxMode::ReadOnly);
+    let tmux_send = reg
+        .execute(
+            "shell_session",
+            json!({ "action": "send", "input": "touch /tmp/nope" }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!tmux_send.protocol.ok);
+    assert_eq!(tmux_send.data["code"].as_str(), Some("SANDBOX_READ_ONLY_DENIED"));
+    ctx.sandbox_mode_override = None;
+
+    // 3. `enter_worktree` switches active workspace root for relative workspace_write/read,
+    //    and `exit_worktree` restores main workspace without polluting it.
+    let ws = ctx.paths.workspace_dir.clone();
+    let init_ok = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&ws)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if init_ok {
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.email", "test@an0.local"])
+            .current_dir(&ws)
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.name", "AN0 Test"])
+            .current_dir(&ws)
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(&ws)
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&ws)
+            .status();
+
+        let enter = reg
+            .execute("enter_worktree", json!({ "name": "v3_iso" }), &ctx)
+            .await
+            .unwrap();
+        assert!(enter.protocol.ok, "enter_worktree failed: {:?}", enter.data);
+        assert!(ctx.active_worktree.current_path().is_some());
+
+        let wt_write = reg
+            .execute(
+                "workspace_write",
+                json!({ "path": "wt_only.txt", "content": "isolated" }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(wt_write.protocol.ok, "workspace_write inside worktree failed: {:?}", wt_write.data);
+        // Main workspace MUST NOT have `wt_only.txt`
+        assert!(!ws.join("wt_only.txt").exists());
+        assert!(ctx.active_worktree.current_path().unwrap().join("wt_only.txt").exists());
+
+        let exit = reg
+            .execute(
+                "exit_worktree",
+                json!({ "name": "v3_iso", "force": true, "delete_branch": true }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(exit.protocol.ok, "exit_worktree failed: {:?}", exit.data);
+        assert!(ctx.active_worktree.current_path().is_none());
+    }
 }

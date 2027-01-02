@@ -151,11 +151,16 @@ impl RuntimeContextTracker {
     }
 
     /// Format an in-loop `<system-reminder>` user turn (e.g. repeat tool warning, stale todo, wrap-up).
+    /// Strips redundant outer `<system-reminder>` tags from individual items to avoid double-nesting.
     pub fn format_step_reminder(items: &[String]) -> Option<ChatTurn> {
         let non_empty: Vec<&str> = items
             .iter()
-            .map(String::as_str)
-            .map(str::trim)
+            .map(|raw| {
+                let s = raw.trim();
+                let s = s.strip_prefix("<system-reminder>").unwrap_or(s);
+                let s = s.strip_suffix("</system-reminder>").unwrap_or(s);
+                s.trim()
+            })
             .filter(|s| !s.is_empty())
             .collect();
         if non_empty.is_empty() {
