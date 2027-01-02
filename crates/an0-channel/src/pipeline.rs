@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use an0_agent::{
     AgentEngine, AgentRunInput, ApprovalMode, NativeAgentEngine, NativeAgentRunInput,
@@ -10,11 +10,14 @@ use an0_agent::{
 use an0_config::{AgentEngineMode, ConfigStore, DrawPreset, ModelGroup};
 use an0_llm::{
     ChatTurn, ContentPart, ImageOutputFormat, ImageProcessOptions, InlineImage, LlmBackend,
-    LlmRequestOptions, LlmRequestType, SafetyReviewInput, process_image_buffer_for_ai,
-    review_content_for_submission, safety_user_message, sanitize_model_output,
+    LlmRequestOptions, LlmRequestType, SafetyReviewInput, TokenUsage, UsageTracker,
+    process_image_buffer_for_ai, review_content_for_submission, safety_user_message,
+    sanitize_model_output, with_usage_tracking,
 };
 use an0_net::{WebFetchClient, WebSearchClient, format_web_evidence_ledger_text};
-use an0_observability::{LogContext, run_with_log_context};
+use an0_observability::{
+    LogContext, format_log_preview, format_short_id, run_with_log_context,
+};
 use an0_protocol::{
     ChannelCapabilities, ChannelEvent, ForwardNode, MessageSegment, OutboundMessage, PlatformSource,
 };
@@ -49,9 +52,10 @@ use crate::commands::{
     is_sensitive_identity_command, resolve_memory_user_id,
 };
 use crate::compat::{
-    CHANNEL_NO_URL_PROMPT, normalize_platform_id_for_storage, strip_qq_official_attachment_tags,
+    CHANNEL_NO_URL_PROMPT, is_official_open_id_like, normalize_platform_id_for_storage,
+    strip_qq_official_attachment_tags,
 };
-use crate::delivery::{ChannelDeliveryService, SendReplyRequest};
+use crate::delivery::{ChannelDeliveryService, DeliveryStatus, SendReplyRequest};
 use crate::fast_chat::{
     GroupCooldownTracker, PURE_IMAGE_REPLY_POLICY, capture_and_persist_group_aliases,
     extract_mentioned_non_bot_ids, format_group_alias_records, resolve_fast_chat_trigger,
@@ -755,6 +759,9 @@ impl ChannelRouter {
                 platform: PlatformSource::QqOfficialBot,
                 ..
             } => "qq_official_bot",
+            ChannelEvent::Message { user_id, .. } if is_official_open_id_like(user_id) => {
+                "qq_official_bot"
+            }
             _ => "qq",
         };
         let log_ctx = LogContext {
@@ -897,7 +904,8 @@ impl ChannelRouter {
 
                 // Extract plain text, mentions, images, and reply target
                 let mut raw_text = extract_plain_text(&segments);
-                if platform == PlatformSource::QqOfficialBot {
+                let eff_plat = effective_channel_platform(platform, &user_id);
+                if eff_plat == PlatformSource::QqOfficialBot {
                     raw_text = strip_qq_official_attachment_tags(&raw_text);
                 }
                 let sensitive_msg = is_sensitive_identity_command(&raw_text);
@@ -925,7 +933,7 @@ impl ChannelRouter {
                 let cfg = self.config_store.get();
                 let acl_input = AccessCheckInput {
                     bot_id: &bot_id,
-                    platform,
+                    platform: eff_plat,
                     group_id: group_id.as_deref(),
                     user_id: &user_id,
                     is_master,
@@ -1031,7 +1039,7 @@ impl ChannelRouter {
                 // Step 6: CommandRouter
                 let cmd_ctx = CommandContext {
                     bot_id: &bot_id,
-                    platform,
+                    platform: eff_plat,
                     capabilities: plugin.capabilities(),
                     group_id: group_id.as_deref(),
                     user_id: &user_id,
@@ -1041,8 +1049,20 @@ impl ChannelRouter {
                 };
                 let outcome = self.commands.try_handle(&cmd_ctx).await;
                 match outcome {
-                    CommandOutcome::Replied { text, .. } => {
-                        let _ = self
+                    CommandOutcome::Replied { text, sensitive } => {
+                        let cmd_started = Instant::now();
+                        let actor = format_channel_actor(&nickname, &user_id, &user_id);
+                        let scene = format_channel_scene(eff_plat, group_id.as_deref());
+                        let role_tag = if is_master { "master" } else { "user" };
+                        if sensitive {
+                            info!("▶ 收到指令 | {actor}[{role_tag}] · {scene} · [敏感身份指令已脱敏]");
+                        } else {
+                            let cmd_preview = format_log_preview(raw_text.trim(), None);
+                            info!(
+                                "▶ 收到指令 | {actor}[{role_tag}] · {scene}\n                        └─ 输入: {cmd_preview}"
+                            );
+                        }
+                        let delivery_out = self
                             .delivery
                             .send_text_reply(
                                 plugin.as_ref(),
@@ -1065,6 +1085,24 @@ impl ChannelRouter {
                                 self.shutdown_token.child_token(),
                             )
                             .await;
+                        let elapsed_s = cmd_started.elapsed().as_secs_f64();
+                        if delivery_out.status == DeliveryStatus::Sent {
+                            if sensitive {
+                                info!("✔ 指令回复 | {elapsed_s:.2}s · 敏感输出已脱敏");
+                            } else {
+                                let out_preview = format_log_preview(&delivery_out.delivered_text, None);
+                                info!(
+                                    "✔ 指令回复 | {elapsed_s:.2}s · {}\n                        └─ 输出: {out_preview}",
+                                    delivery_out.method
+                                );
+                            }
+                        } else {
+                            warn!(
+                                status = delivery_out.status.as_str(),
+                                error = %delivery_out.error,
+                                "✖ 指令回复失败 | {elapsed_s:.2}s"
+                            );
+                        }
                     }
                     CommandOutcome::PendingActionDecision {
                         confirm: true,
@@ -1367,10 +1405,15 @@ impl ChannelRouter {
             );
         }
 
-        let res = self.run_chat_turn_inner(&params, cancel.clone()).await;
+        let tracker = UsageTracker::new(None);
+        let res = with_usage_tracking(
+            tracker.clone(),
+            self.run_chat_turn_inner(&params, cancel.clone(), tracker),
+        )
+        .await;
         self.active_turns.remove(&active_key);
         if let Err(err) = res {
-            warn!(request_id = %params.req_id, error = %err, "channel chat turn failed");
+            warn!(request_id = %params.req_id, error = %err, "✖ 回复失败 | {err}");
         }
     }
 
@@ -1378,12 +1421,15 @@ impl ChannelRouter {
         &self,
         p: &ChatTurnParams,
         cancel: CancellationToken,
+        tracker: UsageTracker,
     ) -> Result<(), String> {
+        let turn_started = Instant::now();
         let cfg = self.config_store.get();
         let caps = p.plugin.capabilities();
+        let effective_platform = effective_channel_platform(p.platform, &p.user_id);
         let memory_uid = resolve_memory_user_id(
             &self.account_store,
-            p.platform,
+            effective_platform,
             &p.bot_id,
             &p.user_id,
         )
@@ -1395,6 +1441,41 @@ impl ChannelRouter {
             None if p.prompt.trim().is_empty() => "请观察我附带的图片并自然回应。".to_string(),
             None => p.prompt.trim().to_string(),
         };
+
+        let actor_label = format_channel_actor(&p.nickname, &p.user_id, &memory_uid);
+        let role_tag = if p.is_master { "master" } else { "user" };
+        let scene_label = format_channel_scene(effective_platform, p.group_id.as_deref());
+        let mode_tag = match p.mode {
+            ChatCommandMode::Direct if p.ambient_fast_chat => "fast_chat",
+            ChatCommandMode::Direct => "chat",
+            ChatCommandMode::SingleNoHistory => "single",
+            ChatCommandMode::DrawOnly => "draw",
+        };
+        let model_group_req = p.model_group.unwrap_or(ModelGroup::Flash);
+        let img_note = if !p.inline_images.is_empty() {
+            format!(" · 图片={}", p.inline_images.len())
+        } else {
+            String::new()
+        };
+        let input_preview = format_log_preview(
+            if p.prompt.trim().is_empty() {
+                &prompt_text
+            } else {
+                p.prompt.trim()
+            },
+            None,
+        );
+        if input_preview.is_empty() {
+            info!(
+                "▶ 收到消息 | {actor_label}[{role_tag}] · {scene_label} · {mode_tag}/{}{img_note}",
+                model_group_req.as_str(),
+            );
+        } else {
+            info!(
+                "▶ 收到消息 | {actor_label}[{role_tag}] · {scene_label} · {mode_tag}/{}{img_note}\n                        └─ 输入: {input_preview}",
+                model_group_req.as_str(),
+            );
+        }
 
         // Process inline images
         let mut processed_imgs: Vec<InlineImage> = Vec::new();
@@ -1530,7 +1611,23 @@ impl ChannelRouter {
                 collected: Arc::new(std::sync::Mutex::new(Vec::new())),
             };
             if let Some((bytes, mime)) = decode_data_uri_image(&resp.data) {
-                let _ = deliverer.send_image(bytes.clone(), mime.clone(), String::new()).await;
+                let send_res = deliverer
+                    .send_image(bytes.clone(), mime.clone(), String::new())
+                    .await;
+                let elapsed_s = turn_started.elapsed().as_secs_f64();
+                match send_res {
+                    Ok(()) => {
+                        info!(
+                            "✔ 绘图完成 | {elapsed_s:.2}s · {} ({}) · 图片 {} KB",
+                            if resp.provider_id.is_empty() { "llm" } else { &resp.provider_id },
+                            if resp.model_id.is_empty() { "unknown" } else { &resp.model_id },
+                            bytes.len().div_ceil(1024),
+                        );
+                    }
+                    Err(err) => {
+                        warn!("✖ 绘图发送失败 | {elapsed_s:.2}s · {err}");
+                    }
+                }
                 // Cross-end image persistence for mobile-bound QQ accounts!
                 if self.should_persist_cross_end_media(&memory_uid).await {
                     let ms = Arc::clone(&self.media_store);
@@ -1541,7 +1638,7 @@ impl ChannelRouter {
                     .await;
                 }
             } else {
-                let _ = self
+                let delivery_out = self
                     .delivery
                     .send_text_reply(
                         p.plugin.as_ref(),
@@ -1564,6 +1661,13 @@ impl ChannelRouter {
                         cancel,
                     )
                     .await;
+                let elapsed_s = turn_started.elapsed().as_secs_f64();
+                let out_preview = format_log_preview(&delivery_out.delivered_text, None);
+                info!(
+                    "✔ 绘图回复 | {elapsed_s:.2}s · {} ({})\n                        └─ 输出: {out_preview}",
+                    if resp.provider_id.is_empty() { "llm" } else { &resp.provider_id },
+                    if resp.model_id.is_empty() { "unknown" } else { &resp.model_id },
+                );
             }
             return Ok(());
         }
@@ -1620,7 +1724,7 @@ impl ChannelRouter {
         } else {
             ChannelMask::QQ_PRIVATE
         };
-        let platform_tag = if p.platform == PlatformSource::QqOfficialBot {
+        let platform_tag = if effective_platform == PlatformSource::QqOfficialBot {
             "qq_official_bot"
         } else {
             "qq"
@@ -1702,7 +1806,12 @@ impl ChannelRouter {
             AgentEngineMode::Auto => group_has_native_model,
         };
 
-        let (reply_text, reply_model_id) = if use_native_engine {
+        let (reply_text, reply_provider_id, reply_model_id, last_usage): (
+            String,
+            String,
+            String,
+            Option<TokenUsage>,
+        ) = if use_native_engine {
             let sem_opt = if load_memory {
                 if let Some(ref vec_eng) = self.vector {
                     vec_eng
@@ -1717,6 +1826,19 @@ impl ChannelRouter {
             };
             if cancel.is_cancelled() {
                 return Ok(());
+            }
+            if let Some(ref sem) = sem_opt {
+                if !sem.formatted.is_empty() {
+                    let ctx_chars = sem.formatted.chars().count();
+                    info!(
+                        "• 向量检索 | 命中 {} 条 ({}字 · {}ms)",
+                        sem.hits.len(),
+                        ctx_chars,
+                        sem.elapsed_ms
+                    );
+                } else if sem.elapsed_ms > 0 {
+                    info!("• 向量检索 | 未命中 ({}ms)", sem.elapsed_ms);
+                }
             }
 
             let mut turns: Vec<ChatTurn> = cfg
@@ -1740,7 +1862,9 @@ impl ChannelRouter {
                 "当前渠道：{}；当前说话人：{}({})。",
                 channel_label, p.nickname, p.user_id
             ))];
-            if caps.contains(ChannelCapabilities::NO_URLS_IN_TEXT) {
+            if caps.contains(ChannelCapabilities::NO_URLS_IN_TEXT)
+                || effective_platform == PlatformSource::QqOfficialBot
+            {
                 sys_parts.push(ContentPart::Text(CHANNEL_NO_URL_PROMPT.into()));
             }
             for extra_instr in &plugin_reg.prompt_instructions {
@@ -1834,12 +1958,17 @@ impl ChannelRouter {
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            let mid = native_out
+            let (pid, mid, usage) = native_out
                 .last_response
                 .as_ref()
-                .map(|r| r.model_id.clone())
+                .map(|r| (r.provider_id.clone(), r.model_id.clone(), r.usage.clone()))
                 .unwrap_or_default();
-            (sanitize_model_output(&native_out.final_text, false), mid)
+            (
+                sanitize_model_output(&native_out.final_text, false),
+                pid,
+                mid,
+                usage,
+            )
         } else {
             let agent_input = AgentRunInput {
                 text: prompt_text.clone(),
@@ -1871,6 +2000,19 @@ impl ChannelRouter {
             if cancel.is_cancelled() {
                 return Ok(());
             }
+            if let Some(ref sem) = sem_opt {
+                if !sem.formatted.is_empty() {
+                    let ctx_chars = sem.formatted.chars().count();
+                    info!(
+                        "• 向量检索 | 命中 {} 条 ({}字 · {}ms)",
+                        sem.hits.len(),
+                        ctx_chars,
+                        sem.elapsed_ms
+                    );
+                } else if sem.elapsed_ms > 0 {
+                    info!("• 向量检索 | 未命中 ({}ms)", sem.elapsed_ms);
+                }
+            }
 
             // Build prompt context following fixed priority order (§7.1)
             let mut turns: Vec<ChatTurn> = cfg
@@ -1894,7 +2036,9 @@ impl ChannelRouter {
                 "当前渠道：{}；当前说话人：{}({})。",
                 channel_label, p.nickname, p.user_id
             ))];
-            if caps.contains(ChannelCapabilities::NO_URLS_IN_TEXT) {
+            if caps.contains(ChannelCapabilities::NO_URLS_IN_TEXT)
+                || effective_platform == PlatformSource::QqOfficialBot
+            {
                 sys_parts.push(ContentPart::Text(CHANNEL_NO_URL_PROMPT.into()));
             }
             for extra_instr in &plugin_reg.prompt_instructions {
@@ -1998,7 +2142,9 @@ impl ChannelRouter {
 
             (
                 sanitize_model_output(&llm_resp.data, false),
+                llm_resp.provider_id,
                 llm_resp.model_id,
+                llm_resp.usage,
             )
         };
         if reply_text.trim().is_empty() {
@@ -2029,13 +2175,62 @@ impl ChannelRouter {
             )
             .await;
 
+        let elapsed_ms = turn_started.elapsed().as_millis() as u64;
+        let snap = tracker.snapshot();
+        let input_tokens = if snap.prompt_reported_calls > 0 {
+            Some(snap.prompt_tokens)
+        } else {
+            last_usage.as_ref().and_then(|u| u.prompt_tokens)
+        };
+        let output_tokens = if snap.completion_reported_calls > 0 {
+            Some(snap.completion_tokens)
+        } else {
+            last_usage.as_ref().and_then(|u| u.completion_tokens)
+        };
+        let usage_incomplete = snap.missing_usage_calls > 0;
+        let tok_summary = match (input_tokens, output_tokens) {
+            (Some(i), Some(o)) => format!(" · tokens={i}→{o}"),
+            _ => String::new(),
+        };
+        let provider_label = if reply_provider_id.is_empty() {
+            "llm"
+        } else {
+            &reply_provider_id
+        };
+        let model_label = if reply_model_id.is_empty() {
+            "unknown"
+        } else {
+            &reply_model_id
+        };
+        if delivery_out.status == DeliveryStatus::Sent {
+            let out_preview = format_log_preview(&delivery_out.delivered_text, None);
+            info!(
+                "✔ 回复完成 | {:.2}s · {} ({}){}\n                        └─ 输出: {}",
+                elapsed_ms as f64 / 1000.0,
+                provider_label,
+                model_label,
+                tok_summary,
+                out_preview,
+            );
+        } else {
+            warn!(
+                status = delivery_out.status.as_str(),
+                error = %delivery_out.error,
+                "✖ 回复发送失败 | {:.2}s · {} ({}){}",
+                elapsed_ms as f64 / 1000.0,
+                provider_label,
+                model_label,
+                tok_summary,
+            );
+        }
+
         // Persist history if delivered cleanly & not SingleNoHistory
         if load_memory && delivery_out.should_save_history {
             let today = beijing_today_str();
             let created_str = db_utc_timestamp();
             let now_ms = Utc::now().timestamp_millis();
             let scope = if p.group_id.is_some() { "group" } else { "private" };
-            let source_str = if p.platform == PlatformSource::QqOfficialBot {
+            let source_str = if effective_platform == PlatformSource::QqOfficialBot {
                 "qq_official_bot"
             } else if p.ambient_fast_chat {
                 "fast_chat"
@@ -2097,6 +2292,10 @@ impl ChannelRouter {
                 "group_id": p.group_id.clone().unwrap_or_default(),
                 "created_at_ms": Utc::now().timestamp_millis(),
                 "model_id": reply_model_id,
+                "elapsed_ms": elapsed_ms,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "usage_incomplete": usage_incomplete,
             });
             if !saved_ai_imgs.is_empty() {
                 asst_meta["images"] = serde_json::to_value(&saved_ai_imgs).unwrap_or(json!([]));
@@ -2206,6 +2405,52 @@ struct ChatTurnParams {
     preset: Option<DrawPreset>,
     inline_images: Vec<(Vec<u8>, String)>,
     ambient_fast_chat: bool,
+}
+
+fn effective_channel_platform(platform: PlatformSource, user_id: &str) -> PlatformSource {
+    if platform == PlatformSource::QqOfficialBot || is_official_open_id_like(user_id) {
+        PlatformSource::QqOfficialBot
+    } else {
+        platform
+    }
+}
+
+fn format_channel_actor(nickname: &str, user_id: &str, memory_uid: &str) -> String {
+    let nick_clean = format_log_preview(nickname.trim(), Some(32));
+    let uid = user_id.trim();
+    let mem = memory_uid.trim();
+    let id_part = if !mem.is_empty() && mem != uid {
+        format!("{}→QQ:{}", format_short_id(uid, 8), mem)
+    } else if uid.len() > 16 {
+        format_short_id(uid, 8)
+    } else {
+        uid.to_string()
+    };
+    if nick_clean.is_empty() || nick_clean == uid {
+        id_part
+    } else {
+        format!("{nick_clean}({id_part})")
+    }
+}
+
+fn format_channel_scene(platform: PlatformSource, group_id: Option<&str>) -> String {
+    let plat = match platform {
+        PlatformSource::QqOfficialBot => "官Bot",
+        PlatformSource::QqOneBot => "协议端",
+        PlatformSource::MobileClient => "移动端",
+        PlatformSource::ExternalPlugin => "外置渠道",
+    };
+    match group_id.map(str::trim).filter(|g| !g.is_empty()) {
+        Some(gid) => {
+            let gid_short = if gid.len() > 12 {
+                format_short_id(gid, 8)
+            } else {
+                gid.to_string()
+            };
+            format!("{plat}/群聊({gid_short})")
+        }
+        None => format!("{plat}/私聊"),
+    }
 }
 
 fn extract_plain_text(segments: &[MessageSegment]) -> String {

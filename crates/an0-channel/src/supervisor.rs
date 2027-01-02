@@ -238,11 +238,21 @@ pub fn discover_plugins(root_dir: &Path, plugins_dir: &Path) -> Vec<DiscoveredPl
                 let _ = fs::copy(&tpl, &config_path);
             }
         }
-        let enabled = fs::read_to_string(&config_path)
-            .ok()
-            .and_then(|s| serde_yaml_ng::from_str::<PluginConfigSwitch>(&s).ok())
-            .map(|sw| sw.enabled)
-            .unwrap_or(false);
+        let enabled = match fs::read_to_string(&config_path) {
+            Ok(raw_cfg) => match serde_yaml_ng::from_str::<PluginConfigSwitch>(&raw_cfg) {
+                Ok(sw) => sw.enabled,
+                Err(err) => {
+                    warn!(
+                        plugin_id = %manifest.id,
+                        path = %config_path.display(),
+                        error = %err,
+                        "failed to parse plugin config.yaml; treating plugin as disabled"
+                    );
+                    false
+                }
+            },
+            Err(_) => false,
+        };
         let skills_path = dir.join(&manifest.skills_dir);
         let resolved_command = resolve_plugin_command(root_dir, &dir, &manifest.entry.command);
         out.push(DiscoveredPlugin {

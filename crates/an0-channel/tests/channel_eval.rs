@@ -1364,3 +1364,117 @@ setInterval(() => {}, 1000);
     let _ = child.kill().await;
     gw.shutdown().await;
 }
+
+#[tokio::test]
+async fn cjk_no_space_chat_trigger_and_openid_memory_sync_defense_in_depth() {
+    let tmp = TempDir::new().unwrap();
+    let (router, db, account_store, _state) = make_router(&tmp);
+
+    let bot_id = "4013996155";
+    let open_id = "992E05D7DF37B4EE6B0111C01189F3DD";
+    let bound_qq = "956753394";
+
+    // Seed official identity link: (bot_id, open_id) -> bound_qq
+    let now_ms = Utc::now().timestamp_millis();
+    let req = account_store
+        .create_official_identity_request(bot_id, open_id, bound_qq, now_ms)
+        .await
+        .unwrap();
+    account_store
+        .approve_official_identity_request(&req.request_id, bound_qq, now_ms + 1)
+        .await
+        .unwrap();
+
+    // 1. Defense-in-depth: even if an adapter mislabeled `platform` as `QqOneBot`,
+    //    a 32-hex OpenID still resolves to `bound_qq`!
+    let resolved = resolve_memory_user_id(
+        &account_store,
+        PlatformSource::QqOneBot,
+        bot_id,
+        open_id,
+    )
+    .await;
+    assert_eq!(resolved, bound_qq);
+
+    // Numeric QQ on QqOneBot remains untouched
+    assert_eq!(
+        resolve_memory_user_id(&account_store, PlatformSource::QqOneBot, bot_id, "123456789")
+            .await,
+        "123456789"
+    );
+
+    // 2. Register plugin intentionally mislabeled as `QqOneBot` and send `#c诺亚～` (no space!)
+    let plugin = Arc::new(MockPlugin::new(
+        "yunzai-4013996155",
+        bot_id,
+        PlatformSource::QqOneBot,
+        ChannelCapabilities::empty(),
+    ));
+    router.register_plugin(plugin.clone()).await;
+
+    // `#cat` / `#clear` / `#profile` MUST NOT trigger chat!
+    for non_cmd in ["#cat", "#clear", "#debug", "#profile"] {
+        router
+            .handle_event(ChannelEvent::Message {
+                plugin_id: "yunzai-4013996155".into(),
+                bot_id: bot_id.into(),
+                platform: PlatformSource::QqOneBot,
+                message_id: format!("m-ignore-{non_cmd}"),
+                group_id: None,
+                user_id: open_id.into(),
+                nickname: "A01".into(),
+                is_master: true,
+                sender_role: None,
+                timestamp_ms: now_ms,
+                segments: vec![MessageSegment::Text {
+                    text: non_cmd.into(),
+                }],
+                reply_context_token: None,
+            })
+            .await;
+    }
+    assert_eq!(plugin.send_calls.load(Ordering::Acquire), 0);
+
+    // `#c诺亚～` (CJK immediately after `#c`) MUST trigger and persist under `bound_qq` with `source = qq_official_bot`!
+    router
+        .handle_event(ChannelEvent::Message {
+            plugin_id: "yunzai-4013996155".into(),
+            bot_id: bot_id.into(),
+            platform: PlatformSource::QqOneBot,
+            message_id: "m-cjk-nospace".into(),
+            group_id: None,
+            user_id: open_id.into(),
+            nickname: "A01".into(),
+            is_master: true,
+            sender_role: None,
+            timestamp_ms: now_ms + 100,
+            segments: vec![MessageSegment::Text {
+                text: "#c诺亚～".into(),
+            }],
+            reply_context_token: None,
+        })
+        .await;
+
+    assert_eq!(plugin.send_calls.load(Ordering::Acquire), 1);
+
+    // History MUST be saved under bound QQ (`956753394`), NOT raw OpenID!
+    let openid_rows = db.get_conversation_history(open_id).await.unwrap();
+    assert!(
+        openid_rows.is_empty(),
+        "history must not split under raw OpenID"
+    );
+    let qq_rows = db.get_conversation_history(bound_qq).await.unwrap();
+    assert_eq!(qq_rows.len(), 2);
+    assert_eq!(qq_rows[0].parts[0]["text"], "诺亚～");
+    assert_eq!(qq_rows[0].meta["source"], "qq_official_bot");
+    assert_eq!(qq_rows[1].meta["source"], "qq_official_bot");
+    assert!(qq_rows[1].meta["elapsed_ms"].as_u64().is_some());
+    assert_eq!(
+        an0_protocol::mobile_history_source_code(
+            qq_rows[1].meta["source"].as_str().unwrap_or(""),
+            qq_rows[1].meta["scope"].as_str().unwrap_or(""),
+            qq_rows[1].meta["group_id"].as_str().unwrap_or(""),
+        ),
+        "qq_official_private"
+    );
+}

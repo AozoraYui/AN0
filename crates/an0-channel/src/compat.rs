@@ -51,6 +51,12 @@ pub fn is_supported_platform_id(value: &str) -> bool {
         || QG_ID_RE.is_match(id)
 }
 
+/// Returns true when `value` looks like a QQ Official Bot 32-hex OpenID (raw or `<bot_id>:<32-hex>`).
+pub fn is_official_open_id_like(value: &str) -> bool {
+    let id = value.trim();
+    RAW_OPENID_RE.is_match(id) || PREFIXED_OPENID_RE.is_match(id)
+}
+
 /// Normalizes raw 32-hex OpenIDs and `<bot_id><sep><32-hex>` prefixed OpenIDs to uppercase hex.
 pub fn normalize_platform_id_for_storage(value: &str) -> String {
     let id = value.trim();

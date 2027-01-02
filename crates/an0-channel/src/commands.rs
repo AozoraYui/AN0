@@ -13,7 +13,8 @@ use tracing::{info, warn};
 
 use crate::access::apply_access_list_change;
 use crate::compat::{
-    is_supported_platform_id, normalize_platform_id_for_storage, strip_official_bot_self_prefix,
+    is_official_open_id_like, is_supported_platform_id, normalize_platform_id_for_storage,
+    strip_official_bot_self_prefix,
 };
 
 #[allow(clippy::expect_used)]
@@ -55,8 +56,9 @@ static MOBILE_ADMIN_ROTATE_ALL_RE: LazyLock<Regex> =
 static MOBILE_ADMIN_MAIN_RE: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?i)^#ai移动端(?:(绑定码|绑定状态|解绑)\s+(\d{5,12})|(重置接入码|状态|管理员列表)|(管理员移除)\s+([0-9a-f-]{36}))$")
 });
-static CHAT_CMD_RE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?is)^#(c|sc|d|pro|ultra|flash)(?:\s+([\s\S]*))?$"));
+static CHAT_CMD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?is)^#(c|sc|d|pro|ultra|flash)(?:(?:\s+([\s\S]*))|([^\x00-\x7F][\s\S]*))?$")
+});
 
 const SELF_BIND_RATE_WINDOW: Duration = Duration::from_secs(5 * 60);
 const SELF_BIND_RATE_LIMIT: usize = 5;
@@ -86,11 +88,23 @@ pub async fn resolve_memory_user_id(
     user_id: &str,
 ) -> String {
     let trimmed = user_id.trim();
-    if trimmed.is_empty() || platform != PlatformSource::QqOfficialBot {
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Defense-in-depth: resolve official 32-hex / prefixed OpenIDs even if an external adapter
+    // misreported `platform`, while leaving standard numeric QQ IDs untouched on non-official channels.
+    let open_id_like = is_official_open_id_like(trimmed);
+    if platform != PlatformSource::QqOfficialBot && !open_id_like {
         return trimmed.to_string();
     }
     let norm = normalize_platform_id_for_storage(trimmed);
-    let lookup_id = strip_official_bot_self_prefix(&norm, platform, &[bot_id]).unwrap_or(norm);
+    let eff_platform = if open_id_like {
+        PlatformSource::QqOfficialBot
+    } else {
+        platform
+    };
+    let lookup_id =
+        strip_official_bot_self_prefix(&norm, eff_platform, &[bot_id]).unwrap_or(norm);
     match account_store
         .resolve_official_identity_qq(bot_id, &lookup_id)
         .await
@@ -408,7 +422,12 @@ impl CommandHandler {
                 .get(1)
                 .map_or("", |m| m.as_str())
                 .to_ascii_lowercase();
-            let prompt = caps.get(2).map_or("", |m| m.as_str()).trim().to_string();
+            let prompt = caps
+                .get(2)
+                .or_else(|| caps.get(3))
+                .map_or("", |m| m.as_str())
+                .trim()
+                .to_string();
             return match cmd.as_str() {
                 "c" => CommandOutcome::ChatTrigger {
                     mode: ChatCommandMode::Direct,
