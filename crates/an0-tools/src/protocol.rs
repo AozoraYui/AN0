@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, RwLock};
 
 use an0_config::{ConfigStore, ModelGroup, RuntimePaths, ShellSandboxMode};
 use an0_llm::{InlineImage, LlmBackend};
 use an0_net::{WebFetchClient, WebSearchClient};
+use an0_protocol::ProcessStep;
 use an0_storage::{An0Db, SystemEventBus};
 use an0_vector::VectorMemoryEngine;
 use async_trait::async_trait;
@@ -532,6 +533,40 @@ pub struct MobileReferenceImage {
     pub mime_type: String,
 }
 
+/// Callback for nested live progress updates emitted from inside tools (e.g. `subagent_explore`).
+pub type ProgressStepCallback = Arc<dyn Fn(ProcessStep) + Send + Sync>;
+
+/// Session-scoped active recoverable Goal task ID (updated by `/goal` or `goal_create`/`goal_resume`).
+#[derive(Debug, Clone, Default)]
+pub struct ActiveGoalState {
+    inner: Arc<RwLock<Option<String>>>,
+}
+
+impl ActiveGoalState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_id(task_id: impl Into<String>) -> Self {
+        let id = task_id.into();
+        Self {
+            inner: Arc::new(RwLock::new((!id.trim().is_empty()).then_some(id))),
+        }
+    }
+
+    pub fn current(&self) -> Option<String> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set(&self, next: Option<String>) {
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) =
+            next.filter(|s| !s.trim().is_empty());
+    }
+}
+
 #[derive(Clone)]
 pub struct ToolContext {
     pub paths: RuntimePaths,
@@ -593,6 +628,12 @@ pub struct ToolContext {
     pub deliverables: DeliverablesTracker,
     /// Active isolated Git worktree for this session (updated by `enter_worktree`/`exit_worktree`).
     pub active_worktree: ActiveWorktreeState,
+    /// Active recoverable Goal task ID bound to this session (updated by `/goal`, `goal_create`, `goal_resume`).
+    pub active_goal: ActiveGoalState,
+    /// Current subagent nesting depth (`0` = main agent, `>= 1` = inside subagent -> recursion forbidden).
+    pub subagent_depth: usize,
+    /// Optional live progress sink callback for tools that emit nested `ProcessStep` updates.
+    pub progress_callback: Option<ProgressStepCallback>,
 
     // Image / draw context
     pub mobile_images: Vec<MobileReferenceImage>,
@@ -630,6 +671,12 @@ impl ToolContext {
             Err(ToolError::Cancelled)
         } else {
             Ok(())
+        }
+    }
+
+    pub fn emit_progress(&self, step: ProcessStep) {
+        if let Some(ref cb) = self.progress_callback {
+            cb(step);
         }
     }
 

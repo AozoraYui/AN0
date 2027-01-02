@@ -6,7 +6,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use an0_agent::{EventTriageWorker, GoalManager, ScheduleService, SummaryScheduler};
+use an0_agent::{
+    EventTriageWorker, GoalManager, ScheduleExecutionDeps, ScheduleService, SummaryScheduler,
+    TriageDeps, build_schedule_fire_callback, default_schedule_job_registry,
+    register_subagent_explore_tool,
+};
 use an0_channel::{
     ChannelPluginGateway, ChannelRouter, ChannelRouterDeps, MobileControlBridge, PluginSupervisor,
     PluginSupervisorOptions, discover_plugins,
@@ -343,7 +347,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Stage D.1: Safe startup recovery for any stale active Goal tasks -> paused(server_restarted)
-    let goal_manager = GoalManager::new(Arc::clone(&db), event_bus.clone());
+    let goal_manager = Arc::new(GoalManager::new(Arc::clone(&db), event_bus.clone()));
     match goal_manager.recover_on_startup().await {
         Ok(paused) if !paused.is_empty() => {
             let _ = logger.log(
@@ -363,8 +367,12 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Stage D.5: Optional external MCP server discovery (config/mcp.yaml)
+    // Stage D.2 + D.5: Register subagent_explore + optional external MCP servers (config/mcp.yaml)
     let mut mobile_tool_registry = build_core_tool_registry();
+    register_subagent_explore_tool(
+        &mut mobile_tool_registry,
+        cfg.models.features.agent_subagent_max_concurrency,
+    );
     if cfg.models.features.agent_mcp_enabled {
         let mcp_path = paths.config_file("mcp.yaml");
         match load_mcp_config(&mcp_path) {
@@ -419,6 +427,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                 vector: vector_engine.clone(),
                 event_bus: event_bus.clone(),
                 tool_registry: Some(Arc::clone(&mobile_tool_registry)),
+                goal_manager: Some(Arc::clone(&goal_manager)),
                 ..Default::default()
             },
         )
@@ -441,6 +450,8 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         idle_close_ms: cfg.models.features.local_browser_idle_close_ms,
         ..Default::default()
     }));
+    let shared_web_fetcher = Arc::new(WebFetchClient::new(browser_pool));
+    let shared_web_search = Arc::new(WebSearchClient::new());
     let mobile_bridge: Arc<dyn MobileControlBridge> = Arc::new(ServerMobileBridge {
         inner: mobile_server.as_ref().map(|s| Arc::clone(s.inner())),
     });
@@ -464,8 +475,8 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         llm: Arc::clone(&ai_client),
         vector: vector_engine.clone(),
         event_bus: event_bus.clone(),
-        web_fetcher: Arc::new(WebFetchClient::new(browser_pool)),
-        web_search: Arc::new(WebSearchClient::new()),
+        web_fetcher: Arc::clone(&shared_web_fetcher),
+        web_search: Arc::clone(&shared_web_search),
         tool_registry: channel_tool_registry,
         mobile_bridge: Some(mobile_bridge),
         shutdown_token: channel_shutdown.clone(),
@@ -561,23 +572,52 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // Stage D.1: Event-driven read-only auto-triage worker (checks agent_auto_triage_enabled live)
+    // Stage D.1 / Phase V3-1: Event-driven read-only tool-backed auto-triage worker
+    // (checks `agent_auto_triage_enabled` live on each alert).
     let _triage_worker = event_bus.as_ref().map(|bus| {
-        EventTriageWorker::start(
-            Arc::clone(&config_store),
-            Arc::clone(&ai_client),
-            Arc::clone(bus),
+        EventTriageWorker::start_with_deps(
+            TriageDeps {
+                config_store: Arc::clone(&config_store),
+                paths: paths.clone(),
+                db: Arc::clone(&db),
+                llm: Arc::clone(&ai_client),
+                event_bus: Arc::clone(bus),
+                vector: vector_engine.clone(),
+                tools: Arc::clone(&mobile_tool_registry),
+                web_fetcher: Arc::clone(&shared_web_fetcher),
+                web_search: Arc::clone(&shared_web_search),
+            },
             channel_shutdown.child_token(),
         )
     });
 
-    // Stage D.3: Generic host schedule service (after/at/every/daily/weekly/cron)
-    let schedule_task = if cfg.models.features.agent_schedule_enabled {
-        let svc = Arc::new(ScheduleService::new(Arc::clone(&db), event_bus.clone()));
-        Some(svc.spawn_loop(None, channel_shutdown.child_token()))
-    } else {
-        None
-    };
+    // Stage D.3 / Phase V3-1: Generic host schedule service with real NativeAgentEngine executor
+    // (checks `agent_schedule_enabled` live on each tick).
+    let schedule_job_registry = mobile_server
+        .as_ref()
+        .map(|s| Arc::clone(&s.inner().job_registry))
+        .unwrap_or_else(|| default_schedule_job_registry(event_bus.clone()));
+    let schedule_fire_cb = build_schedule_fire_callback(
+        ScheduleExecutionDeps {
+            config_store: Arc::clone(&config_store),
+            paths: paths.clone(),
+            db: Arc::clone(&db),
+            llm: Arc::clone(&ai_client),
+            vector: vector_engine.clone(),
+            event_bus: event_bus.clone(),
+            tools: Arc::clone(&mobile_tool_registry),
+            web_fetcher: Arc::clone(&shared_web_fetcher),
+            web_search: Arc::clone(&shared_web_search),
+            job_registry: schedule_job_registry,
+        },
+        channel_shutdown.child_token(),
+    );
+    let schedule_svc = Arc::new(ScheduleService::new(Arc::clone(&db), event_bus.clone()));
+    let schedule_task = Some(schedule_svc.spawn_loop_with_config(
+        Some(Arc::clone(&config_store)),
+        Some(schedule_fire_cb),
+        channel_shutdown.child_token(),
+    ));
 
     // Low-frequency host resource watermark monitor (every 5 minutes)
     let host_monitor_task = event_bus.as_ref().map(|bus| {

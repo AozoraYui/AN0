@@ -4,7 +4,11 @@ use std::sync::LazyLock;
 use an0_config::ModelGroup;
 use an0_llm::{ChatTurn, ContentPart, LlmBackend, LlmRequestOptions, LlmRequestType};
 use an0_storage::{An0Db, GroupMessageRow, HistoryTurnRow, beijing_today_str};
-use an0_vector::{MemorySearchArgs, VectorMemoryEngine, build_user_profile_vector_docs};
+use an0_vector::{
+    MEMORY_SEARCH_TOOL_MAX_CHARS, MemorySearchArgs, VectorMemoryEngine,
+    build_user_profile_vector_docs, format_semantic_memory_context, fuse_vector_and_fts_rrf,
+    resolve_fts_user_filter, resolve_memory_search_scope,
+};
 use async_trait::async_trait;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -359,66 +363,6 @@ impl Tool for MemorySearchTool {
             .map(ToString::to_string);
         let is_privileged = ctx.is_master || ctx.mobile_admin;
 
-        // Determine FTS user isolation filter matching permission rules
-        let fts_user_filter: Option<String> = match requested_scope.as_deref() {
-            Some("all") if is_privileged => None,
-            Some("user_memory") if is_privileged => requested_user_id
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| Some(ctx.user_id.clone())),
-            Some("current_group") | Some("specific_group") => Some(ctx.user_id.clone()),
-            _ => Some(ctx.user_id.clone()),
-        };
-
-        let fts_hits = ctx
-            .db
-            .search_memory_fts(&query, fts_user_filter, limit)
-            .await
-            .unwrap_or_default();
-
-        let Some(ref vector) = ctx.vector else {
-            // Even without vector engine, FTS5 exact keyword recall still works!
-            let hits_json: Vec<Value> = fts_hits
-                .iter()
-                .enumerate()
-                .map(|(i, h)| {
-                    json!({
-                        "source": h.source,
-                        "user_id": h.user_id,
-                        "date": h.date_str,
-                        "text": h.text,
-                        "retrieval": "fts5",
-                        "rrf_score": 1.0 / (60.0 + (i + 1) as f64)
-                    })
-                })
-                .collect();
-            let mut formatted = format!(
-                "\n\n【混合记忆检索结果（FTS5 精确检索）】\n关键词: {query}\n命中: {} 条\n",
-                hits_json.len()
-            );
-            for (i, h) in fts_hits.iter().enumerate() {
-                formatted.push_str(&format!(
-                    "{}. [{} | {}] {}\n",
-                    i + 1,
-                    h.source,
-                    h.date_str,
-                    truncate_chars(&h.text, 400)
-                ));
-            }
-            formatted.push_str("【记忆检索结束】\n");
-            return Ok(ToolRawResult::Json(json!({
-                "ok": true,
-                "verified": true,
-                "query": query,
-                "scope": requested_scope.unwrap_or_else(|| "auto".into()),
-                "mode": "fts5_only",
-                "count": hits_json.len(),
-                "hits": hits_json,
-                "_formatted": formatted,
-                "summary": format!("FTS5 精确检索命中 {} 条记忆片段", hits_json.len())
-            })));
-        };
-
         let search_args = MemorySearchArgs {
             query: query.clone(),
             limit: Some(limit),
@@ -434,83 +378,89 @@ impl Tool for MemorySearchTool {
             is_master: is_privileged,
         };
 
+        let Some(ref vector) = ctx.vector else {
+            // Even without vector engine, enforce exact permission scope & run FTS5 keyword recall!
+            let resolved = match resolve_memory_search_scope(&search_args) {
+                Ok(r) => r,
+                Err(err) => {
+                    return Ok(ToolRawResult::Json(json!({
+                        "ok": false,
+                        "error": err,
+                        "recoverable": false
+                    })));
+                }
+            };
+            let fts_hits = if let Some(uid) = resolve_fts_user_filter(&resolved.filter) {
+                ctx.db
+                    .search_memory_fts(&query, Some(uid), limit)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let fused = fuse_vector_and_fts_rrf(Vec::new(), fts_hits, limit);
+            let scope_str = resolved.effective_scope.as_str().to_string();
+            let downgraded = resolved.downgraded_from.map(|s| s.as_str().to_string());
+            let formatted = if fused.is_empty() {
+                format!("\n\n【混合记忆检索结果（FTS5）】未找到与「{query}」相关的记忆片段。")
+            } else {
+                format!(
+                    "\n\n【混合记忆检索结果（FTS5 精确检索）】query={query}，scope={scope_str}，命中 {} 条。{}",
+                    fused.len(),
+                    format_semantic_memory_context(&fused, MEMORY_SEARCH_TOOL_MAX_CHARS)
+                )
+            };
+            let hits_json: Vec<Value> = fused
+                .iter()
+                .map(|h| serde_json::to_value(h).unwrap_or_else(|_| json!({})))
+                .collect();
+            return Ok(ToolRawResult::Json(json!({
+                "ok": true,
+                "verified": true,
+                "query": query,
+                "scope": scope_str,
+                "scopeDowngradedFrom": downgraded,
+                "mode": "fts5_only",
+                "count": hits_json.len(),
+                "hits": hits_json,
+                "_formatted": formatted,
+                "summary": format!("FTS5 精确检索命中 {} 条记忆片段", hits_json.len())
+            })));
+        };
+
+        // VectorMemoryEngine::execute_memory_search_tool now runs unified permission-checked
+        // Vector + FTS5 hybrid RRF (deterministic `(source_table, row_id)` dedup) and formats
+        // results strictly in fused RRF rank order.
         match vector.execute_memory_search_tool(&search_args).await {
             Ok(outcome) => {
-                // Fuse Vector + FTS5 via Reciprocal Rank Fusion (RRF, k=60)
-                const RRF_K: f64 = 60.0;
-                #[derive(Clone)]
-                struct FusedEntry {
-                    key: String,
-                    rrf: f64,
-                    value: Value,
-                    from_vector: bool,
-                    from_fts: bool,
-                }
-                let mut fused: Vec<FusedEntry> = Vec::new();
-                for (idx, hit) in outcome.hits.iter().enumerate() {
-                    let v = serde_json::to_value(hit).unwrap_or_else(|_| json!({}));
-                    let text_key: String = hit.text.trim().chars().take(120).collect();
-                    let rrf = 1.0 / (RRF_K + (idx + 1) as f64);
-                    fused.push(FusedEntry {
-                        key: text_key,
-                        rrf,
-                        value: v,
-                        from_vector: true,
-                        from_fts: false,
-                    });
-                }
-                for (idx, fhit) in fts_hits.iter().enumerate() {
-                    let text_key: String = fhit.text.trim().chars().take(120).collect();
-                    let rrf_add = 1.0 / (RRF_K + (idx + 1) as f64);
-                    if let Some(existing) = fused.iter_mut().find(|e| e.key == text_key) {
-                        existing.rrf += rrf_add;
-                        existing.from_fts = true;
-                    } else {
-                        fused.push(FusedEntry {
-                            key: text_key,
-                            rrf: rrf_add,
-                            value: json!({
-                                "source": fhit.source,
-                                "user_id": fhit.user_id,
-                                "date": fhit.date_str,
-                                "text": fhit.text,
-                                "retrieval": "fts5"
-                            }),
-                            from_vector: false,
-                            from_fts: true,
-                        });
-                    }
-                }
-                fused.sort_by(|a, b| b.rrf.total_cmp(&a.rrf));
-                fused.truncate(limit);
-
-                let fts_extra_count = fused.iter().filter(|e| e.from_fts && !e.from_vector).count();
-                let mut formatted = outcome.formatted_result.clone();
-                if fts_extra_count > 0 {
-                    formatted.push_str("\n【FTS5 精确关键词补充命中】\n");
-                    for entry in fused.iter().filter(|e| e.from_fts && !e.from_vector) {
-                        let src = entry.value.get("source").and_then(Value::as_str).unwrap_or("memory");
-                        let dt = entry.value.get("date").and_then(Value::as_str).unwrap_or("");
-                        let txt = entry.value.get("text").and_then(Value::as_str).unwrap_or("");
-                        formatted.push_str(&format!("- [{src} | {dt}] {}\n", truncate_chars(txt, 360)));
-                    }
-                }
-                let hits_out: Vec<Value> = fused
-                    .into_iter()
-                    .map(|mut e| {
-                        if let Some(obj) = e.value.as_object_mut() {
-                            obj.insert("rrf_score".into(), json!(e.rrf));
-                            obj.insert(
-                                "retrieval".into(),
-                                json!(match (e.from_vector, e.from_fts) {
-                                    (true, true) => "hybrid_rrf",
-                                    (true, false) => "vector",
-                                    _ => "fts5",
-                                }),
-                            );
+                let has_fts = outcome.hits.iter().any(|h| {
+                    matches!(
+                        h.metadata.get("retrieval").and_then(Value::as_str),
+                        Some("fts5" | "hybrid_rrf")
+                    )
+                });
+                let has_vec = outcome.hits.iter().any(|h| {
+                    matches!(
+                        h.metadata.get("retrieval").and_then(Value::as_str),
+                        Some("vector" | "hybrid_rrf")
+                    )
+                });
+                let mode = match (has_vec, has_fts) {
+                    (true, true) => "hybrid_rrf",
+                    (true, false) => "vector",
+                    (false, true) => "fts5_only",
+                    (false, false) => {
+                        if vector.is_enabled() {
+                            "hybrid_rrf"
+                        } else {
+                            "fts5_only"
                         }
-                        e.value
-                    })
+                    }
+                };
+                let hits_out: Vec<Value> = outcome
+                    .hits
+                    .iter()
+                    .map(|h| serde_json::to_value(h).unwrap_or_else(|_| json!({})))
                     .collect();
 
                 Ok(ToolRawResult::Json(json!({
@@ -519,62 +469,18 @@ impl Tool for MemorySearchTool {
                     "query": outcome.query,
                     "scope": outcome.scope,
                     "scopeDowngradedFrom": outcome.scope_downgraded_from,
-                    "mode": if fts_hits.is_empty() { "vector" } else { "hybrid_rrf" },
+                    "mode": mode,
                     "count": hits_out.len(),
                     "hits": hits_out,
-                    "_formatted": formatted,
-                    "summary": format!(
-                        "混合记忆检索命中 {} 条片段（向量 {} + FTS5 补充 {}）",
-                        hits_out.len(),
-                        outcome.hits.len(),
-                        fts_extra_count
-                    )
+                    "_formatted": outcome.formatted_result,
+                    "summary": format!("混合记忆检索命中 {} 条片段（mode={mode}）", hits_out.len())
                 })))
             }
-            Err(err) => {
-                if !fts_hits.is_empty() {
-                    let hits_json: Vec<Value> = fts_hits
-                        .iter()
-                        .map(|h| {
-                            json!({
-                                "source": h.source,
-                                "user_id": h.user_id,
-                                "date": h.date_str,
-                                "text": h.text,
-                                "retrieval": "fts5"
-                            })
-                        })
-                        .collect();
-                    let mut formatted = format!(
-                        "\n\n【混合记忆检索结果（向量回退至 FTS5）】\n命中: {} 条\n",
-                        hits_json.len()
-                    );
-                    for (i, h) in fts_hits.iter().enumerate() {
-                        formatted.push_str(&format!(
-                            "{}. [{} | {}] {}\n",
-                            i + 1,
-                            h.source,
-                            h.date_str,
-                            truncate_chars(&h.text, 400)
-                        ));
-                    }
-                    return Ok(ToolRawResult::Json(json!({
-                        "ok": true,
-                        "verified": true,
-                        "query": query,
-                        "mode": "fts5_fallback",
-                        "count": hits_json.len(),
-                        "hits": hits_json,
-                        "_formatted": formatted,
-                        "summary": format!("向量引擎降级，FTS5 精确检索命中 {} 条片段", hits_json.len())
-                    })));
-                }
-                Ok(ToolRawResult::Json(json!({
-                    "ok": false,
-                    "error": err,
-                    "recoverable": false
-                })))
-            }
+            Err(err) => Ok(ToolRawResult::Json(json!({
+                "ok": false,
+                "error": err,
+                "recoverable": false
+            }))),
         }
     }
 

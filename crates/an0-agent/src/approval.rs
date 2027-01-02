@@ -19,6 +19,11 @@ const ASK_APPROVAL_TOOLS: &[&str] = &[
     "apply_patch",
     "enter_worktree",
     "exit_worktree",
+    "schedule_create",
+    "schedule_edit",
+    "schedule_delete",
+    "goal_cancel",
+    "lesson_review",
     "web_search",
     "web_fetch",
     "weather",
@@ -108,6 +113,18 @@ pub fn build_approval_preview(
         "present_file" => "声明工作区交付文件",
         "enter_worktree" => "创建隔离 Git Worktree",
         "exit_worktree" => "退出并清理 Git Worktree",
+        "subagent_explore" => "运行只读探索子代理",
+        "schedule_create" => "创建定时日程任务",
+        "schedule_list" => "查看定时日程列表",
+        "schedule_edit" => "修改定时日程任务",
+        "schedule_delete" => "删除定时日程任务",
+        "goal_create" => "创建持久 Goal 长目标",
+        "goal_list" => "查看 Goal 目标列表",
+        "goal_resume" => "恢复暂停的 Goal 目标",
+        "goal_cancel" => "取消 Goal 目标",
+        "lesson_propose" => "提交经验教训提案",
+        "lesson_list" => "查看经验教训列表",
+        "lesson_review" => "审批经验教训条目",
         "skill_read" => "读取 Skill 规范",
         "todo_write" => "更新任务清单",
         "config_manage" => "读取/修改配置",
@@ -287,6 +304,46 @@ pub fn build_approval_preview(
         "user_profile_update" => {
             let mode = args.get("mode").and_then(Value::as_str).unwrap_or("auto");
             (title, format!("mode={mode}"), None)
+        }
+        "schedule_create" => {
+            let name = args.get("name").and_then(Value::as_str).unwrap_or("");
+            let kind = args.get("rule_kind").and_then(Value::as_str).unwrap_or("");
+            let expr = args.get("rule_expr").and_then(Value::as_str).unwrap_or("");
+            let ro = args.get("read_only").and_then(Value::as_bool).unwrap_or(true);
+            (
+                title,
+                format!("「{name}」 [{kind}: {expr}] (read_only={ro})")
+                    .chars()
+                    .take(400)
+                    .collect(),
+                None,
+            )
+        }
+        "schedule_edit" | "schedule_delete" => {
+            let id = args.get("schedule_id").and_then(Value::as_str).unwrap_or("");
+            let en = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .map(|b| format!(" enabled={b}"))
+                .unwrap_or_default();
+            (title, format!("schedule_id={id}{en}"), None)
+        }
+        "goal_create" => {
+            let obj = args.get("objective").and_then(Value::as_str).unwrap_or("");
+            (title, obj.chars().take(400).collect(), None)
+        }
+        "goal_resume" | "goal_cancel" => {
+            let id = args.get("task_id").and_then(Value::as_str).unwrap_or("");
+            (title, format!("task_id={id}"), None)
+        }
+        "lesson_review" => {
+            let id = args.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let dec = args.get("decision").and_then(Value::as_str).unwrap_or("");
+            (title, format!("lesson #{id} -> {dec}"), None)
+        }
+        "subagent_explore" => {
+            let obj = args.get("objective").and_then(Value::as_str).unwrap_or("");
+            (title, obj.chars().take(400).collect(), None)
         }
         _ => {
             let raw = serde_json::to_string(args).unwrap_or_default();

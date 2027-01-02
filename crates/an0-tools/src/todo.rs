@@ -129,6 +129,43 @@ impl TodoState {
             .unwrap_or_default();
         format!("进度 {done}/{}{active}", items.len())
     }
+
+    /// Serialize non-empty todo items as JSON (stored in `agent_tasks.plan_json` for Goal recovery).
+    pub fn to_plan_json(&self) -> Option<String> {
+        let (items, _) = self.snapshot();
+        if items.is_empty() {
+            return None;
+        }
+        serde_json::to_string(&json!({ "todos": items })).ok()
+    }
+
+    /// Restore todo items from a persisted `agent_tasks.plan_json` string.
+    /// Returns the number of restored items (0 if absent or invalid).
+    pub fn restore_from_plan_json(&self, raw: &str) -> usize {
+        let Ok(val) = serde_json::from_str::<Value>(raw) else {
+            return 0;
+        };
+        let Some(arr) = val
+            .get("todos")
+            .and_then(Value::as_array)
+            .or_else(|| val.as_array())
+        else {
+            return 0;
+        };
+        let mut parsed = Vec::new();
+        for item in arr.iter().take(50) {
+            if let Ok(todo) = serde_json::from_value::<TodoItem>(item.clone())
+                && !todo.content.trim().is_empty()
+            {
+                parsed.push(todo);
+            }
+        }
+        let count = parsed.len();
+        if count > 0 {
+            self.replace(parsed, 0);
+        }
+        count
+    }
 }
 
 pub struct TodoWriteTool;

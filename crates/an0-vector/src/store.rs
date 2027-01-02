@@ -65,6 +65,10 @@ pub struct SearchPermissionFilter {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub id: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub row_id: Option<i64>,
     pub text: String,
     pub metadata: Value,
     pub similarity: f32,
@@ -588,10 +592,21 @@ impl QuantizedVectorIndex {
     }
 }
 
+enum WarmupDelta {
+    Reset,
+    Delete(Vec<i64>),
+    Upsert {
+        model_name: String,
+        dim: usize,
+        entries: Vec<(i64, String, String, String, Vec<f32>)>,
+    },
+}
+
 pub struct VectorStore {
     conn: Arc<Mutex<Connection>>,
     db_path: PathBuf,
     quant_index: Arc<RwLock<Option<QuantizedVectorIndex>>>,
+    pending_deltas: Arc<Mutex<Option<Vec<WarmupDelta>>>>,
     warming: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
 }
@@ -646,6 +661,7 @@ impl VectorStore {
             conn: Arc::new(Mutex::new(conn)),
             db_path,
             quant_index: Arc::new(RwLock::new(None)),
+            pending_deltas: Arc::new(Mutex::new(None)),
             warming: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(0)),
         })
@@ -655,8 +671,63 @@ impl VectorStore {
         &self.db_path
     }
 
+    pub fn has_warm_index(&self) -> bool {
+        self.quant_index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Apply queued warmup deltas onto a freshly built quantized index and install it atomically.
+    /// Lock order invariant: always acquires `quant_index.write()` before `pending_deltas.lock()`.
+    fn install_warmed_index(
+        quant_index: &RwLock<Option<QuantizedVectorIndex>>,
+        pending_deltas: &Mutex<Option<Vec<WarmupDelta>>>,
+        mut idx: QuantizedVectorIndex,
+    ) -> Option<(usize, usize, usize)> {
+        let mut q_guard = quant_index.write().unwrap_or_else(|e| e.into_inner());
+        let deltas = pending_deltas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        let mut applied_deltas = 0usize;
+        for delta in deltas {
+            match delta {
+                WarmupDelta::Reset => {
+                    return None;
+                }
+                WarmupDelta::Delete(rowids) => {
+                    if !rowids.is_empty() {
+                        idx.tombstone_rowids(&rowids);
+                        applied_deltas += 1;
+                    }
+                }
+                WarmupDelta::Upsert {
+                    model_name,
+                    dim,
+                    entries,
+                } => {
+                    if idx.model_name != model_name || (dim > 0 && idx.dim != dim) {
+                        return None;
+                    }
+                    for (rid, source, uid, gid, emb) in entries {
+                        idx.upsert_entry(rid, &source, &uid, &gid, &emb);
+                    }
+                    applied_deltas += 1;
+                }
+            }
+        }
+        let count = idx.entries.len();
+        let mb = idx.approx_mem_mb();
+        *q_guard = Some(idx);
+        Some((count, mb, applied_deltas))
+    }
+
     /// Build the in-memory int8 quantized index asynchronously on a dedicated read-only SQLite
     /// connection so startup and live chat queries are never blocked.
+    /// Concurrent writes arriving during warmup are captured as incremental deltas and replayed
+    /// onto the warmed index rather than discarding it.
     pub fn warm_index_background(&self) {
         if self.quant_index.read().unwrap_or_else(|e| e.into_inner()).is_some() {
             return;
@@ -668,13 +739,20 @@ impl VectorStore {
         {
             return;
         }
+        {
+            let q_guard = self.quant_index.write().unwrap_or_else(|e| e.into_inner());
+            if q_guard.is_some() {
+                self.warming.store(false, AtomicOrdering::Release);
+                return;
+            }
+            *self.pending_deltas.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+        }
         let db_path = self.db_path.clone();
         let quant_index = Arc::clone(&self.quant_index);
+        let pending_deltas = Arc::clone(&self.pending_deltas);
         let warming = Arc::clone(&self.warming);
-        let generation = Arc::clone(&self.generation);
         tokio::task::spawn_blocking(move || {
             let started = Instant::now();
-            let gen_before = generation.load(AtomicOrdering::Acquire);
             let res = Connection::open_with_flags(
                 &db_path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -686,21 +764,36 @@ impl VectorStore {
             });
             match res {
                 Ok(Some(idx)) => {
-                    let gen_after = generation.load(AtomicOrdering::Acquire);
-                    if gen_before == gen_after {
-                        let count = idx.entries.len();
-                        let mb = idx.approx_mem_mb();
-                        *quant_index.write().unwrap_or_else(|e| e.into_inner()) = Some(idx);
-                        info!(
-                            "• 向量记忆 | 内存量化索引就绪: {} 条 (约 {} MB · {:.2}s)",
-                            count,
-                            mb,
-                            started.elapsed().as_secs_f64(),
-                        );
+                    if let Some((count, mb, applied)) =
+                        Self::install_warmed_index(&quant_index, &pending_deltas, idx)
+                    {
+                        if applied > 0 {
+                            info!(
+                                "• 向量记忆 | 内存量化索引就绪: {} 条 (约 {} MB · {:.2}s · 增量追平 {} 批)",
+                                count,
+                                mb,
+                                started.elapsed().as_secs_f64(),
+                                applied,
+                            );
+                        } else {
+                            info!(
+                                "• 向量记忆 | 内存量化索引就绪: {} 条 (约 {} MB · {:.2}s)",
+                                count,
+                                mb,
+                                started.elapsed().as_secs_f64(),
+                            );
+                        }
                     }
                 }
-                Ok(None) => {}
-                Err(e) => warn!("• 向量记忆 | 内存量化索引预热跳过: {e}"),
+                Ok(None) => {
+                    let _q = quant_index.write().unwrap_or_else(|e| e.into_inner());
+                    *pending_deltas.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                Err(e) => {
+                    let _q = quant_index.write().unwrap_or_else(|e| e.into_inner());
+                    *pending_deltas.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    warn!("• 向量记忆 | 内存量化索引预热跳过: {e}");
+                }
             }
             warming.store(false, AtomicOrdering::Release);
         });
@@ -709,10 +802,13 @@ impl VectorStore {
     /// Synchronously build/refresh the in-memory quantized index (primarily for tests & diagnostics).
     pub async fn warm_index_sync(&self) -> Result<usize, VectorError> {
         let quant_index = Arc::clone(&self.quant_index);
+        let pending_deltas = Arc::clone(&self.pending_deltas);
         self.with_conn(move |conn| {
             let built = QuantizedVectorIndex::build_from_conn(conn)?;
             let n = built.as_ref().map_or(0, |i| i.entries.len());
-            *quant_index.write().unwrap_or_else(|e| e.into_inner()) = built;
+            let mut q = quant_index.write().unwrap_or_else(|e| e.into_inner());
+            *pending_deltas.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *q = built;
             Ok(n)
         })
         .await
@@ -784,6 +880,7 @@ impl VectorStore {
         .to_string();
         let model = model_name.to_string();
         let quant_index = Arc::clone(&self.quant_index);
+        let pending_deltas = Arc::clone(&self.pending_deltas);
         let generation = Arc::clone(&self.generation);
         self.with_conn(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -794,7 +891,11 @@ impl VectorStore {
             write_meta_kv(&tx, "embedding_dim", &dim.unwrap_or(0).to_string())?;
             tx.commit()?;
             generation.fetch_add(1, AtomicOrdering::AcqRel);
-            *quant_index.write().unwrap_or_else(|e| e.into_inner()) = None;
+            let mut q = quant_index.write().unwrap_or_else(|e| e.into_inner());
+            *q = None;
+            if let Some(ref mut queue) = *pending_deltas.lock().unwrap_or_else(|e| e.into_inner()) {
+                queue.push(WarmupDelta::Reset);
+            }
             Ok(())
         })
         .await
@@ -834,6 +935,7 @@ impl VectorStore {
         let embs_owned = embeddings.to_vec();
         let blobs: Vec<Vec<u8>> = embs_owned.iter().map(|v| encode_f32_le(v)).collect();
         let quant_index = Arc::clone(&self.quant_index);
+        let pending_deltas = Arc::clone(&self.pending_deltas);
         let generation = Arc::clone(&self.generation);
 
         self.with_conn(move |conn| {
@@ -928,6 +1030,33 @@ impl VectorStore {
                     } else {
                         *guard = None;
                     }
+                } else if let Some(ref mut queue) =
+                    *pending_deltas.lock().unwrap_or_else(|e| e.into_inner())
+                {
+                    if !deleted_rowids.is_empty() {
+                        queue.push(WarmupDelta::Delete(deleted_rowids));
+                    }
+                    if !docs_owned.is_empty() {
+                        let entries = docs_owned
+                            .iter()
+                            .zip(embs_owned.iter())
+                            .zip(upserted_rowids.iter())
+                            .map(|((doc, emb), &rid)| {
+                                (
+                                    rid,
+                                    doc.source.as_str().to_string(),
+                                    doc.user_id.clone(),
+                                    doc.group_id.clone(),
+                                    emb.clone(),
+                                )
+                            })
+                            .collect();
+                        queue.push(WarmupDelta::Upsert {
+                            model_name: model,
+                            dim,
+                            entries,
+                        });
+                    }
                 }
             }
             Ok(docs_owned.len())
@@ -940,6 +1069,7 @@ impl VectorStore {
             return Ok(0);
         }
         let quant_index = Arc::clone(&self.quant_index);
+        let pending_deltas = Arc::clone(&self.pending_deltas);
         let generation = Arc::clone(&self.generation);
         self.with_conn(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -950,6 +1080,10 @@ impl VectorStore {
                 let mut guard = quant_index.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(ref mut idx) = *guard {
                     idx.tombstone_rowids(&deleted_rowids);
+                } else if let Some(ref mut queue) =
+                    *pending_deltas.lock().unwrap_or_else(|e| e.into_inner())
+                {
+                    queue.push(WarmupDelta::Delete(deleted_rowids.clone()));
                 }
             }
             Ok(deleted_rowids.len())
@@ -991,13 +1125,13 @@ impl VectorStore {
             return self
                 .with_conn(move |conn| {
                     let mut stmt = conn.prepare(
-                        "SELECT doc_id, source, user_id, group_id, role, metadata_json, text, embedding
+                        "SELECT doc_id, source, user_id, group_id, role, row_id, metadata_json, text, embedding
                          FROM vector_docs WHERE rowid = ?1",
                     )?;
                     let mut seen_ids = HashSet::new();
                     let mut scored: Vec<SearchHit> = Vec::with_capacity(cand_rowids.len());
                     for rowid in cand_rowids {
-                        let Some((doc_id, source, uid, gid, role, meta_raw, text, blob)) = stmt
+                        let Some((doc_id, source, uid, gid, role, src_row_id, meta_raw, text, blob)) = stmt
                             .query_row(params![rowid], |r| {
                                 Ok((
                                     r.get::<_, String>(0)?,
@@ -1005,9 +1139,10 @@ impl VectorStore {
                                     r.get::<_, String>(2)?,
                                     r.get::<_, String>(3)?,
                                     r.get::<_, String>(4)?,
-                                    r.get::<_, String>(5)?,
+                                    r.get::<_, Option<i64>>(5)?,
                                     r.get::<_, String>(6)?,
-                                    r.get::<_, Vec<u8>>(7)?,
+                                    r.get::<_, String>(7)?,
+                                    r.get::<_, Vec<u8>>(8)?,
                                 ))
                             })
                             .optional()?
@@ -1027,6 +1162,8 @@ impl VectorStore {
                         let label = source_label_from_meta(&source, &gid, &role, &metadata);
                         scored.push(SearchHit {
                             id: doc_id,
+                            source,
+                            row_id: src_row_id,
                             text,
                             metadata,
                             similarity: sim,
@@ -1090,21 +1227,22 @@ impl VectorStore {
 
             // Phase 2: hydrate only the winners.
             let mut stmt = conn.prepare(
-                "SELECT doc_id, source, group_id, role, metadata_json, text
+                "SELECT doc_id, source, group_id, role, row_id, metadata_json, text
                  FROM vector_docs WHERE rowid = ?1",
             )?;
             let mut seen_ids = HashSet::new();
             let mut scored: Vec<SearchHit> = Vec::with_capacity(top.len());
             for (sim, rowid) in top {
-                let Some((doc_id, source, gid, role, meta_raw, text)) = stmt
+                let Some((doc_id, source, gid, role, src_row_id, meta_raw, text)) = stmt
                     .query_row(params![rowid], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
                             r.get::<_, String>(3)?,
-                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<i64>>(4)?,
                             r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
                         ))
                     })
                     .optional()?
@@ -1119,6 +1257,8 @@ impl VectorStore {
                 let label = source_label_from_meta(&source, &gid, &role, &metadata);
                 scored.push(SearchHit {
                     id: doc_id,
+                    source,
+                    row_id: src_row_id,
                     text,
                     metadata,
                     similarity: sim,
@@ -1306,4 +1446,109 @@ fn build_permission_sql_where(
 
     clauses.push(format!("({group_branch} OR {private_branch})"));
     (clauses.join(" AND "), vals)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::chunker::{VectorDocument, VectorSource};
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    fn mk_doc(id: &str, uid: &str, text: &str, row_id: i64) -> VectorDocument {
+        VectorDocument {
+            doc_id: id.into(),
+            doc_key: id.into(),
+            bucket_key: String::new(),
+            source: VectorSource::UserHistory,
+            user_id: uid.into(),
+            group_id: String::new(),
+            role: "user".into(),
+            row_id: Some(row_id),
+            date_str: "2027-01-02".into(),
+            created_at: "2027-01-02 12:00:00".into(),
+            chunk_index: 0,
+            chunk_count: 1,
+            metadata: json!({"source": "user_history", "row_id": row_id, "user_id": uid}),
+            text: text.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn warmup_delta_catchup_applies_concurrent_upsert_and_delete_without_discarding_index() {
+        let dir = TempDir::new().unwrap();
+        let store = VectorStore::open(dir.path().join("vectors.db")).unwrap();
+
+        // Seed 2 initial docs
+        let doc1 = mk_doc("uh:1", "u1", "旧文档一", 1);
+        let doc2 = mk_doc("uh:2", "u1", "旧文档二将被删除", 2);
+        store
+            .upsert_documents(
+                EmbedderKind::LocalOnnx,
+                "delta-model",
+                &[doc1, doc2],
+                &[vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]],
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Simulate background warmup starting: capture delta queue & build RO snapshot BEFORE concurrent writes
+        {
+            let _q = store.quant_index.write().unwrap();
+            *store.pending_deltas.lock().unwrap() = Some(Vec::new());
+        }
+        let ro = Connection::open_with_flags(
+            store.db_path(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let snapshot_idx = QuantizedVectorIndex::build_from_conn(&ro).unwrap().unwrap();
+        drop(ro);
+
+        // While warmup is running: delete doc2 and insert doc3 concurrently!
+        store
+            .delete_where(VectorDeleteFilter {
+                doc_key: Some("uh:2".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let doc3 = mk_doc("uh:3", "u1", "预热期间并发写入的新文档三", 3);
+        store
+            .upsert_documents(
+                EmbedderKind::LocalOnnx,
+                "delta-model",
+                &[doc3],
+                &[vec![0.0, 0.0, 1.0, 0.0]],
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Complete warmup: deltas MUST be replayed onto snapshot_idx (NOT discarded!)
+        let installed = VectorStore::install_warmed_index(
+            &store.quant_index,
+            &store.pending_deltas,
+            snapshot_idx,
+        );
+        assert!(installed.is_some(), "warmed index must be installed with deltas replayed");
+        let (_count, _mb, applied_deltas) = installed.unwrap();
+        assert_eq!(applied_deltas, 2);
+        assert!(store.has_warm_index());
+
+        let filter = SearchPermissionFilter {
+            actor_user_id: "u1".into(),
+            ..Default::default()
+        };
+        // doc3 written during warmup MUST be immediately searchable via fast path!
+        let hits3 = store
+            .search_by_embedding("delta-model", &[0.0, 0.0, 1.0, 0.0], 5, filter.clone())
+            .await
+            .unwrap();
+        assert!(hits3.iter().any(|h| h.id == "uh:3" && h.row_id == Some(3)));
+        // doc2 deleted during warmup MUST NOT appear!
+        assert!(!hits3.iter().any(|h| h.id == "uh:2"));
+    }
 }

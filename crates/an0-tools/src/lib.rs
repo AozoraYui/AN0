@@ -1,7 +1,9 @@
 pub mod config_manage;
 pub mod deliverables;
 pub mod file_access;
+pub mod goal_tools;
 pub mod jobs;
+pub mod lesson_tools;
 pub mod mcp;
 pub mod media_tools;
 pub mod memory_tools;
@@ -10,6 +12,7 @@ pub mod observed_state;
 pub mod protocol;
 pub mod registry;
 pub mod sandbox;
+pub mod schedule_tools;
 pub mod shell;
 pub mod shell_safety;
 pub mod skills;
@@ -45,10 +48,17 @@ pub use observed_state::{
     compute_file_version_from_bytes, inspect_disk_file_version,
 };
 pub use protocol::{
-    ChannelMask, DeterministicDecision, ImageDeliverer, MobileReferenceImage, NormalizedToolResult,
-    Tool, ToolContext, ToolError, ToolExecutionOutput, ToolMetrics, ToolPermission, ToolRawResult,
-    ToolResultStatus, ToolRisk, deterministic_tool_decision, format_tool_protocol,
-    normalize_tool_result,
+    ActiveGoalState, ChannelMask, DeterministicDecision, ImageDeliverer, MobileReferenceImage,
+    NormalizedToolResult, ProgressStepCallback, Tool, ToolContext, ToolError, ToolExecutionOutput,
+    ToolMetrics, ToolPermission, ToolRawResult, ToolResultStatus, ToolRisk,
+    deterministic_tool_decision, format_tool_protocol, normalize_tool_result,
+};
+pub use goal_tools::{GoalCancelTool, GoalCreateTool, GoalListTool, GoalResumeTool};
+pub use lesson_tools::{LessonListTool, LessonProposeTool, LessonReviewTool};
+pub use schedule_tools::{
+    DEFAULT_SCHEDULE_TZ, MIN_SCHEDULE_INTERVAL_SECS, ScheduleCreateTool, ScheduleDeleteTool,
+    ScheduleEditTool, ScheduleListTool, ScheduleRuleKind, compute_next_run_ms,
+    format_epoch_ms_in_tz, parse_duration_secs, resolve_tz_offset,
 };
 pub use registry::{
     ALL_KNOWN_SKILL_TOOLS, CORE_TOOL_NAMES, MOBILE_ADMIN_DELEGATED_TOOLS,

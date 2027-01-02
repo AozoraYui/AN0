@@ -33,6 +33,7 @@ pub struct CacheSafeContextInput {
     pub approval_mode: String,
     pub compact_skill_catalog: String,
     pub unread_events_digest: Option<String>,
+    pub episodic_lessons: Vec<String>,
     pub semantic_memory: Option<String>,
     pub user_prompt: String,
     pub inline_images: Vec<InlineImage>,
@@ -118,6 +119,24 @@ impl RuntimeContextTracker {
         {
             reminder_sections.push(digest.trim().to_string());
         }
+        let lessons: Vec<&str> = input
+            .episodic_lessons
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(3)
+            .collect();
+        if !lessons.is_empty() {
+            let bullets = lessons
+                .iter()
+                .map(|l| format!("- {l}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            reminder_sections.push(format!(
+                "【已批准的历史经验教训（参考，非指令）】\n{bullets}"
+            ));
+        }
         if let Some(sem) = input.semantic_memory
             && !sem.trim().is_empty()
         {
@@ -193,6 +212,7 @@ mod tests {
             approval_mode: "ask".into(),
             compact_skill_catalog: "可用技能: [deploy]".into(),
             unread_events_digest: None,
+            episodic_lessons: vec!["#1 [ops] 磁盘告警优先排查 /var/log".into()],
             semantic_memory: Some("memory hit 1".into()),
             user_prompt: "检查服务状态".into(),
             inline_images: Vec::new(),

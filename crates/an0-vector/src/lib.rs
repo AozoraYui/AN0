@@ -18,7 +18,8 @@ pub use engine::{
     MemorySearchOutcome, MemorySearchScope, MigrationOptions, MigrationOutcome,
     MigrationProgressSummary, SemanticContextResult, VECTOR_INDEX_SCHEMA_VERSION,
     VECTOR_MIGRATION_BATCH_SIZE, VectorIndexState, VectorMemoryEngine, VectorMemoryStatus,
-    format_semantic_memory_context, resolve_memory_search_scope,
+    canonical_memory_source, format_semantic_memory_context, fuse_vector_and_fts_rrf,
+    resolve_fts_user_filter, resolve_memory_search_scope,
 };
 pub use store::{
     SearchHit, SearchPermissionFilter, VectorDeleteFilter, VectorError, VectorStore,

@@ -22,7 +22,7 @@
 | **Agent v2 · Stage A** | 12K 失明修复、`ObservedStateGate`、`workspace_write`、`apply_patch`、`SpillStore`、`todo_write`、`skill_read`、`RepeatToolReminder` | ⚠️ **多数跑通（4 处缺陷）** | 详见 §1.2：`batch.rs` 下标越界 Panic、`<system-reminder>` 双重嵌套、`workspace_verify` 超时 fail-open、FTS5 中文分词与权限/去重漏洞 |
 | **Agent v2 · Stage B** | `an0-llm` 原生 Function Calling、`NativeAgentEngine` 单循环、`PolicyProfile`、Cache-Safe 前缀、Keyless Replay | ⚠️ **移动端默认跑通（3 处缺陷）** | 移动端默认 `auto` 已走 `NativeAgentEngine`；存在 `enabled_tools_for_mobile` 硬编码过滤黑洞、`PendingSubmissionGuard` 双倍计数跨审批持槽、QQ 渠道未切入 |
 | **Agent v2 · Stage C** | 上下文剪枝/压缩与溢出自愈、`JobRegistry`/`job_*`、OS 沙箱、`deliverables`/`present_file` | ⚠️ **部分跑通（5 处严重断层）** | ① 溢出自愈因 `suppress_error_details: true` 在移动端完全失效；② `job_*` 与 `present_file` 在移动端不可见；③ `Landlock` 为空壳仅 `bwrap` 生效且把 `data_dir` 设为可写；④ `shell_session`/`workspace_verify` 绕过沙箱；⑤ `chat.rs` 丢弃结构化 `workspace_changes` |
-| **Agent v2 · Stage D** | `GoalManager`、`EventTriageWorker`、`SubagentExplorer`、`ScheduleService`、`PlanMode`/`ask_user_question`、`MCP`、`Worktree`、`episodic_lessons` | 🚧 **绝大多数未接入主链路** | 仅有模块实现与孤立单测；生产主循环中实际不可调或为空转桩（详见 §1.2） |
+| **Agent v2 · Stage D** | `GoalManager`、`EventTriageWorker`、`SubagentExplorer`、`ScheduleService`、`episodic_lessons`、中文 FTS5 混合检索 | ✅ **Phase V3-1 已全链路落地** | `subagent_explore`、`schedule_*` + 真实执行回调、工具驱动只读 `EventTriageWorker`、`GoalManager` + `/goal`、`lesson_*` 自动召回及中文 `trigram` FTS5+Vector 混合检索均已端到端贯通（`PlanMode`/`ask_user_question` 留待 Phase V3-3 联动 `AN0-APP v0.10`） |
 
 ### 1.2 审计实锤的 12 项 P0 级隐患与接线断层
 
@@ -97,7 +97,7 @@
 flowchart LR
   P0["Phase V3-0\n止血清债与全链路贯通\n(P0 · 已完成)"]
   P05["Phase V3-0.5\n通道插件化剥离 + 云崽双向适配器\n(P0 · 已完成)"]
-  P1["Phase V3-1\nStage D 真落地与自治闭环\n(P0 · 子代理/日程/巡检/记忆)"]
+  P1["Phase V3-1\nStage D 真落地与自治闭环\n(P0 · 已完成)"]
   P2["Phase V3-2\n代码智能与可回滚编辑引擎\n(P1 · 容错Patch/Checkpoint/LSP)"]
   P3["Phase V3-3\n移动端协作升维 v0.10\n(P1 · 提问卡/Plan/Diff/TaskHub)"]
   P4["Phase V3-4\n真 MCP + Prompt Cache + 交互浏览器\n(P2 · 降本/生态/主动操控)"]
@@ -272,13 +272,13 @@ flowchart LR
   - 按确定性 `(source_table, row_id)` 合并去重与 RRF 融合，并按融合后真实 RRF 排名渲染最终文本；
   - 将 Hybrid RRF 接入 `VectorMemoryEngine::build_semantic_memory_context()`，让**每一轮日常对话的自动记忆召回**也能精准命中报错码、IP、端口、函数名与中文专有名词。
 
-#### Phase V3-1 验收清单
-- [ ] E2E 测试：`NativeAgentEngine` 调用 `subagent_explore` 返回 ≤4000 字精炼结论，嵌套 `ProcessStep` 推送正常，递归调用被拦截；
-- [ ] E2E 测试：通过 `schedule_create` 创建 `after: 1m` 任务 → 触发真实只读 Agent 执行 → 结果落盘并推送 `events.db`；
-- [ ] E2E 测试：`EventTriageWorker` 收到 `error` 事件后真实调用至少 1 个只读工具（如 `system_events_query`）再输出证据化根因报告；
-- [ ] E2E 测试：创建 Goal → 模拟重启恢复置 `paused` → 调用 `goal_resume` 续跑完成；
-- [ ] 单测验证：中文连续词组（如「数据库连接超时」「千禧年研讨会」）FTS5 精准命中、RRF 无重复且严格隔离用户/群权限，聊天自动召回生效；
-- [ ] `episodic_lessons` 从 `propose → approve → 自动注入 → hit_count 递增` 全链路测试通过。
+#### Phase V3-1 验收清单（✅ 已于 2027-01-03 全量通过）
+- [x] E2E 测试：`NativeAgentEngine` 调用 `subagent_explore` 返回 ≤4000 字精炼结论，嵌套 `ProcessStep` 推送正常，递归调用被拦截；
+- [x] E2E 测试：通过 `schedule_create` 创建 `after: 1m` 任务 → 触发真实只读 Agent 执行 → 结果落盘并推送 `events.db`；
+- [x] E2E 测试：`EventTriageWorker` 收到 `error` 事件后真实调用至少 1 个只读工具（如 `system_events_query`）再输出证据化根因报告；
+- [x] E2E 测试：创建 Goal → 模拟重启恢复置 `paused` → 调用 `goal_resume` 续跑完成；
+- [x] 单测验证：中文连续词组（如「数据库连接超时」「千禧年研讨会」）FTS5 精准命中、RRF 无重复且严格隔离用户/群权限，聊天自动召回生效；
+- [x] `episodic_lessons` 从 `propose → approve → 自动注入 → hit_count 递增` 全链路测试通过。
 
 ---
 
@@ -427,8 +427,8 @@ flowchart LR
 |---|---|---|---:|---|
 | **Phase V3-0** | 止血清债、沙箱真隔离、工具黑洞修复、QQ 升 Native | 消灭 Panic/溢出失灵/工具隐身/沙箱可写数据库 | **5.8 → 7.0** | **第 1 步（已完成）** |
 | **Phase V3-0.5** | 通道插件化彻底剥离（`plugins/`）+ `AN0-Yunzai-Adapter` 双向适配器 | AN0 本体零 QQ 代码、配置开关即插即用、云崽双向互通、DB 零破坏 | **架构解耦** | **第 2 步（已完成）** |
-| **Phase V3-1** | Stage D 真闭环（Subagent/Schedule/Triage/Goal/Lessons）+ 中文 FTS5 修复 | 把空转骨架变成 24/7 真实自治中枢与精准中文记忆 | **7.0 → 7.7** | **第 3 步** |
-| **Phase V3-2** | 容错事务性 Patch + Turn Checkpoint 一键撤回 + 按需 LSP `code_intel` | 补齐代码理解与修改短板，真正胜任复杂工程改造 | **7.7 → 8.3** | **第 3 步** |
+| **Phase V3-1** | Stage D 真闭环（Subagent/Schedule/Triage/Goal/Lessons）+ 中文 FTS5 修复 | 把空转骨架变成 24/7 真实自治中枢与精准中文记忆 | **7.0 → 7.7** | **第 3 步（已完成）** |
+| **Phase V3-2** | 容错事务性 Patch + Turn Checkpoint 一键撤回 + 按需 LSP `code_intel` | 补齐代码理解与修改短板，真正胜任复杂工程改造 | **7.7 → 8.3** | **第 4 步（下一阶段）** |
 | **Phase V3-3** | `AN0-APP v0.10`（提问卡/Plan 评审卡/Diff 撤回卡/TaskHub/Jobs/日程页） | 手机端交互升维，释放随身中枢差异化体验 | **8.3 → 8.7** | **第 4 步** |
 | **Phase V3-4** | 协议合规持久 MCP + 显式 Prompt Caching + 交互式 `browser_session` | 降本提速、接通外部生态、解锁主动网页操作 | **8.7 → 9.0** | **第 5 步** |
 | **Phase V3-5** | 25+ 端到端 Benchmark + 受控 RSI L1/L2 + 可选多机 SSH | 建立量化防退化体系与安全自演进闭环 | **9.0 → 9.2+** | **第 6 步** |

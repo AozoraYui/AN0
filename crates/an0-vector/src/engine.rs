@@ -5,11 +5,11 @@ use std::time::Instant;
 
 use an0_config::ConfigStore;
 use an0_observability::run_with_log_context;
-use an0_storage::{An0Db, VectorSourceCounts, db_utc_timestamp};
+use an0_storage::{An0Db, FtsMemoryHit, VectorSourceCounts, db_utc_timestamp};
 use chrono::{NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Asia::Shanghai;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tracing::{debug, info, warn};
 
 use crate::chunker::{
@@ -477,6 +477,202 @@ pub fn resolve_memory_search_scope(args: &MemorySearchArgs) -> Result<ResolvedMe
     })
 }
 
+/// Canonical source table key shared by Vector (`vector_docs.source`) and FTS5 (`FtsMemoryHit.source`)
+/// so hybrid RRF deduplication is deterministic by `(source_table, row_id)`.
+pub fn canonical_memory_source(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "user_history" | "user_histories" | "conversation_history" => "user_history",
+        "summary_cache" => "summary_cache",
+        "memory_checkpoint" | "memory_checkpoints" => "memory_checkpoint",
+        "group_message" | "group_message_logs" => "group_message",
+        "user_profile" | "user_profiles" => "user_profile",
+        _ => "other",
+    }
+}
+
+/// Strict FTS5 user filter aligned 1:1 with `can_read_hit()` for private personal tables
+/// (`user_histories`, `summary_cache`, `memory_checkpoints`).
+///
+/// Security invariants:
+/// - Group-only scopes (`requested_group_id.is_some()`) MUST NOT mix in private personal histories (`None`).
+/// - Cross-group global scope (`allow_cross_group` / `scope="all"`) without an explicit
+///   `requested_user_id` MUST remain restricted to `actor_user_id` for private tables.
+/// - Non-master actors can NEVER query another user's private tables.
+pub fn resolve_fts_user_filter(filter: &SearchPermissionFilter) -> Option<String> {
+    if filter
+        .requested_group_id
+        .as_deref()
+        .is_some_and(|g| !g.trim().is_empty())
+    {
+        return None;
+    }
+    let actor = filter.actor_user_id.trim();
+    if let Some(req_u) = filter
+        .requested_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if req_u == actor || filter.is_master {
+            return Some(req_u.to_string());
+        }
+        return None;
+    }
+    if !actor.is_empty() {
+        Some(actor.to_string())
+    } else {
+        None
+    }
+}
+
+fn hit_dedup_key(source: &str, row_id: Option<i64>, fallback_text: &str) -> String {
+    let canon = canonical_memory_source(source);
+    if let Some(rid) = row_id
+        && rid > 0
+        && canon != "other"
+    {
+        return format!("row:{canon}:{rid}");
+    }
+    let snippet: String = fallback_text.trim().chars().take(120).collect();
+    format!("txt:{canon}:{snippet}")
+}
+
+fn fts_source_display_label(source: &str) -> &'static str {
+    match canonical_memory_source(source) {
+        "user_history" => "普通对话",
+        "summary_cache" => "增量总结",
+        "memory_checkpoint" => "记忆锚点",
+        "group_message" => "群聊",
+        "user_profile" => "个人档案",
+        _ => "记忆",
+    }
+}
+
+/// Deterministic Reciprocal Rank Fusion (`k = 60`) combining vector `SearchHit`s and SQLite FTS5
+/// hits with `(source_table, row_id)` deduplication.
+pub fn fuse_vector_and_fts_rrf(
+    vector_hits: Vec<SearchHit>,
+    fts_hits: Vec<FtsMemoryHit>,
+    limit: usize,
+) -> Vec<SearchHit> {
+    const RRF_K: f64 = 60.0;
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    struct FusedItem {
+        key: String,
+        rrf: f64,
+        from_vector: bool,
+        from_fts: bool,
+        hit: SearchHit,
+    }
+
+    let mut fused: Vec<FusedItem> = Vec::with_capacity(vector_hits.len() + fts_hits.len());
+
+    for (idx, mut hit) in vector_hits.into_iter().enumerate() {
+        let src = if !hit.source.is_empty() {
+            hit.source.clone()
+        } else {
+            hit.metadata
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let rid = hit
+            .row_id
+            .or_else(|| hit.metadata.get("row_id").and_then(Value::as_i64))
+            .filter(|&id| id > 0);
+        hit.source = canonical_memory_source(&src).to_string();
+        hit.row_id = rid;
+        let key = hit_dedup_key(&hit.source, rid, &hit.text);
+        let rrf = 1.0 / (RRF_K + (idx + 1) as f64);
+        if let Some(existing) = fused.iter_mut().find(|e| e.key == key) {
+            // Multiple chunks from the same source row: keep highest-similarity chunk, don't double-count row
+            if hit.similarity > existing.hit.similarity {
+                existing.hit = hit;
+            }
+            if rrf > existing.rrf {
+                existing.rrf = rrf;
+            }
+        } else {
+            fused.push(FusedItem {
+                key,
+                rrf,
+                from_vector: true,
+                from_fts: false,
+                hit,
+            });
+        }
+    }
+
+    for (idx, fhit) in fts_hits.into_iter().enumerate() {
+        let canon = canonical_memory_source(&fhit.source).to_string();
+        let rid = (fhit.row_id > 0).then_some(fhit.row_id);
+        let key = hit_dedup_key(&canon, rid, &fhit.text);
+        let rrf_add = 1.0 / (RRF_K + (idx + 1) as f64);
+        if let Some(existing) = fused.iter_mut().find(|e| e.key == key) {
+            if !existing.from_fts {
+                existing.rrf += rrf_add;
+                existing.from_fts = true;
+            }
+        } else {
+            let label = fts_source_display_label(&canon).to_string();
+            let hit = SearchHit {
+                id: format!("fts:{canon}:{}", fhit.row_id),
+                source: canon.clone(),
+                row_id: rid,
+                text: fhit.text,
+                metadata: json!({
+                    "source": canon,
+                    "row_id": fhit.row_id,
+                    "user_id": fhit.user_id,
+                    "date_str": fhit.date_str,
+                    "retrieval": "fts5",
+                }),
+                similarity: ((1.0 / (1.0 + idx as f32 * 0.25)) * 0.85).clamp(0.1, 0.99),
+                distance: 0.0,
+                label,
+            };
+            fused.push(FusedItem {
+                key,
+                rrf: rrf_add,
+                from_vector: false,
+                from_fts: true,
+                hit,
+            });
+        }
+    }
+
+    fused.sort_by(|a, b| {
+        b.rrf
+            .total_cmp(&a.rrf)
+            .then_with(|| {
+                (b.from_vector && b.from_fts).cmp(&(a.from_vector && a.from_fts))
+            })
+            .then_with(|| b.hit.similarity.total_cmp(&a.hit.similarity))
+            .then_with(|| a.hit.id.cmp(&b.hit.id))
+    });
+    fused.truncate(limit);
+
+    fused
+        .into_iter()
+        .map(|mut item| {
+            let retrieval = match (item.from_vector, item.from_fts) {
+                (true, true) => "hybrid_rrf",
+                (true, false) => "vector",
+                _ => "fts5",
+            };
+            if let Some(obj) = item.hit.metadata.as_object_mut() {
+                obj.insert("retrieval".into(), json!(retrieval));
+                obj.insert("rrf_score".into(), json!(item.rrf));
+            }
+            item.hit
+        })
+        .collect()
+}
+
 fn format_db_timestamp_to_beijing(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -841,15 +1037,8 @@ impl VectorMemoryEngine {
         filter: SearchPermissionFilter,
         max_chars_override: Option<usize>,
     ) -> Result<SemanticContextResult, VectorError> {
-        if !self.is_enabled() {
-            return Ok(SemanticContextResult {
-                formatted: String::new(),
-                hits: Vec::new(),
-                elapsed_ms: 0,
-            });
-        }
         let trimmed = query.trim();
-        if trimmed.chars().count() < 3 {
+        if trimmed.chars().count() < 2 {
             return Ok(SemanticContextResult {
                 formatted: String::new(),
                 hits: Vec::new(),
@@ -857,10 +1046,28 @@ impl VectorMemoryEngine {
             });
         }
         let started = Instant::now();
-        let hits = self.search(trimmed, AUTO_CONTEXT_TOP_K, filter).await?;
+        let fts_uid = resolve_fts_user_filter(&filter);
+
+        let vector_hits = if self.is_enabled() && trimmed.chars().count() >= 3 {
+            self.search(trimmed, AUTO_CONTEXT_TOP_K, filter.clone())
+                .await?
+        } else {
+            Vec::new()
+        };
+
+        let fts_hits = if let Some(uid) = fts_uid {
+            self.db
+                .search_memory_fts(trimmed, Some(uid), AUTO_CONTEXT_TOP_K)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let hits = fuse_vector_and_fts_rrf(vector_hits, fts_hits, AUTO_CONTEXT_TOP_K);
         let elapsed_ms = started.elapsed().as_millis() as u64;
         if hits.is_empty() {
-            debug!(elapsed_ms, "vector semantic search returned 0 hits");
+            debug!(elapsed_ms, "hybrid semantic+FTS5 search returned 0 hits");
             return Ok(SemanticContextResult {
                 formatted: String::new(),
                 hits,
@@ -881,7 +1088,7 @@ impl VectorMemoryEngine {
             hits = hits.len(),
             chars = formatted.chars().count(),
             elapsed_ms,
-            "vector semantic memory context built"
+            "hybrid semantic+FTS5 memory context built"
         );
         Ok(SemanticContextResult {
             formatted,
@@ -898,15 +1105,33 @@ impl VectorMemoryEngine {
         if q.is_empty() {
             return Err("缺少检索 query。".into());
         }
-        if !self.is_enabled() {
-            return Err("本地向量记忆未启用。".into());
-        }
         let resolved = resolve_memory_search_scope(args)?;
         let limit = args.limit.unwrap_or(8).clamp(1, 20);
-        let hits = self
-            .search(q, limit, resolved.filter)
-            .await
-            .map_err(|e| format!("本地向量检索失败：{e}"))?;
+        let fts_uid = resolve_fts_user_filter(&resolved.filter);
+
+        let fts_hits = if let Some(uid) = fts_uid {
+            self.db
+                .search_memory_fts(q, Some(uid), limit)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let vector_hits = if self.is_enabled() {
+            match self.search(q, limit, resolved.filter.clone()).await {
+                Ok(h) => h,
+                Err(err) if !fts_hits.is_empty() => {
+                    warn!(error = %err, "vector search failed; falling back to FTS5 hits");
+                    Vec::new()
+                }
+                Err(err) => return Err(format!("本地向量检索失败：{err}")),
+            }
+        } else {
+            Vec::new()
+        };
+
+        let hits = fuse_vector_and_fts_rrf(vector_hits, fts_hits, limit);
 
         let scope_str = resolved.effective_scope.as_str().to_string();
         let downgraded = resolved.downgraded_from.map(|s| s.as_str().to_string());
@@ -919,7 +1144,7 @@ impl VectorMemoryEngine {
             format!("\n\n【语义记忆检索结果】未找到与「{q}」明显相关的本地记忆片段{scope_note}。")
         } else {
             format!(
-                "\n\n【语义记忆检索结果】query={q}，scope={scope_str}{scope_note}，命中 {} 条。{}",
+                "\n\n【混合记忆检索结果】query={q}，scope={scope_str}{scope_note}，命中 {} 条。{}",
                 hits.len(),
                 format_semantic_memory_context(&hits, MEMORY_SEARCH_TOOL_MAX_CHARS)
             )

@@ -416,6 +416,18 @@ pub fn enabled_tools_for_mobile(
         push_if("job_list", feat.enable_shell_exec);
         push_if("job_output", feat.enable_shell_exec);
         push_if("job_kill", feat.enable_shell_exec);
+        push_if("subagent_explore", feat.agent_subagent_enabled);
+        push_if("schedule_create", feat.agent_schedule_enabled);
+        push_if("schedule_list", feat.agent_schedule_enabled);
+        push_if("schedule_edit", feat.agent_schedule_enabled);
+        push_if("schedule_delete", feat.agent_schedule_enabled);
+        push_if("goal_create", true);
+        push_if("goal_list", true);
+        push_if("goal_resume", true);
+        push_if("goal_cancel", true);
+        push_if("lesson_propose", true);
+        push_if("lesson_list", true);
+        push_if("lesson_review", true);
 
         if feat.agent_mcp_enabled {
             let mcp_names: Vec<String> = registry

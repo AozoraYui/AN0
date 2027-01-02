@@ -2157,10 +2157,87 @@ async fn execute_normal_chat(
     };
 
     let (turns, agent_out, mut resp) = if use_native_engine {
-        // 1. Semantic vector recall (runs before single-loop native ReAct so it's embedded in <system-reminder>)
-        let semantic_res = if let Some(ref v) = server.vector
-            && v.is_enabled()
-        {
+        // 0. Optional `/goal` command prefix for admin recoverable multi-round goals
+        let mut bound_goal_id: Option<String> = None;
+        let mut effective_user_prompt = prompt_text.to_string();
+        let initial_todo_state = an0_tools::TodoState::new();
+        if is_admin {
+            let trimmed_cmd = trimmed_user;
+            if let Some(rest) = trimmed_cmd
+                .strip_prefix("/goal ")
+                .or_else(|| trimmed_cmd.strip_prefix("/goal\n"))
+            {
+                let rest = rest.trim();
+                if let Some(resume_arg) = rest
+                    .strip_prefix("resume")
+                    .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+                {
+                    let target_id = resume_arg.trim();
+                    let resolved_id = if !target_id.is_empty() {
+                        Some(target_id.to_string())
+                    } else {
+                        server
+                            .goal_manager
+                            .list_goals(Some(&owner), Some("paused"), 1)
+                            .await
+                            .ok()
+                            .and_then(|rows| rows.into_iter().next().map(|r| r.task_id))
+                    };
+                    if let Some(gid) = resolved_id
+                        && let Ok(resumed) = server.goal_manager.resume_goal(&gid).await
+                    {
+                        let restored_todos = resumed
+                            .plan_json
+                            .as_deref()
+                            .map(|p| initial_todo_state.restore_from_plan_json(p))
+                            .unwrap_or(0);
+                        bound_goal_id = Some(resumed.task_id.clone());
+                        let ckpt_preview: String = resumed
+                            .checkpoint_messages_json
+                            .as_deref()
+                            .unwrap_or("")
+                            .chars()
+                            .take(3_000)
+                            .collect();
+                        effective_user_prompt = format!(
+                            "继续推进已恢复的持久 Goal 目标 `{}`（第 {}/{} 轮，已恢复 {} 项 Todo）：\n目标：{}\n上次摘要：{}\n上次观察：{}\n历史检查点：{}",
+                            resumed.task_id,
+                            resumed.rounds_started + 1,
+                            resumed.max_goal_rounds,
+                            restored_todos,
+                            resumed.objective,
+                            resumed.summary.as_deref().unwrap_or("无"),
+                            resumed.last_observation.as_deref().unwrap_or("无"),
+                            if ckpt_preview.is_empty() { "无" } else { &ckpt_preview }
+                        );
+                    }
+                } else if !rest.is_empty() && !rest.starts_with("list") && !rest.starts_with("cancel") {
+                    let gid = format!("goal-{}", &Uuid::new_v4().simple().to_string()[..12]);
+                    if let Ok(created) = server
+                        .goal_manager
+                        .start_goal(
+                            &gid,
+                            &owner,
+                            None,
+                            rest,
+                            "low",
+                            6,
+                            an0_agent::GoalTriggerSource::User,
+                        )
+                        .await
+                    {
+                        bound_goal_id = Some(created.task_id.clone());
+                        effective_user_prompt = format!(
+                            "已创建持久 Goal 目标 `{}`（最大 {} 轮），请使用 todo_write 拆解并推进以下目标：\n{}",
+                            created.task_id, created.max_goal_rounds, rest
+                        );
+                    }
+                }
+            }
+        }
+
+        // 1. Hybrid Vector + FTS5 semantic memory recall (runs before single-loop native ReAct)
+        let semantic_res = if let Some(ref v) = server.vector {
             v.build_semantic_memory_context(prompt_text, vector_filter, None)
                 .await
                 .ok()
@@ -2215,6 +2292,19 @@ async fn execute_normal_chat(
             None
         };
 
+        let approved_episodic_lessons: Vec<String> = if is_admin {
+            server
+                .db
+                .recall_approved_episodic_lessons(None, &effective_user_prompt, 3)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|l| format!("#{} [{}] {}", l.id, l.domain, l.lesson_text))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let enabled_mobile_tools = an0_agent::enabled_tools_for_mobile(
             &app_cfg,
             &server.tool_registry,
@@ -2240,8 +2330,9 @@ async fn execute_normal_chat(
                 approval_mode: task.approval_mode.clone(),
                 compact_skill_catalog,
                 unread_events_digest,
+                episodic_lessons: approved_episodic_lessons,
                 semantic_memory: semantic_memory_text,
-                user_prompt: prompt_text.to_string(),
+                user_prompt: effective_user_prompt.clone(),
                 inline_images: inline_images.clone(),
             })
         } else {
@@ -2272,8 +2363,9 @@ async fn execute_normal_chat(
                 approval_mode: task.approval_mode.clone(),
                 compact_skill_catalog,
                 unread_events_digest,
+                episodic_lessons: approved_episodic_lessons,
                 semantic_memory: semantic_memory_text,
-                user_prompt: prompt_text.to_string(),
+                user_prompt: effective_user_prompt.clone(),
                 inline_images: inline_images.clone(),
             })
         };
@@ -2342,7 +2434,7 @@ async fn execute_normal_chat(
             allowed_read_only_roots: Vec::new(),
             observed_state: Arc::new(an0_tools::ObservedStateGate::new()),
             spill_store: None,
-            todo_state: an0_tools::TodoState::new(),
+            todo_state: initial_todo_state,
             todo_step_counter: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             job_registry: Arc::clone(&server.job_registry),
             sandbox_mode_override: if task.approval_mode == "full_access" && is_admin {
@@ -2352,6 +2444,12 @@ async fn execute_normal_chat(
             },
             deliverables: an0_tools::DeliverablesTracker::new(),
             active_worktree: an0_tools::ActiveWorktreeState::new(),
+            active_goal: match bound_goal_id {
+                Some(ref gid) => an0_tools::ActiveGoalState::with_id(gid.clone()),
+                None => an0_tools::ActiveGoalState::new(),
+            },
+            subagent_depth: 0,
+            progress_callback: None,
             mobile_images: mobile_ref_images,
             extra_inline_images: inline_images.clone(),
             model_group: task.model_group,
@@ -2385,7 +2483,7 @@ async fn execute_normal_chat(
             .native_agent_engine
             .run(NativeAgentRunInput {
                 initial_turns: initial_turns.clone(),
-                user_prompt: prompt_text.to_string(),
+                user_prompt: effective_user_prompt.clone(),
                 has_images: !inline_images.is_empty(),
                 allow_draw: task.allow_draw,
                 model_group: task.model_group,
@@ -2409,6 +2507,8 @@ async fn execute_normal_chat(
                 stream_delta,
                 policy_override: None,
                 context_budget_hook: None,
+                max_rounds_override: None,
+                goal_manager: is_admin.then(|| Arc::clone(&server.goal_manager)),
                 stage: "mobile_chat_native".into(),
                 suppress_error_details: true,
             })
@@ -2571,6 +2671,9 @@ async fn execute_normal_chat(
                 },
                 deliverables: an0_tools::DeliverablesTracker::new(),
                 active_worktree: an0_tools::ActiveWorktreeState::new(),
+            active_goal: an0_tools::ActiveGoalState::new(),
+            subagent_depth: 0,
+            progress_callback: None,
                 mobile_images: mobile_ref_images,
                 extra_inline_images: inline_images.clone(),
                 model_group: task.model_group,

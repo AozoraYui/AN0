@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use an0_agent::AgentEngine;
+use an0_agent::{AgentEngine, GoalManager, register_subagent_explore_tool};
 use an0_config::{ConfigStore, DrawPreset, MobileWsConfig, ModelGroup};
 use an0_llm::LlmBackend;
 use an0_net::{LocalBrowserConfig, LocalBrowserPool, WebFetchClient, WebSearchClient};
@@ -60,6 +60,7 @@ pub struct MobileWsOptions {
     pub vector: Option<Arc<VectorMemoryEngine>>,
     pub event_bus: Option<Arc<SystemEventBus>>,
     pub tool_registry: Option<Arc<ToolRegistry>>,
+    pub goal_manager: Option<Arc<GoalManager>>,
     pub enable_agent_tools: bool,
 }
 
@@ -75,6 +76,7 @@ impl Default for MobileWsOptions {
             vector: None,
             event_bus: None,
             tool_registry: None,
+            goal_manager: None,
             enable_agent_tools: true,
         }
     }
@@ -158,13 +160,21 @@ impl MobileWsServer {
         }));
         let web_fetcher = Arc::new(WebFetchClient::new(browser_pool));
         let web_search = Arc::new(WebSearchClient::new());
-        let tool_registry = opts
-            .tool_registry
-            .unwrap_or_else(|| Arc::new(build_core_tool_registry()));
+        let tool_registry = opts.tool_registry.unwrap_or_else(|| {
+            let mut reg = build_core_tool_registry();
+            register_subagent_explore_tool(
+                &mut reg,
+                app_cfg.models.features.agent_subagent_max_concurrency,
+            );
+            Arc::new(reg)
+        });
         let job_registry = Arc::new(an0_tools::JobRegistry::new(
             an0_tools::DEFAULT_JOB_RING_BUFFER_BYTES,
             opts.event_bus.clone(),
         ));
+        let goal_manager = opts.goal_manager.unwrap_or_else(|| {
+            Arc::new(GoalManager::new(Arc::clone(&db), opts.event_bus.clone()))
+        });
         let skill_catalog = Arc::new(SkillCatalog::new(config_store.paths().skills_dir.clone()));
         let agent_engine = Arc::new(AgentEngine::new(
             Arc::clone(&tool_registry),
@@ -188,6 +198,7 @@ impl MobileWsServer {
             web_search,
             tool_registry,
             job_registry,
+            goal_manager,
             agent_engine,
             native_agent_engine,
             enable_agent_tools: opts.enable_agent_tools,

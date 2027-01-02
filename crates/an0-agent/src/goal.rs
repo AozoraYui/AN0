@@ -124,6 +124,7 @@ impl GoalManager {
                     blocked_reason_code: Some("max_rounds_exceeded"),
                     blocked_reason_message: Some("达到 Goal 最大轮次上限，已安全中止"),
                     checkpoint_messages_json,
+                    plan_json: None,
                 })
                 .await?;
         } else {
@@ -138,6 +139,7 @@ impl GoalManager {
                     blocked_reason_code: None,
                     blocked_reason_message: None,
                     checkpoint_messages_json,
+                    plan_json: None,
                 })
                 .await?;
         }
@@ -157,17 +159,119 @@ impl GoalManager {
         reason_message: &str,
         checkpoint_messages_json: Option<&str>,
     ) -> Result<AgentTaskRow, StorageError> {
+        self.pause_goal_with_snapshot(
+            task,
+            reason_code,
+            reason_message,
+            task.summary.as_deref(),
+            task.last_observation.as_deref(),
+            checkpoint_messages_json,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pause_goal_with_snapshot(
+        &self,
+        task: &AgentTaskRow,
+        reason_code: &str,
+        reason_message: &str,
+        summary: Option<&str>,
+        last_observation: Option<&str>,
+        checkpoint_messages_json: Option<&str>,
+        plan_json: Option<&str>,
+    ) -> Result<AgentTaskRow, StorageError> {
         self.db
             .transition_goal_task_cas(GoalTaskTransition {
                 task_id: &task.task_id,
                 expected_version: task.version,
                 goal_phase: GoalPhase::Paused.as_str(),
                 rounds_started: task.rounds_started,
-                summary: task.summary.as_deref(),
-                last_observation: task.last_observation.as_deref(),
+                summary,
+                last_observation,
                 blocked_reason_code: Some(reason_code),
                 blocked_reason_message: Some(reason_message),
                 checkpoint_messages_json,
+                plan_json,
+            })
+            .await?;
+        self.db
+            .get_agent_task(&task.task_id)
+            .await?
+            .ok_or_else(|| StorageError::OptimisticLockConflict {
+                task_id: task.task_id.clone(),
+            })
+    }
+
+    pub async fn get_goal(&self, task_id: &str) -> Result<Option<AgentTaskRow>, StorageError> {
+        self.db.get_agent_task(task_id).await
+    }
+
+    pub async fn list_goals(
+        &self,
+        user_id: Option<&str>,
+        phase_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AgentTaskRow>, StorageError> {
+        self.db.list_goal_tasks(user_id, phase_filter, limit).await
+    }
+
+    pub async fn cancel_goal(
+        &self,
+        task_id: &str,
+        reason_message: &str,
+    ) -> Result<AgentTaskRow, StorageError> {
+        let task = self
+            .db
+            .get_agent_task(task_id)
+            .await?
+            .ok_or_else(|| StorageError::OptimisticLockConflict {
+                task_id: task_id.to_string(),
+            })?;
+        self.db
+            .transition_goal_task_cas(GoalTaskTransition {
+                task_id: &task.task_id,
+                expected_version: task.version,
+                goal_phase: GoalPhase::Blocked.as_str(),
+                rounds_started: task.rounds_started,
+                summary: task.summary.as_deref(),
+                last_observation: task.last_observation.as_deref(),
+                blocked_reason_code: Some("cancelled_by_admin"),
+                blocked_reason_message: Some(reason_message),
+                checkpoint_messages_json: None,
+                plan_json: None,
+            })
+            .await?;
+        self.db
+            .get_agent_task(task_id)
+            .await?
+            .ok_or_else(|| StorageError::OptimisticLockConflict {
+                task_id: task_id.to_string(),
+            })
+    }
+
+    /// Persist a round's checkpoint messages and optional TodoState JSON while keeping phase `active`.
+    pub async fn save_round_checkpoint(
+        &self,
+        task: &AgentTaskRow,
+        summary: Option<&str>,
+        last_observation: Option<&str>,
+        checkpoint_messages_json: Option<&str>,
+        plan_json: Option<&str>,
+    ) -> Result<AgentTaskRow, StorageError> {
+        self.db
+            .transition_goal_task_cas(GoalTaskTransition {
+                task_id: &task.task_id,
+                expected_version: task.version,
+                goal_phase: task.goal_phase.as_str(),
+                rounds_started: task.rounds_started,
+                summary,
+                last_observation,
+                blocked_reason_code: task.blocked_reason_code.as_deref(),
+                blocked_reason_message: task.blocked_reason_message.as_deref(),
+                checkpoint_messages_json,
+                plan_json,
             })
             .await?;
         self.db
@@ -203,6 +307,7 @@ impl GoalManager {
                 blocked_reason_code: None,
                 blocked_reason_message: None,
                 checkpoint_messages_json: None,
+                plan_json: None,
             })
             .await?;
         self.db
@@ -220,6 +325,18 @@ impl GoalManager {
         summary: &str,
         last_observation: Option<&str>,
     ) -> Result<AgentTaskRow, StorageError> {
+        self.complete_goal_with_snapshot(task, summary, last_observation, None, None)
+            .await
+    }
+
+    pub async fn complete_goal_with_snapshot(
+        &self,
+        task: &AgentTaskRow,
+        summary: &str,
+        last_observation: Option<&str>,
+        checkpoint_messages_json: Option<&str>,
+        plan_json: Option<&str>,
+    ) -> Result<AgentTaskRow, StorageError> {
         self.db
             .transition_goal_task_cas(GoalTaskTransition {
                 task_id: &task.task_id,
@@ -230,7 +347,8 @@ impl GoalManager {
                 last_observation,
                 blocked_reason_code: None,
                 blocked_reason_message: None,
-                checkpoint_messages_json: None,
+                checkpoint_messages_json,
+                plan_json,
             })
             .await?;
         self.db

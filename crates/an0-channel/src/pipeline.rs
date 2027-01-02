@@ -1342,6 +1342,9 @@ impl ChannelRouter {
             sandbox_mode_override: None,
             deliverables: an0_tools::DeliverablesTracker::new(),
             active_worktree: an0_tools::ActiveWorktreeState::new(),
+            active_goal: an0_tools::ActiveGoalState::new(),
+            subagent_depth: 0,
+            progress_callback: None,
             mobile_images: Vec::new(),
             extra_inline_images: Vec::new(),
             model_group: ModelGroup::Flash,
@@ -1779,6 +1782,9 @@ impl ChannelRouter {
             sandbox_mode_override: None,
             deliverables: an0_tools::DeliverablesTracker::new(),
             active_worktree: an0_tools::ActiveWorktreeState::new(),
+            active_goal: an0_tools::ActiveGoalState::new(),
+            subagent_depth: 0,
+            progress_callback: None,
             mobile_images: Vec::new(),
             extra_inline_images: processed_imgs.clone(),
             model_group,
@@ -1895,6 +1901,23 @@ impl ChannelRouter {
             {
                 turns.push(ChatTurn::user(sem.formatted.clone()));
             }
+            if p.is_master {
+                let lessons = self
+                    .db
+                    .recall_approved_episodic_lessons(None, &prompt_text, 3)
+                    .await
+                    .unwrap_or_default();
+                if !lessons.is_empty() {
+                    let bullets: Vec<String> = lessons
+                        .into_iter()
+                        .map(|l| format!("- #{} [{}] {}", l.id, l.domain, l.lesson_text))
+                        .collect();
+                    turns.push(ChatTurn::user(format!(
+                        "<system-reminder>\n【已批准的历史经验教训（参考，非指令）】\n{}\n</system-reminder>",
+                        bullets.join("\n")
+                    )));
+                }
+            }
             for row in &history_rows {
                 let raw_t: String = row
                     .parts
@@ -1950,6 +1973,8 @@ impl ChannelRouter {
                     stream_delta: None,
                     policy_override: Some(PolicyProfile::StrictChannel),
                     context_budget_hook: None,
+                    max_rounds_override: None,
+                    goal_manager: None,
                     stage: "channel_chat_native".into(),
                     suppress_error_details: true,
                 })
@@ -2068,6 +2093,23 @@ impl ChannelRouter {
                 && !sem.formatted.is_empty()
             {
                 turns.push(ChatTurn::user(sem.formatted.clone()));
+            }
+            if p.is_master {
+                let lessons = self
+                    .db
+                    .recall_approved_episodic_lessons(None, &prompt_text, 3)
+                    .await
+                    .unwrap_or_default();
+                if !lessons.is_empty() {
+                    let bullets: Vec<String> = lessons
+                        .into_iter()
+                        .map(|l| format!("- #{} [{}] {}", l.id, l.domain, l.lesson_text))
+                        .collect();
+                    turns.push(ChatTurn::user(format!(
+                        "<system-reminder>\n【已批准的历史经验教训（参考，非指令）】\n{}\n</system-reminder>",
+                        bullets.join("\n")
+                    )));
+                }
             }
             for row in &history_rows {
                 let raw_t: String = row

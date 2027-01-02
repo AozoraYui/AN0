@@ -824,7 +824,18 @@ pub fn classify_tool_call_risk(tool_name: &str, args: &Value) -> ToolRisk {
             }
         }
         "workspace_patch" | "workspace_write" | "apply_patch" => ToolRisk::Medium,
-        "job_kill" | "enter_worktree" => ToolRisk::Medium,
+        "schedule_create" | "schedule_edit" => {
+            if args.get("read_only").and_then(Value::as_bool) == Some(false) {
+                ToolRisk::High
+            } else {
+                ToolRisk::Medium
+            }
+        }
+        "job_kill"
+        | "enter_worktree"
+        | "schedule_delete"
+        | "goal_cancel"
+        | "lesson_review" => ToolRisk::Medium,
         "exit_worktree" => {
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
             let del = args
@@ -847,6 +858,13 @@ pub fn classify_tool_call_risk(tool_name: &str, args: &Value) -> ToolRisk {
         | "job_list"
         | "job_output"
         | "present_file"
+        | "subagent_explore"
+        | "schedule_list"
+        | "goal_create"
+        | "goal_list"
+        | "goal_resume"
+        | "lesson_propose"
+        | "lesson_list"
         | "web_search"
         | "web_fetch"
         | "weather"

@@ -64,8 +64,10 @@ pub use runtime::{
     stable_agent_stringify, summarize_deterministic_round, verify_agent_round,
 };
 pub use schedule::{
-    DEFAULT_SCHEDULE_TZ, MIN_SCHEDULE_INTERVAL_SECS, ScheduleFireCallback, ScheduleRuleKind,
-    ScheduleService, compute_next_run_ms, parse_duration_secs, resolve_tz_offset,
+    DEFAULT_SCHEDULE_TZ, MIN_SCHEDULE_INTERVAL_SECS, SCHEDULE_READ_ONLY_TOOLS,
+    ScheduleExecutionDeps, ScheduleFireCallback, ScheduleRuleKind, ScheduleService,
+    build_schedule_fire_callback, compute_next_run_ms, default_schedule_job_registry,
+    execute_scheduled_task, parse_duration_secs, resolve_tz_offset,
 };
 pub use scheduler::{
     AUTO_SUMMARY_TURN_THRESHOLD, FULL_CHECKPOINT_CHUNK_SIZE, SummaryScheduler,
@@ -74,6 +76,10 @@ pub use scheduler::{
 };
 pub use subagent::{
     SUBAGENT_DEFAULT_MAX_STEPS, SUBAGENT_HARD_MAX_STEPS, SUBAGENT_MAX_RESULT_CHARS,
-    SUBAGENT_READ_ONLY_TOOLS, SubagentExploreOutput, SubagentExploreRequest, SubagentExplorer,
+    SUBAGENT_READ_ONLY_TOOLS, SubagentExploreOutput, SubagentExploreRequest, SubagentExploreTool,
+    SubagentExplorer, build_subagent_readonly_registry, register_subagent_explore_tool,
 };
-pub use triage::{EventTriageWorker, TRIAGE_READ_ONLY_TOOLS, TriageConfig, run_readonly_triage};
+pub use triage::{
+    EventTriageWorker, TRIAGE_MAX_STEPS, TRIAGE_READ_ONLY_TOOLS, TriageConfig, TriageDeps,
+    TriageReport, run_readonly_triage, run_readonly_triage_with_tools,
+};

@@ -21,6 +21,7 @@ an0-vector.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
+dashmap.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -32,5 +33,4 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-dashmap.workspace = true
 tempfile.workspace = true

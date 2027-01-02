@@ -1,4 +1,4 @@
-//! Stage D.2: Read-Only Exploratory Subagent (`subagent_explore`).
+//! Stage D.2 / Phase V3-1: Read-Only Exploratory Subagent (`subagent_explore`).
 //!
 //! Runs a bounded, isolated-context read-only exploration loop for admin main agents,
 //! returning a concise summary (<= 4,000 chars) + file/line references to keep the
@@ -6,20 +6,27 @@
 //!
 //! Hard safety invariants:
 //! - Strictly read-only tool whitelist + `ShellSandboxMode::ReadOnly`
-//! - `max_depth = 1` (recursive `subagent_explore` calls are explicitly forbidden)
-//! - Bounded concurrency via shared `tokio::sync::Semaphore` (default max 2)
-//! - Shares parent `CancellationToken` (cascading cancellation)
+//! - `max_depth = 1` (recursive `subagent_explore` calls are physically forbidden via BOTH
+//!   `ToolContext.subagent_depth` and a dedicated read-only child `ToolRegistry`)
+//! - Bounded concurrency via shared `tokio::sync::Semaphore` (default max 2, config-driven)
+//! - Shares parent `CancellationToken` (cascading cancellation without breaking tool pairing)
+//! - Emits nested `ProcessStep` progress updates via `ToolContext.progress_callback`
 //! - Defaults to `ModelGroup::Flash`
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use an0_config::{ModelGroup, ShellSandboxMode};
 use an0_llm::{ChatTurn, ContentPart, LlmBackend, LlmRequestOptions, ToolResultBlock};
-use an0_tools::ToolRegistry;
+use an0_protocol::{ProcessStep, ProcessStepEntry, ProcessStepKind, ProcessStepStatus};
+use an0_tools::{Tool, ToolContext, ToolError, ToolPermission, ToolRawResult, ToolRegistry, ToolRisk};
+use async_trait::async_trait;
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 pub const SUBAGENT_MAX_RESULT_CHARS: usize = 4_000;
 pub const SUBAGENT_DEFAULT_MAX_STEPS: usize = 6;
@@ -59,21 +66,44 @@ pub struct SubagentExploreOutput {
     pub cancelled: bool,
 }
 
+/// Build an isolated `ToolRegistry` containing ONLY `SUBAGENT_READ_ONLY_TOOLS`.
+/// Physically prevents child subagents from invoking mutating tools or recursing.
+pub fn build_subagent_readonly_registry(source: &ToolRegistry) -> Arc<ToolRegistry> {
+    let mut ro = ToolRegistry::new();
+    for &name in SUBAGENT_READ_ONLY_TOOLS {
+        if let Some(tool) = source.get(name) {
+            ro.register(Arc::clone(tool));
+        }
+    }
+    Arc::new(ro)
+}
+
 pub struct SubagentExplorer {
-    llm: Arc<dyn LlmBackend>,
+    llm_override: Option<Arc<dyn LlmBackend>>,
     tools: Arc<ToolRegistry>,
     concurrency: Arc<Semaphore>,
 }
 
 impl SubagentExplorer {
+    /// Create a `SubagentExplorer` with an explicit `LlmBackend` override.
     pub fn new(
         llm: Arc<dyn LlmBackend>,
         tools: Arc<ToolRegistry>,
         max_concurrency: usize,
     ) -> Self {
         Self {
-            llm,
-            tools,
+            llm_override: Some(llm),
+            tools: build_subagent_readonly_registry(&tools),
+            concurrency: Arc::new(Semaphore::new(max_concurrency.clamp(1, 8))),
+        }
+    }
+
+    /// Create a `SubagentExplorer` that reuses `base_ctx.llm` per invocation (inherits
+    /// `TrackedLlmBackend` submission tracking & telemetry cleanly).
+    pub fn from_tools(tools: Arc<ToolRegistry>, max_concurrency: usize) -> Self {
+        Self {
+            llm_override: None,
+            tools: build_subagent_readonly_registry(&tools),
             concurrency: Arc::new(Semaphore::new(max_concurrency.clamp(1, 8))),
         }
     }
@@ -82,10 +112,11 @@ impl SubagentExplorer {
     pub async fn explore(
         &self,
         req: SubagentExploreRequest,
-        base_ctx: &an0_tools::ToolContext,
+        base_ctx: &ToolContext,
         cancel: CancellationToken,
     ) -> Result<SubagentExploreOutput, String> {
-        if req.depth >= 1 {
+        let effective_depth = req.depth.max(base_ctx.subagent_depth);
+        if effective_depth >= 1 {
             return Err("subagent_explore 禁止递归调用 (max_depth = 1)".to_string());
         }
         let objective = req.objective.trim();
@@ -109,12 +140,47 @@ impl SubagentExplorer {
             }
         };
 
+        let started = Instant::now();
+        let run_step_id = format!("subagent_{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let short_obj: String = objective.chars().take(64).collect();
+        let mut trace_entries: Vec<ProcessStepEntry> = Vec::new();
+        let emit_sub_step = |status: ProcessStepStatus,
+                             summary: Option<String>,
+                             entries: &[ProcessStepEntry],
+                             elapsed_ms: Option<u64>| {
+            base_ctx.emit_progress(ProcessStep {
+                id: run_step_id.clone(),
+                kind: ProcessStepKind::Tool,
+                status,
+                round: None,
+                tool: Some("subagent_explore".into()),
+                title: format!("只读子代理探索 · {short_obj}"),
+                summary,
+                detail: None,
+                entries: entries.to_vec(),
+                args_preview: Some(short_obj.clone()),
+                result_preview: None,
+                elapsed_ms,
+                approval_status: None,
+                approval_risk: None,
+                approval_wait_ms: None,
+                approval_id: None,
+                ts_ms: Some(Utc::now().timestamp_millis()),
+            });
+        };
+        emit_sub_step(
+            ProcessStepStatus::Running,
+            Some("正在启动隔离只读上下文（SandboxMode::ReadOnly）".into()),
+            &trace_entries,
+            None,
+        );
+
         let max_steps = req
             .max_steps
             .unwrap_or(SUBAGENT_DEFAULT_MAX_STEPS)
             .clamp(1, SUBAGENT_HARD_MAX_STEPS);
 
-        // Enforce ReadOnly sandbox & read-only tool scope in child context
+        // Enforce ReadOnly sandbox, depth=1 recursion barrier & read-only tool scope in child context
         let mut child_ctx = base_ctx.clone();
         child_ctx.sandbox_mode_override = Some(ShellSandboxMode::ReadOnly);
         child_ctx.enforce_tool_scope = true;
@@ -123,7 +189,15 @@ impl SubagentExplorer {
             .map(|s| (*s).to_string())
             .collect();
         child_ctx.authorized_master_tool_names = child_ctx.authorized_tool_names.clone();
+        child_ctx.subagent_depth = effective_depth.saturating_add(1);
+        child_ctx.progress_callback = None;
         child_ctx.cancel = cancel.clone();
+
+        let llm: Arc<dyn LlmBackend> = self
+            .llm_override
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::clone(&base_ctx.llm));
 
         let tool_schemas: Vec<Value> = SUBAGENT_READ_ONLY_TOOLS
             .iter()
@@ -154,16 +228,12 @@ impl SubagentExplorer {
 
         let mut steps_used = 0usize;
         let mut final_text = String::new();
+        let mut was_cancelled = false;
 
         for step in 1..=max_steps {
             if cancel.is_cancelled() {
-                return Ok(SubagentExploreOutput {
-                    ok: false,
-                    summary: "子代理探索已随父任务取消。".to_string(),
-                    steps_used,
-                    sandbox_mode: ShellSandboxMode::ReadOnly.as_str().to_string(),
-                    cancelled: true,
-                });
+                was_cancelled = true;
+                break;
             }
             steps_used = step;
             let is_last = step == max_steps;
@@ -174,11 +244,22 @@ impl SubagentExplorer {
                 cancel: cancel.clone(),
                 ..Default::default()
             };
-            let resp = self
-                .llm
-                .make_request(&messages, &opts)
-                .await
-                .map_err(|e| format!("subagent LLM 调用失败: {e}"))?;
+            let resp = match llm.make_request(&messages, &opts).await {
+                Ok(r) => r,
+                Err(an0_llm::LlmError::Cancelled) => {
+                    was_cancelled = true;
+                    break;
+                }
+                Err(e) => {
+                    emit_sub_step(
+                        ProcessStepStatus::Failed,
+                        Some(format!("子代理 LLM 调用失败: {e}")),
+                        &trace_entries,
+                        Some(started.elapsed().as_millis() as u64),
+                    );
+                    return Err(format!("subagent LLM 调用失败: {e}"));
+                }
+            };
 
             if resp.tool_calls.is_empty() {
                 final_text = resp.data.trim().to_string();
@@ -191,33 +272,113 @@ impl SubagentExplorer {
                 resp.reasoning_content.clone(),
             ));
 
+            // Always pair EVERY tool_call with a matching tool_result even on mid-batch cancellation
+            // so `verify_tool_pairing_invariant(&messages)` never breaks.
             for tc in &resp.tool_calls {
                 if cancel.is_cancelled() {
-                    break;
+                    was_cancelled = true;
+                    messages.push(ChatTurn::tool_result(ToolResultBlock {
+                        tool_call_id: tc.id.clone(),
+                        tool_name: tc.name.clone(),
+                        content: json!({ "ok": false, "cancelled": true, "error": "子代理已随父任务取消" })
+                            .to_string(),
+                        is_error: true,
+                    }));
+                    continue;
                 }
-                let result_text = if !SUBAGENT_READ_ONLY_TOOLS.contains(&tc.name.as_str()) {
-                    json!({
-                        "ok": false,
-                        "code": "SUBAGENT_TOOL_FORBIDDEN",
-                        "error": format!("只读子代理禁止调用工具 {}", tc.name),
-                    })
-                    .to_string()
-                } else {
-                    let args: Value =
-                        serde_json::from_str(&tc.arguments_json).unwrap_or_else(|_| json!({}));
-                    match self.tools.execute(&tc.name, args, &child_ctx).await {
-                        Ok(out) => serde_json::to_string(&out.data).unwrap_or_default(),
-                        Err(err) => json!({ "ok": false, "error": err.to_string() }).to_string(),
-                    }
-                };
+
+                let (result_text, is_error, brief_summary) =
+                    if !SUBAGENT_READ_ONLY_TOOLS.contains(&tc.name.as_str()) {
+                        let msg = format!("只读子代理禁止调用工具 {}", tc.name);
+                        (
+                            json!({
+                                "ok": false,
+                                "code": "SUBAGENT_TOOL_FORBIDDEN",
+                                "error": msg,
+                            })
+                            .to_string(),
+                            true,
+                            format!("已拦截非只读工具 {}", tc.name),
+                        )
+                    } else {
+                        let args: Value =
+                            serde_json::from_str(&tc.arguments_json).unwrap_or_else(|_| json!({}));
+                        match self.tools.execute(&tc.name, args, &child_ctx).await {
+                            Ok(out) => {
+                                let ok = out.success && out.protocol.ok;
+                                let summary = if ok {
+                                    out.protocol.summary.clone()
+                                } else {
+                                    out.error
+                                        .clone()
+                                        .unwrap_or_else(|| out.protocol.summary.clone())
+                                };
+                                (
+                                    serde_json::to_string(&out.data).unwrap_or_default(),
+                                    !ok,
+                                    summary,
+                                )
+                            }
+                            Err(ToolError::Cancelled) => {
+                                was_cancelled = true;
+                                (
+                                    json!({ "ok": false, "cancelled": true, "error": "已取消" })
+                                        .to_string(),
+                                    true,
+                                    "已取消".to_string(),
+                                )
+                            }
+                            Err(ToolError::Failed(err)) => (
+                                json!({ "ok": false, "error": err }).to_string(),
+                                true,
+                                err,
+                            ),
+                        }
+                    };
+
                 let bounded: String = result_text.chars().take(6_000).collect();
                 messages.push(ChatTurn::tool_result(ToolResultBlock {
                     tool_call_id: tc.id.clone(),
                     tool_name: tc.name.clone(),
                     content: bounded,
-                    is_error: false,
+                    is_error,
                 }));
+
+                if trace_entries.len() < 12 {
+                    trace_entries.push(ProcessStepEntry {
+                        label: Some(format!("子步 {step} · {}", tc.name)),
+                        content: brief_summary.chars().take(160).collect(),
+                        mono: false,
+                    });
+                }
             }
+
+            if was_cancelled {
+                break;
+            }
+            emit_sub_step(
+                ProcessStepStatus::Running,
+                Some(format!("已完成第 {step}/{max_steps} 步只读探索")),
+                &trace_entries,
+                Some(started.elapsed().as_millis() as u64),
+            );
+        }
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if was_cancelled {
+            emit_sub_step(
+                ProcessStepStatus::Rejected,
+                Some(format!("子代理探索已随父任务取消（执行 {steps_used} 步）")),
+                &trace_entries,
+                Some(elapsed_ms),
+            );
+            return Ok(SubagentExploreOutput {
+                ok: false,
+                summary: "子代理探索已随父任务取消。".to_string(),
+                steps_used,
+                sandbox_mode: ShellSandboxMode::ReadOnly.as_str().to_string(),
+                cancelled: true,
+            });
         }
 
         let summary: String = if final_text.chars().count() > SUBAGENT_MAX_RESULT_CHARS {
@@ -232,6 +393,23 @@ impl SubagentExplorer {
             final_text
         };
 
+        if trace_entries.len() < 14 {
+            trace_entries.push(ProcessStepEntry {
+                label: Some(format!("探索结论（共 {steps_used} 步）")),
+                content: summary.chars().take(240).collect(),
+                mono: false,
+            });
+        }
+        emit_sub_step(
+            ProcessStepStatus::Completed,
+            Some(format!(
+                "完成只读探索（{steps_used} 步 · {} 字结论）",
+                summary.chars().count()
+            )),
+            &trace_entries,
+            Some(elapsed_ms),
+        );
+
         Ok(SubagentExploreOutput {
             ok: true,
             summary,
@@ -239,6 +417,163 @@ impl SubagentExplorer {
             sandbox_mode: ShellSandboxMode::ReadOnly.as_str().to_string(),
             cancelled: false,
         })
+    }
+}
+
+/// Native `Tool` wrapper exposing `subagent_explore` to admin main agents.
+pub struct SubagentExploreTool {
+    explorer: Arc<SubagentExplorer>,
+}
+
+impl SubagentExploreTool {
+    pub fn new(explorer: Arc<SubagentExplorer>) -> Self {
+        Self { explorer }
+    }
+
+    pub fn from_registry(source_registry: &ToolRegistry, max_concurrency: usize) -> Self {
+        let ro = build_subagent_readonly_registry(source_registry);
+        Self {
+            explorer: Arc::new(SubagentExplorer::from_tools(ro, max_concurrency)),
+        }
+    }
+}
+
+/// Register `subagent_explore` into an admin `ToolRegistry` using an isolated read-only snapshot
+/// of its read-only tools (zero `Arc` cycle, physically incapable of recursion or writes).
+pub fn register_subagent_explore_tool(registry: &mut ToolRegistry, max_concurrency: usize) {
+    let tool = SubagentExploreTool::from_registry(registry, max_concurrency);
+    registry.register(Arc::new(tool));
+}
+
+#[async_trait]
+impl Tool for SubagentExploreTool {
+    fn name(&self) -> &str {
+        "subagent_explore"
+    }
+
+    fn permission(&self) -> ToolPermission {
+        ToolPermission::Master
+    }
+
+    fn is_concurrency_safe(&self, _args: &Value) -> bool {
+        true
+    }
+
+    fn default_risk(&self, _args: &Value) -> ToolRisk {
+        ToolRisk::Low
+    }
+
+    fn description(&self) -> &str {
+        "启动一个隔离上下文的只读探索子代理（SandboxMode::ReadOnly，最大深度 1），用于并行翻查代码、日志、事件与记忆并返回不超过 4000 字的精炼结论与行号引用。"
+    }
+
+    fn function_schema(&self) -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": "subagent_explore",
+                "description": "委派只读探索子代理独立调研代码库/系统事件/记忆，返回精炼结论（<=4000 字）与关键文件路径行号，避免污染主上下文。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "objective": {
+                            "type": "string",
+                            "description": "清晰具体的只读调研目标（例如：定位某功能入口、排查日志错误链）"
+                        },
+                        "scope_hint": {
+                            "type": "string",
+                            "description": "可选，建议优先关注的目录或模块范围（如 crates/an0-agent）"
+                        },
+                        "max_steps": {
+                            "type": "integer",
+                            "description": "可选，子代理最大探索步数（1-12），默认 6"
+                        }
+                    },
+                    "required": ["objective"]
+                }
+            }
+        })
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolRawResult, ToolError> {
+        ctx.check_cancelled()?;
+        if !ctx.config.get().models.features.agent_subagent_enabled {
+            return Ok(ToolRawResult::Json(json!({
+                "ok": false,
+                "error": "只读探索子代理未启用（agent_subagent_enabled = false）。"
+            })));
+        }
+        if ctx.subagent_depth >= 1 {
+            return Ok(ToolRawResult::Json(json!({
+                "ok": false,
+                "code": "SUBAGENT_RECURSION_FORBIDDEN",
+                "error": "subagent_explore 禁止递归调用 (max_depth = 1)"
+            })));
+        }
+        let objective = args
+            .get("objective")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if objective.is_empty() {
+            return Ok(ToolRawResult::Json(json!({
+                "ok": false,
+                "error": "缺少探索目标 objective。",
+                "recoverable": true
+            })));
+        }
+        let scope_hint = args
+            .get("scope_hint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let max_steps = args
+            .get("max_steps")
+            .and_then(Value::as_u64)
+            .map(|n| (n as usize).clamp(1, SUBAGENT_HARD_MAX_STEPS));
+
+        let req = SubagentExploreRequest {
+            objective,
+            scope_hint,
+            max_steps,
+            depth: ctx.subagent_depth,
+        };
+        match self.explorer.explore(req, ctx, ctx.cancel.clone()).await {
+            Ok(out) => {
+                if out.cancelled {
+                    return Err(ToolError::Cancelled);
+                }
+                Ok(ToolRawResult::Json(json!({
+                    "ok": out.ok,
+                    "verified": out.ok,
+                    "steps_used": out.steps_used,
+                    "sandbox_mode": out.sandbox_mode,
+                    "cancelled": out.cancelled,
+                    "summary": out.summary,
+                })))
+            }
+            Err(err) => Ok(ToolRawResult::Json(json!({
+                "ok": false,
+                "error": err,
+                "recoverable": false,
+            }))),
+        }
+    }
+
+    fn format_result(&self, raw: &ToolRawResult) -> String {
+        let v = raw.as_value();
+        if v.get("ok").and_then(Value::as_bool) == Some(true) {
+            let steps = v.get("steps_used").and_then(Value::as_u64).unwrap_or(0);
+            let summary = v.get("summary").and_then(Value::as_str).unwrap_or("");
+            format!("【子代理只读探索结论（{steps} 步 · read_only）】\n{summary}")
+        } else {
+            format!(
+                "【子代理探索失败】{}",
+                v.get("error").and_then(Value::as_str).unwrap_or("未知错误")
+            )
+        }
     }
 }
 
@@ -253,10 +588,14 @@ mod tests {
     };
     use an0_net::{LocalBrowserConfig, LocalBrowserPool, WebFetchClient, WebSearchClient};
     use an0_storage::An0Db;
-    use an0_tools::{ChannelMask, DeliverablesTracker, JobRegistry, ObservedStateGate, TodoState};
+    use an0_tools::{
+        ActiveGoalState, ChannelMask, DeliverablesTracker, JobRegistry, ObservedStateGate,
+        TodoState,
+    };
     use async_trait::async_trait;
     use dashmap::DashMap;
     use std::collections::{BTreeMap, HashSet};
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
 
@@ -289,15 +628,18 @@ mod tests {
                     elapsed_ms: 5,
                 })
             } else {
-                let saw_blocked = messages.iter().any(|m| {
+                let saw_blocked_err = messages.iter().any(|m| {
                     m.parts.iter().any(|p| match p {
                         ContentPart::ToolResult(r) => {
-                            r.content.contains("SUBAGENT_TOOL_FORBIDDEN")
+                            r.content.contains("SUBAGENT_TOOL_FORBIDDEN") && r.is_error
                         }
                         _ => false,
                     })
                 });
-                assert!(saw_blocked, "shell_exec must be rejected in subagent_explore");
+                assert!(
+                    saw_blocked_err,
+                    "shell_exec must be rejected with is_error=true in subagent_explore"
+                );
                 Ok(LlmResponse {
                     data: "探索完成：核心入口位于 crates/an0-server/src/main.rs:170。".repeat(200),
                     model_id: "flash-stub".into(),
@@ -319,8 +661,12 @@ mod tests {
         ) -> Result<Option<LlmResponse>, LlmError> {
             Ok(None)
         }
-        fn has_intent_models(&self) -> bool { false }
-        fn has_multimodal_intent_model(&self) -> bool { false }
+        fn has_intent_models(&self) -> bool {
+            false
+        }
+        fn has_multimodal_intent_model(&self) -> bool {
+            false
+        }
         fn model_pool_view(&self) -> ModelPoolView {
             ModelPoolView {
                 default_group: ModelGroup::Flash,
@@ -329,8 +675,12 @@ mod tests {
                 supports_gif_output: BTreeMap::new(),
             }
         }
-        fn model_group_status_snapshot(&self) -> Value { json!({}) }
-        fn list_model_test_targets(&self) -> Vec<ModelTestTarget> { Vec::new() }
+        fn model_group_status_snapshot(&self) -> Value {
+            json!({})
+        }
+        fn list_model_test_targets(&self) -> Vec<ModelTestTarget> {
+            Vec::new()
+        }
         async fn test_model(
             &self,
             _model_ref: &str,
@@ -360,7 +710,7 @@ mod tests {
         }
     }
 
-    fn make_test_ctx(dir: &TempDir, llm: Arc<dyn LlmBackend>) -> an0_tools::ToolContext {
+    fn make_test_ctx(dir: &TempDir, llm: Arc<dyn LlmBackend>) -> ToolContext {
         let paths = RuntimePaths::from_root(dir.path());
         std::fs::create_dir_all(&paths.config_dir).unwrap();
         std::fs::create_dir_all(&paths.data_dir).unwrap();
@@ -372,7 +722,7 @@ mod tests {
         let config = Arc::new(ConfigStore::load(paths.clone()).unwrap());
         let db = Arc::new(An0Db::open(dir.path().join("an0.db")).unwrap());
         let browser = Arc::new(LocalBrowserPool::new(LocalBrowserConfig::default()));
-        an0_tools::ToolContext {
+        ToolContext {
             config,
             paths,
             db,
@@ -412,6 +762,9 @@ mod tests {
             sandbox_mode_override: None,
             deliverables: DeliverablesTracker::new(),
             active_worktree: an0_tools::ActiveWorktreeState::new(),
+            active_goal: ActiveGoalState::new(),
+            subagent_depth: 0,
+            progress_callback: None,
             mobile_images: Vec::new(),
             extra_inline_images: Vec::new(),
             model_group: ModelGroup::Flash,
@@ -424,14 +777,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subagent_enforces_no_recursion_readonly_and_concise_summary() {
+    async fn subagent_enforces_no_recursion_readonly_progress_and_concise_summary() {
         let dir = TempDir::new().unwrap();
         let llm: Arc<dyn LlmBackend> = Arc::new(ScriptedSubagentLlm {
             calls: AtomicUsize::new(0),
         });
         let tools = Arc::new(an0_tools::build_core_tool_registry());
         let explorer = SubagentExplorer::new(Arc::clone(&llm), tools, 2);
-        let ctx = make_test_ctx(&dir, llm);
+        let mut ctx = make_test_ctx(&dir, llm);
+        let captured_steps: Arc<Mutex<Vec<ProcessStep>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured_steps);
+        ctx.progress_callback = Some(Arc::new(move |s| {
+            cap_clone.lock().unwrap().push(s);
+        }));
 
         // Depth >= 1 must be rejected immediately
         let rec_err = explorer
@@ -449,7 +807,7 @@ mod tests {
             .unwrap_err();
         assert!(rec_err.contains("max_depth"));
 
-        // Normal depth = 0 blocks shell_exec and caps summary to <= 4000 chars
+        // Normal depth = 0 blocks shell_exec (with is_error=true), emits progress steps, and caps summary <= 4000 chars
         let out = explorer
             .explore(
                 SubagentExploreRequest {
@@ -467,6 +825,19 @@ mod tests {
         assert_eq!(out.sandbox_mode, "read_only");
         assert!(out.summary.chars().count() <= SUBAGENT_MAX_RESULT_CHARS);
         assert_eq!(out.steps_used, 2);
+
+        {
+            let steps = captured_steps.lock().unwrap();
+            assert!(
+                steps.len() >= 2,
+                "must emit running + completed nested progress steps"
+            );
+            assert_eq!(steps.last().unwrap().status, ProcessStepStatus::Completed);
+            assert_eq!(
+                steps.last().unwrap().tool.as_deref(),
+                Some("subagent_explore")
+            );
+        }
 
         // Parent cancellation cascades immediately
         let cancelled = CancellationToken::new();

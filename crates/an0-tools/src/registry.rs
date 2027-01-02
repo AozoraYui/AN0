@@ -7,12 +7,17 @@ use tracing::{info, warn};
 
 use crate::config_manage::ConfigManageTool;
 use crate::deliverables::PresentFileTool;
+use crate::goal_tools::{GoalCancelTool, GoalCreateTool, GoalListTool, GoalResumeTool};
 use crate::jobs::{JobKillTool, JobListTool, JobOutputTool};
+use crate::lesson_tools::{LessonListTool, LessonProposeTool, LessonReviewTool};
 use crate::media_tools::{DrawImageTool, VisionRelayTool};
 use crate::memory_tools::{MemorySearchTool, UserProfileUpdateTool};
 use crate::net_tools::{WeatherTool, WebFetchTool, WebSearchTool};
 use crate::protocol::{
     Tool, ToolContext, ToolError, ToolExecutionOutput, ToolPermission, normalize_tool_result,
+};
+use crate::schedule_tools::{
+    ScheduleCreateTool, ScheduleDeleteTool, ScheduleEditTool, ScheduleListTool,
 };
 use crate::shell::{ShellExecTool, ShellSessionTool};
 use crate::skills::SkillReadTool;
@@ -36,6 +41,10 @@ pub const MOBILE_ADMIN_READ_ONLY_TOOLS: &[&str] = &[
     "job_list",
     "job_output",
     "present_file",
+    "subagent_explore",
+    "schedule_list",
+    "goal_list",
+    "lesson_list",
 ];
 
 /// Delegated whitelist for mobile admin accounts.
@@ -62,6 +71,18 @@ pub const MOBILE_ADMIN_DELEGATED_TOOLS: &[&str] = &[
     "todo_write",
     "enter_worktree",
     "exit_worktree",
+    "subagent_explore",
+    "schedule_create",
+    "schedule_list",
+    "schedule_edit",
+    "schedule_delete",
+    "goal_create",
+    "goal_list",
+    "goal_resume",
+    "goal_cancel",
+    "lesson_propose",
+    "lesson_list",
+    "lesson_review",
 ];
 
 /// Built-in core tools registered by `an0-tools`.
@@ -94,6 +115,18 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "todo_write",
     "enter_worktree",
     "exit_worktree",
+    "subagent_explore",
+    "schedule_create",
+    "schedule_list",
+    "schedule_edit",
+    "schedule_delete",
+    "goal_create",
+    "goal_list",
+    "goal_resume",
+    "goal_cancel",
+    "lesson_propose",
+    "lesson_list",
+    "lesson_review",
 ];
 
 /// Complete built-in core tool catalog for skill catalog integrity checks.
@@ -455,5 +488,16 @@ pub fn build_core_tool_registry() -> ToolRegistry {
     reg.register(Arc::new(TodoWriteTool));
     reg.register(Arc::new(EnterWorktreeTool));
     reg.register(Arc::new(ExitWorktreeTool));
+    reg.register(Arc::new(ScheduleCreateTool));
+    reg.register(Arc::new(ScheduleListTool));
+    reg.register(Arc::new(ScheduleEditTool));
+    reg.register(Arc::new(ScheduleDeleteTool));
+    reg.register(Arc::new(GoalCreateTool));
+    reg.register(Arc::new(GoalListTool));
+    reg.register(Arc::new(GoalResumeTool));
+    reg.register(Arc::new(GoalCancelTool));
+    reg.register(Arc::new(LessonProposeTool));
+    reg.register(Arc::new(LessonListTool));
+    reg.register(Arc::new(LessonReviewTool));
     reg
 }

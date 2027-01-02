@@ -1,23 +1,38 @@
-//! Stage D.1: Event-Driven Read-Only Auto-Triage Worker (`EventTriageWorker`).
+//! Stage D.1 / Phase V3-1: Event-Driven Read-Only Auto-Triage Worker (`EventTriageWorker`).
 //!
-//! Subscribes to `SystemEventBus` and runs read-only automated root-cause diagnostics
-//! for high-severity operational alerts (`Error` / `Critical`) with per-`dedup_key`
-//! cooldown (default 60 minutes). Strictly executes under `SandboxMode::ReadOnly`
-//! and a read-only tool whitelist; writes structured analysis back into `events.db`
+//! Subscribes to `SystemEventBus` and drives a restricted read-only `NativeAgentEngine`
+//! (`TRIAGE_READ_ONLY_TOOLS` + `ShellSandboxMode::ReadOnly` + max 5 steps + `ModelGroup::Flash`)
+//! for high-severity operational alerts (`Error` / `Critical`) with per-`dedup_key` cooldown
+//! (default 60 minutes). Collects deterministic host/event/log evidence via tools and writes
+//! a structured《根因分析与建议操作》report back into `events.db` (broadcast live to admins)
 //! without ever performing mutating remediation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use an0_config::{ConfigStore, ModelGroup, ShellSandboxMode};
+use an0_config::{ConfigStore, ModelGroup, RuntimePaths, ShellSandboxMode};
 use an0_llm::{ChatTurn, LlmBackend, LlmRequestOptions};
+use an0_net::{WebFetchClient, WebSearchClient};
 use an0_storage::{
-    EventCategory, EventSeverity, NewSystemEvent, SystemEventBus, SystemEventRow,
+    An0Db, EventCategory, EventSeverity, NewSystemEvent, SystemEventBus, SystemEventRow,
 };
+use an0_tools::{
+    ActiveGoalState, ActiveWorktreeState, ChannelMask, DEFAULT_JOB_RING_BUFFER_BYTES,
+    DeliverablesTracker, JobRegistry, ObservedStateGate, SkillCatalog, TodoState, ToolContext,
+    ToolRegistry,
+};
+use an0_vector::VectorMemoryEngine;
+use dashmap::DashMap;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+
+use crate::approval::ApprovalMode;
+use crate::context::{CacheSafeContextInput, RuntimeContextTracker, beijing_minute_str};
+use crate::native_engine::{NativeAgentEngine, NativeAgentRunInput};
+use crate::policy::PolicyProfile;
 
 /// Read-only tool whitelist permitted during automated event triage.
 pub const TRIAGE_READ_ONLY_TOOLS: &[&str] = &[
@@ -27,6 +42,8 @@ pub const TRIAGE_READ_ONLY_TOOLS: &[&str] = &[
     "workspace_search",
     "workspace_read",
 ];
+
+pub const TRIAGE_MAX_STEPS: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct TriageConfig {
@@ -45,15 +62,55 @@ impl Default for TriageConfig {
     }
 }
 
+/// Full runtime dependencies enabling `EventTriageWorker` to gather real tool evidence.
+#[derive(Clone)]
+pub struct TriageDeps {
+    pub config_store: Arc<ConfigStore>,
+    pub paths: RuntimePaths,
+    pub db: Arc<An0Db>,
+    pub llm: Arc<dyn LlmBackend>,
+    pub event_bus: Arc<SystemEventBus>,
+    pub vector: Option<Arc<VectorMemoryEngine>>,
+    pub tools: Arc<ToolRegistry>,
+    pub web_fetcher: Arc<WebFetchClient>,
+    pub web_search: Arc<WebSearchClient>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TriageReport {
+    pub analysis: String,
+    pub tools_used: Vec<String>,
+    pub steps_executed: usize,
+}
+
 pub struct EventTriageWorker {
     config_store: Arc<ConfigStore>,
     llm: Arc<dyn LlmBackend>,
     event_bus: Arc<SystemEventBus>,
+    deps: Option<TriageDeps>,
     cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
     shutdown: CancellationToken,
 }
 
 impl EventTriageWorker {
+    /// Start an `EventTriageWorker` with full read-only tool-backed diagnostic capabilities.
+    pub fn start_with_deps(deps: TriageDeps, shutdown: CancellationToken) -> Arc<Self> {
+        let worker = Arc::new(Self {
+            config_store: Arc::clone(&deps.config_store),
+            llm: Arc::clone(&deps.llm),
+            event_bus: Arc::clone(&deps.event_bus),
+            deps: Some(deps),
+            cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            shutdown,
+        });
+        let w = Arc::clone(&worker);
+        tokio::spawn(async move {
+            w.run_loop().await;
+        });
+        worker
+    }
+
+    /// Legacy minimal starter (no tool registry); prefer `start_with_deps` in production.
     pub fn start(
         config_store: Arc<ConfigStore>,
         llm: Arc<dyn LlmBackend>,
@@ -64,6 +121,7 @@ impl EventTriageWorker {
             config_store,
             llm,
             event_bus,
+            deps: None,
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
             shutdown,
         });
@@ -137,12 +195,20 @@ impl EventTriageWorker {
                                 continue;
                             }
                             let event = broadcast.event.clone();
-                            let llm = Arc::clone(&self.llm);
-                            let bus = Arc::clone(&self.event_bus);
                             let cancel = self.shutdown.child_token();
-                            tokio::spawn(async move {
-                                let _ = run_readonly_triage(llm, bus, event, cancel).await;
-                            });
+                            if let Some(deps) = self.deps.clone() {
+                                tokio::spawn(async move {
+                                    if let Err(err) = run_readonly_triage_with_tools(&deps, event, cancel).await {
+                                        warn!(error = %err, "EventTriageWorker tool-backed triage failed");
+                                    }
+                                });
+                            } else {
+                                let llm = Arc::clone(&self.llm);
+                                let bus = Arc::clone(&self.event_bus);
+                                tokio::spawn(async move {
+                                    let _ = run_readonly_triage(llm, bus, event, cancel).await;
+                                });
+                            }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             warn!(skipped = n, "EventTriageWorker lagged behind SystemEventBus");
@@ -155,8 +221,214 @@ impl EventTriageWorker {
     }
 }
 
-/// Run a single read-only automated root-cause triage for `event` and persist the report
-/// into `events.db` (source = `"event-triage"`). Never performs mutating actions.
+fn build_triage_readonly_registry(source: &ToolRegistry) -> Arc<ToolRegistry> {
+    let mut ro = ToolRegistry::new();
+    for &name in TRIAGE_READ_ONLY_TOOLS {
+        if let Some(tool) = source.get(name) {
+            ro.register(Arc::clone(tool));
+        }
+    }
+    Arc::new(ro)
+}
+
+/// Run a tool-backed read-only automated root-cause diagnostic session via `NativeAgentEngine`
+/// (`TRIAGE_READ_ONLY_TOOLS` + `ShellSandboxMode::ReadOnly` + max 5 steps + `ModelGroup::Flash`),
+/// persisting the evidence-backed report into `events.db` (source = `"event-triage"`).
+pub async fn run_readonly_triage_with_tools(
+    deps: &TriageDeps,
+    event: SystemEventRow,
+    cancel: CancellationToken,
+) -> Result<TriageReport, String> {
+    let ro_registry = build_triage_readonly_registry(&deps.tools);
+    let skills = Arc::new(SkillCatalog::new(deps.paths.skills_dir.clone()));
+    let engine = NativeAgentEngine::new(ro_registry, skills);
+
+    let payload_str = event
+        .payload_json
+        .as_deref()
+        .unwrap_or("{}")
+        .chars()
+        .take(2000)
+        .collect::<String>();
+
+    let user_prompt = format!(
+        "收到高优系统告警，请先调用只读诊断工具（如 `system_events_query`、`system_info`、`workspace_search`/`workspace_read`）采集客观证据，再给出简洁中文《根因分析与建议操作》（不超过 600 字，包含：1. 核查到的确定性证据 2. 可能根因 3. 建议管理员确认执行的排查或恢复操作）。\n\n\
+         - 告警 ID: {}\n\
+         - 分类: {}\n\
+         - 级别: {}\n\
+         - 来源: {}\n\
+         - 摘要: {}\n\
+         - 详情: {}",
+        event.id, event.category, event.severity, event.source, event.summary, payload_str
+    );
+
+    let lesson_query = format!("{} {} {}", event.category, event.source, event.summary);
+    let approved_lessons = deps
+        .db
+        .recall_approved_episodic_lessons(None, &lesson_query, 3)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| format!("#{} [{}] {}", l.id, l.domain, l.lesson_text))
+        .collect::<Vec<_>>();
+
+    let mut tracker = RuntimeContextTracker::new();
+    let initial_turns = tracker.build_initial_turns(CacheSafeContextInput {
+        persona_turns: Vec::new(),
+        static_system_prompt:
+            "你是 AN0 自动只读巡检诊断代理（SandboxMode::ReadOnly，严格禁止任何修改或写操作）。\n\
+             你必须优先使用只读工具核实系统近期事件、主机状态或日志证据，绝不能凭空臆测。\n\
+             最多 5 步内完成证据采集并输出带确定性证据链的《根因分析与建议操作》。"
+                .into(),
+        checkpoint: String::new(),
+        profile: String::new(),
+        profile_max_chars: 0,
+        history_turns: Vec::new(),
+        server_time_minute: beijing_minute_str(),
+        account_summary: "系统自动只读巡检代理 (event-triage)".into(),
+        approval_mode: "ask".into(),
+        compact_skill_catalog: String::new(),
+        unread_events_digest: None,
+        episodic_lessons: approved_lessons,
+        semantic_memory: None,
+        user_prompt: user_prompt.clone(),
+        inline_images: Vec::new(),
+    });
+
+    let tool_ctx = ToolContext {
+        paths: deps.paths.clone(),
+        config: Arc::clone(&deps.config_store),
+        db: Arc::clone(&deps.db),
+        event_bus: Some(Arc::clone(&deps.event_bus)),
+        llm: Arc::clone(&deps.llm),
+        vector: deps.vector.clone(),
+        web_fetcher: Arc::clone(&deps.web_fetcher),
+        web_search: Arc::clone(&deps.web_search),
+        image_deliverer: None,
+        last_resolved_paths: Arc::new(DashMap::new()),
+        platform: "cli".into(),
+        channel_mask: ChannelMask::CLI,
+        user_id: "system-triage".into(),
+        group_id: None,
+        is_master: true,
+        mobile_admin: true,
+        content_safety_admin: true,
+        enforce_tool_scope: false,
+        authorized_tool_names: HashSet::new(),
+        authorized_master_tool_names: HashSet::new(),
+        user_message: user_prompt.clone(),
+        original_user_message: user_prompt.clone(),
+        request_id: format!("triage-ev-{}", event.id),
+        stage: "event_triage_readonly".into(),
+        agent_task_id: String::new(),
+        confirmed_pending_action: false,
+        skip_directory_safety: false,
+        approved_private_origins: Vec::new(),
+        allow_private_network: false,
+        allowed_workspace_roots: Vec::new(),
+        allowed_read_only_roots: Vec::new(),
+        observed_state: Arc::new(ObservedStateGate::new()),
+        spill_store: None,
+        todo_state: TodoState::new(),
+        todo_step_counter: Arc::new(AtomicUsize::new(0)),
+        job_registry: Arc::new(JobRegistry::new(
+            DEFAULT_JOB_RING_BUFFER_BYTES,
+            Some(Arc::clone(&deps.event_bus)),
+        )),
+        sandbox_mode_override: Some(ShellSandboxMode::ReadOnly),
+        deliverables: DeliverablesTracker::new(),
+        active_worktree: ActiveWorktreeState::new(),
+        active_goal: ActiveGoalState::new(),
+        subagent_depth: 0,
+        progress_callback: None,
+        mobile_images: Vec::new(),
+        extra_inline_images: Vec::new(),
+        model_group: ModelGroup::Flash,
+        draw_model_group: None,
+        allowed_model_groups: None,
+        allowed_draw_model_groups: None,
+        max_generated_image_bytes: 0,
+        cancel: cancel.clone(),
+    };
+
+    let run_fut = engine.run(NativeAgentRunInput {
+        initial_turns,
+        user_prompt,
+        has_images: false,
+        allow_draw: false,
+        model_group: ModelGroup::Flash,
+        max_tokens: 1200,
+        approval_mode: ApprovalMode::Ask,
+        interactive_approval: false,
+        tool_context: tool_ctx,
+        approver: None,
+        progress: None,
+        timeout_budget: None,
+        stream_delta: None,
+        policy_override: Some(PolicyProfile::AdminDirect),
+        context_budget_hook: None,
+        max_rounds_override: Some(TRIAGE_MAX_STEPS),
+        goal_manager: None,
+        stage: format!("event_triage_readonly_{}", event.id),
+        suppress_error_details: false,
+    });
+
+    let out = tokio::time::timeout(Duration::from_secs(90), run_fut)
+        .await
+        .map_err(|_| "自动只读巡检超时 (90s)".to_string())?
+        .map_err(|e| format!("自动只读巡检失败: {e}"))?;
+
+    let analysis = out.final_text.trim().to_string();
+    if analysis.is_empty() {
+        return Err("empty triage response".to_string());
+    }
+
+    let mut tools_used: Vec<String> = out
+        .outcomes
+        .iter()
+        .filter(|o| o.status == "succeeded")
+        .map(|o| o.name.clone())
+        .collect();
+    tools_used.sort();
+    tools_used.dedup();
+
+    let dedup_key = format!("triage:event:{}", event.id);
+    let _ = deps.event_bus.emit(
+        NewSystemEvent::new(
+            EventCategory::System,
+            EventSeverity::Info,
+            "event-triage",
+            format!(
+                "自动只读巡检完成（事件 #{} · 取证工具 {} 个）",
+                event.id,
+                tools_used.len()
+            ),
+        )
+        .with_dedup_key(dedup_key)
+        .with_payload(json!({
+            "target_event_id": event.id,
+            "target_category": event.category,
+            "target_source": event.source,
+            "sandbox_mode": ShellSandboxMode::ReadOnly.as_str(),
+            "tools_used": tools_used,
+            "steps_executed": out.steps_executed,
+            "analysis": analysis,
+        })),
+    );
+    info!(
+        event_id = event.id,
+        tools = ?tools_used,
+        steps = out.steps_executed,
+        "EventTriageWorker completed tool-backed read-only analysis"
+    );
+    Ok(TriageReport {
+        analysis,
+        tools_used,
+        steps_executed: out.steps_executed,
+    })
+}
+
+/// Fallback plain-LLM read-only triage (kept for lightweight unit tests without `TriageDeps`).
 pub async fn run_readonly_triage(
     llm: Arc<dyn LlmBackend>,
     event_bus: Arc<SystemEventBus>,
@@ -180,12 +452,7 @@ pub async fn run_readonly_triage(
          - 来源: {}\n\
          - 摘要: {}\n\
          - 详情: {}",
-        event.id,
-        event.category,
-        event.severity,
-        event.source,
-        event.summary,
-        payload_str
+        event.id, event.category, event.severity, event.source, event.summary, payload_str
     );
 
     let req = LlmRequestOptions {
@@ -268,8 +535,12 @@ mod tests {
         ) -> Result<Option<LlmResponse>, LlmError> {
             Ok(None)
         }
-        fn has_intent_models(&self) -> bool { false }
-        fn has_multimodal_intent_model(&self) -> bool { false }
+        fn has_intent_models(&self) -> bool {
+            false
+        }
+        fn has_multimodal_intent_model(&self) -> bool {
+            false
+        }
         fn model_pool_view(&self) -> ModelPoolView {
             ModelPoolView {
                 default_group: ModelGroup::Flash,
@@ -278,8 +549,12 @@ mod tests {
                 supports_gif_output: BTreeMap::new(),
             }
         }
-        fn model_group_status_snapshot(&self) -> serde_json::Value { json!({}) }
-        fn list_model_test_targets(&self) -> Vec<ModelTestTarget> { Vec::new() }
+        fn model_group_status_snapshot(&self) -> serde_json::Value {
+            json!({})
+        }
+        fn list_model_test_targets(&self) -> Vec<ModelTestTarget> {
+            Vec::new()
+        }
         async fn test_model(
             &self,
             _model_ref: &str,

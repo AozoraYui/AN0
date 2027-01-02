@@ -195,6 +195,9 @@ shell_exec_max_timeout_ms: 5000
         sandbox_mode_override: None,
         deliverables: an0_tools::DeliverablesTracker::new(),
         active_worktree: an0_tools::ActiveWorktreeState::new(),
+        active_goal: an0_tools::ActiveGoalState::new(),
+        subagent_depth: 0,
+        progress_callback: None,
         mobile_images: Vec::new(),
         extra_inline_images: Vec::new(),
         model_group: ModelGroup::Flash,
@@ -211,8 +214,8 @@ shell_exec_max_timeout_ms: 5000
 async fn redline_1_tool_scope_and_mobile_admin_delegation_enforced() {
     let (_dir, mut ctx) = make_test_env("ok");
     let reg = build_core_tool_registry();
-    assert_eq!(reg.tool_names().len(), 28);
-    assert_eq!(MOBILE_ADMIN_DELEGATED_TOOLS.len(), 22);
+    assert_eq!(reg.tool_names().len(), 39);
+    assert_eq!(MOBILE_ADMIN_DELEGATED_TOOLS.len(), 34);
 
     // Layer 3 Redline #1: even master cannot execute a tool outside authorized_tool_names when enforce_tool_scope=true
     ctx.enforce_tool_scope = true;
@@ -506,7 +509,7 @@ async fn user_profile_update_and_real_skill_catalog_integrity() {
         .join("skills");
     let catalog = SkillCatalog::new(repo_skills_dir);
     let loaded = catalog.load(true);
-    assert_eq!(loaded.len(), 6, "expected all 6 core skills/*/SKILL.md to load");
+    assert_eq!(loaded.len(), 7, "expected all 7 core skills/*/SKILL.md to load");
 
     let known: HashSet<&str> = ALL_KNOWN_SKILL_TOOLS.iter().copied().collect();
     let report = verify_skill_catalog_integrity(&loaded, &known, CORE_TOOL_NAMES);

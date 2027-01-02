@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use an0_agent::{AgentEngine, NativeAgentEngine};
+use an0_agent::{AgentEngine, GoalManager, NativeAgentEngine};
 use an0_config::{ConfigStore, DrawPreset, MobileWsConfig, ModelGroup, RegistrationMode};
 use an0_llm::LlmBackend;
 use an0_net::{WebFetchClient, WebSearchClient};
@@ -434,6 +434,7 @@ pub struct ServerInner {
     pub web_search: Arc<WebSearchClient>,
     pub tool_registry: Arc<ToolRegistry>,
     pub job_registry: Arc<JobRegistry>,
+    pub goal_manager: Arc<GoalManager>,
     pub agent_engine: Arc<AgentEngine>,
     pub native_agent_engine: Arc<NativeAgentEngine>,
     pub enable_agent_tools: bool,

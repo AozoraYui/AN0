@@ -1,354 +1,294 @@
-//! Stage D.3: Generic Host Schedule Service (`ScheduleService`) + 6 authoritative time rules.
+//! Stage D.3 / Phase V3-1: Generic Host Schedule Service (`ScheduleService`) + real
+//! NativeAgentEngine execution callback.
 //!
-//! Supports:
-//! - `after`: one-shot relative delay (e.g. `"30m"`, `"2h"`, `"90s"`)
-//! - `at`: one-shot timestamp (RFC3339 or `"YYYY-MM-DD HH:MM"` in rule timezone)
-//! - `every`: fixed interval (`>= 60s`, e.g. `"15m"`, `"1h"`, `"300s"`)
-//! - `daily`: daily `"HH:MM"`
-//! - `weekly`: `"Mon HH:MM"` / `"1 HH:MM"` (Mon=1..Sun=7 or Sun=0)
-//! - `cron`: standard 5-field cron (`min hour dom month dow`) in explicit timezone (default `Asia/Shanghai`)
-//!
-//! Anti-replay-storm guarantees:
-//! - Catch-up after downtime fires at most ONCE and advances `next_run_ms` strictly past `now_ms`.
-//! - Minimum delivery interval per schedule is enforced at 60 seconds.
-//! - Retains up to 50 delivery receipts in `scheduled_tasks.receipts_json`.
+//! Supports 6 authoritative time rules (`after`, `at`, `every`, `daily`, `weekly`, `cron`),
+//! anti-replay-storm catch-up (fires at most ONCE after downtime), 60s minimum interval,
+//! 50-receipt retention, and real read-only Agent execution writing results to admin history
+//! and `SystemEventBus`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use an0_config::{ConfigStore, ModelGroup, RuntimePaths, ShellSandboxMode};
+use an0_llm::{ChatTurn, LlmBackend};
+use an0_net::{WebFetchClient, WebSearchClient};
 use an0_storage::{
-    An0Db, EventCategory, EventSeverity, NewScheduledTask, NewSystemEvent, ScheduledTaskRow,
-    StorageError, SystemEventBus,
+    An0Db, EventCategory, EventSeverity, HistoryTurnInput, NewScheduledTask, NewSystemEvent,
+    ScheduledTaskRow, StorageError, SystemEventBus,
 };
-use chrono::{
-    DateTime, Datelike, FixedOffset, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc, Weekday,
+use an0_tools::{
+    ActiveGoalState, ActiveWorktreeState, ChannelMask, DEFAULT_JOB_RING_BUFFER_BYTES,
+    DeliverablesTracker, JobRegistry, ObservedStateGate, SkillCatalog, TodoState, ToolContext,
+    ToolRegistry,
 };
-use serde::{Deserialize, Serialize};
+use an0_vector::VectorMemoryEngine;
+use chrono::Utc;
+use dashmap::DashMap;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{info, warn};
 
-pub const MIN_SCHEDULE_INTERVAL_SECS: i64 = 60;
-pub const DEFAULT_SCHEDULE_TZ: &str = "Asia/Shanghai";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScheduleRuleKind {
-    After,
-    At,
-    Every,
-    Daily,
-    Weekly,
-    Cron,
-}
-
-impl ScheduleRuleKind {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "after" => Some(Self::After),
-            "at" => Some(Self::At),
-            "every" => Some(Self::Every),
-            "daily" => Some(Self::Daily),
-            "weekly" => Some(Self::Weekly),
-            "cron" => Some(Self::Cron),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::After => "after",
-            Self::At => "at",
-            Self::Every => "every",
-            Self::Daily => "daily",
-            Self::Weekly => "weekly",
-            Self::Cron => "cron",
-        }
-    }
-
-    pub fn is_one_shot(self) -> bool {
-        matches!(self, Self::After | Self::At)
-    }
-}
-
-const UTC_OFFSET: FixedOffset = match FixedOffset::east_opt(0) {
-    Some(v) => v,
-    None => unreachable!(),
-};
-const CST_OFFSET: FixedOffset = match FixedOffset::east_opt(8 * 3600) {
-    Some(v) => v,
-    None => unreachable!(),
-};
-const JST_OFFSET: FixedOffset = match FixedOffset::east_opt(9 * 3600) {
-    Some(v) => v,
-    None => unreachable!(),
+pub use an0_tools::{
+    DEFAULT_SCHEDULE_TZ, MIN_SCHEDULE_INTERVAL_SECS, ScheduleRuleKind, compute_next_run_ms,
+    parse_duration_secs, resolve_tz_offset,
 };
 
-/// Resolve timezone name to a `FixedOffset` (defaults to `Asia/Shanghai` = UTC+8).
-pub fn resolve_tz_offset(tz: &str) -> FixedOffset {
-    let t = tz.trim();
-    if t.eq_ignore_ascii_case("utc") || t == "Z" || t == "+00:00" {
-        return UTC_OFFSET;
-    }
-    if t.eq_ignore_ascii_case("asia/tokyo") || t == "+09:00" {
-        return JST_OFFSET;
-    }
-    if let Some(rest) = t.strip_prefix('+').or_else(|| t.strip_prefix('-')) {
-        let sign = if t.starts_with('-') { -1 } else { 1 };
-        let parts: Vec<&str> = rest.split(':').collect();
-        if parts.len() == 2
-            && let (Ok(h), Ok(m)) = (parts[0].parse::<i32>(), parts[1].parse::<i32>())
-            && (0..=14).contains(&h)
-            && (0..60).contains(&m)
-            && let Some(off) = FixedOffset::east_opt(sign * (h * 3600 + m * 60))
-        {
-            return off;
-        }
-    }
-    // Default Asia/Shanghai (UTC+8)
-    CST_OFFSET
-}
+use crate::approval::ApprovalMode;
+use crate::context::{CacheSafeContextInput, RuntimeContextTracker, beijing_minute_str};
+use crate::native_engine::{NativeAgentEngine, NativeAgentRunInput};
+use crate::policy::PolicyProfile;
 
-/// Parse duration expressions like `"90s"`, `"15m"`, `"2h"`, `"1d"`.
-pub fn parse_duration_secs(expr: &str) -> Result<i64, String> {
-    let s = expr.trim().to_ascii_lowercase();
-    if s.is_empty() {
-        return Err("空的时间间隔表达式".to_string());
-    }
-    let (num_str, mult) = if let Some(v) = s.strip_suffix('s') {
-        (v, 1_i64)
-    } else if let Some(v) = s.strip_suffix('m') {
-        (v, 60_i64)
-    } else if let Some(v) = s.strip_suffix('h') {
-        (v, 3600_i64)
-    } else if let Some(v) = s.strip_suffix('d') {
-        (v, 86400_i64)
-    } else {
-        (s.as_str(), 1_i64)
-    };
-    let n: i64 = num_str
-        .trim()
-        .parse()
-        .map_err(|_| format!("无效的时间间隔: {expr}"))?;
-    if n <= 0 {
-        return Err("时间间隔必须大于 0".to_string());
-    }
-    n.checked_mul(mult)
-        .ok_or_else(|| "时间间隔溢出".to_string())
-}
-
-fn parse_hh_mm(raw: &str) -> Result<NaiveTime, String> {
-    let parts: Vec<&str> = raw.trim().split(':').collect();
-    if parts.len() != 2 {
-        return Err(format!("无效的 HH:MM 时间: {raw}"));
-    }
-    let h: u32 = parts[0]
-        .parse()
-        .map_err(|_| format!("无效的小时: {raw}"))?;
-    let m: u32 = parts[1]
-        .parse()
-        .map_err(|_| format!("无效的分钟: {raw}"))?;
-    NaiveTime::from_hms_opt(h, m, 0).ok_or_else(|| format!("时间越界: {raw}"))
-}
-
-fn parse_weekday(raw: &str) -> Result<Weekday, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "mon" | "monday" | "1" | "周一" => Ok(Weekday::Mon),
-        "tue" | "tuesday" | "2" | "周二" => Ok(Weekday::Tue),
-        "wed" | "wednesday" | "3" | "周三" => Ok(Weekday::Wed),
-        "thu" | "thursday" | "4" | "周四" => Ok(Weekday::Thu),
-        "fri" | "friday" | "5" | "周五" => Ok(Weekday::Fri),
-        "sat" | "saturday" | "6" | "周六" => Ok(Weekday::Sat),
-        "sun" | "sunday" | "0" | "7" | "周日" | "周天" => Ok(Weekday::Sun),
-        _ => Err(format!("无效的星期字段: {raw}")),
-    }
-}
-
-fn match_cron_field(field: &str, value: u32, min: u32, max: u32, is_dow: bool) -> Result<bool, String> {
-    for part in field.split(',') {
-        let p = part.trim();
-        if p.is_empty() {
-            return Err(format!("无效的 cron 字段: {field}"));
-        }
-        let (range_part, step) = if let Some((l, r)) = p.split_once('/') {
-            let st: u32 = r
-                .parse()
-                .map_err(|_| format!("无效的 cron 步长: {p}"))?;
-            if st == 0 {
-                return Err("cron 步长不能为 0".to_string());
-            }
-            (l, st)
-        } else {
-            (p, 1)
-        };
-
-        let (start, end) = if range_part == "*" {
-            (min, max)
-        } else if let Some((a, b)) = range_part.split_once('-') {
-            let mut s: u32 = a.parse().map_err(|_| format!("无效的 cron 起点: {p}"))?;
-            let mut e: u32 = b.parse().map_err(|_| format!("无效的 cron 终点: {p}"))?;
-            if is_dow && s == 7 {
-                s = 0;
-            }
-            if is_dow && e == 7 {
-                e = 0;
-            }
-            if s < min || e > max || s > e {
-                return Err(format!("cron 范围越界: {p}"));
-            }
-            (s, e)
-        } else {
-            let mut v: u32 = range_part
-                .parse()
-                .map_err(|_| format!("无效的 cron 数值: {p}"))?;
-            if is_dow && v == 7 {
-                v = 0;
-            }
-            if v < min || v > max {
-                return Err(format!("cron 数值越界: {p}"));
-            }
-            (v, v)
-        };
-
-        if value >= start && value <= end && (value - start).is_multiple_of(step) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Compute the next fire timestamp (epoch ms) strictly after `now_ms`.
-/// Returns `Ok(None)` when a one-shot rule has no future occurrence.
-pub fn compute_next_run_ms(
-    kind: ScheduleRuleKind,
-    expr: &str,
-    tz: &str,
-    now_ms: i64,
-) -> Result<Option<i64>, String> {
-    let offset = resolve_tz_offset(tz);
-    let now_utc = DateTime::<Utc>::from_timestamp_millis(now_ms)
-        .ok_or_else(|| "无效的当前时间戳".to_string())?;
-    let now_local = now_utc.with_timezone(&offset);
-
-    match kind {
-        ScheduleRuleKind::After => {
-            let secs = parse_duration_secs(expr)?;
-            Ok(Some(now_ms + secs * 1000))
-        }
-        ScheduleRuleKind::At => {
-            let trimmed = expr.trim();
-            let target_ms = if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-                dt.timestamp_millis()
-            } else if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M")
-                .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S"))
-            {
-                offset
-                    .from_local_datetime(&ndt)
-                    .single()
-                    .ok_or_else(|| format!("无效的本地时间: {expr}"))?
-                    .timestamp_millis()
-            } else {
-                return Err(format!("无效的 at 时间格式（支持 RFC3339 或 YYYY-MM-DD HH:MM）: {expr}"));
-            };
-            if target_ms <= now_ms {
-                Ok(None)
-            } else {
-                Ok(Some(target_ms))
-            }
-        }
-        ScheduleRuleKind::Every => {
-            let secs = parse_duration_secs(expr)?;
-            if secs < MIN_SCHEDULE_INTERVAL_SECS {
-                return Err(format!(
-                    "every 间隔不能小于 {MIN_SCHEDULE_INTERVAL_SECS} 秒"
-                ));
-            }
-            Ok(Some(now_ms + secs * 1000))
-        }
-        ScheduleRuleKind::Daily => {
-            let time = parse_hh_mm(expr)?;
-            let today_ndt = now_local.date_naive().and_time(time);
-            let mut candidate = offset
-                .from_local_datetime(&today_ndt)
-                .single()
-                .ok_or_else(|| "无法解析当日目标时间".to_string())?;
-            if candidate.timestamp_millis() <= now_ms {
-                let tomorrow = now_local
-                    .date_naive()
-                    .succ_opt()
-                    .ok_or_else(|| "日期溢出".to_string())?
-                    .and_time(time);
-                candidate = offset
-                    .from_local_datetime(&tomorrow)
-                    .single()
-                    .ok_or_else(|| "无法解析次日目标时间".to_string())?;
-            }
-            Ok(Some(candidate.timestamp_millis()))
-        }
-        ScheduleRuleKind::Weekly => {
-            let parts: Vec<&str> = expr.split_whitespace().collect();
-            if parts.len() != 2 {
-                return Err(format!("weekly 格式应为 '<weekday> HH:MM'，收到: {expr}"));
-            }
-            let target_wd = parse_weekday(parts[0])?;
-            let time = parse_hh_mm(parts[1])?;
-            for day_offset in 0..=7_i64 {
-                let date = now_local.date_naive() + chrono::Duration::days(day_offset);
-                if date.weekday() == target_wd {
-                    let cand = offset
-                        .from_local_datetime(&date.and_time(time))
-                        .single()
-                        .ok_or_else(|| "无法解析周计划时间".to_string())?;
-                    if cand.timestamp_millis() > now_ms {
-                        return Ok(Some(cand.timestamp_millis()));
-                    }
-                }
-            }
-            Err("无法计算下次周计划执行时间".to_string())
-        }
-        ScheduleRuleKind::Cron => {
-            let fields: Vec<&str> = expr.split_whitespace().collect();
-            if fields.len() != 5 {
-                return Err(format!("cron 必须为 5 字段 (min hour dom month dow)，收到: {expr}"));
-            }
-            // Validate syntax upfront
-            let _ = match_cron_field(fields[0], 0, 0, 59, false)?;
-            let _ = match_cron_field(fields[1], 0, 0, 23, false)?;
-            let _ = match_cron_field(fields[2], 1, 1, 31, false)?;
-            let _ = match_cron_field(fields[3], 1, 1, 12, false)?;
-            let _ = match_cron_field(fields[4], 0, 0, 6, true)?;
-
-            // Advance to next minute boundary strictly after now_ms
-            let start_min_ts = ((now_ms / 60_000) + 1) * 60_000;
-            // Scan up to 366 days (527,040 minutes)
-            let max_steps = 366 * 24 * 60_i64;
-            for step in 0..max_steps {
-                let ts = start_min_ts + step * 60_000;
-                let Some(utc) = DateTime::<Utc>::from_timestamp_millis(ts) else {
-                    break;
-                };
-                let loc = utc.with_timezone(&offset);
-                let dow = loc.weekday().num_days_from_sunday();
-                if match_cron_field(fields[3], loc.month(), 1, 12, false)?
-                    && match_cron_field(fields[2], loc.day(), 1, 31, false)?
-                    && match_cron_field(fields[4], dow, 0, 6, true)?
-                    && match_cron_field(fields[1], loc.hour(), 0, 23, false)?
-                    && match_cron_field(fields[0], loc.minute(), 0, 59, false)?
-                {
-                    return Ok(Some(ts));
-                }
-            }
-            Ok(None)
-        }
-    }
-}
+/// Read-only tool whitelist permitted during scheduled read-only executions.
+pub const SCHEDULE_READ_ONLY_TOOLS: &[&str] = &[
+    "workspace_list",
+    "workspace_survey",
+    "workspace_search",
+    "workspace_read",
+    "system_info",
+    "system_events_query",
+    "memory_search",
+    "skill_read",
+    "web_search",
+    "web_fetch",
+    "weather",
+    "schedule_list",
+    "goal_list",
+    "lesson_list",
+    "job_list",
+    "job_output",
+];
 
 /// Callback executed when a scheduled task fires.
 pub type ScheduleFireCallback = Arc<
-    dyn Fn(ScheduledTaskRow) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
+    dyn Fn(
+            ScheduledTaskRow,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
         + Send
         + Sync,
 >;
+
+/// Runtime dependencies for executing fired schedules through real `NativeAgentEngine`.
+#[derive(Clone)]
+pub struct ScheduleExecutionDeps {
+    pub config_store: Arc<ConfigStore>,
+    pub paths: RuntimePaths,
+    pub db: Arc<An0Db>,
+    pub llm: Arc<dyn LlmBackend>,
+    pub vector: Option<Arc<VectorMemoryEngine>>,
+    pub event_bus: Option<Arc<SystemEventBus>>,
+    pub tools: Arc<ToolRegistry>,
+    pub web_fetcher: Arc<WebFetchClient>,
+    pub web_search: Arc<WebSearchClient>,
+    pub job_registry: Arc<JobRegistry>,
+}
+
+fn filter_readonly_registry(source: &ToolRegistry) -> Arc<ToolRegistry> {
+    let mut ro = ToolRegistry::new();
+    for &name in SCHEDULE_READ_ONLY_TOOLS {
+        if let Some(t) = source.get(name) {
+            ro.register(Arc::clone(t));
+        }
+    }
+    Arc::new(ro)
+}
+
+/// Execute a single due `ScheduledTaskRow` via real `NativeAgentEngine` under strict safety bounds,
+/// persist the output into `user_histories` (`meta.source = "schedule_task"`), and return a concise
+/// summary for receipt + `SystemEventBus` delivery.
+pub async fn execute_scheduled_task(
+    deps: &ScheduleExecutionDeps,
+    task: ScheduledTaskRow,
+    cancel: CancellationToken,
+) -> Result<String, String> {
+    let effective_registry = if task.read_only {
+        filter_readonly_registry(&deps.tools)
+    } else {
+        Arc::clone(&deps.tools)
+    };
+    let skills = Arc::new(SkillCatalog::new(deps.paths.skills_dir.clone()));
+    let engine = NativeAgentEngine::new(effective_registry, skills);
+
+    let sandbox_override = if task.read_only {
+        Some(ShellSandboxMode::ReadOnly)
+    } else {
+        Some(ShellSandboxMode::WorkspaceWrite)
+    };
+
+    let approved_lessons = deps
+        .db
+        .recall_approved_episodic_lessons(None, &task.prompt, 3)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|l| format!("#{} [{}] {}", l.id, l.domain, l.lesson_text))
+        .collect::<Vec<_>>();
+
+    let mut tracker = RuntimeContextTracker::new();
+    let initial_turns = tracker.build_initial_turns(CacheSafeContextInput {
+        persona_turns: Vec::new(),
+        static_system_prompt: format!(
+            "你是 AN0 宿主持久化日程执行代理（日程：{}，schedule_id={}，模式={}）。\n\
+             请围绕日程指令使用允许的工具收集客观事实，并输出简洁清晰的中文执行报告（不超过 1200 字）。\n\
+             非交互后台任务禁止执行需人工确认的破坏性操作。",
+            task.name,
+            task.schedule_id,
+            if task.read_only { "read_only" } else { "workspace_write" }
+        ),
+        checkpoint: String::new(),
+        profile: String::new(),
+        profile_max_chars: 0,
+        history_turns: Vec::<ChatTurn>::new(),
+        server_time_minute: beijing_minute_str(),
+        account_summary: format!("定时任务归属管理员：{}", task.owner_user_id),
+        approval_mode: "auto".into(),
+        compact_skill_catalog: String::new(),
+        unread_events_digest: None,
+        episodic_lessons: approved_lessons,
+        semantic_memory: None,
+        user_prompt: task.prompt.clone(),
+        inline_images: Vec::new(),
+    });
+
+    let tool_ctx = ToolContext {
+        paths: deps.paths.clone(),
+        config: Arc::clone(&deps.config_store),
+        db: Arc::clone(&deps.db),
+        event_bus: deps.event_bus.clone(),
+        llm: Arc::clone(&deps.llm),
+        vector: deps.vector.clone(),
+        web_fetcher: Arc::clone(&deps.web_fetcher),
+        web_search: Arc::clone(&deps.web_search),
+        image_deliverer: None,
+        last_resolved_paths: Arc::new(DashMap::new()),
+        platform: "cli".into(),
+        channel_mask: ChannelMask::MOBILE,
+        user_id: task.owner_user_id.clone(),
+        group_id: None,
+        is_master: true,
+        mobile_admin: true,
+        content_safety_admin: true,
+        enforce_tool_scope: false,
+        authorized_tool_names: HashSet::new(),
+        authorized_master_tool_names: HashSet::new(),
+        user_message: task.prompt.clone(),
+        original_user_message: task.prompt.clone(),
+        request_id: format!("sched-{}", task.schedule_id),
+        stage: "schedule_task".into(),
+        agent_task_id: String::new(),
+        confirmed_pending_action: false,
+        skip_directory_safety: false,
+        approved_private_origins: Vec::new(),
+        allow_private_network: false,
+        allowed_workspace_roots: Vec::new(),
+        allowed_read_only_roots: Vec::new(),
+        observed_state: Arc::new(ObservedStateGate::new()),
+        spill_store: None,
+        todo_state: TodoState::new(),
+        todo_step_counter: Arc::new(AtomicUsize::new(0)),
+        job_registry: Arc::clone(&deps.job_registry),
+        sandbox_mode_override: sandbox_override,
+        deliverables: DeliverablesTracker::new(),
+        active_worktree: ActiveWorktreeState::new(),
+        active_goal: ActiveGoalState::new(),
+        subagent_depth: 0,
+        progress_callback: None,
+        mobile_images: Vec::new(),
+        extra_inline_images: Vec::new(),
+        model_group: ModelGroup::Flash,
+        draw_model_group: None,
+        allowed_model_groups: None,
+        allowed_draw_model_groups: None,
+        max_generated_image_bytes: 8 * 1024 * 1024,
+        cancel: cancel.clone(),
+    };
+
+    let run_fut = engine.run(NativeAgentRunInput {
+        initial_turns,
+        user_prompt: task.prompt.clone(),
+        has_images: false,
+        allow_draw: false,
+        model_group: ModelGroup::Flash,
+        max_tokens: 2048,
+        approval_mode: ApprovalMode::Auto,
+        interactive_approval: false,
+        tool_context: tool_ctx,
+        approver: None,
+        progress: None,
+        timeout_budget: None,
+        stream_delta: None,
+        policy_override: Some(PolicyProfile::AdminDirect),
+        context_budget_hook: None,
+        max_rounds_override: Some(6),
+        goal_manager: None,
+        stage: format!("schedule_task_{}", task.schedule_id),
+        suppress_error_details: false,
+    });
+
+    let out = tokio::time::timeout(Duration::from_secs(120), run_fut)
+        .await
+        .map_err(|_| "日程任务执行超时 (120s)".to_string())?
+        .map_err(|e| format!("日程任务执行失败: {e}"))?;
+
+    let final_text = if out.final_text.trim().is_empty() {
+        format!("日程「{}」已完成执行（{} 步，{} 次工具调用）。", task.name, out.steps_executed, out.successful_tool_count)
+    } else {
+        out.final_text.trim().to_string()
+    };
+
+    // Persist execution output into admin conversation history (`source = "schedule_task"`)
+    if !task.owner_user_id.trim().is_empty() {
+        let now_ms = Utc::now().timestamp_millis();
+        let meta = json!({
+            "source": "schedule_task",
+            "schedule_id": task.schedule_id,
+            "schedule_name": task.name,
+            "read_only": task.read_only,
+            "steps_executed": out.steps_executed,
+            "successful_tool_count": out.successful_tool_count,
+            "created_at_ms": now_ms,
+        });
+        let report_body = format!("【定时日程 · {}】\n{}", task.name, final_text);
+        if let Err(err) = deps
+            .db
+            .append_conversation_turns(
+                &task.owner_user_id,
+                vec![HistoryTurnInput {
+                    role: "model".into(),
+                    parts: json!([{ "text": report_body }]),
+                    meta,
+                    date_str: None,
+                    created_at: None,
+                }],
+            )
+            .await
+        {
+            warn!(schedule_id = %task.schedule_id, error = %err, "failed to persist schedule_task history turn");
+        }
+    }
+
+    info!(
+        schedule_id = %task.schedule_id,
+        name = %task.name,
+        steps = out.steps_executed,
+        tools = out.successful_tool_count,
+        "scheduled task executed via NativeAgentEngine"
+    );
+    Ok(final_text)
+}
+
+/// Build a production `ScheduleFireCallback` backed by `NativeAgentEngine`.
+pub fn build_schedule_fire_callback(
+    deps: ScheduleExecutionDeps,
+    shutdown: CancellationToken,
+) -> ScheduleFireCallback {
+    Arc::new(move |task: ScheduledTaskRow| {
+        let deps_c = deps.clone();
+        let cancel = shutdown.child_token();
+        Box::pin(async move { execute_scheduled_task(&deps_c, task, cancel).await })
+    })
+}
 
 pub struct ScheduleService {
     db: Arc<An0Db>,
@@ -402,6 +342,79 @@ impl ScheduleService {
             .await
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "创建日程后回读失败".to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_schedule(
+        &self,
+        schedule_id: &str,
+        name: Option<&str>,
+        prompt: Option<&str>,
+        kind: Option<ScheduleRuleKind>,
+        expr: Option<&str>,
+        timezone: Option<&str>,
+        enabled: Option<bool>,
+        read_only: Option<bool>,
+        now_ms: i64,
+    ) -> Result<ScheduledTaskRow, String> {
+        let existing = self
+            .db
+            .get_scheduled_task(schedule_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到日程: {schedule_id}"))?;
+
+        let eff_kind = kind
+            .or_else(|| ScheduleRuleKind::parse(&existing.rule_kind))
+            .ok_or_else(|| format!("无效的 rule_kind: {}", existing.rule_kind))?;
+        let eff_expr = expr
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.rule_expr);
+        let eff_tz = timezone
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.timezone);
+        let eff_enabled = enabled.unwrap_or(existing.enabled);
+
+        let recompute = kind.is_some()
+            || expr.is_some()
+            || timezone.is_some()
+            || (enabled == Some(true) && (!existing.enabled || existing.next_run_ms.is_none()));
+
+        let next_run_override = if !eff_enabled {
+            Some(None)
+        } else if recompute {
+            let next = compute_next_run_ms(eff_kind, eff_expr, eff_tz, now_ms)?;
+            if next.is_none() {
+                return Err("更新后的规则没有未来触发时刻".to_string());
+            }
+            Some(next)
+        } else {
+            None
+        };
+
+        self.db
+            .update_scheduled_task(
+                schedule_id,
+                name.map(str::trim).filter(|s| !s.is_empty()),
+                prompt.map(str::trim).filter(|s| !s.is_empty()),
+                kind.map(ScheduleRuleKind::as_str),
+                expr.map(str::trim).filter(|s| !s.is_empty()),
+                timezone.map(str::trim).filter(|s| !s.is_empty()),
+                enabled,
+                read_only,
+                next_run_override,
+                now_ms,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+        self.db
+            .get_scheduled_task(schedule_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "更新日程后回读失败".to_string())
     }
 
     pub async fn list_schedules(
@@ -486,6 +499,7 @@ impl ScheduleService {
                         "schedule_id": task.schedule_id,
                         "owner_user_id": task.owner_user_id,
                         "ok": ok,
+                        "detail": detail.chars().take(800).collect::<String>(),
                     })),
                 );
             }
@@ -500,6 +514,16 @@ impl ScheduleService {
         on_fire: Option<ScheduleFireCallback>,
         shutdown: CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
+        self.spawn_loop_with_config(None, on_fire, shutdown)
+    }
+
+    /// Spawn background 15s polling loop that checks `agent_schedule_enabled` live when `config_store` is supplied.
+    pub fn spawn_loop_with_config(
+        self: Arc<Self>,
+        config_store: Option<Arc<ConfigStore>>,
+        on_fire: Option<ScheduleFireCallback>,
+        shutdown: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(15));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -507,6 +531,11 @@ impl ScheduleService {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = interval.tick() => {
+                        if let Some(ref cfg) = config_store
+                            && !cfg.get().models.features.agent_schedule_enabled
+                        {
+                            continue;
+                        }
                         let now_ms = Utc::now().timestamp_millis();
                         if let Err(err) = self.tick_once(now_ms, on_fire.as_ref()).await {
                             warn!(error = %err, "ScheduleService tick failed");
@@ -518,10 +547,16 @@ impl ScheduleService {
     }
 }
 
+/// Convenience helper for creating a default standalone `JobRegistry` when constructing `ScheduleExecutionDeps` in tests.
+pub fn default_schedule_job_registry(event_bus: Option<Arc<SystemEventBus>>) -> Arc<JobRegistry> {
+    Arc::new(JobRegistry::new(DEFAULT_JOB_RING_BUFFER_BYTES, event_bus))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use chrono::DateTime;
     use tempfile::TempDir;
 
     #[test]
@@ -532,9 +567,10 @@ mod tests {
             .timestamp_millis();
 
         // after
-        let t_after = compute_next_run_ms(ScheduleRuleKind::After, "30m", DEFAULT_SCHEDULE_TZ, base_ms)
-            .unwrap()
-            .unwrap();
+        let t_after =
+            compute_next_run_ms(ScheduleRuleKind::After, "30m", DEFAULT_SCHEDULE_TZ, base_ms)
+                .unwrap()
+                .unwrap();
         assert_eq!(t_after - base_ms, 30 * 60 * 1000);
 
         // at
@@ -549,33 +585,48 @@ mod tests {
         assert_eq!(t_at - base_ms, 90 * 60 * 1000);
 
         // every (<60s rejected)
-        assert!(compute_next_run_ms(ScheduleRuleKind::Every, "30s", DEFAULT_SCHEDULE_TZ, base_ms).is_err());
-        let t_every = compute_next_run_ms(ScheduleRuleKind::Every, "5m", DEFAULT_SCHEDULE_TZ, base_ms)
-            .unwrap()
-            .unwrap();
+        assert!(
+            compute_next_run_ms(ScheduleRuleKind::Every, "30s", DEFAULT_SCHEDULE_TZ, base_ms)
+                .is_err()
+        );
+        let t_every =
+            compute_next_run_ms(ScheduleRuleKind::Every, "5m", DEFAULT_SCHEDULE_TZ, base_ms)
+                .unwrap()
+                .unwrap();
         assert_eq!(t_every - base_ms, 5 * 60 * 1000);
 
         // daily (past 08:00 today -> tomorrow 07:30)
-        let t_daily = compute_next_run_ms(ScheduleRuleKind::Daily, "07:30", DEFAULT_SCHEDULE_TZ, base_ms)
-            .unwrap()
-            .unwrap();
+        let t_daily =
+            compute_next_run_ms(ScheduleRuleKind::Daily, "07:30", DEFAULT_SCHEDULE_TZ, base_ms)
+                .unwrap()
+                .unwrap();
         assert_eq!(t_daily - base_ms, (23 * 60 + 30) * 60 * 1000);
 
         // weekly (Mon 09:00 -> 3 days + 1 hour later)
-        let t_weekly = compute_next_run_ms(ScheduleRuleKind::Weekly, "Mon 09:00", DEFAULT_SCHEDULE_TZ, base_ms)
-            .unwrap()
-            .unwrap();
+        let t_weekly = compute_next_run_ms(
+            ScheduleRuleKind::Weekly,
+            "Mon 09:00",
+            DEFAULT_SCHEDULE_TZ,
+            base_ms,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(t_weekly - base_ms, (3 * 24 + 1) * 3600 * 1000);
 
         // cron: every 15 minutes
-        let t_cron = compute_next_run_ms(ScheduleRuleKind::Cron, "*/15 * * * *", DEFAULT_SCHEDULE_TZ, base_ms)
-            .unwrap()
-            .unwrap();
+        let t_cron = compute_next_run_ms(
+            ScheduleRuleKind::Cron,
+            "*/15 * * * *",
+            DEFAULT_SCHEDULE_TZ,
+            base_ms,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(t_cron - base_ms, 15 * 60 * 1000);
     }
 
     #[tokio::test]
-    async fn anti_replay_storm_fires_once_after_downtime_and_persists_receipt() {
+    async fn anti_replay_storm_fires_once_after_downtime_and_update_schedule_works() {
         let dir = TempDir::new().unwrap();
         let db = Arc::new(An0Db::open(dir.path().join("an0.db")).unwrap());
         let svc = ScheduleService::new(Arc::clone(&db), None);
@@ -597,7 +648,25 @@ mod tests {
             .await
             .unwrap();
 
-        // Simulate 3 hours of downtime (18 missed ticks) -> must fire ONLY ONCE
+        // Update schedule rule and verify next_run_ms is recomputed
+        let edited = svc
+            .update_schedule(
+                &created.schedule_id,
+                Some("磁盘与内存巡检"),
+                None,
+                None,
+                Some("15m"),
+                None,
+                None,
+                None,
+                t0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited.name, "磁盘与内存巡检");
+        assert_eq!(edited.next_run_ms, Some(t0 + 15 * 60 * 1000));
+
+        // Simulate 3 hours of downtime -> must fire ONLY ONCE
         let t_after_downtime = t0 + 3 * 3600 * 1000;
         let fired1 = svc.tick_once(t_after_downtime, None).await.unwrap();
         assert_eq!(fired1, 1);

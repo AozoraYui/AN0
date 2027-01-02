@@ -37,6 +37,7 @@ use crate::context_window::{
 use crate::engine::{
     AgentProgressSink, FINAL_REPLY_RESERVE_MS, MAX_TOOL_RESULT_CHARS, TimeoutBudgetReader,
 };
+use crate::goal::{GoalManager, GoalPhase};
 use crate::guards::{RepeatGuardAction, RepeatToolReminder};
 use crate::intent::ToolCall;
 use crate::policy::{PolicyDecision, PolicyProfile};
@@ -68,6 +69,10 @@ pub struct NativeAgentRunInput {
     pub policy_override: Option<PolicyProfile>,
     /// Optional Stage C context pruner/compactor hook invoked before each LLM step.
     pub context_budget_hook: Option<ContextBudgetHook>,
+    /// Optional explicit cap on ReAct steps (used by bounded autonomous runs like Triage=5 / Schedule=6).
+    pub max_rounds_override: Option<usize>,
+    /// Optional `GoalManager` for persisting multi-round Goal checkpoints & `TodoState` snapshots.
+    pub goal_manager: Option<Arc<GoalManager>>,
     pub stage: String,
     pub suppress_error_details: bool,
 }
@@ -195,11 +200,15 @@ impl NativeAgentEngine {
     pub async fn run(&self, input: NativeAgentRunInput) -> Result<NativeAgentRunOutput, LlmError> {
         let cfg = input.tool_context.config.get();
         let f = &cfg.models.features;
-        let max_rounds = if f.agent_loop_max_rounds == 0 {
+        let cfg_max_rounds = if f.agent_loop_max_rounds == 0 {
             12
         } else {
             f.agent_loop_max_rounds
         };
+        let max_rounds = input
+            .max_rounds_override
+            .map(|n| n.clamp(1, 64))
+            .unwrap_or(cfg_max_rounds);
         let max_tool_calls = if f.agent_max_tool_calls == 0 {
             64
         } else {
@@ -221,6 +230,15 @@ impl NativeAgentEngine {
         let tool_schemas = self.registry.get_function_schemas_for(&visible_tool_names);
 
         let mut ctx = input.tool_context;
+        // Bridge live progress sink into ToolContext so nested tools (e.g. `subagent_explore`)
+        // emit structured `ProcessStep` updates directly to the parent progress stream.
+        if ctx.progress_callback.is_none()
+            && let Some(ref sink) = input.progress
+        {
+            let sink_c = Arc::clone(sink);
+            ctx.progress_callback = Some(Arc::new(move |step| sink_c.emit(step)));
+        }
+
         // Initialize session-scoped SpillStore so oversized tool results spill safely.
         if ctx.spill_store.is_none() {
             let store = an0_tools::SpillStore::from_data_dir(
@@ -246,6 +264,45 @@ impl NativeAgentEngine {
         }
 
         let mut messages = input.initial_turns;
+        let goal_manager = input.goal_manager.clone();
+        let mut pre_bound_goal_advanced = false;
+        if let (Some(goal_id), Some(gm)) = (ctx.active_goal.current(), goal_manager.as_ref())
+            && let Ok(Some(goal_row)) = gm.get_goal(&goal_id).await
+            && GoalPhase::parse(&goal_row.goal_phase) == GoalPhase::Active
+        {
+            if let Some(ref plan_raw) = goal_row.plan_json
+                && ctx.todo_state.snapshot().0.is_empty()
+            {
+                let _ = ctx.todo_state.restore_from_plan_json(plan_raw);
+            }
+            if let Ok(advanced) = gm.begin_next_round(&goal_row, None).await {
+                pre_bound_goal_advanced = true;
+                if GoalPhase::parse(&advanced.goal_phase) == GoalPhase::Blocked {
+                    let msg = advanced
+                        .blocked_reason_message
+                        .unwrap_or_else(|| "达到 Goal 最大轮次上限，已安全中止".into());
+                    return Ok(NativeAgentRunOutput {
+                        final_text: format!("目标 `{}` 已达到最大轮次上限并安全中止：{msg}", advanced.task_id),
+                        last_response: None,
+                        outcomes: Vec::new(),
+                        successful_tool_count: 0,
+                        has_incomplete_outcomes: true,
+                        has_successful_profile_update: false,
+                        pending_mandatory_verification: false,
+                        web_research_used: false,
+                        web_evidence_state: WebEvidenceState::default(),
+                        web_research_requirements: build_web_research_requirements(&input.user_prompt),
+                        steps_executed: 0,
+                        llm_calls: 0,
+                        policy_profile: policy,
+                        final_status: "blocked_max_goal_rounds".into(),
+                        workspace_changes: Vec::new(),
+                        presented_deliverables: Vec::new(),
+                        final_messages: messages,
+                    });
+                }
+            }
+        }
         let frozen_prefix_len = messages.len();
         let ctx_window_cfg = ContextWindowConfig {
             soft_limit_tokens: f.agent_context_soft_limit_tokens,
@@ -1123,6 +1180,79 @@ impl NativeAgentEngine {
                     None,
                 ),
             );
+        }
+
+        // Stage D.1 / Phase V3-1: Persist end-of-round Goal checkpoint + TodoState snapshot when bound.
+        if let (Some(goal_id), Some(gm)) = (ctx.active_goal.current(), goal_manager.as_ref())
+            && let Ok(Some(mut row)) = gm.get_goal(&goal_id).await
+            && GoalPhase::parse(&row.goal_phase) == GoalPhase::Active
+        {
+            if !pre_bound_goal_advanced
+                && let Ok(adv) = gm.begin_next_round(&row, None).await
+            {
+                row = adv;
+            }
+            if GoalPhase::parse(&row.goal_phase) == GoalPhase::Active {
+                let compact_turns: Vec<Value> = messages
+                    .iter()
+                    .rev()
+                    .take(12)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .map(|t| {
+                        let txt: String = t
+                            .parts
+                            .iter()
+                            .filter_map(|p| match p {
+                                an0_llm::ContentPart::Text(s) => Some(s.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        json!({
+                            "role": t.role,
+                            "text": txt.chars().take(600).collect::<String>(),
+                        })
+                    })
+                    .collect();
+                let ckpt_json = serde_json::to_string(&compact_turns).ok();
+                let plan_json = ctx.todo_state.to_plan_json();
+                let summary_str: String = if final_text.trim().is_empty() {
+                    format!("已完成第 {} 轮执行（{} 步，{} 次工具调用）", row.rounds_started, steps_executed, successful_tool_count)
+                } else {
+                    final_text.trim().chars().take(600).collect()
+                };
+                let last_obs = observations
+                    .last()
+                    .map(|o| format!("{}: {}", o.tool, o.protocol.summary));
+                let needs_more_rounds = ctx.todo_state.has_incomplete()
+                    || has_incomplete_outcomes
+                    || pending_mandatory_verification;
+                if needs_more_rounds {
+                    let _ = gm
+                        .pause_goal_with_snapshot(
+                            &row,
+                            "round_checkpoint",
+                            "本轮检查点与任务清单已保存，等待管理员继续推进或续跑",
+                            Some(&summary_str),
+                            last_obs.as_deref(),
+                            ckpt_json.as_deref(),
+                            plan_json.as_deref(),
+                        )
+                        .await;
+                } else {
+                    let _ = gm
+                        .complete_goal_with_snapshot(
+                            &row,
+                            &summary_str,
+                            last_obs.as_deref(),
+                            ckpt_json.as_deref(),
+                            plan_json.as_deref(),
+                        )
+                        .await;
+                }
+            }
         }
 
         Ok(NativeAgentRunOutput {
