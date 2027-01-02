@@ -273,6 +273,8 @@ agent_max_tool_calls: 16
         deliverables: an0_tools::DeliverablesTracker::new(),
         active_worktree: an0_tools::ActiveWorktreeState::new(),
         active_goal: an0_tools::ActiveGoalState::new(),
+        checkpoint_store: None,
+        lsp_manager: None,
         subagent_depth: 0,
         progress_callback: None,
         mobile_images: Vec::new(),

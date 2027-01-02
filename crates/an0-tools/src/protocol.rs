@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use an0_config::{ConfigStore, ModelGroup, RuntimePaths, ShellSandboxMode};
 use an0_llm::{InlineImage, LlmBackend};
@@ -17,8 +17,10 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+use crate::checkpoint::TurnCheckpointStore;
 use crate::deliverables::DeliverablesTracker;
 use crate::jobs::JobRegistry;
+use crate::lsp::LspManager;
 use crate::observed_state::ObservedStateGate;
 use crate::spill::SpillStore;
 use crate::todo::TodoState;
@@ -630,6 +632,10 @@ pub struct ToolContext {
     pub active_worktree: ActiveWorktreeState,
     /// Active recoverable Goal task ID bound to this session (updated by `/goal`, `goal_create`, `goal_resume`).
     pub active_goal: ActiveGoalState,
+    /// Optional shared per-turn file checkpoint store for `workspace_undo` rollback.
+    pub checkpoint_store: Option<Arc<TurnCheckpointStore>>,
+    /// Optional shared on-demand LSP manager for `code_intel`.
+    pub lsp_manager: Option<Arc<LspManager>>,
     /// Current subagent nesting depth (`0` = main agent, `>= 1` = inside subagent -> recursion forbidden).
     pub subagent_depth: usize,
     /// Optional live progress sink callback for tools that emit nested `ProcessStep` updates.
@@ -700,6 +706,40 @@ impl ToolContext {
         }
         let max_age_hours = self.config.get().models.features.agent_spill_max_age_hours;
         SpillStore::from_data_dir(&self.paths.data_dir, max_age_hours)
+    }
+
+    /// Return the shared `TurnCheckpointStore` (or default under `<data_dir>/checkpoints/`).
+    pub fn effective_checkpoint_store(&self) -> Arc<TurnCheckpointStore> {
+        if let Some(ref s) = self.checkpoint_store {
+            return Arc::clone(s);
+        }
+        Arc::new(TurnCheckpointStore::from_data_dir(&self.paths.data_dir))
+    }
+
+    /// Stable session key grouping turn checkpoints across turns for the same actor & platform.
+    pub fn checkpoint_session_key(&self) -> String {
+        format!("{}:{}", self.platform, self.actor_key())
+    }
+
+    /// Turn identifier used to bucket per-turn workspace checkpoints.
+    pub fn effective_turn_id(&self) -> String {
+        if !self.request_id.trim().is_empty() {
+            return self.request_id.clone();
+        }
+        if !self.agent_task_id.trim().is_empty() {
+            return self.agent_task_id.clone();
+        }
+        "default".to_string()
+    }
+
+    /// Return the shared `LspManager` (or a process-wide lazy default with 10-minute idle reaping).
+    pub fn effective_lsp_manager(&self) -> Arc<LspManager> {
+        static FALLBACK_LSP_MANAGER: LazyLock<Arc<LspManager>> =
+            LazyLock::new(|| Arc::new(LspManager::default()));
+        if let Some(ref m) = self.lsp_manager {
+            return Arc::clone(m);
+        }
+        Arc::clone(&FALLBACK_LSP_MANAGER)
     }
 
     /// Effective workspace root for relative paths and shell commands:

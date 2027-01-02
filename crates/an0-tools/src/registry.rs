@@ -5,11 +5,13 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
+use crate::checkpoint::WorkspaceUndoTool;
 use crate::config_manage::ConfigManageTool;
 use crate::deliverables::PresentFileTool;
 use crate::goal_tools::{GoalCancelTool, GoalCreateTool, GoalListTool, GoalResumeTool};
 use crate::jobs::{JobKillTool, JobListTool, JobOutputTool};
 use crate::lesson_tools::{LessonListTool, LessonProposeTool, LessonReviewTool};
+use crate::lsp::CodeIntelTool;
 use crate::media_tools::{DrawImageTool, VisionRelayTool};
 use crate::memory_tools::{MemorySearchTool, UserProfileUpdateTool};
 use crate::net_tools::{WeatherTool, WebFetchTool, WebSearchTool};
@@ -37,6 +39,7 @@ pub const MOBILE_ADMIN_READ_ONLY_TOOLS: &[&str] = &[
     "workspace_list",
     "workspace_search",
     "workspace_read",
+    "code_intel",
     "skill_read",
     "job_list",
     "job_output",
@@ -60,7 +63,9 @@ pub const MOBILE_ADMIN_DELEGATED_TOOLS: &[&str] = &[
     "workspace_patch",
     "workspace_write",
     "apply_patch",
+    "workspace_undo",
     "workspace_verify",
+    "code_intel",
     "shell_exec",
     "shell_session",
     "job_list",
@@ -100,7 +105,9 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "workspace_patch",
     "workspace_write",
     "apply_patch",
+    "workspace_undo",
     "workspace_verify",
+    "code_intel",
     "shell_exec",
     "shell_session",
     "job_list",
@@ -473,7 +480,9 @@ pub fn build_core_tool_registry() -> ToolRegistry {
     reg.register(Arc::new(WorkspacePatchTool));
     reg.register(Arc::new(WorkspaceWriteTool));
     reg.register(Arc::new(ApplyPatchTool));
+    reg.register(Arc::new(WorkspaceUndoTool));
     reg.register(Arc::new(WorkspaceVerifyTool));
+    reg.register(Arc::new(CodeIntelTool));
     reg.register(Arc::new(ShellExecTool));
     reg.register(Arc::new(ShellSessionTool));
     reg.register(Arc::new(JobListTool));

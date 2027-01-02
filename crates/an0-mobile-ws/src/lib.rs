@@ -17,7 +17,7 @@ use an0_llm::LlmBackend;
 use an0_net::{LocalBrowserConfig, LocalBrowserPool, WebFetchClient, WebSearchClient};
 use an0_protocol::{MOBILE_HEARTBEAT_INTERVAL_MS, ServerFrame, SystemEventItem};
 use an0_storage::{AccountStore, An0Db, HistoryMediaStore, ServerAccessKey, SystemEventBus};
-use an0_tools::{SkillCatalog, ToolRegistry, build_core_tool_registry};
+use an0_tools::{LspManager, SkillCatalog, ToolRegistry, TurnCheckpointStore, build_core_tool_registry};
 use an0_vector::VectorMemoryEngine;
 use axum::Router;
 use chrono::Utc;
@@ -61,6 +61,8 @@ pub struct MobileWsOptions {
     pub event_bus: Option<Arc<SystemEventBus>>,
     pub tool_registry: Option<Arc<ToolRegistry>>,
     pub goal_manager: Option<Arc<GoalManager>>,
+    pub checkpoint_store: Option<Arc<TurnCheckpointStore>>,
+    pub lsp_manager: Option<Arc<LspManager>>,
     pub enable_agent_tools: bool,
 }
 
@@ -77,6 +79,8 @@ impl Default for MobileWsOptions {
             event_bus: None,
             tool_registry: None,
             goal_manager: None,
+            checkpoint_store: None,
+            lsp_manager: None,
             enable_agent_tools: true,
         }
     }
@@ -172,6 +176,14 @@ impl MobileWsServer {
             an0_tools::DEFAULT_JOB_RING_BUFFER_BYTES,
             opts.event_bus.clone(),
         ));
+        let checkpoint_store = opts.checkpoint_store.unwrap_or_else(|| {
+            Arc::new(TurnCheckpointStore::from_data_dir(
+                &config_store.paths().data_dir,
+            ))
+        });
+        let lsp_manager = opts
+            .lsp_manager
+            .unwrap_or_else(|| Arc::new(LspManager::default()));
         let goal_manager = opts.goal_manager.unwrap_or_else(|| {
             Arc::new(GoalManager::new(Arc::clone(&db), opts.event_bus.clone()))
         });
@@ -198,6 +210,8 @@ impl MobileWsServer {
             web_search,
             tool_registry,
             job_registry,
+            checkpoint_store,
+            lsp_manager,
             goal_manager,
             agent_engine,
             native_agent_engine,
@@ -388,6 +402,7 @@ impl MobileWsServer {
         self.inner.shutdown_token.cancel();
         self.inner.abort_detached_tasks(None, None);
         self.inner.job_registry.shutdown_all().await;
+        self.inner.lsp_manager.shutdown_all().await;
 
         {
             let tests = self.inner.active_model_tests.lock().unwrap_or_else(|e| e.into_inner());

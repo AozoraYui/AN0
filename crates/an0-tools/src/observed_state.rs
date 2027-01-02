@@ -81,6 +81,30 @@ pub fn compute_file_version_from_bytes(meta: &fs::Metadata, bytes: &[u8]) -> Fil
     }
 }
 
+pub fn compute_large_file_range_version(
+    meta: &fs::Metadata,
+    start_line: usize,
+    end_line: usize,
+    range_bytes: &[u8],
+) -> FileVersion {
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(range_bytes);
+    FileVersion {
+        len: meta.len(),
+        modified_ns,
+        sha256: format!(
+            "range:{start_line}-{end_line}:{}",
+            hex::encode(hasher.finalize())
+        ),
+    }
+}
+
 pub fn inspect_disk_file_version(path: &Path) -> Result<ObservedFileState, ObservationCheckError> {
     match fs::metadata(path) {
         Ok(meta) => {
@@ -154,6 +178,47 @@ impl ObservedStateGate {
                 });
             }
         };
+        if expected.sha256.starts_with("range:") {
+            match fs::metadata(real_path) {
+                Ok(meta) if meta.is_file() => {
+                    let modified_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    if meta.len() != expected.len || modified_ns != expected.modified_ns {
+                        return Err(ObservationCheckError::StaleVersion {
+                            path: real_path.to_path_buf(),
+                            expected: format!("len={} mtime={}", expected.len, expected.modified_ns),
+                            actual: format!("len={} mtime={}", meta.len(), modified_ns),
+                        });
+                    }
+                    return Ok(FileVersion {
+                        len: meta.len(),
+                        modified_ns,
+                        sha256: expected.sha256,
+                    });
+                }
+                Ok(_) => {
+                    return Err(ObservationCheckError::Io {
+                        path: real_path.to_path_buf(),
+                        reason: "目标不是普通文件".into(),
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ObservationCheckError::UnexpectedlyMissing {
+                        path: real_path.to_path_buf(),
+                    });
+                }
+                Err(err) => {
+                    return Err(ObservationCheckError::Io {
+                        path: real_path.to_path_buf(),
+                        reason: err.to_string(),
+                    });
+                }
+            }
+        }
         match inspect_disk_file_version(real_path)? {
             ObservedFileState::Absent => Err(ObservationCheckError::UnexpectedlyMissing {
                 path: real_path.to_path_buf(),
@@ -180,6 +245,46 @@ impl ObservedStateGate {
         real_path: &Path,
         overwrite: bool,
     ) -> Result<bool, ObservationCheckError> {
+        if let Some(ObservedFileState::Present(expected)) = self.get(real_path)
+            && expected.sha256.starts_with("range:")
+        {
+            match fs::metadata(real_path) {
+                Ok(meta) if meta.is_file() => {
+                    if !overwrite {
+                        return Err(ObservationCheckError::UnexpectedlyExists {
+                            path: real_path.to_path_buf(),
+                        });
+                    }
+                    let modified_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    if meta.len() != expected.len || modified_ns != expected.modified_ns {
+                        return Err(ObservationCheckError::StaleVersion {
+                            path: real_path.to_path_buf(),
+                            expected: format!("len={} mtime={}", expected.len, expected.modified_ns),
+                            actual: format!("len={} mtime={}", meta.len(), modified_ns),
+                        });
+                    }
+                    return Ok(true);
+                }
+                Ok(_) => {
+                    return Err(ObservationCheckError::Io {
+                        path: real_path.to_path_buf(),
+                        reason: "目标不是普通文件".into(),
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => {
+                    return Err(ObservationCheckError::Io {
+                        path: real_path.to_path_buf(),
+                        reason: err.to_string(),
+                    });
+                }
+            }
+        }
         match inspect_disk_file_version(real_path)? {
             ObservedFileState::Absent => Ok(false),
             ObservedFileState::Present(actual) => {

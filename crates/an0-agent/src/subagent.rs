@@ -39,6 +39,7 @@ pub const SUBAGENT_READ_ONLY_TOOLS: &[&str] = &[
     "workspace_survey",
     "workspace_search",
     "workspace_read",
+    "code_intel",
     "system_info",
     "system_events_query",
     "memory_search",
@@ -190,6 +191,7 @@ impl SubagentExplorer {
             .collect();
         child_ctx.authorized_master_tool_names = child_ctx.authorized_tool_names.clone();
         child_ctx.subagent_depth = effective_depth.saturating_add(1);
+        child_ctx.checkpoint_store = None;
         child_ctx.progress_callback = None;
         child_ctx.cancel = cancel.clone();
 
@@ -763,6 +765,8 @@ mod tests {
             deliverables: DeliverablesTracker::new(),
             active_worktree: an0_tools::ActiveWorktreeState::new(),
             active_goal: ActiveGoalState::new(),
+            checkpoint_store: None,
+            lsp_manager: None,
             subagent_depth: 0,
             progress_callback: None,
             mobile_images: Vec::new(),

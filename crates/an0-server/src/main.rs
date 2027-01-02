@@ -415,6 +415,11 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mobile_tool_registry = Arc::new(mobile_tool_registry);
 
+    let shared_checkpoint_store = Arc::new(an0_tools::TurnCheckpointStore::from_data_dir(
+        &paths.data_dir,
+    ));
+    let shared_lsp_manager = Arc::new(an0_tools::LspManager::default());
+
     let mobile_server = if cfg.mobile_ws.enabled {
         let srv = MobileWsServer::start(
             Arc::clone(&config_store),
@@ -428,6 +433,8 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
                 event_bus: event_bus.clone(),
                 tool_registry: Some(Arc::clone(&mobile_tool_registry)),
                 goal_manager: Some(Arc::clone(&goal_manager)),
+                checkpoint_store: Some(Arc::clone(&shared_checkpoint_store)),
+                lsp_manager: Some(Arc::clone(&shared_lsp_manager)),
                 ..Default::default()
             },
         )
@@ -661,6 +668,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         sup.shutdown().await;
     }
     channel_router.shutdown().await;
+    shared_lsp_manager.shutdown_all().await;
     if let Some(gw) = channel_gateway {
         gw.shutdown().await;
     }

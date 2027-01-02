@@ -30,9 +30,10 @@ use an0_net::{
 };
 use an0_observability::{LogContext, format_log_preview, format_short_id, run_with_log_context};
 use an0_protocol::{
-    ClientFrame, ErrorCode, HistoryImageRef, HistoryUsage, MAX_MOBILE_OUTPUT_IMAGE_BYTES,
-    MOBILE_CHUNK_YIELD_BYTES, MOBILE_OUTPUT_IMAGE_CHUNK_BYTES, ProcessStep, ProcessStepEntry,
-    ProcessStepKind, ProcessStepStatus, ProcessTracer, ServerFrame, sanitize_process_steps,
+    ClientFrame, DeliverableSummary, ErrorCode, HistoryImageRef, HistoryUsage,
+    MAX_MOBILE_OUTPUT_IMAGE_BYTES, MOBILE_CHUNK_YIELD_BYTES, MOBILE_OUTPUT_IMAGE_CHUNK_BYTES,
+    ProcessStep, ProcessStepEntry, ProcessStepKind, ProcessStepStatus, ProcessTracer, ServerFrame,
+    WorkspaceChangeSummary, sanitize_process_steps,
 };
 use an0_storage::{
     AccountError, HistoryTurnInput, HistoryTurnRow, MediaCategory, beijing_today_str,
@@ -1911,6 +1912,9 @@ async fn execute_draw_only(
                             model_calls: Some(snap.calls),
                             missing_model_calls: Some(snap.missing_usage_calls),
                         }),
+                        workspace_changes: None,
+                        deliverables: None,
+                        checkpoint_turn_id: None,
                     },
                 );
                 Ok(())
@@ -2199,7 +2203,14 @@ async fn execute_normal_chat(
         ..Default::default()
     };
 
-    let (turns, agent_out, mut resp) = if use_native_engine {
+    let (
+        turns,
+        agent_out,
+        mut resp,
+        workspace_changes,
+        presented_deliverables,
+        checkpoint_turn_id,
+    ) = if use_native_engine {
         // 0. Optional `/goal` command prefix for admin recoverable multi-round goals
         let mut bound_goal_id: Option<String> = None;
         let mut effective_user_prompt = prompt_text.to_string();
@@ -2491,6 +2502,8 @@ async fn execute_normal_chat(
                 Some(ref gid) => an0_tools::ActiveGoalState::with_id(gid.clone()),
                 None => an0_tools::ActiveGoalState::new(),
             },
+            checkpoint_store: Some(Arc::clone(&server.checkpoint_store)),
+            lsp_manager: Some(Arc::clone(&server.lsp_manager)),
             subagent_depth: 0,
             progress_callback: None,
             mobile_images: mobile_ref_images,
@@ -2619,7 +2632,36 @@ async fn execute_normal_chat(
             state_history: Vec::new(),
             final_status: native_out.final_status,
         };
-        (native_out.final_messages, compat_agent_out, resp)
+        let ws_changes: Vec<WorkspaceChangeSummary> = native_out
+            .workspace_changes
+            .into_iter()
+            .map(|c| WorkspaceChangeSummary {
+                path: c.path,
+                kind: c.kind,
+                added_lines: c.added_lines,
+                deleted_lines: c.deleted_lines,
+                tool: c.tool,
+                diff_preview: c.diff_preview,
+            })
+            .collect();
+        let ws_deliverables: Vec<DeliverableSummary> = native_out
+            .presented_deliverables
+            .into_iter()
+            .map(|d| DeliverableSummary {
+                path: d.path,
+                title: d.title,
+                description: d.description,
+                size_bytes: d.size_bytes,
+            })
+            .collect();
+        (
+            native_out.final_messages,
+            compat_agent_out,
+            resp,
+            ws_changes,
+            ws_deliverables,
+            native_out.checkpoint_turn_id,
+        )
     } else {
         let mut turns: Vec<ChatTurn> = persona_turns;
         let server_time = beijing_time_str();
@@ -2714,8 +2756,10 @@ async fn execute_normal_chat(
                 },
                 deliverables: an0_tools::DeliverablesTracker::new(),
                 active_worktree: an0_tools::ActiveWorktreeState::new(),
-            active_goal: an0_tools::ActiveGoalState::new(),
-            subagent_depth: 0,
+                active_goal: an0_tools::ActiveGoalState::new(),
+                checkpoint_store: Some(Arc::clone(&server.checkpoint_store)),
+                lsp_manager: Some(Arc::clone(&server.lsp_manager)),
+                subagent_depth: 0,
             progress_callback: None,
                 mobile_images: mobile_ref_images,
                 extra_inline_images: inline_images.clone(),
@@ -2989,7 +3033,7 @@ async fn execute_normal_chat(
                 return;
             }
         };
-        (turns, agent_out, resp)
+        (turns, agent_out, resp, Vec::new(), Vec::new(), None)
     };
 
     // Output guard audit + 10-rule web-evidence reply guard + 1x directional correction retry
@@ -3432,6 +3476,11 @@ async fn execute_normal_chat(
                             model_calls: Some(snap.calls),
                             missing_model_calls: Some(snap.missing_usage_calls),
                         }),
+                        workspace_changes: (!workspace_changes.is_empty())
+                            .then_some(workspace_changes),
+                        deliverables: (!presented_deliverables.is_empty())
+                            .then_some(presented_deliverables),
+                        checkpoint_turn_id,
                     },
                 );
                 Ok(saved_rows)

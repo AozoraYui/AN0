@@ -66,6 +66,7 @@ const MODEL_PLANNED_READ_ONLY_TOOLS: &[&str] = &[
     "workspace_search",
     "workspace_read",
     "workspace_verify",
+    "code_intel",
     "memory_search",
     "config_manage",
     "skill_read",
@@ -80,6 +81,7 @@ const SIDE_EFFECT_TOOLS: &[&str] = &[
     "workspace_patch",
     "workspace_write",
     "apply_patch",
+    "workspace_undo",
     "draw_image",
 ];
 
@@ -92,6 +94,7 @@ const SEMANTIC_VALIDATION_TOOLS: &[&str] = &[
     "workspace_patch",
     "workspace_write",
     "apply_patch",
+    "workspace_undo",
 ];
 
 const SHELL_TOOLS: &[&str] = &["shell_exec", "shell_session"];
@@ -407,7 +410,9 @@ pub fn enabled_tools_for_mobile(
         push_if("workspace_patch", true);
         push_if("workspace_write", true);
         push_if("apply_patch", true);
+        push_if("workspace_undo", true);
         push_if("workspace_verify", true);
+        push_if("code_intel", true);
         push_if("present_file", true);
         push_if("enter_worktree", true);
         push_if("exit_worktree", true);

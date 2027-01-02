@@ -100,6 +100,9 @@ pub struct NativeAgentRunOutput {
     pub workspace_changes: Vec<WorkspaceFileChange>,
     /// Deliverables explicitly declared via `present_file`.
     pub presented_deliverables: Vec<PresentedDeliverable>,
+    /// Turn checkpoint ID recorded on disk when workspace files were mutated in this turn
+    /// (suitable for `workspace_undo({ turn_id })`).
+    pub checkpoint_turn_id: Option<String>,
     /// Full message transcript (useful for replay assertions & debugging).
     pub final_messages: Vec<ChatTurn>,
 }
@@ -298,6 +301,7 @@ impl NativeAgentEngine {
                         final_status: "blocked_max_goal_rounds".into(),
                         workspace_changes: Vec::new(),
                         presented_deliverables: Vec::new(),
+                        checkpoint_turn_id: None,
                         final_messages: messages,
                     });
                 }
@@ -1255,6 +1259,16 @@ impl NativeAgentEngine {
             }
         }
 
+        let checkpoint_turn_id = if !workspace_changes.is_empty() {
+            let tid = ctx.effective_turn_id();
+            let skey = ctx.checkpoint_session_key();
+            ctx.effective_checkpoint_store()
+                .has_active_turn(&skey, &tid)
+                .then_some(tid)
+        } else {
+            None
+        };
+
         Ok(NativeAgentRunOutput {
             final_text,
             last_response,
@@ -1272,6 +1286,7 @@ impl NativeAgentEngine {
             final_status,
             workspace_changes,
             presented_deliverables,
+            checkpoint_turn_id,
             final_messages: messages,
         })
     }

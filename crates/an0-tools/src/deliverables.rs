@@ -12,11 +12,13 @@ use crate::protocol::{Tool, ToolContext, ToolError, ToolPermission, ToolRawResul
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceFileChange {
     pub path: String,
-    /// `"added"` | `"modified"` | `"deleted"`
+    /// `"added"` | `"modified"` | `"deleted"` | `"renamed"`
     pub kind: String,
     pub added_lines: usize,
     pub deleted_lines: usize,
     pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_preview: Option<String>,
 }
 
 /// Deliverable file explicitly declared by the model via `present_file`.
@@ -48,9 +50,22 @@ impl DeliverablesTracker {
         deleted_lines: usize,
         tool: impl Into<String>,
     ) {
+        self.record_change_with_diff(path, kind, added_lines, deleted_lines, tool, None);
+    }
+
+    pub fn record_change_with_diff(
+        &self,
+        path: impl Into<String>,
+        kind: impl Into<String>,
+        added_lines: usize,
+        deleted_lines: usize,
+        tool: impl Into<String>,
+        diff_preview: Option<String>,
+    ) {
         let path_str = path.into();
         let kind_str = kind.into();
         let tool_str = tool.into();
+        let clean_diff = diff_preview.filter(|d| !d.trim().is_empty());
         let mut map = self.changes.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(path_str.clone())
             .and_modify(|existing| {
@@ -62,6 +77,9 @@ impl DeliverablesTracker {
                     existing.kind = kind_str.clone();
                 }
                 existing.tool = tool_str.clone();
+                if let Some(ref d) = clean_diff {
+                    existing.diff_preview = Some(d.clone());
+                }
             })
             .or_insert(WorkspaceFileChange {
                 path: path_str,
@@ -69,6 +87,7 @@ impl DeliverablesTracker {
                 added_lines,
                 deleted_lines,
                 tool: tool_str,
+                diff_preview: clean_diff,
             });
     }
 

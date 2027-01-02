@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::SearcherBuilder;
 use grep_searcher::sinks::UTF8;
@@ -18,12 +19,15 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use uuid::Uuid;
 
+use crate::checkpoint::{
+    DEFAULT_DIFF_PREVIEW_MAX_CHARS, atomic_restore_bytes, generate_unified_diff,
+};
 use crate::deliverables::compute_line_delta;
 use crate::file_access::{
     PathCheckOptions, check_path_allowed, check_path_allowed_for_write,
     is_sensitive_workspace_path, remember_resolved_path, resolve_path_input,
 };
-use crate::observed_state::compute_file_version_from_bytes;
+use crate::observed_state::{compute_file_version_from_bytes, compute_large_file_range_version};
 use crate::protocol::{Tool, ToolContext, ToolError, ToolPermission, ToolRawResult};
 use crate::spill::{DEFAULT_SPILL_MARKER, head_tail_truncate};
 
@@ -43,6 +47,10 @@ const MAX_READ_LINES: usize = 500;
 const DEFAULT_READ_CHARS: usize = 16_000;
 const MAX_READ_CHARS: usize = 30_000;
 const MAX_FILE_READ_BYTES: u64 = 2 * 1024 * 1024;
+/// Streaming large-file reads up to 32 MiB also count exact totalLines in O(1) RAM.
+const STREAM_EXACT_COUNT_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// Hard per-line buffer cap during streaming read to guard against multi-GB single-line blobs.
+const MAX_STREAM_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SURVEY_FILES: usize = 400;
 const DEFAULT_SURVEY_FILES: usize = 120;
 const DEFAULT_SURVEY_MAX_BYTES: u64 = 256 * 1024;
@@ -630,8 +638,89 @@ impl Tool for WorkspaceSurveyTool {
 }
 
 // =========================================================================
-// 3. workspace_search (pure-Rust ignore + grep-searcher + grep-regex, zero rg binary!)
+// 3. workspace_search (pure-Rust ignore + globset + grep-searcher + grep-regex)
 // =========================================================================
+
+#[derive(Debug)]
+pub(crate) struct CompiledGlobFilter {
+    includes: Option<GlobSet>,
+    excludes: Option<GlobSet>,
+}
+
+impl CompiledGlobFilter {
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+        let mut inc_builder = GlobSetBuilder::new();
+        let mut exc_builder = GlobSetBuilder::new();
+        let mut inc_count = 0usize;
+        let mut exc_count = 0usize;
+
+        for token in raw.split([',', ';', '\n']) {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (is_exclude, body) = if let Some(rest) = trimmed.strip_prefix('!') {
+                (true, rest.trim())
+            } else {
+                (false, trimmed)
+            };
+            if body.is_empty() {
+                continue;
+            }
+            let normalized = body.trim_start_matches("./").replace('\\', "/");
+            let patterns: Vec<String> = if !normalized.contains('/') {
+                // Bare pattern like `*.rs` or `Cargo.toml` matches at root and any nested subdir
+                vec![normalized.clone(), format!("**/{normalized}")]
+            } else {
+                vec![normalized]
+            };
+            for pat in patterns {
+                let glob = Glob::new(&pat)
+                    .map_err(|e| format!("模式 `{trimmed}` 解析失败: {e}"))?;
+                if is_exclude {
+                    exc_builder.add(glob);
+                    exc_count += 1;
+                } else {
+                    inc_builder.add(glob);
+                    inc_count += 1;
+                }
+            }
+        }
+
+        let includes = if inc_count > 0 {
+            Some(
+                inc_builder
+                    .build()
+                    .map_err(|e| format!("构建包含 glob 失败: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let excludes = if exc_count > 0 {
+            Some(
+                exc_builder
+                    .build()
+                    .map_err(|e| format!("构建排除 glob 失败: {e}"))?,
+            )
+        } else {
+            None
+        };
+        Ok(Self { includes, excludes })
+    }
+
+    pub(crate) fn is_match(&self, rel: &str) -> bool {
+        let clean = rel.trim_start_matches("./").replace('\\', "/");
+        if let Some(ref exc) = self.excludes
+            && exc.is_match(&clean)
+        {
+            return false;
+        }
+        if let Some(ref inc) = self.includes {
+            return inc.is_match(&clean);
+        }
+        true
+    }
+}
 
 pub struct WorkspaceSearchTool;
 
@@ -668,7 +757,7 @@ impl Tool for WorkspaceSearchTool {
                         "mode": { "type": "string", "enum": ["content", "files"], "description": "搜索模式：content（正文，默认）或 files（文件名）" },
                         "fixed_strings": { "type": "boolean", "description": "是否按字面量匹配，默认 false" },
                         "case_sensitive": { "type": "boolean", "description": "是否区分大小写，默认 false" },
-                        "glob": { "type": "string", "description": "可选，路径过滤后缀/子串（如 *.rs 或 .yaml）" },
+                        "glob": { "type": "string", "description": "可选，标准 glob 路径过滤（支持 **/*.rs、src/*.rs、逗号分隔与 !target/** 排除模式）" },
                         "limit": { "type": "integer", "description": "最大返回条数，默认 50，最大 200" }
                     },
                     "required": []
@@ -719,6 +808,7 @@ impl Tool for WorkspaceSearchTool {
             .unwrap_or(false);
         let glob_filter = args
             .get("glob")
+            .or_else(|| args.get("file_glob"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -744,20 +834,26 @@ impl Tool for WorkspaceSearchTool {
         let root = check.real_path.clone();
         remember_resolved_path(ctx, &root);
 
+        let compiled_glob = match glob_filter.as_deref() {
+            Some(raw) => match CompiledGlobFilter::parse(raw) {
+                Ok(g) => Some(g),
+                Err(err) => {
+                    return Ok(ToolRawResult::Json(json!({
+                        "ok": false,
+                        "error": format!("glob 过滤表达式无效: {err}"),
+                        "recoverable": true
+                    })));
+                }
+            },
+            None => None,
+        };
+
         let mut out = tokio::task::spawn_blocking(move || -> Value {
             let mut matches: Vec<Value> = Vec::new();
             let mut truncated = false;
 
             let matches_glob = |rel: &str| -> bool {
-                let Some(ref g) = glob_filter else {
-                    return true;
-                };
-                let pat = g.trim_start_matches("**/").trim_start_matches('*');
-                if pat.is_empty() {
-                    true
-                } else {
-                    rel.ends_with(pat) || rel.contains(pat)
-                }
+                compiled_glob.as_ref().is_none_or(|g| g.is_match(rel))
             };
 
             if mode == "files" {
@@ -1075,9 +1171,141 @@ impl Tool for WorkspaceReadTool {
                 return json!({ "ok": false, "error": "目标不是普通文件，请用 workspace_list 查看目录。", "recoverable": true });
             }
             if meta.len() > MAX_FILE_READ_BYTES {
+                // Phase V3-2.1: Streaming line-range reader for large files (> 2 MiB) in O(1) memory.
+                let file = match fs::File::open(&real_path) {
+                    Ok(f) => f,
+                    Err(e) => return json!({ "ok": false, "error": format!("打开大文件失败: {e}") }),
+                };
+                let mut reader = BufReader::with_capacity(64 * 1024, file);
+                match reader.fill_buf() {
+                    Ok(head) => {
+                        let probe_len = head.len().min(8192);
+                        if is_binary_bytes(&head[..probe_len]) {
+                            return json!({ "ok": false, "error": "目标疑似二进制文件，拒绝按文本读取。" });
+                        }
+                    }
+                    Err(e) => return json!({ "ok": false, "error": format!("读取大文件头部失败: {e}") }),
+                }
+
+                let mut numbered = String::new();
+                let mut range_hash_bytes = Vec::new();
+                let mut line_buf = Vec::with_capacity(4096);
+                let mut current_line = 0usize;
+                let mut actual_end = start_line.saturating_sub(1);
+                let mut collected = 0usize;
+                let mut char_truncated = false;
+                let mut hit_eof = false;
+                let mut has_more_after_range = false;
+
+                loop {
+                    line_buf.clear();
+                    let n = match read_line_bounded(&mut reader, &mut line_buf, MAX_STREAM_LINE_BYTES) {
+                        Ok(n) => n,
+                        Err(e) => return json!({ "ok": false, "error": format!("流式读取文件失败: {e}") }),
+                    };
+                    if n == 0 {
+                        hit_eof = true;
+                        break;
+                    }
+                    current_line += 1;
+                    if current_line < start_line {
+                        continue;
+                    }
+                    if collected >= max_lines || char_truncated {
+                        has_more_after_range = true;
+                        break;
+                    }
+                    let trimmed_bytes = strip_line_ending_bytes(&line_buf);
+                    let line_str = String::from_utf8_lossy(trimmed_bytes);
+                    let entry = format!("{current_line:>5} | {line_str}\n");
+                    if numbered.chars().count() + entry.chars().count() > max_chars && !numbered.is_empty() {
+                        char_truncated = true;
+                        has_more_after_range = true;
+                        break;
+                    }
+                    range_hash_bytes.extend_from_slice(&line_buf);
+                    numbered.push_str(&entry);
+                    actual_end = current_line;
+                    collected += 1;
+                    if collected >= max_lines {
+                        // Peek whether any content remains past the requested range
+                        match reader.fill_buf() {
+                            Ok(buf) if !buf.is_empty() => has_more_after_range = true,
+                            Ok(_) => hit_eof = true,
+                            Err(_) => {}
+                        }
+                        break;
+                    }
+                }
+
+                // For files <= 32 MiB, finish counting total lines in O(1) RAM; for multi-GB files, omit exact total.
+                let total_lines_opt: Option<usize> = if hit_eof {
+                    Some(current_line)
+                } else if meta.len() <= STREAM_EXACT_COUNT_MAX_BYTES {
+                    let mut total = current_line;
+                    loop {
+                        line_buf.clear();
+                        match read_line_bounded(&mut reader, &mut line_buf, MAX_STREAM_LINE_BYTES) {
+                            Ok(0) => break,
+                            Ok(_) => total += 1,
+                            Err(_) => break,
+                        }
+                    }
+                    Some(total)
+                } else {
+                    None
+                };
+
+                let file_version = compute_large_file_range_version(
+                    &meta,
+                    start_line,
+                    actual_end,
+                    &range_hash_bytes,
+                );
+                observed_gate.record_present(real_path.clone(), file_version);
+
+                let has_more = has_more_after_range || char_truncated;
+                let summary = match total_lines_opt {
+                    Some(tot) => format!(
+                        "已流式读取大文件 {} 第 {}-{} 行（共 {} 行，{} 字节）",
+                        real_path.display(),
+                        start_line,
+                        actual_end,
+                        tot,
+                        meta.len()
+                    ),
+                    None => format!(
+                        "已流式读取超大文件 {} 第 {}-{} 行（{} 字节）",
+                        real_path.display(),
+                        start_line,
+                        actual_end,
+                        meta.len()
+                    ),
+                };
                 return json!({
-                    "ok": false,
-                    "error": format!("文件过大（{} 字节），超过 {} 字节安全上限", meta.len(), MAX_FILE_READ_BYTES)
+                    "ok": true,
+                    "verified": true,
+                    "partial": has_more,
+                    "streaming": true,
+                    "sizeBytes": meta.len(),
+                    "path": real_path.to_string_lossy(),
+                    "startLine": start_line,
+                    "endLine": actual_end,
+                    "totalLines": total_lines_opt,
+                    "hasMore": has_more,
+                    "nextStartLine": if has_more { Value::from(actual_end + 1) } else { Value::Null },
+                    "content": numbered,
+                    "artifacts": [{ "type": "file", "path": real_path.to_string_lossy() }],
+                    "summary": summary,
+                    "facts": {
+                        "path": real_path.to_string_lossy(),
+                        "startLine": start_line,
+                        "endLine": actual_end,
+                        "totalLines": total_lines_opt,
+                        "sizeBytes": meta.len(),
+                        "streaming": true,
+                        "hasMore": has_more
+                    }
                 });
             }
             let bytes = match fs::read(&real_path) {
@@ -1167,10 +1395,13 @@ impl Tool for WorkspaceReadTool {
         let path = v.get("path").and_then(Value::as_str).unwrap_or("");
         let start = v.get("startLine").and_then(Value::as_u64).unwrap_or(1);
         let end = v.get("endLine").and_then(Value::as_u64).unwrap_or(0);
-        let total = v.get("totalLines").and_then(Value::as_u64).unwrap_or(0);
+        let total_desc = match v.get("totalLines").and_then(Value::as_u64) {
+            Some(total) => format!("共 {total} 行"),
+            None => "流式大文件".to_string(),
+        };
         let content = v.get("content").and_then(Value::as_str).unwrap_or("");
         let mut out = format!(
-            "\n\n【工作区文件内容】\n文件: {path}\n范围: 第 {start}-{end} 行 / 共 {total} 行\n{content}"
+            "\n\n【工作区文件内容】\n文件: {path}\n范围: 第 {start}-{end} 行 / {total_desc}\n{content}"
         );
         if let Some(next) = v.get("nextStartLine").and_then(Value::as_u64) {
             out.push_str(&format!("…（仍有后续内容，可带 start_line={next} 继续读取）\n"));
@@ -1272,6 +1503,9 @@ impl Tool for WorkspacePatchTool {
         let new_owned = new_text.to_string();
         let observed_gate = std::sync::Arc::clone(&ctx.observed_state);
         let deliverables = ctx.deliverables.clone();
+        let checkpoint_store = ctx.effective_checkpoint_store();
+        let checkpoint_session = ctx.checkpoint_session_key();
+        let checkpoint_turn = ctx.effective_turn_id();
 
         let out = tokio::task::spawn_blocking(move || -> Value {
             let meta = match fs::metadata(&real_path) {
@@ -1301,7 +1535,21 @@ impl Tool for WorkspacePatchTool {
                 Ok(s) => s,
                 Err(_) => return json!({ "ok": false, "error": "目标文件不是合法 UTF-8，拒绝 patch。" }),
             };
-            let match_count = original.matches(&old_owned).count();
+
+            // Preserve CRLF automatically when LLM provides LF `old_text` against a CRLF file.
+            let (effective_old, effective_new) =
+                if original.matches(&old_owned).count() == 0 && original.contains("\r\n") && !old_owned.contains("\r\n") {
+                    let crlf_old = old_owned.replace('\n', "\r\n");
+                    if original.matches(&crlf_old).count() > 0 {
+                        (crlf_old, new_owned.replace("\r\n", "\n").replace('\n', "\r\n"))
+                    } else {
+                        (old_owned, new_owned)
+                    }
+                } else {
+                    (old_owned, new_owned)
+                };
+
+            let match_count = original.matches(&effective_old).count();
             if match_count == 0 {
                 return json!({
                     "ok": false,
@@ -1326,9 +1574,9 @@ impl Tool for WorkspacePatchTool {
                 });
             }
             let updated = if replace_all {
-                original.replace(&old_owned, &new_owned)
+                original.replace(&effective_old, &effective_new)
             } else {
-                original.replacen(&old_owned, &new_owned, 1)
+                original.replacen(&effective_old, &effective_new, 1)
             };
             if updated == original {
                 return json!({
@@ -1339,6 +1587,19 @@ impl Tool for WorkspacePatchTool {
                     "matches": match_count,
                     "summary": "替换前后内容一致，无需写入",
                     "facts": { "path": real_path.to_string_lossy(), "changed": false }
+                });
+            }
+
+            if let Err(ckpt_err) = checkpoint_store.record_before_mutation(
+                &checkpoint_session,
+                &checkpoint_turn,
+                &real_path,
+                "workspace_patch",
+            ) {
+                return json!({
+                    "ok": false,
+                    "verified": false,
+                    "error": format!("创建回滚检查点失败，已中止写入: {ckpt_err}")
                 });
             }
 
@@ -1353,12 +1614,16 @@ impl Tool for WorkspacePatchTool {
             // Refresh ObservedStateGate so consecutive patches in the same session succeed
             let _ = observed_gate.record_from_disk(&real_path);
             let (added_lines, deleted_lines) = compute_line_delta(&original, &updated);
-            deliverables.record_change(
-                real_path.to_string_lossy().to_string(),
+            let path_label = real_path.to_string_lossy().to_string();
+            let diff_preview =
+                generate_unified_diff(&path_label, &original, &updated, DEFAULT_DIFF_PREVIEW_MAX_CHARS);
+            deliverables.record_change_with_diff(
+                path_label,
                 "modified",
                 added_lines,
                 deleted_lines,
                 "workspace_patch",
+                Some(diff_preview),
             );
 
             let replaced = if replace_all { match_count } else { 1 };
@@ -1496,6 +1761,9 @@ impl Tool for WorkspaceWriteTool {
         let content_owned = content.to_string();
         let observed_gate = std::sync::Arc::clone(&ctx.observed_state);
         let deliverables = ctx.deliverables.clone();
+        let checkpoint_store = ctx.effective_checkpoint_store();
+        let checkpoint_session = ctx.checkpoint_session_key();
+        let checkpoint_turn = ctx.effective_turn_id();
         remember_resolved_path(ctx, &real_path);
 
         let out = tokio::task::spawn_blocking(move || -> Value {
@@ -1511,6 +1779,18 @@ impl Tool for WorkspaceWriteTool {
             } else {
                 0o644
             };
+            if let Err(ckpt_err) = checkpoint_store.record_before_mutation(
+                &checkpoint_session,
+                &checkpoint_turn,
+                &real_path,
+                "workspace_write",
+            ) {
+                return json!({
+                    "ok": false,
+                    "verified": false,
+                    "error": format!("创建回滚检查点失败，已中止写入: {ckpt_err}")
+                });
+            }
             if let Err(err) = atomic_write_and_readback(&real_path, content_owned.as_bytes(), mode) {
                 return json!({
                     "ok": false,
@@ -1520,12 +1800,20 @@ impl Tool for WorkspaceWriteTool {
             }
             let _ = observed_gate.record_from_disk(&real_path);
             let (added_lines, deleted_lines) = compute_line_delta(&prev_text, &content_owned);
-            deliverables.record_change(
-                real_path.to_string_lossy().to_string(),
+            let path_label = real_path.to_string_lossy().to_string();
+            let diff_preview = generate_unified_diff(
+                &path_label,
+                &prev_text,
+                &content_owned,
+                DEFAULT_DIFF_PREVIEW_MAX_CHARS,
+            );
+            deliverables.record_change_with_diff(
+                path_label,
                 if existed { "modified" } else { "added" },
                 added_lines,
                 deleted_lines,
                 "workspace_write",
+                Some(diff_preview),
             );
             let action_label = if existed { "覆写" } else { "创建" };
             json!({
@@ -1568,27 +1856,354 @@ impl Tool for WorkspaceWriteTool {
     }
 }
 
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = (nl_pos + 1).min(max_bytes.saturating_sub(total));
+            out.extend_from_slice(&available[..take]);
+            let consume = nl_pos + 1;
+            reader.consume(consume);
+            total += take;
+            return Ok(total);
+        }
+        let avail_len = available.len();
+        let remaining_cap = max_bytes.saturating_sub(total);
+        let take = avail_len.min(remaining_cap);
+        if take > 0 {
+            out.extend_from_slice(&available[..take]);
+            total += take;
+        }
+        reader.consume(avail_len);
+        if remaining_cap == 0 {
+            // Drain until next newline so line numbers stay accurate without growing memory
+            loop {
+                let tail = reader.fill_buf()?;
+                if tail.is_empty() {
+                    return Ok(total);
+                }
+                if let Some(nl_pos) = tail.iter().position(|&b| b == b'\n') {
+                    reader.consume(nl_pos + 1);
+                    return Ok(total);
+                }
+                let tlen = tail.len();
+                reader.consume(tlen);
+            }
+        }
+    }
+}
+
+fn strip_line_ending_bytes(raw: &[u8]) -> &[u8] {
+    let s = raw.strip_suffix(b"\n").unwrap_or(raw);
+    s.strip_suffix(b"\r").unwrap_or(s)
+}
+
 // =========================================================================
-// 7. apply_patch (multi-file all-or-nothing preflight + atomic commit)
+// 7. apply_patch v2 (Codex + Move to + Standard Unified Diff + 3-tier fuzzy match
+//    + CRLF preservation + dry_run + Turn Checkpoint + atomic reverse rollback)
 // =========================================================================
 
 pub struct ApplyPatchTool;
 
-#[derive(Debug)]
-enum PatchOp {
-    Add { path: String, content: String },
-    Delete { path: String },
-    Update { path: String, hunks: Vec<UpdateHunk> },
+#[derive(Debug, Clone)]
+pub(crate) enum PatchOp {
+    Add {
+        path: String,
+        content: String,
+    },
+    Delete {
+        path: String,
+    },
+    Update {
+        path: String,
+        move_to: Option<String>,
+        hunks: Vec<UpdateHunk>,
+    },
 }
 
-#[derive(Debug)]
-struct UpdateHunk {
+#[derive(Debug, Clone)]
+pub(crate) struct UpdateHunk {
     old_lines: Vec<String>,
     new_lines: Vec<String>,
+    /// Optional 1-based starting line number from `@@ -L,S +L,S @@` header.
+    old_start_hint: Option<usize>,
+    /// Explicit `\ No newline at end of file` override on the replacement side.
+    new_no_trailing_newline: Option<bool>,
 }
 
-fn parse_apply_patch(patch_text: &str) -> Result<Vec<PatchOp>, String> {
+#[derive(Debug, Clone)]
+pub(crate) enum PlannedCommit {
+    Write {
+        real_path: PathBuf,
+        bytes: Vec<u8>,
+        mode: u32,
+        kind: &'static str,
+        prev_text: String,
+        match_strategies: Vec<&'static str>,
+    },
+    Move {
+        from_path: PathBuf,
+        to_path: PathBuf,
+        bytes: Vec<u8>,
+        mode: u32,
+        prev_text: String,
+        match_strategies: Vec<&'static str>,
+    },
+    Delete {
+        real_path: PathBuf,
+        prev_text: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct FileBackupSnapshot {
+    path: PathBuf,
+    existed: bool,
+    bytes: Vec<u8>,
+    mode: u32,
+}
+
+fn parse_unified_hunk_old_start(header: &str) -> Option<usize> {
+    // Matches `@@ -12,7 +12,9 @@` or `@@ -42 +42 @@`
+    let rest = header.strip_prefix("@@")?.trim_start();
+    let minus_part = rest.strip_prefix('-')?;
+    let digits: String = minus_part
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<usize>().ok().filter(|&n| n >= 1)
+}
+
+fn strip_unified_diff_path(raw: &str, prefix_char: char) -> String {
+    let trimmed = raw.trim();
+    // Strip optional trailing timestamp after tab (`--- a/foo.rs\t2027-01-01 ...`)
+    let no_ts = trimmed.split('\t').next().unwrap_or(trimmed).trim();
+    // Strip optional surrounding quotes
+    let unquoted = no_ts
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(no_ts);
+    let prefix = format!("{prefix_char}/");
+    unquoted
+        .strip_prefix(&prefix)
+        .unwrap_or(unquoted)
+        .to_string()
+}
+
+fn is_standard_unified_diff(lines: &[&str]) -> bool {
+    let mut saw_minus = false;
+    for &line in lines {
+        let trimmed = line.trim();
+        if trimmed == "*** Begin Patch"
+            || line.starts_with("*** Add File: ")
+            || line.starts_with("*** Update File: ")
+            || line.starts_with("*** Delete File: ")
+        {
+            return false;
+        }
+        if line.starts_with("diff --git ") {
+            return true;
+        }
+        if line.starts_with("--- ") {
+            saw_minus = true;
+        } else if saw_minus && line.starts_with("+++ ") {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_unified_diff_patch(lines: &[&str]) -> Result<Vec<PatchOp>, String> {
+    let mut i = 0usize;
+    let mut ops: Vec<PatchOp> = Vec::new();
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || line.starts_with("index ")
+            || line.starts_with("old mode ")
+            || line.starts_with("new mode ")
+            || line.starts_with("new file mode ")
+            || line.starts_with("deleted file mode ")
+            || line.starts_with("similarity index ")
+            || line.starts_with("dissimilarity index ")
+        {
+            i += 1;
+            continue;
+        }
+
+        // Handle pure `diff --git` + `rename from` / `rename to` (with or without hunks)
+        if line.starts_with("diff --git ") {
+            i += 1;
+            let mut rename_from: Option<String> = None;
+            let mut rename_to: Option<String> = None;
+            while i < lines.len()
+                && !lines[i].starts_with("--- ")
+                && !lines[i].starts_with("diff --git ")
+            {
+                if let Some(rf) = lines[i].strip_prefix("rename from ") {
+                    rename_from = Some(rf.trim().to_string());
+                } else if let Some(rt) = lines[i].strip_prefix("rename to ") {
+                    rename_to = Some(rt.trim().to_string());
+                }
+                i += 1;
+            }
+            if (i >= lines.len() || lines[i].starts_with("diff --git "))
+                && let (Some(from), Some(to)) = (rename_from, rename_to)
+            {
+                ops.push(PatchOp::Update {
+                    path: from,
+                    move_to: Some(to),
+                    hunks: Vec::new(),
+                });
+            }
+            continue;
+        }
+
+        if let Some(old_raw) = line.strip_prefix("--- ") {
+            let old_path = strip_unified_diff_path(old_raw, 'a');
+            i += 1;
+            if i >= lines.len() {
+                return Err(format!("Unified Diff 第 {} 行缺少 `+++ ` 文件头。", i));
+            }
+            let Some(new_raw) = lines[i].strip_prefix("+++ ") else {
+                return Err(format!(
+                    "Unified Diff 第 {} 行期望 `+++ ` 文件头，实际: `{}`。",
+                    i + 1,
+                    lines[i]
+                ));
+            };
+            let new_path = strip_unified_diff_path(new_raw, 'b');
+            i += 1;
+
+            let mut hunks: Vec<UpdateHunk> = Vec::new();
+            let mut cur_old: Vec<String> = Vec::new();
+            let mut cur_new: Vec<String> = Vec::new();
+            let mut cur_hint: Option<usize> = None;
+            let mut cur_no_nl: Option<bool> = None;
+            let mut last_line_kind: char = ' ';
+            let mut in_hunk = false;
+
+            while i < lines.len() {
+                let l = lines[i];
+                if l.starts_with("diff --git ")
+                    || (l.starts_with("--- ")
+                        && i + 1 < lines.len()
+                        && lines[i + 1].starts_with("+++ "))
+                {
+                    break;
+                }
+                if l.starts_with("@@") {
+                    if in_hunk && (!cur_old.is_empty() || !cur_new.is_empty()) {
+                        hunks.push(UpdateHunk {
+                            old_lines: std::mem::take(&mut cur_old),
+                            new_lines: std::mem::take(&mut cur_new),
+                            old_start_hint: cur_hint.take(),
+                            new_no_trailing_newline: cur_no_nl.take(),
+                        });
+                    }
+                    in_hunk = true;
+                    cur_hint = parse_unified_hunk_old_start(l);
+                    cur_no_nl = None;
+                    last_line_kind = ' ';
+                } else if l.starts_with("\\ No newline at end of file") {
+                    if last_line_kind == '+' || last_line_kind == ' ' {
+                        cur_no_nl = Some(true);
+                    }
+                } else if let Some(ctx_line) = l.strip_prefix(' ') {
+                    in_hunk = true;
+                    cur_old.push(ctx_line.to_string());
+                    cur_new.push(ctx_line.to_string());
+                    last_line_kind = ' ';
+                } else if l.is_empty() && in_hunk {
+                    // Tolerate empty blank context lines where trailing space was stripped
+                    cur_old.push(String::new());
+                    cur_new.push(String::new());
+                    last_line_kind = ' ';
+                } else if let Some(rem) = l.strip_prefix('-') {
+                    in_hunk = true;
+                    cur_old.push(rem.to_string());
+                    last_line_kind = '-';
+                } else if let Some(add) = l.strip_prefix('+') {
+                    in_hunk = true;
+                    cur_new.push(add.to_string());
+                    last_line_kind = '+';
+                } else {
+                    return Err(format!(
+                        "Unified Diff 第 {} 行格式无效: `{l}`。",
+                        i + 1
+                    ));
+                }
+                i += 1;
+            }
+            if in_hunk && (!cur_old.is_empty() || !cur_new.is_empty()) {
+                hunks.push(UpdateHunk {
+                    old_lines: cur_old,
+                    new_lines: cur_new,
+                    old_start_hint: cur_hint,
+                    new_no_trailing_newline: cur_no_nl,
+                });
+            }
+
+            if old_path == "/dev/null" {
+                let mut added_lines: Vec<String> = Vec::new();
+                let mut no_nl = false;
+                for h in &hunks {
+                    added_lines.extend(h.new_lines.clone());
+                    if h.new_no_trailing_newline == Some(true) {
+                        no_nl = true;
+                    }
+                }
+                let mut content = added_lines.join("\n");
+                if !added_lines.is_empty() && !no_nl {
+                    content.push('\n');
+                }
+                ops.push(PatchOp::Add {
+                    path: new_path,
+                    content,
+                });
+            } else if new_path == "/dev/null" {
+                ops.push(PatchOp::Delete { path: old_path });
+            } else {
+                let move_to = (new_path != old_path).then_some(new_path);
+                if hunks.is_empty() && move_to.is_none() {
+                    return Err(format!("Unified Diff `{old_path}` 未包含任何有效变更块。"));
+                }
+                ops.push(PatchOp::Update {
+                    path: old_path,
+                    move_to,
+                    hunks,
+                });
+            }
+        } else {
+            return Err(format!(
+                "Unified Diff 第 {} 行出现无法识别的指令: `{line}`。",
+                i + 1
+            ));
+        }
+    }
+
+    if ops.is_empty() {
+        return Err("Unified Diff 中未解析到任何文件操作。".into());
+    }
+    Ok(ops)
+}
+
+pub(crate) fn parse_apply_patch(patch_text: &str) -> Result<Vec<PatchOp>, String> {
     let lines: Vec<&str> = patch_text.lines().collect();
+    if is_standard_unified_diff(&lines) {
+        return parse_unified_diff_patch(&lines);
+    }
+
     let mut i = 0usize;
     let mut ops: Vec<PatchOp> = Vec::new();
 
@@ -1614,8 +2229,11 @@ fn parse_apply_patch(patch_text: &str) -> Result<Vec<PatchOp>, String> {
             let path = rest.trim().to_string();
             i += 1;
             let mut content_lines: Vec<String> = Vec::new();
+            let mut no_nl = false;
             while i < lines.len() && !lines[i].starts_with("*** ") {
-                if let Some(added) = lines[i].strip_prefix('+') {
+                if lines[i].starts_with("\\ No newline at end of file") {
+                    no_nl = true;
+                } else if let Some(added) = lines[i].strip_prefix('+') {
                     content_lines.push(added.to_string());
                 } else {
                     return Err(format!("Add File `{path}` 第 {} 行必须以 `+` 开头。", i + 1));
@@ -1623,7 +2241,7 @@ fn parse_apply_patch(patch_text: &str) -> Result<Vec<PatchOp>, String> {
                 i += 1;
             }
             let mut content = content_lines.join("\n");
-            if !content_lines.is_empty() {
+            if !content_lines.is_empty() && !no_nl {
                 content.push('\n');
             }
             ops.push(PatchOp::Add { path, content });
@@ -1634,9 +2252,24 @@ fn parse_apply_patch(patch_text: &str) -> Result<Vec<PatchOp>, String> {
         } else if let Some(rest) = line.strip_prefix("*** Update File: ") {
             let path = rest.trim().to_string();
             i += 1;
+            let mut move_to: Option<String> = None;
+            if i < lines.len()
+                && let Some(dest) = lines[i].strip_prefix("*** Move to: ")
+            {
+                let dest_clean = dest.trim().to_string();
+                if dest_clean.is_empty() {
+                    return Err(format!("Update File `{path}` 的 `*** Move to:` 目标路径不能为空。"));
+                }
+                move_to = Some(dest_clean);
+                i += 1;
+            }
+
             let mut hunks: Vec<UpdateHunk> = Vec::new();
             let mut cur_old: Vec<String> = Vec::new();
             let mut cur_new: Vec<String> = Vec::new();
+            let mut cur_hint: Option<usize> = None;
+            let mut cur_no_nl: Option<bool> = None;
+            let mut last_line_kind: char = ' ';
             let mut in_hunk = false;
 
             while i < lines.len() && !lines[i].starts_with("*** ") {
@@ -1646,19 +2279,35 @@ fn parse_apply_patch(patch_text: &str) -> Result<Vec<PatchOp>, String> {
                         hunks.push(UpdateHunk {
                             old_lines: std::mem::take(&mut cur_old),
                             new_lines: std::mem::take(&mut cur_new),
+                            old_start_hint: cur_hint.take(),
+                            new_no_trailing_newline: cur_no_nl.take(),
                         });
                     }
                     in_hunk = true;
+                    cur_hint = parse_unified_hunk_old_start(l);
+                    cur_no_nl = None;
+                    last_line_kind = ' ';
+                } else if l.starts_with("\\ No newline at end of file") {
+                    if last_line_kind == '+' || last_line_kind == ' ' {
+                        cur_no_nl = Some(true);
+                    }
                 } else if let Some(ctx_line) = l.strip_prefix(' ') {
                     in_hunk = true;
                     cur_old.push(ctx_line.to_string());
                     cur_new.push(ctx_line.to_string());
+                    last_line_kind = ' ';
+                } else if l.is_empty() && in_hunk {
+                    cur_old.push(String::new());
+                    cur_new.push(String::new());
+                    last_line_kind = ' ';
                 } else if let Some(rem) = l.strip_prefix('-') {
                     in_hunk = true;
                     cur_old.push(rem.to_string());
+                    last_line_kind = '-';
                 } else if let Some(add) = l.strip_prefix('+') {
                     in_hunk = true;
                     cur_new.push(add.to_string());
+                    last_line_kind = '+';
                 } else {
                     return Err(format!(
                         "Update File `{path}` 第 {} 行格式无效（需以 `@@`/` `/`+`/`-` 开头）。",
@@ -1671,63 +2320,417 @@ fn parse_apply_patch(patch_text: &str) -> Result<Vec<PatchOp>, String> {
                 hunks.push(UpdateHunk {
                     old_lines: cur_old,
                     new_lines: cur_new,
+                    old_start_hint: cur_hint,
+                    new_no_trailing_newline: cur_no_nl,
                 });
             }
-            if hunks.is_empty() {
+            if hunks.is_empty() && move_to.is_none() {
                 return Err(format!("Update File `{path}` 未包含任何有效变更块。"));
             }
-            ops.push(PatchOp::Update { path, hunks });
+            ops.push(PatchOp::Update {
+                path,
+                move_to,
+                hunks,
+            });
         } else {
             return Err(format!("第 {} 行出现无法识别的补丁指令：`{line}`。", i + 1));
         }
     }
 
     if ops.is_empty() {
-        return Err("补丁中未解析到任何文件操作（Add File / Update File / Delete File）。".into());
+        return Err("补丁中未解析到任何文件操作（Add File / Update File / Delete File / Unified Diff）。".into());
     }
     Ok(ops)
 }
 
-fn apply_hunks_to_text(path: &str, original: &str, hunks: &[UpdateHunk]) -> Result<String, String> {
-    let had_trailing_nl = original.ends_with('\n');
-    let mut lines: Vec<String> = original.lines().map(ToString::to_string).collect();
+fn split_lines_preserving_eol(text: &str) -> (Vec<String>, &'static str, bool) {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_nl = text.ends_with('\n');
+    let mut lines = Vec::new();
+    if !text.is_empty() {
+        let trimmed = if let Some(s) = text.strip_suffix("\r\n") {
+            s
+        } else if let Some(s) = text.strip_suffix('\n') {
+            s
+        } else {
+            text
+        };
+        for raw in trimmed.split('\n') {
+            lines.push(raw.strip_suffix('\r').unwrap_or(raw).to_string());
+        }
+    }
+    (lines, eol, had_trailing_nl)
+}
+
+fn pick_unique_or_hint_disambiguated(
+    candidates: &[usize],
+    hint_1based: Option<usize>,
+    max_hint_distance: usize,
+) -> Option<usize> {
+    if candidates.len() == 1 {
+        return Some(candidates[0]);
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let hint_0 = hint_1based?.saturating_sub(1);
+    let mut scored: Vec<(usize, usize)> = candidates
+        .iter()
+        .map(|&pos| (pos.abs_diff(hint_0), pos))
+        .filter(|&(dist, _)| dist <= max_hint_distance)
+        .collect();
+    scored.sort_by_key(|&(dist, _)| dist);
+    if scored.is_empty() {
+        return None;
+    }
+    if scored.len() == 1 || scored[0].0 < scored[1].0 {
+        Some(scored[0].1)
+    } else {
+        None
+    }
+}
+
+fn leading_whitespace(s: &str) -> &str {
+    let byte_len = s
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    &s[..byte_len]
+}
+
+fn collapse_ws_tokens(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Apply hunks with 3-tier fuzzy anchoring while preserving original EOL (`\r\n` vs `\n`)
+/// and trailing newline semantics.
+///
+/// Tiers:
+/// 1. `exact` — exact line-for-line match (with optional `@@ -L,S` hint tie-break)
+/// 2. `whitespace_normalized` — `trim_end()` match, then `trim()` match (preserving target indent)
+/// 3. `hint_anchored` — bounded window around `@@ -L,S` hint with collapsed-whitespace token match
+pub(crate) fn apply_hunks_to_text_v2(
+    path: &str,
+    original: &str,
+    hunks: &[UpdateHunk],
+) -> Result<(String, Vec<&'static str>), String> {
+    let (mut lines, eol, mut trailing_nl) = split_lines_preserving_eol(original);
+    let mut strategies = Vec::with_capacity(hunks.len());
+    let mut line_offset: isize = 0;
 
     for (h_idx, hunk) in hunks.iter().enumerate() {
+        if let Some(no_nl) = hunk.new_no_trailing_newline {
+            trailing_nl = !no_nl;
+        }
         if hunk.old_lines.is_empty() {
             lines.extend(hunk.new_lines.clone());
+            strategies.push("append");
+            line_offset += hunk.new_lines.len() as isize;
             continue;
         }
+
         let needle_len = hunk.old_lines.len();
-        let mut matches = Vec::new();
-        if lines.len() >= needle_len {
-            for start in 0..=(lines.len() - needle_len) {
-                if lines[start..start + needle_len] == hunk.old_lines[..] {
-                    matches.push(start);
-                }
+        let adjusted_hint = hunk.old_start_hint.map(|h| {
+            let shifted = (h as isize + line_offset).max(1);
+            shifted as usize
+        });
+
+        // Tier 1: Exact match
+        let exact_matches: Vec<usize> = if lines.len() >= needle_len {
+            (0..=(lines.len() - needle_len))
+                .filter(|&start| lines[start..start + needle_len] == hunk.old_lines[..])
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(pos) = pick_unique_or_hint_disambiguated(&exact_matches, adjusted_hint, 50) {
+            lines.splice(pos..pos + needle_len, hunk.new_lines.clone());
+            strategies.push("exact");
+            line_offset += hunk.new_lines.len() as isize - needle_len as isize;
+            continue;
+        }
+        if exact_matches.len() > 1 {
+            return Err(format!(
+                "`{path}` 第 {} 个变更块匹配到 {} 处不唯一，请补充更多上下文行或提供 `@@ -行号` 锚点。",
+                h_idx + 1,
+                exact_matches.len()
+            ));
+        }
+
+        // Tier 2a: Trailing-whitespace normalized (`trim_end`)
+        let rtrim_matches: Vec<usize> = if lines.len() >= needle_len {
+            (0..=(lines.len() - needle_len))
+                .filter(|&start| {
+                    lines[start..start + needle_len]
+                        .iter()
+                        .zip(&hunk.old_lines)
+                        .all(|(a, b)| a.trim_end() == b.trim_end())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(pos) = pick_unique_or_hint_disambiguated(&rtrim_matches, adjusted_hint, 60) {
+            lines.splice(pos..pos + needle_len, hunk.new_lines.clone());
+            strategies.push("whitespace_normalized");
+            line_offset += hunk.new_lines.len() as isize - needle_len as isize;
+            continue;
+        }
+
+        // Tier 2b: Indentation + trailing-whitespace normalized (`trim`)
+        let trim_matches: Vec<usize> = if lines.len() >= needle_len {
+            (0..=(lines.len() - needle_len))
+                .filter(|&start| {
+                    lines[start..start + needle_len]
+                        .iter()
+                        .zip(&hunk.old_lines)
+                        .all(|(a, b)| a.trim() == b.trim())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(pos) = pick_unique_or_hint_disambiguated(&trim_matches, adjusted_hint, 60) {
+            // Preserve uniform indentation shift between file lines and hunk lines when non-empty
+            let adjusted_new = reindent_replacement_lines(
+                &lines[pos..pos + needle_len],
+                &hunk.old_lines,
+                &hunk.new_lines,
+            );
+            lines.splice(pos..pos + needle_len, adjusted_new);
+            strategies.push("whitespace_normalized");
+            line_offset += hunk.new_lines.len() as isize - needle_len as isize;
+            continue;
+        }
+
+        // Tier 3: Line-number-guided collapsed-whitespace context anchor (requires hint + >=2 lines)
+        if let Some(hint_1) = adjusted_hint
+            && needle_len >= 2
+            && lines.len() >= needle_len
+        {
+            let hint_0 = hint_1.saturating_sub(1);
+            let win_start = hint_0.saturating_sub(80);
+            let win_end = (hint_0 + 80).min(lines.len() - needle_len);
+            let needle_tokens: Vec<String> = hunk
+                .old_lines
+                .iter()
+                .map(|l| collapse_ws_tokens(l))
+                .collect();
+            let anchored: Vec<usize> = (win_start..=win_end)
+                .filter(|&start| {
+                    lines[start..start + needle_len]
+                        .iter()
+                        .zip(&needle_tokens)
+                        .all(|(a, b)| collapse_ws_tokens(a) == *b)
+                })
+                .collect();
+            if let Some(pos) = pick_unique_or_hint_disambiguated(&anchored, Some(hint_1), 80) {
+                let adjusted_new = reindent_replacement_lines(
+                    &lines[pos..pos + needle_len],
+                    &hunk.old_lines,
+                    &hunk.new_lines,
+                );
+                lines.splice(pos..pos + needle_len, adjusted_new);
+                strategies.push("hint_anchored");
+                line_offset += hunk.new_lines.len() as isize - needle_len as isize;
+                continue;
             }
         }
-        if matches.is_empty() {
-            return Err(format!(
-                "`{path}` 第 {} 个变更块未匹配到原始内容，请先 workspace_read 核对上下文。",
-                h_idx + 1
-            ));
-        }
-        if matches.len() > 1 {
-            return Err(format!(
-                "`{path}` 第 {} 个变更块匹配到 {} 处不唯一，请补充更多上下文行。",
-                h_idx + 1,
-                matches.len()
-            ));
-        }
-        let pos = matches[0];
-        lines.splice(pos..pos + needle_len, hunk.new_lines.clone());
+
+        return Err(format!(
+            "`{path}` 第 {} 个变更块在精确/空白标准化/行号上下文三级匹配下均未唯一命中，请先 workspace_read 核对上下文。",
+            h_idx + 1
+        ));
     }
 
-    let mut out = lines.join("\n");
-    if had_trailing_nl || !out.is_empty() {
-        out.push('\n');
+    let mut out = lines.join(eol);
+    if trailing_nl && !lines.is_empty() {
+        out.push_str(eol);
     }
-    Ok(out)
+    Ok((out, strategies))
+}
+
+fn reindent_replacement_lines(
+    target_old: &[String],
+    hunk_old: &[String],
+    hunk_new: &[String],
+) -> Vec<String> {
+    // Compute first non-empty line indentation difference
+    let pair = target_old
+        .iter()
+        .zip(hunk_old.iter())
+        .find(|(t, h)| !t.trim().is_empty() && !h.trim().is_empty());
+    let Some((t_line, h_line)) = pair else {
+        return hunk_new.to_vec();
+    };
+    let t_ws = leading_whitespace(t_line);
+    let h_ws = leading_whitespace(h_line);
+    if t_ws == h_ws {
+        return hunk_new.to_vec();
+    }
+    if let Some(extra) = t_ws.strip_prefix(h_ws) {
+        hunk_new
+            .iter()
+            .map(|l| {
+                if l.trim().is_empty() {
+                    l.clone()
+                } else {
+                    format!("{extra}{l}")
+                }
+            })
+            .collect()
+    } else if let Some(excess) = h_ws.strip_prefix(t_ws) {
+        hunk_new
+            .iter()
+            .map(|l| l.strip_prefix(excess).unwrap_or(l).to_string())
+            .collect()
+    } else {
+        hunk_new.to_vec()
+    }
+}
+
+fn capture_backup_snapshot(path: &Path) -> Result<FileBackupSnapshot, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(format!("目标不是普通文件，无法备份: {}", path.display()));
+            }
+            let bytes = fs::read(path)
+                .map_err(|e| format!("备份 {} 失败: {e}", path.display()))?;
+            Ok(FileBackupSnapshot {
+                path: path.to_path_buf(),
+                existed: true,
+                bytes,
+                mode: meta.permissions().mode(),
+            })
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(FileBackupSnapshot {
+            path: path.to_path_buf(),
+            existed: false,
+            bytes: Vec::new(),
+            mode: 0o644,
+        }),
+        Err(e) => Err(format!("读取 {} 状态失败: {e}", path.display())),
+    }
+}
+
+fn rollback_snapshots_reverse(snapshots: &[FileBackupSnapshot]) -> Vec<String> {
+    let mut rollback_errors = Vec::new();
+    for snap in snapshots.iter().rev() {
+        if snap.existed {
+            if let Some(parent) = snap.path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Err(err) = atomic_restore_bytes(&snap.path, &snap.bytes, snap.mode) {
+                rollback_errors.push(format!("{}: {err}", snap.path.display()));
+            }
+        } else if fs::symlink_metadata(&snap.path).is_ok()
+            && let Err(err) = fs::remove_file(&snap.path)
+        {
+            rollback_errors.push(format!("{}: {err}", snap.path.display()));
+        }
+    }
+    rollback_errors
+}
+
+/// Commit a validated sequence of `PlannedCommit` operations with true All-or-Nothing rollback:
+/// if any step fails mid-commit, all previously applied writes/deletes/moves are rolled back
+/// in reverse order using the pre-commit snapshots.
+pub(crate) fn commit_planned_patches_with_rollback<W, D>(
+    commits: &[PlannedCommit],
+    mut writer: W,
+    mut deleter: D,
+) -> Result<(), String>
+where
+    W: FnMut(&Path, &[u8], u32) -> Result<(), String>,
+    D: FnMut(&Path) -> Result<(), String>,
+{
+    let mut applied_backups: Vec<FileBackupSnapshot> = Vec::new();
+
+    for commit in commits {
+        match commit {
+            PlannedCommit::Write {
+                real_path,
+                bytes,
+                mode,
+                ..
+            } => {
+                let snap = match capture_backup_snapshot(real_path) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let rb_errs = rollback_snapshots_reverse(&applied_backups);
+                        return Err(format_rollback_err(&err, &rb_errs));
+                    }
+                };
+                if let Err(err) = writer(real_path, bytes, *mode) {
+                    applied_backups.push(snap);
+                    let rb_errs = rollback_snapshots_reverse(&applied_backups);
+                    return Err(format_rollback_err(&err, &rb_errs));
+                }
+                applied_backups.push(snap);
+            }
+            PlannedCommit::Move {
+                from_path,
+                to_path,
+                bytes,
+                mode,
+                ..
+            } => {
+                let to_snap = match capture_backup_snapshot(to_path) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let rb_errs = rollback_snapshots_reverse(&applied_backups);
+                        return Err(format_rollback_err(&err, &rb_errs));
+                    }
+                };
+                let from_snap = match capture_backup_snapshot(from_path) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let rb_errs = rollback_snapshots_reverse(&applied_backups);
+                        return Err(format_rollback_err(&err, &rb_errs));
+                    }
+                };
+                if let Err(err) = writer(to_path, bytes, *mode) {
+                    applied_backups.push(to_snap);
+                    let rb_errs = rollback_snapshots_reverse(&applied_backups);
+                    return Err(format_rollback_err(&err, &rb_errs));
+                }
+                applied_backups.push(to_snap);
+                if let Err(err) = deleter(from_path) {
+                    applied_backups.push(from_snap);
+                    let rb_errs = rollback_snapshots_reverse(&applied_backups);
+                    return Err(format_rollback_err(&err, &rb_errs));
+                }
+                applied_backups.push(from_snap);
+            }
+            PlannedCommit::Delete { real_path, .. } => {
+                let snap = match capture_backup_snapshot(real_path) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let rb_errs = rollback_snapshots_reverse(&applied_backups);
+                        return Err(format_rollback_err(&err, &rb_errs));
+                    }
+                };
+                if let Err(err) = deleter(real_path) {
+                    let rb_errs = rollback_snapshots_reverse(&applied_backups);
+                    return Err(format_rollback_err(&err, &rb_errs));
+                }
+                applied_backups.push(snap);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn format_rollback_err(primary: &str, rb_errs: &[String]) -> String {
+    if rb_errs.is_empty() {
+        format!("批量落盘中断（{primary}），已自动逆序回滚全部已变更文件。")
+    } else {
+        format!(
+            "批量落盘中断（{primary}），尝试逆序回滚时出现异常: {}",
+            rb_errs.join("; ")
+        )
+    }
 }
 
 #[async_trait]
@@ -1741,7 +2744,7 @@ impl Tool for ApplyPatchTool {
     }
 
     fn description(&self) -> &str {
-        "以统一补丁格式在单次调用内原子修改多个工作区文件（支持 Add File / Update File / Delete File），全量预检（路径/软链/CAS/唯一匹配）通过后再提交，失败零落盘。"
+        "以多格式事务性补丁在单次调用内原子修改/重命名/删除多个工作区文件（同时支持 Codex `*** Begin Patch` + `*** Move to:` 与标准 Unified Diff `--- a/ +++ b/`），内置精确/空白标准化/行号锚定三级匹配、CRLF 保留、dry_run Diff 预览与失败自动逆序回滚。"
     }
 
     fn function_schema(&self) -> Value {
@@ -1749,11 +2752,12 @@ impl Tool for ApplyPatchTool {
             "type": "function",
             "function": {
                 "name": "apply_patch",
-                "description": "使用 *** Begin Patch / *** Add File: / *** Update File: / *** Delete File: / *** End Patch 格式执行多文件原子补丁。所有文件通过预检（工作区边界、软链、ObservedStateGate CAS、唯一匹配）后统一落盘；任一文件预检失败则零落盘。",
+                "description": "使用 Codex 格式（*** Begin Patch / *** Add File: / *** Update File: / *** Move to: / *** Delete File: / *** End Patch）或标准 Unified Diff（--- a/ +++ b/ @@ -l,s +l,s @@）执行多文件事务性补丁。支持三级容错匹配、dry_run 预览、Turn Checkpoint 检查点与落盘失败全量自动逆序回滚。",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "patch": { "type": "string", "description": "统一补丁文本" }
+                        "patch": { "type": "string", "description": "Codex 补丁或标准 Unified Diff 文本" },
+                        "dry_run": { "type": "boolean", "description": "仅执行全量预检并返回 Unified Diff 预览，不写入磁盘（默认 false）" }
                     },
                     "required": ["patch"]
                 }
@@ -1764,6 +2768,10 @@ impl Tool for ApplyPatchTool {
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolRawResult, ToolError> {
         ctx.check_cancelled()?;
         let patch_text = args.get("patch").and_then(Value::as_str).unwrap_or("");
+        let dry_run = args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         if patch_text.trim().is_empty() {
             return Ok(ToolRawResult::Json(json!({
                 "ok": false,
@@ -1781,18 +2789,6 @@ impl Tool for ApplyPatchTool {
                 })));
             }
         };
-
-        enum PlannedCommit {
-            Write {
-                real_path: PathBuf,
-                bytes: Vec<u8>,
-                mode: u32,
-                kind: &'static str,
-            },
-            Delete {
-                real_path: PathBuf,
-            },
-        }
 
         // Phase 1: All-or-Nothing preflight (zero disk writes)
         let opts = check_opts(ctx);
@@ -1832,6 +2828,8 @@ impl Tool for ApplyPatchTool {
                         bytes: content.into_bytes(),
                         mode: 0o644,
                         kind: "added",
+                        prev_text: String::new(),
+                        match_strategies: Vec::new(),
                     });
                 }
                 PatchOp::Delete { path } => {
@@ -1860,9 +2858,17 @@ impl Tool for ApplyPatchTool {
                             "recoverable": true
                         })));
                     }
-                    commits.push(PlannedCommit::Delete { real_path });
+                    let prev_text = fs::read_to_string(&real_path).unwrap_or_default();
+                    commits.push(PlannedCommit::Delete {
+                        real_path,
+                        prev_text,
+                    });
                 }
-                PatchOp::Update { path, hunks } => {
+                PatchOp::Update {
+                    path,
+                    move_to,
+                    hunks,
+                } => {
                     let resolved = resolve_path_input(&path, ctx);
                     let wcheck = check_path_allowed_for_write(&resolved, &ctx.paths, &opts);
                     if !wcheck.allowed {
@@ -1932,79 +2938,322 @@ impl Tool for ApplyPatchTool {
                             })));
                         }
                     };
-                    let updated = match apply_hunks_to_text(&path, &original, &hunks) {
-                        Ok(u) => u,
-                        Err(e) => {
-                            return Ok(ToolRawResult::Json(json!({
-                                "ok": false,
-                                "error": format!("预检失败：{e}"),
-                                "recoverable": true
-                            })));
+                    let (updated, strategies) = if hunks.is_empty() {
+                        (original.clone(), Vec::new())
+                    } else {
+                        match apply_hunks_to_text_v2(&path, &original, &hunks) {
+                            Ok(u) => u,
+                            Err(e) => {
+                                return Ok(ToolRawResult::Json(json!({
+                                    "ok": false,
+                                    "error": format!("预检失败：{e}"),
+                                    "recoverable": true
+                                })));
+                            }
                         }
                     };
+
+                    if let Some(dest_raw) = move_to {
+                        let dest_resolved = resolve_path_input(&dest_raw, ctx);
+                        let dest_check =
+                            check_path_allowed_for_write(&dest_resolved, &ctx.paths, &opts);
+                        if !dest_check.allowed {
+                            return Ok(ToolRawResult::Json(json!({
+                                "ok": false,
+                                "error": format!(
+                                    "预检失败（Move to {dest_raw}）：{}",
+                                    dest_check.reason.unwrap_or_default()
+                                ),
+                                "recoverable": false
+                            })));
+                        }
+                        let to_path = dest_check.real_path;
+                        if to_path != real_path {
+                            if !seen_paths.insert(to_path.clone()) {
+                                return Ok(ToolRawResult::Json(json!({
+                                    "ok": false,
+                                    "error": format!(
+                                        "预检失败：补丁中目标路径冲突 {}",
+                                        to_path.display()
+                                    ),
+                                    "recoverable": true
+                                })));
+                            }
+                            if let Err(obs_err) =
+                                ctx.observed_state.verify_for_write(&to_path, false)
+                            {
+                                return Ok(ToolRawResult::Json(json!({
+                                    "ok": false,
+                                    "code": obs_err.code(),
+                                    "error": format!(
+                                        "预检失败（Move to {dest_raw}）：{}",
+                                        obs_err.message()
+                                    ),
+                                    "recoverable": true
+                                })));
+                            }
+                            commits.push(PlannedCommit::Move {
+                                from_path: real_path,
+                                to_path,
+                                bytes: updated.into_bytes(),
+                                mode: meta.permissions().mode(),
+                                prev_text: original,
+                                match_strategies: strategies,
+                            });
+                            continue;
+                        }
+                    }
+
                     commits.push(PlannedCommit::Write {
                         real_path,
                         bytes: updated.into_bytes(),
                         mode: meta.permissions().mode(),
                         kind: "updated",
+                        prev_text: original,
+                        match_strategies: strategies,
                     });
                 }
             }
         }
 
-        // Phase 2: Commit all validated changes
+        // Dry-run mode: return preflight + unified diffs without touching disk
+        if dry_run {
+            let mut preview_files = Vec::with_capacity(commits.len());
+            for commit in &commits {
+                match commit {
+                    PlannedCommit::Write {
+                        real_path,
+                        bytes,
+                        kind,
+                        prev_text,
+                        match_strategies,
+                        ..
+                    } => {
+                        let next_text = String::from_utf8_lossy(bytes);
+                        let (added_lines, deleted_lines) = compute_line_delta(prev_text, &next_text);
+                        let p = real_path.to_string_lossy().to_string();
+                        let diff = generate_unified_diff(
+                            &p,
+                            prev_text,
+                            &next_text,
+                            DEFAULT_DIFF_PREVIEW_MAX_CHARS,
+                        );
+                        preview_files.push(json!({
+                            "path": p,
+                            "action": kind,
+                            "addedLines": added_lines,
+                            "deletedLines": deleted_lines,
+                            "matchStrategies": match_strategies,
+                            "diff": diff
+                        }));
+                    }
+                    PlannedCommit::Move {
+                        from_path,
+                        to_path,
+                        bytes,
+                        prev_text,
+                        match_strategies,
+                        ..
+                    } => {
+                        let next_text = String::from_utf8_lossy(bytes);
+                        let (added_lines, deleted_lines) = compute_line_delta(prev_text, &next_text);
+                        let to_s = to_path.to_string_lossy().to_string();
+                        let diff = generate_unified_diff(
+                            &to_s,
+                            prev_text,
+                            &next_text,
+                            DEFAULT_DIFF_PREVIEW_MAX_CHARS,
+                        );
+                        preview_files.push(json!({
+                            "fromPath": from_path.to_string_lossy(),
+                            "path": to_s,
+                            "action": "renamed",
+                            "addedLines": added_lines,
+                            "deletedLines": deleted_lines,
+                            "matchStrategies": match_strategies,
+                            "diff": diff
+                        }));
+                    }
+                    PlannedCommit::Delete {
+                        real_path,
+                        prev_text,
+                    } => {
+                        let p = real_path.to_string_lossy().to_string();
+                        let diff =
+                            generate_unified_diff(&p, prev_text, "", DEFAULT_DIFF_PREVIEW_MAX_CHARS);
+                        preview_files.push(json!({
+                            "path": p,
+                            "action": "deleted",
+                            "deletedLines": prev_text.lines().count(),
+                            "diff": diff
+                        }));
+                    }
+                }
+            }
+            return Ok(ToolRawResult::Json(json!({
+                "ok": true,
+                "verified": true,
+                "dry_run": true,
+                "changed": false,
+                "files": preview_files,
+                "summary": format!("apply_patch dry_run 预检通过：共 {} 个文件变更待提交", commits.len())
+            })));
+        }
+
+        // Phase 2: Record Turn Checkpoint snapshots, then commit all changes with reverse rollback on error
         let observed_gate = std::sync::Arc::clone(&ctx.observed_state);
         let deliverables = ctx.deliverables.clone();
+        let checkpoint_store = ctx.effective_checkpoint_store();
+        let checkpoint_session = ctx.checkpoint_session_key();
+        let checkpoint_turn = ctx.effective_turn_id();
+
         let changed_files = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, String> {
+            // Capture pre-mutation Turn Checkpoints for every touched path
+            for commit in &commits {
+                match commit {
+                    PlannedCommit::Write { real_path, .. }
+                    | PlannedCommit::Delete { real_path, .. } => {
+                        checkpoint_store.record_before_mutation(
+                            &checkpoint_session,
+                            &checkpoint_turn,
+                            real_path,
+                            "apply_patch",
+                        )?;
+                    }
+                    PlannedCommit::Move {
+                        from_path,
+                        to_path,
+                        ..
+                    } => {
+                        checkpoint_store.record_before_mutation(
+                            &checkpoint_session,
+                            &checkpoint_turn,
+                            from_path,
+                            "apply_patch",
+                        )?;
+                        checkpoint_store.record_before_mutation(
+                            &checkpoint_session,
+                            &checkpoint_turn,
+                            to_path,
+                            "apply_patch",
+                        )?;
+                    }
+                }
+            }
+
+            commit_planned_patches_with_rollback(
+                &commits,
+                atomic_write_and_readback,
+                |p| fs::remove_file(p).map_err(|e| format!("删除 {} 失败: {e}", p.display())),
+            )?;
+
             let mut results = Vec::with_capacity(commits.len());
             for commit in commits {
                 match commit {
                     PlannedCommit::Write {
                         real_path,
                         bytes,
-                        mode,
                         kind,
+                        prev_text,
+                        match_strategies,
+                        ..
                     } => {
-                        let prev_text = if kind == "updated" {
-                            fs::read_to_string(&real_path).unwrap_or_default()
-                        } else {
-                            String::new()
-                        };
                         let next_text = String::from_utf8_lossy(&bytes).into_owned();
-                        atomic_write_and_readback(&real_path, &bytes, mode)?;
                         let _ = observed_gate.record_from_disk(&real_path);
                         let (added_lines, deleted_lines) = compute_line_delta(&prev_text, &next_text);
-                        deliverables.record_change(
-                            real_path.to_string_lossy().to_string(),
+                        let p_str = real_path.to_string_lossy().to_string();
+                        let diff = generate_unified_diff(
+                            &p_str,
+                            &prev_text,
+                            &next_text,
+                            DEFAULT_DIFF_PREVIEW_MAX_CHARS,
+                        );
+                        deliverables.record_change_with_diff(
+                            p_str.clone(),
                             if kind == "added" { "added" } else { "modified" },
                             added_lines,
                             deleted_lines,
                             "apply_patch",
+                            Some(diff),
                         );
                         results.push(json!({
-                            "path": real_path.to_string_lossy(),
+                            "path": p_str,
                             "action": kind,
                             "bytesWritten": bytes.len(),
                             "addedLines": added_lines,
-                            "deletedLines": deleted_lines
+                            "deletedLines": deleted_lines,
+                            "matchStrategies": match_strategies
                         }));
                     }
-                    PlannedCommit::Delete { real_path } => {
-                        let prev_lines = fs::read_to_string(&real_path)
-                            .map(|s| s.lines().count())
-                            .unwrap_or(0);
-                        fs::remove_file(&real_path)
-                            .map_err(|e| format!("删除 {} 失败: {e}", real_path.display()))?;
+                    PlannedCommit::Move {
+                        from_path,
+                        to_path,
+                        bytes,
+                        prev_text,
+                        match_strategies,
+                        ..
+                    } => {
+                        let next_text = String::from_utf8_lossy(&bytes).into_owned();
+                        observed_gate.record_absent(from_path.clone());
+                        let _ = observed_gate.record_from_disk(&to_path);
+                        let (added_lines, deleted_lines) = compute_line_delta(&prev_text, &next_text);
+                        let from_str = from_path.to_string_lossy().to_string();
+                        let to_str = to_path.to_string_lossy().to_string();
+                        let diff = generate_unified_diff(
+                            &to_str,
+                            &prev_text,
+                            &next_text,
+                            DEFAULT_DIFF_PREVIEW_MAX_CHARS,
+                        );
+                        deliverables.record_change_with_diff(
+                            from_str.clone(),
+                            "deleted",
+                            0,
+                            prev_text.lines().count(),
+                            "apply_patch",
+                            None,
+                        );
+                        deliverables.record_change_with_diff(
+                            to_str.clone(),
+                            "renamed",
+                            added_lines,
+                            deleted_lines,
+                            "apply_patch",
+                            Some(diff),
+                        );
+                        results.push(json!({
+                            "fromPath": from_str,
+                            "path": to_str,
+                            "action": "renamed",
+                            "bytesWritten": bytes.len(),
+                            "addedLines": added_lines,
+                            "deletedLines": deleted_lines,
+                            "matchStrategies": match_strategies
+                        }));
+                    }
+                    PlannedCommit::Delete {
+                        real_path,
+                        prev_text,
+                    } => {
+                        let prev_lines = prev_text.lines().count();
                         observed_gate.record_absent(real_path.clone());
-                        deliverables.record_change(
-                            real_path.to_string_lossy().to_string(),
+                        let p_str = real_path.to_string_lossy().to_string();
+                        let diff = generate_unified_diff(
+                            &p_str,
+                            &prev_text,
+                            "",
+                            DEFAULT_DIFF_PREVIEW_MAX_CHARS,
+                        );
+                        deliverables.record_change_with_diff(
+                            p_str.clone(),
                             "deleted",
                             0,
                             prev_lines,
                             "apply_patch",
+                            Some(diff),
                         );
                         results.push(json!({
-                            "path": real_path.to_string_lossy(),
+                            "path": p_str,
                             "action": "deleted",
                             "deletedLines": prev_lines
                         }));
@@ -2753,5 +4002,122 @@ impl Tool for WorkspaceVerifyTool {
         }
         out.push_str("【工作区静态校验结束】\n");
         out
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod v3_2_unit_tests {
+    use super::*;
+    use std::cell::Cell;
+    use tempfile::TempDir;
+
+    #[test]
+    fn commit_planned_patches_rolls_back_all_prior_ops_on_mid_commit_write_failure() {
+        let dir = TempDir::new().unwrap();
+        let file_update = dir.path().join("update.txt");
+        let file_create = dir.path().join("created.txt");
+        let file_delete = dir.path().join("delete.txt");
+        let file_move_from = dir.path().join("move_from.txt");
+        let file_move_to = dir.path().join("move_to.txt");
+        let file_fail = dir.path().join("will_fail.txt");
+
+        fs::write(&file_update, "original-update\n").unwrap();
+        fs::write(&file_delete, "original-delete\n").unwrap();
+        fs::write(&file_move_from, "original-move\n").unwrap();
+        fs::write(&file_fail, "original-fail\n").unwrap();
+
+        let commits = vec![
+            PlannedCommit::Write {
+                real_path: file_update.clone(),
+                bytes: b"mutated-update\n".to_vec(),
+                mode: 0o644,
+                kind: "updated",
+                prev_text: "original-update\n".into(),
+                match_strategies: vec!["exact"],
+            },
+            PlannedCommit::Write {
+                real_path: file_create.clone(),
+                bytes: b"newly-created\n".to_vec(),
+                mode: 0o644,
+                kind: "added",
+                prev_text: String::new(),
+                match_strategies: Vec::new(),
+            },
+            PlannedCommit::Delete {
+                real_path: file_delete.clone(),
+                prev_text: "original-delete\n".into(),
+            },
+            PlannedCommit::Move {
+                from_path: file_move_from.clone(),
+                to_path: file_move_to.clone(),
+                bytes: b"moved-content\n".to_vec(),
+                mode: 0o644,
+                prev_text: "original-move\n".into(),
+                match_strategies: vec!["exact"],
+            },
+            PlannedCommit::Write {
+                real_path: file_fail.clone(),
+                bytes: b"should-fail\n".to_vec(),
+                mode: 0o644,
+                kind: "updated",
+                prev_text: "original-fail\n".into(),
+                match_strategies: vec!["exact"],
+            },
+        ];
+
+        let fail_target = file_fail.clone();
+        let writes_attempted = Cell::new(0usize);
+        let res = commit_planned_patches_with_rollback(
+            &commits,
+            |p, b, m| {
+                writes_attempted.set(writes_attempted.get() + 1);
+                if p == fail_target {
+                    return Err("simulated ENOSPC disk full".into());
+                }
+                atomic_write_and_readback(p, b, m)
+            },
+            |p| fs::remove_file(p).map_err(|e| format!("delete failed: {e}")),
+        );
+
+        assert!(res.is_err());
+        let err = res.unwrap_err();
+        assert!(err.contains("simulated ENOSPC"), "unexpected err: {err}");
+        assert!(err.contains("自动逆序回滚"), "expected rollback notice: {err}");
+        assert_eq!(writes_attempted.get(), 4);
+
+        // Every single prior mutation must be completely undone (All-or-Nothing)
+        assert_eq!(fs::read_to_string(&file_update).unwrap(), "original-update\n");
+        assert!(!file_create.exists(), "created file must be removed on rollback");
+        assert_eq!(fs::read_to_string(&file_delete).unwrap(), "original-delete\n");
+        assert_eq!(fs::read_to_string(&file_move_from).unwrap(), "original-move\n");
+        assert!(!file_move_to.exists(), "move destination must be removed on rollback");
+        assert_eq!(fs::read_to_string(&file_fail).unwrap(), "original-fail\n");
+    }
+
+    #[test]
+    fn commit_planned_patches_rolls_back_move_when_source_delete_fails() {
+        let dir = TempDir::new().unwrap();
+        let from = dir.path().join("src.rs");
+        let to = dir.path().join("dst.rs");
+        fs::write(&from, "fn a() {}\n").unwrap();
+
+        let commits = vec![PlannedCommit::Move {
+            from_path: from.clone(),
+            to_path: to.clone(),
+            bytes: b"fn b() {}\n".to_vec(),
+            mode: 0o644,
+            prev_text: "fn a() {}\n".into(),
+            match_strategies: vec!["exact"],
+        }];
+
+        let res = commit_planned_patches_with_rollback(
+            &commits,
+            atomic_write_and_readback,
+            |_| Err("simulated EPERM unlink failure".into()),
+        );
+        assert!(res.is_err());
+        assert_eq!(fs::read_to_string(&from).unwrap(), "fn a() {}\n");
+        assert!(!to.exists(), "new destination must be removed when move delete fails");
     }
 }

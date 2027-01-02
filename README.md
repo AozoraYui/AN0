@@ -5,7 +5,7 @@
 
 ## 定位与架构
 
-- **算力与状态中心（`an0-server`）**：单二进制统一承载账号与会话、跨平台身份映射、SQLite 持久化记忆（`an0.db` / `account.db` / `vectors.db` / `events.db`）、中文 FTS5 + 向量 RRF 混合检索、多模型组容灾、Native ReAct Agent 引擎与 40 个内置核心工具。
+- **算力与状态中心（`an0-server`）**：单二进制统一承载账号与会话、跨平台身份映射、SQLite 持久化记忆（`an0.db` / `account.db` / `vectors.db` / `events.db`）、中文 FTS5 + 向量 RRF 混合检索、多模型组容灾、Native ReAct Agent 引擎与 42 个内置核心工具。
 - **原生移动端终端（[AN0-APP](https://github.com/AozoraYui/AN0-APP)）**：Android 客户端作为首要交互入口，通过 Mobile WebSocket v3/v4 协议直连，支持实时流式回复、处理流程可视化、`TaskHub` 多终端任务订阅、跨设备管理员审批、输入草稿同步、受限工作区无固定体积上限流式分块文件 I/O 与渐进式结构化交互协商。
 - **即插即用渠道插件网关（`ChannelPlugin` Gateway）**：AN0 本体不内置任何 QQ / IM 协议栈，通过全双工 `0o600` Unix Domain Socket / 回环 WS JSON-RPC 2.0 网关动态挂载外部渠道插件、工具与 Skill：
   - **本地插件目录 `<AN0_ROOT>/plugins/`**：附带 `plugins/qq-napcat`（OneBot 11 + 20 群管/文件/查询工具）与 `plugins/qq-official`（QQ 官方 Bot WS/Webhook），默认全部 `enabled: false`，只需将对应插件 `config.yaml` 的 `enabled` 改为 `true` 即可由 `an0-server` 自动托管拉起，与移动端完全故障隔离；
@@ -15,7 +15,7 @@
 
 ### 1. Native ReAct Agent 引擎与工具体系
 - **原生 Function Calling 与并发执行**：支持 `auto` / `native` / `legacy` 引擎模式切换；同轮只读工具并发执行（`Semaphore` 限流），写操作严格走独占屏障并按模型输出顺序回传；支持超大工具输出首尾保留 + 落盘 `SpillStore` 查阅。
-- **文件编辑安全与原子性**：读后写门控 + CAS 版本校验（`ObservedStateGate`）防止覆盖外部改动；支持多文件原子补丁 `apply_patch` 与改后自动验证（`workspace_verify`）；内置 Git Worktree 隔离池（`enter_worktree` / `exit_worktree`）在不污染主工作区的前提下进行复杂改造。
+- **代码智能与可回滚编辑引擎**：读后写门控 + CAS 版本校验（`ObservedStateGate`）防止覆盖外部改动；多格式事务性补丁 `apply_patch` v2 同时支持 Codex（含 `*** Move to:`）与标准 Unified Diff，内置三级容错锚定、CRLF/末尾换行保留、`dry_run` 预览与落盘失败全量自动逆序回滚；每次写入自动记录每轮检查点支持 `workspace_undo` 一键撤回并附带结构化 Unified Diff 汇总；`workspace_search` 采用标准 `globset`（支持 `**/*.rs` / `!target/**`），`workspace_read` 支持 >2 MiB 超大文件 O(1) 内存流式读取；内置按需懒启动 stdio LSP 客户端 `code_intel`（支持诊断/定义/引用/符号/悬停与空闲自动回收）；内置 Git Worktree 隔离池（`enter_worktree` / `exit_worktree`）与改后自动验证（`workspace_verify`）。
 - **长程上下文与缓存友好**：冻结静态 System Prompt 前缀以最大化 Prompt Cache 命中，动态时间/环境状态走 `<system-reminder>`；支持确定性旧工具结果剪枝（`ToolResultPruner`）、原子步平衡压缩（`BalancedStepCompactor`）及上游 `context_length_exceeded` 自动自愈重试。
 - **后台受管作业与 OS 级进程沙箱**：`shell_exec` 支持后台运行及前台超时自动转后台（`job_list` / `job_output` / `job_kill`），统一进程组管理无孤儿残留；Linux 上原生启用 Landlock LSM / `bwrap` Fail-Closed 进程沙箱（`read_only` / `workspace_write` / `danger_full_access`）。
 - **自治中枢与外部生态**：

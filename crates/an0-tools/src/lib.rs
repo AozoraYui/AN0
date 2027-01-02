@@ -1,9 +1,11 @@
+pub mod checkpoint;
 pub mod config_manage;
 pub mod deliverables;
 pub mod file_access;
 pub mod goal_tools;
 pub mod jobs;
 pub mod lesson_tools;
+pub mod lsp;
 pub mod mcp;
 pub mod media_tools;
 pub mod memory_tools;
@@ -23,6 +25,11 @@ pub mod todo;
 pub mod workspace;
 pub mod worktree;
 
+pub use checkpoint::{
+    CheckpointFileEntry, DEFAULT_DIFF_PREVIEW_MAX_CHARS, TurnCheckpointManifest,
+    TurnCheckpointStore, UndoFileOutcome, UndoTurnOutcome, WorkspaceUndoTool,
+    generate_unified_diff,
+};
 pub use config_manage::ConfigManageTool;
 pub use deliverables::{
     DeliverablesTracker, PresentFileTool, PresentedDeliverable, WorkspaceFileChange,
@@ -45,7 +52,7 @@ pub use memory_tools::{
 pub use net_tools::{WeatherTool, WebFetchTool, WebSearchTool};
 pub use observed_state::{
     FileVersion, ObservationCheckError, ObservedFileState, ObservedStateGate,
-    compute_file_version_from_bytes, inspect_disk_file_version,
+    compute_file_version_from_bytes, compute_large_file_range_version, inspect_disk_file_version,
 };
 pub use protocol::{
     ActiveGoalState, ChannelMask, DeterministicDecision, ImageDeliverer, MobileReferenceImage,
@@ -68,6 +75,10 @@ pub use registry::{
 pub use jobs::{
     DEFAULT_JOB_RING_BUFFER_BYTES, JobKillTool, JobListTool, JobOutputTool, JobRegistry,
     JobStatus, JobSummary, MAX_JOB_OUTPUT_WAIT_MS,
+};
+pub use lsp::{
+    CodeIntelTool, DEFAULT_LSP_IDLE_TTL, LspAcquireError, LspClient, LspDiagnosticItem,
+    LspLanguage, LspManager, LspServerOverride, LspStatusEntry,
 };
 pub use mcp::{
     McpConfigFile, McpDiscoveredTool, McpServerConfig, McpToolAdapter, McpTransport,

@@ -17,7 +17,7 @@ use an0_storage::{
     AccountRecord, AccountStore, An0Db, EventCategory, EventSeverity, HandshakeAuth,
     HandshakeScope, HistoryMediaStore, NewSystemEvent, ServerAccessKey, SystemEventBus,
 };
-use an0_tools::{JobRegistry, ToolRegistry};
+use an0_tools::{JobRegistry, LspManager, ToolRegistry, TurnCheckpointStore};
 use an0_vector::VectorMemoryEngine;
 use chrono::Utc;
 use dashmap::DashMap;
@@ -434,6 +434,8 @@ pub struct ServerInner {
     pub web_search: Arc<WebSearchClient>,
     pub tool_registry: Arc<ToolRegistry>,
     pub job_registry: Arc<JobRegistry>,
+    pub checkpoint_store: Arc<TurnCheckpointStore>,
+    pub lsp_manager: Arc<LspManager>,
     pub goal_manager: Arc<GoalManager>,
     pub agent_engine: Arc<AgentEngine>,
     pub native_agent_engine: Arc<NativeAgentEngine>,

@@ -17,6 +17,7 @@ const ASK_APPROVAL_TOOLS: &[&str] = &[
     "workspace_patch",
     "workspace_write",
     "apply_patch",
+    "workspace_undo",
     "enter_worktree",
     "exit_worktree",
     "schedule_create",
@@ -106,7 +107,9 @@ pub fn build_approval_preview(
         "workspace_patch" => "修改工作区文件",
         "workspace_write" => "写入工作区文件",
         "apply_patch" => "应用多文件补丁",
+        "workspace_undo" => "撤回工作区改动",
         "workspace_verify" => "校验工作区改动",
+        "code_intel" => "查询 LSP 代码智能",
         "job_list" => "查看后台任务列表",
         "job_output" => "读取后台任务输出",
         "job_kill" => "终止后台任务",
@@ -223,7 +226,11 @@ pub fn build_approval_preview(
                     l.strip_prefix("*** Add File: ")
                         .or_else(|| l.strip_prefix("*** Update File: "))
                         .or_else(|| l.strip_prefix("*** Delete File: "))
+                        .or_else(|| l.strip_prefix("*** Move to: "))
+                        .or_else(|| l.strip_prefix("+++ b/"))
+                        .or_else(|| l.strip_prefix("+++ "))
                 })
+                .filter(|p| *p != "/dev/null")
                 .take(5)
                 .collect();
             let preview = if files.is_empty() {
@@ -232,6 +239,35 @@ pub fn build_approval_preview(
                 format!("多文件补丁：{}", files.join(", "))
             };
             (title, preview, None)
+        }
+        "workspace_undo" => {
+            let tid = args
+                .get("turn_id")
+                .and_then(Value::as_str)
+                .unwrap_or("最近一轮检查点");
+            let dry = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            let list = args
+                .get("list_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let preview = if list {
+                "列出可撤回检查点".to_string()
+            } else if dry {
+                format!("预览撤回检查点：{tid}")
+            } else {
+                format!("撤回检查点：{tid}")
+            };
+            (title, preview, None)
+        }
+        "code_intel" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("status");
+            let p = args.get("path").and_then(Value::as_str).unwrap_or("");
+            let preview = if p.is_empty() {
+                format!("action={action}")
+            } else {
+                format!("action={action} · {p}")
+            };
+            (title, preview.chars().take(300).collect(), None)
         }
         "config_manage" => {
             let p = args.get("path").and_then(Value::as_str).unwrap_or("");
@@ -474,8 +510,17 @@ pub fn evaluate_tool_approval_with_risk_override(
             "update" | "set" | "delete" | "patch" | "merge" | "write"
         );
 
+    let is_readonly_dry_call = (tool_name == "workspace_undo"
+        && (args.get("list_only").and_then(Value::as_bool) == Some(true)
+            || args.get("dry_run").and_then(Value::as_bool) == Some(true)))
+        || (tool_name == "apply_patch"
+            && args.get("dry_run").and_then(Value::as_bool) == Some(true));
+
     if mode == ApprovalMode::Ask {
-        if ASK_APPROVAL_TOOLS.contains(&tool_name) || is_config_write || risk != ToolRisk::Low {
+        if (!is_readonly_dry_call && ASK_APPROVAL_TOOLS.contains(&tool_name))
+            || is_config_write
+            || risk != ToolRisk::Low
+        {
             let reason = if risk == ToolRisk::High {
                 "检测到高风险操作，当前为「请求批准」模式"
             } else if matches!(tool_name, "web_search" | "web_fetch" | "weather") {
@@ -516,11 +561,20 @@ pub fn evaluate_tool_approval_with_risk_override(
             cwd,
         };
     }
-    if matches!(tool_name, "workspace_patch" | "workspace_write" | "apply_patch") {
+    if !is_readonly_dry_call
+        && matches!(
+            tool_name,
+            "workspace_patch" | "workspace_write" | "apply_patch" | "workspace_undo"
+        )
+    {
         return ApprovalEvaluation {
             needs_approval: true,
             risk: ToolRisk::Medium,
-            reason: "即将修改服务器工作区文件，需要管理员批准".into(),
+            reason: if tool_name == "workspace_undo" {
+                "即将回滚服务器工作区文件改动，需要管理员批准".into()
+            } else {
+                "即将修改服务器工作区文件，需要管理员批准".into()
+            },
             approved_private_origin: None,
             title,
             preview,

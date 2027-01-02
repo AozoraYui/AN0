@@ -423,6 +423,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "dashmap",
+ "globset",
  "grep-regex",
  "grep-searcher",
  "hex",

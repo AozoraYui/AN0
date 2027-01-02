@@ -154,6 +154,8 @@ pub struct ChannelRouter {
     agent_engine: Arc<RwLock<Arc<AgentEngine>>>,
     native_agent_engine: Arc<RwLock<Arc<NativeAgentEngine>>>,
     job_registry: Arc<an0_tools::JobRegistry>,
+    checkpoint_store: Arc<an0_tools::TurnCheckpointStore>,
+    lsp_manager: Arc<an0_tools::LspManager>,
     /// Pre-registered non-core tools (e.g. `mcp__*` adapters) preserved across plugin reloads.
     base_extra_tools: Vec<Arc<dyn an0_tools::Tool>>,
     skill_catalog: Arc<SkillCatalog>,
@@ -187,6 +189,10 @@ impl ChannelRouter {
             an0_tools::DEFAULT_JOB_RING_BUFFER_BYTES,
             deps.event_bus.clone(),
         ));
+        let checkpoint_store = Arc::new(an0_tools::TurnCheckpointStore::from_data_dir(
+            &deps.config_store.paths().data_dir,
+        ));
+        let lsp_manager = Arc::new(an0_tools::LspManager::default());
         let delivery = Arc::new(ChannelDeliveryService::new(
             Arc::clone(&deps.db),
             Arc::clone(&deps.state),
@@ -217,6 +223,8 @@ impl ChannelRouter {
             agent_engine: Arc::new(RwLock::new(engine)),
             native_agent_engine: Arc::new(RwLock::new(native_engine)),
             job_registry,
+            checkpoint_store,
+            lsp_manager,
             base_extra_tools,
             skill_catalog,
             active_turns: DashMap::new(),
@@ -242,6 +250,7 @@ impl ChannelRouter {
 
     pub async fn shutdown(&self) {
         self.job_registry.shutdown_all().await;
+        self.lsp_manager.shutdown_all().await;
         self.plugins.shutdown_all().await;
     }
 
@@ -1344,6 +1353,8 @@ impl ChannelRouter {
             deliverables: an0_tools::DeliverablesTracker::new(),
             active_worktree: an0_tools::ActiveWorktreeState::new(),
             active_goal: an0_tools::ActiveGoalState::new(),
+            checkpoint_store: Some(Arc::clone(&self.checkpoint_store)),
+            lsp_manager: Some(Arc::clone(&self.lsp_manager)),
             subagent_depth: 0,
             progress_callback: None,
             mobile_images: Vec::new(),
@@ -1774,6 +1785,8 @@ impl ChannelRouter {
             deliverables: an0_tools::DeliverablesTracker::new(),
             active_worktree: an0_tools::ActiveWorktreeState::new(),
             active_goal: an0_tools::ActiveGoalState::new(),
+            checkpoint_store: Some(Arc::clone(&self.checkpoint_store)),
+            lsp_manager: Some(Arc::clone(&self.lsp_manager)),
             subagent_depth: 0,
             progress_callback: None,
             mobile_images: Vec::new(),

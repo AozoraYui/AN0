@@ -15,12 +15,13 @@ pub use channel::{
 pub use constants::*;
 pub use frames::{
     AccountSummary, ActiveTaskSummary, AdminAccountItem, ApprovalDecision, ApprovalMode,
-    ClientFrame, ClientFrameEnvelope, DrawPresetItem, ErrorCode, FrameParseError, HistoryScope,
-    HistorySearchItem, HistorySearchRole, InvalidateCode, InviteStatusItem, MemorySummary,
-    ModelGroupsHello, ModelStatusEntry, ModelTestCategory, ModelTestTarget,
-    PendingApprovalSnapshot, ProgressAction, RejectReason, ServerFeatures, ServerFrame,
-    ServerHello, ServerLimits, SessionInfo, SessionKind, SyncDraftState, SystemEventItem,
-    UploadImageDecl, WorkspaceFileEntry, parse_client_frame,
+    ClientFrame, ClientFrameEnvelope, DeliverableSummary, DrawPresetItem, ErrorCode,
+    FrameParseError, HistoryScope, HistorySearchItem, HistorySearchRole, InvalidateCode,
+    InviteStatusItem, MemorySummary, ModelGroupsHello, ModelStatusEntry, ModelTestCategory,
+    ModelTestTarget, PendingApprovalSnapshot, ProgressAction, RejectReason, ServerFeatures,
+    ServerFrame, ServerHello, ServerLimits, SessionInfo, SessionKind, SyncDraftState,
+    SystemEventItem, UploadImageDecl, WorkspaceChangeSummary, WorkspaceFileEntry,
+    parse_client_frame,
 };
 pub use media_mime::{
     ALLOWED_MOBILE_UPLOAD_IMAGE_MIMES, detect_image_mime, is_allowed_mobile_upload_mime,

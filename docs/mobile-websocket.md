@@ -176,14 +176,14 @@ User-Agent: AN0/0.9.2 (Build 77; Android)
   - `chat.started`：确认任务已受理；
   - `chat.delta`：实时推送最终正文增量块（`features.streaming: true`）；
   - `chat.progress`：实时推送处理流程节点（`action: "append" | "update" | "snapshot"`，涵盖向量召回、工具调用、子代理探索、审批流转、模型容灾切换、最终回复等，每轮最多持久化 48 步到 `meta.process_steps`）；
-  - `chat.done`：最终文本、Markdown 标志、落库时间戳、实际成功模型 ID、耗时、Token 用量、`process_steps`、`user_images` / `assistant_images` 及截断标志；
+  - `chat.done`：最终文本、Markdown 标志、落库时间戳、实际成功模型 ID、耗时、Token 用量、`process_steps`、`user_images` / `assistant_images`、截断标志，以及可选的工作区变更汇总字段 `workspace_changes`（含路径、增删行数、工具名与 Unified Diff 预览 `diff_preview`）、`deliverables` 与可撤回检查点 ID `checkpoint_turn_id`（无改动时自动省略，旧版客户端无缝兼容）；
   - `chat.blocked` / `chat.cancelled` / `chat.error`：安全审核拦截、取消完成或执行异常。
 - **断连宽限续跑与取消**：客户端弱网闪断后，服务端为进行中任务保留 **120 秒**断连宽限期（重连后通过 `sync.*` 或重挂自动回放进度与结果）；发送 `chat.cancel` 可随时中止生成或工具调用。
 
 ### 4.2 管理员权限分级与交互审批
 
 - 普通账号仅可使用本人安全工具（联网搜索、天气查询、本人记忆检索、本人档案更新及授权后的 `draw_image`），记忆检索严格隔离他人与群聊数据；普通账号携带 `approval_mode` 将被 `admin_required` 拒绝。
-- 移动管理员可调用全部委托工具（`web_fetch`、`system_info`、`system_events_query`、`config_manage`、`workspace_*`、`apply_patch`、`shell_exec`、`shell_session`、`job_*`、`enter/exit_worktree`、`present_file`、`subagent_explore`、`schedule_*`、`goal_*`、`lesson_*` 及已启用的 `mcp__*`），并按 `approval_mode` 控制放行粒度：
+- 移动管理员可调用全部委托工具（`web_fetch`、`system_info`、`system_events_query`、`config_manage`、`workspace_*`、`apply_patch`、`workspace_undo`、`code_intel`、`shell_exec`、`shell_session`、`job_*`、`enter/exit_worktree`、`present_file`、`subagent_explore`、`schedule_*`、`goal_*`、`lesson_*` 及已启用的 `mcp__*`），并按 `approval_mode` 控制放行粒度：
   - `auto`（默认）：只读与低风险直接放行，中/高风险或白名单外内网访问触发审批弹窗；
   - `ask`：修改操作、命令执行与非白名单抓取均触发审批；
   - `full_access`：放行已启用的管理员工具（仍遵守硬红线，如云元数据 SSRF 防护、敏感配置文件保护与明确否定绘图拦截）。

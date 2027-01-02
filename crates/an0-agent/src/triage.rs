@@ -339,6 +339,8 @@ pub async fn run_readonly_triage_with_tools(
         deliverables: DeliverablesTracker::new(),
         active_worktree: ActiveWorktreeState::new(),
         active_goal: ActiveGoalState::new(),
+        checkpoint_store: None,
+        lsp_manager: None,
         subagent_depth: 0,
         progress_callback: None,
         mobile_images: Vec::new(),

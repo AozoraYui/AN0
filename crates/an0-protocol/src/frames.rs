@@ -1035,6 +1035,25 @@ pub struct SyncDraftState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceChangeSummary {
+    pub path: String,
+    pub kind: String,
+    pub added_lines: usize,
+    pub deleted_lines: usize,
+    pub tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliverableSummary {
+    pub path: String,
+    pub title: String,
+    pub description: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceFileEntry {
     pub path: String,
     pub size_bytes: u64,
@@ -1273,6 +1292,12 @@ pub enum ServerFrame {
         elapsed_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<HistoryUsage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_changes: Option<Vec<WorkspaceChangeSummary>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deliverables: Option<Vec<DeliverableSummary>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint_turn_id: Option<String>,
     },
     #[serde(rename = "chat.blocked")]
     ChatBlocked { request_id: String, message: String },

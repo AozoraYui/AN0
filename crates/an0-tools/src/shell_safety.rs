@@ -823,7 +823,23 @@ pub fn classify_tool_call_risk(tool_name: &str, args: &Value) -> ToolRisk {
                 ToolRisk::Low
             }
         }
-        "workspace_patch" | "workspace_write" | "apply_patch" => ToolRisk::Medium,
+        "workspace_patch" | "workspace_write" => ToolRisk::Medium,
+        "apply_patch" => {
+            if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                ToolRisk::Low
+            } else {
+                ToolRisk::Medium
+            }
+        }
+        "workspace_undo" => {
+            let read_only = args.get("list_only").and_then(Value::as_bool) == Some(true)
+                || args.get("dry_run").and_then(Value::as_bool) == Some(true);
+            if read_only {
+                ToolRisk::Low
+            } else {
+                ToolRisk::Medium
+            }
+        }
         "schedule_create" | "schedule_edit" => {
             if args.get("read_only").and_then(Value::as_bool) == Some(false) {
                 ToolRisk::High
@@ -853,6 +869,7 @@ pub fn classify_tool_call_risk(tool_name: &str, args: &Value) -> ToolRisk {
         | "workspace_search"
         | "workspace_read"
         | "workspace_verify"
+        | "code_intel"
         | "skill_read"
         | "todo_write"
         | "job_list"
