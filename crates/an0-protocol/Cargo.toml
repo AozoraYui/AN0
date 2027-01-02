@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 an0-observability.workspace = true
 bitflags.workspace = true
+flate2.workspace = true
 hex.workspace = true
 regex.workspace = true
 serde.workspace = true

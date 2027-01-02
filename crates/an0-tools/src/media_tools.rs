@@ -27,7 +27,9 @@ fn re(pat: &str) -> Regex {
     Regex::new(pat).expect("valid static regex")
 }
 
-const CHARACTER_IMG_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
+const CHARACTER_IMG_EXTS: &[&str] = &[
+    "png", "apng", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "svg", "tif", "tiff",
+];
 const CHARACTER_MAX_REF: usize = 1;
 const DEFAULT_MAX_IMAGES_PER_MESSAGE: usize = 6;
 const DEFAULT_MAX_GENERATED_IMAGE_BYTES: usize = 16 * 1024 * 1024;

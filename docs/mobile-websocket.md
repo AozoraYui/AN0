@@ -166,7 +166,7 @@ User-Agent: AN0/0.9.2 (Build 77; Android)
 }
 ```
 
-- **原图上传**：支持小图内嵌 `images`，或使用分块协议 `chat.image_upload.start` → `chat.image_upload.ready` → `chat.image_upload.chunk` / `chat.image_upload.chunk_accepted` → `chat.image_upload.completed` 后在 `chat.send` 携带 `upload_id`。单块上限 **4 MiB**，单轮最多 **20 张图**、总预算默认 **100 MiB**（`max_message_bytes` 可配 32 KiB–1 GiB），原图落盘至 `data/mobile_client/pictures/<owner-hash>/`，AI 生成图落盘至 `data/mobile_client/ai_pictures/<owner-hash>/`。
+- **原图上传**：支持小图内嵌 `images`，或使用分块协议 `chat.image_upload.start` → `chat.image_upload.ready` → `chat.image_upload.chunk` / `chat.image_upload.chunk_accepted` → `chat.image_upload.completed` 后在 `chat.send` 携带 `upload_id`。支持 `JPEG`、`PNG`、`APNG`、`WebP`（静态与动图）、`GIF`、`SVG`/`SVGZ`、`ICO`、`BMP`、`TIFF`（移动端还自动转码 `HEIC`/`HEIF`/`AVIF`）；服务端在送入多模态模型前自动将非通用格式/动图规范化为高兼容 PNG/JPEG（多帧 APNG/WebP/GIF 生成关键帧拼图），并在持久化历史媒体时将 `SVG`/`ICO`/`BMP`/`TIFF` 规范为通用 PNG 以保证多端兼容。单块上限 **4 MiB**，单轮最多 **20 张图**、总预算默认 **100 MiB**（`max_message_bytes` 可配 32 KiB–1 GiB），用户图片落盘至 `data/mobile_client/pictures/<owner-hash>/`，AI 生成图落盘至 `data/mobile_client/ai_pictures/<owner-hash>/`。
 - **三态绘图与作图预设**：
   - 关闭绘图（`allow_draw: false, draw_only: false`）；
   - 对话绘图（`allow_draw: true, draw_only: false`）：显式授权本轮按需调用 `draw_image`；

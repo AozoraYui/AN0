@@ -11,7 +11,8 @@ use an0_config::{AgentEngineMode, ConfigStore, DrawPreset, ModelGroup};
 use an0_llm::{
     ChatTurn, ContentPart, ImageOutputFormat, ImageProcessOptions, InlineImage, LlmBackend,
     LlmRequestOptions, LlmRequestType, SafetyReviewInput, TokenUsage, UsageTracker,
-    process_image_buffer_for_ai, review_content_for_submission, safety_user_message,
+    normalize_image_for_history_storage, process_image_buffer_for_ai,
+    review_content_for_submission, safety_user_message,
     sanitize_model_output, with_usage_tracking,
 };
 use an0_net::{WebFetchClient, WebSearchClient, format_web_evidence_ledger_text};
@@ -2272,7 +2273,10 @@ impl ChannelRouter {
                     let b = raw_bytes.clone();
                     let m = mime.clone();
                     if let Ok(Ok(saved)) = tokio::task::spawn_blocking(move || {
-                        ms.save_image(&u, MediaCategory::User, &b, Some(&m), None)
+                        let (store_bytes, store_mime) =
+                            normalize_image_for_history_storage(&b, Some(&m))
+                                .map_err(|_| an0_storage::MediaStoreError::InvalidImageInput)?;
+                        ms.save_image(&u, MediaCategory::User, &store_bytes, Some(store_mime), None)
                     })
                     .await
                     {

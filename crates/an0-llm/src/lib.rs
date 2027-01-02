@@ -15,7 +15,8 @@ pub use content_safety::{
 pub use error_classify::{ClassifiedError, ErrorScope, classify_request_error};
 pub use media::{
     GifMetadata, ImageProcessOptions, MAX_GIF_REVIEW_FRAMES, MediaProcessError, ProcessedImage,
-    detect_image_mime, is_animated_image_requested, process_image_buffer_for_ai,
+    detect_image_mime, is_animated_image_requested, is_apng_bytes,
+    normalize_image_for_history_storage, normalize_image_mime, process_image_buffer_for_ai,
     trim_inline_images_to_payload_limit,
 };
 pub use model_output::{

@@ -2051,3 +2051,160 @@ async fn system_events_admin_stream_query_ack_and_non_admin_guard() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn mobile_ws_accepts_svg_ico_webp_and_apng_uploads_end_to_end() {
+    let h = start_harness(|_| {}, 0).await;
+    let mut ws = ws_connect(&h.server.ws_url(), Some(&h.access_token), &[])
+        .await
+        .unwrap();
+    let _hello = recv_json(&mut ws).await;
+
+    // Register & authenticate a standard user
+    ws.send(Message::Text(
+        json!({
+            "type": "account.register",
+            "request_id": "reg-img-formats",
+            "username": "imgtester",
+            "password": "StrongPassword!123",
+            "device_name": "Xiaomi"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let authed = recv_json(&mut ws).await;
+    assert_eq!(authed["type"], "account.authenticated");
+
+    // 1. SVG
+    let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="14" fill="#10B981"/></svg>"##.to_vec();
+
+    // 2. ICO (16x16 RGBA encoded via `image` crate)
+    let rgba = image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 180, 255, 255]));
+    let dyn_img = image::DynamicImage::ImageRgba8(rgba);
+    let mut ico_bytes = Vec::new();
+    dyn_img
+        .write_to(&mut std::io::Cursor::new(&mut ico_bytes), image::ImageFormat::Ico)
+        .unwrap();
+
+    // 3. WebP (static RGBA)
+    let mut webp_bytes = Vec::new();
+    dyn_img
+        .write_to(&mut std::io::Cursor::new(&mut webp_bytes), image::ImageFormat::WebP)
+        .unwrap();
+
+    // 4. PNG declared with `image/apng` alias (verifies alias normalization end-to-end)
+    let png_bytes = BASE64_STD.decode(ONE_BY_ONE_PNG_B64).unwrap();
+
+    let test_images: Vec<(&str, Vec<u8>)> = vec![
+        ("image/svg+xml", svg_bytes),
+        ("image/vnd.microsoft.icon", ico_bytes),
+        ("image/webp", webp_bytes),
+        ("image/apng", png_bytes),
+    ];
+
+    // Chunked upload all 4 formats in a single turn
+    let decls: Vec<Value> = test_images
+        .iter()
+        .map(|(mime, b)| json!({ "mime_type": mime, "size_bytes": b.len() }))
+        .collect();
+    ws.send(Message::Text(
+        json!({
+            "type": "chat.image_upload.start",
+            "request_id": "multi-fmt-1",
+            "images": decls
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ready = recv_json(&mut ws).await;
+    assert_eq!(ready["type"], "chat.image_upload.ready");
+    let upload_id = ready["upload_id"].as_str().unwrap().to_string();
+
+    for (idx, (_mime, bytes)) in test_images.iter().enumerate() {
+        ws.send(Message::Text(
+            json!({
+                "type": "chat.image_upload.chunk",
+                "request_id": "multi-fmt-1",
+                "upload_id": upload_id,
+                "image_index": idx,
+                "offset": 0,
+                "data": BASE64_STD.encode(bytes)
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let ack = recv_json(&mut ws).await;
+        if idx + 1 == test_images.len() {
+            assert_eq!(ack["type"], "chat.image_upload.completed");
+        } else {
+            assert_eq!(ack["type"], "chat.image_upload.chunk_accepted");
+        }
+    }
+
+    // Submit chat referencing all 4 uploaded images
+    ws.send(Message::Text(
+        json!({
+            "type": "chat.send",
+            "request_id": "multi-fmt-1",
+            "text": "看看这四张不同格式的图片",
+            "upload_id": upload_id,
+            "model_group": "flash"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut done_frame = Value::Null;
+    for _ in 0..24 {
+        let f = recv_json(&mut ws).await;
+        assert_ne!(f["type"], "chat.error", "unexpected chat.error: {f}");
+        if f["type"] == "chat.done" {
+            done_frame = f;
+            break;
+        }
+    }
+    assert_eq!(done_frame["type"], "chat.done");
+    assert!(
+        !done_frame["text"].as_str().unwrap_or_default().is_empty(),
+        "chat.done should return assistant text"
+    );
+
+    // Fetch history via sync_range and verify all 4 images were stored cleanly as universally renderable formats
+    ws.send(Message::Text(
+        json!({
+            "type": "chat.history.sync_range",
+            "request_id": "hist-multi-fmt",
+            "start_id": 1,
+            "end_id": 200,
+            "scope": "all"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let hist = loop {
+        let f = recv_json(&mut ws).await;
+        if f["type"] == "chat.history.sync_range" {
+            break f;
+        }
+    };
+    let items = hist["items"].as_array().unwrap();
+    let user_item = items.iter().find(|it| it["role"] == "user").unwrap();
+    let saved_imgs = user_item["images"].as_array().unwrap();
+    assert_eq!(saved_imgs.len(), 4);
+    assert_eq!(saved_imgs[0]["mime_type"], "image/png"); // SVG normalized to PNG
+    assert_eq!(saved_imgs[1]["mime_type"], "image/png"); // ICO normalized to PNG
+    assert_eq!(saved_imgs[2]["mime_type"], "image/webp"); // WebP preserved
+    assert_eq!(saved_imgs[3]["mime_type"], "image/png"); // APNG stored as PNG
+
+    h.server.shutdown().await;
+}

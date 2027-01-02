@@ -19,7 +19,8 @@ use an0_llm::{
     build_final_answer_retry_instruction, detect_image_mime, has_leaked_internal_analysis,
     has_leaked_tool_call_protocol, inspect_unsupported_tool_result_claim,
     inspect_unsupported_user_profile_claim, is_animated_image_requested, is_plan_only_response,
-    process_image_buffer_for_ai, review_content_for_submission, safety_user_message,
+    normalize_image_for_history_storage, process_image_buffer_for_ai,
+    review_content_for_submission, safety_user_message,
     sanitize_model_output, should_audit_unsupported_tool_claim, with_usage_tracking,
 };
 use an0_net::{
@@ -1351,7 +1352,20 @@ async fn decode_or_fetch_generated_image(
     let Some(mime) = detect_image_mime(&raw_bytes) else {
         return Err(ErrorCode::InvalidOutputImage);
     };
-    Ok(Some((raw_bytes, mime)))
+    if matches!(mime, "image/jpeg" | "image/png" | "image/webp" | "image/gif") {
+        Ok(Some((raw_bytes, mime)))
+    } else {
+        let normalized = tokio::task::spawn_blocking(move || {
+            normalize_image_for_history_storage(&raw_bytes, Some(mime))
+        })
+        .await
+        .map_err(|_| ErrorCode::InvalidOutputImage)?
+        .map_err(|_| ErrorCode::InvalidOutputImage)?;
+        if normalized.0.is_empty() || normalized.0.len() > MAX_MOBILE_OUTPUT_IMAGE_BYTES {
+            return Err(ErrorCode::InvalidOutputImage);
+        }
+        Ok(Some(normalized))
+    }
 }
 
 async fn execute_draw_only(
@@ -1387,7 +1401,20 @@ async fn execute_draw_only(
         }
         match processed {
             Ok(Ok(p)) => processed_images.push(p.inline_image),
-            _ => {
+            Ok(Err(err)) => {
+                warn!(mime = %img.mime_type, error = %err, "draw_only reference image processing failed");
+                server.send_for_task(
+                    task,
+                    &ServerFrame::ChatError {
+                        code: ErrorCode::InvalidImageInput,
+                        request_id: Some(task.request_id.clone()),
+                        message: Some("参考图解析失败，请重新选择图片".into()),
+                    },
+                );
+                return;
+            }
+            Err(join_err) => {
+                warn!(mime = %img.mime_type, error = %join_err, "draw_only image worker failed");
                 server.send_for_task(
                     task,
                     &ServerFrame::ChatError {
@@ -1714,7 +1741,10 @@ async fn execute_draw_only(
                     let bytes = img.bytes.clone();
                     let mime = img.mime_type.clone();
                     if let Ok(Ok(saved)) = tokio::task::spawn_blocking(move || {
-                        ms.save_image(&o, MediaCategory::User, &bytes, Some(&mime), None)
+                        let (store_bytes, store_mime) =
+                            normalize_image_for_history_storage(&bytes, Some(&mime))
+                                .map_err(|_| an0_storage::MediaStoreError::InvalidImageInput)?;
+                        ms.save_image(&o, MediaCategory::User, &store_bytes, Some(store_mime), None)
                     })
                     .await
                     {
@@ -1987,7 +2017,20 @@ async fn execute_normal_chat(
         }
         match processed {
             Ok(Ok(p)) => inline_images.push(p.inline_image),
-            _ => {
+            Ok(Err(err)) => {
+                warn!(mime = %img.mime_type, error = %err, "chat image processing failed");
+                server.send_for_task(
+                    task,
+                    &ServerFrame::ChatError {
+                        code: ErrorCode::InvalidImageInput,
+                        request_id: Some(task.request_id.clone()),
+                        message: Some("附带图片解析失败或超过动画安全审核帧数上限".into()),
+                    },
+                );
+                return;
+            }
+            Err(join_err) => {
+                warn!(mime = %img.mime_type, error = %join_err, "chat image worker failed");
                 server.send_for_task(
                     task,
                     &ServerFrame::ChatError {
@@ -3215,7 +3258,10 @@ async fn execute_normal_chat(
                     let b = img.bytes.clone();
                     let m = img.mime_type.clone();
                     if let Ok(Ok(saved)) = tokio::task::spawn_blocking(move || {
-                        ms.save_image(&o, MediaCategory::User, &b, Some(&m), None)
+                        let (store_bytes, store_mime) =
+                            normalize_image_for_history_storage(&b, Some(&m))
+                                .map_err(|_| an0_storage::MediaStoreError::InvalidImageInput)?;
+                        ms.save_image(&o, MediaCategory::User, &store_bytes, Some(store_mime), None)
                     })
                     .await
                     {

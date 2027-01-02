@@ -4,7 +4,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use an0_protocol::HistoryImageRef;
+use an0_protocol::{HistoryImageRef, detect_image_mime as protocol_detect_image_mime, normalize_image_mime};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -57,28 +57,13 @@ pub fn owner_hash_prefix(owner: &str) -> String {
     hex::encode(&digest[..16])
 }
 
-/// Magic-byte MIME detection matching `common.js:getImageMimeType` (plus stricter WebP check).
+/// Magic-byte MIME detection delegated to `an0_protocol::detect_image_mime`.
 pub fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.len() < 4 {
-        return None;
-    }
-    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
-        return Some("image/png");
-    }
-    if bytes.starts_with(&[0xFF, 0xD8]) {
-        return Some("image/jpeg");
-    }
-    if bytes.starts_with(b"GIF8") {
-        return Some("image/gif");
-    }
-    if bytes.starts_with(b"RIFF") && (bytes.len() < 12 || &bytes[8..12] == b"WEBP") {
-        return Some("image/webp");
-    }
-    None
+    protocol_detect_image_mime(bytes)
 }
 
 fn mime_to_ext(mime: &str) -> Option<&'static str> {
-    match mime.trim().to_ascii_lowercase().as_str() {
+    match normalize_image_mime(mime)? {
         "image/jpeg" => Some("jpg"),
         "image/png" => Some("png"),
         "image/webp" => Some("webp"),
@@ -110,7 +95,8 @@ impl HistoryMediaStore {
             return Err(MediaStoreError::InvalidImageInput);
         }
         let mime = detect_image_mime(bytes)
-            .or_else(|| declared_mime.and_then(|m| mime_to_ext(m).map(|_| m)))
+            .and_then(|m| mime_to_ext(m).map(|_| m))
+            .or_else(|| declared_mime.and_then(normalize_image_mime).filter(|m| mime_to_ext(m).is_some()))
             .ok_or(MediaStoreError::InvalidImageInput)?;
         let ext = mime_to_ext(mime).ok_or(MediaStoreError::InvalidImageInput)?;
 

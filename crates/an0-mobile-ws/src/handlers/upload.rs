@@ -4,9 +4,9 @@ use std::time::Duration;
 use an0_protocol::frames::InlineImageInput;
 use an0_protocol::{
     ErrorCode, MAX_MOBILE_IMAGE_CHUNK_BYTES, MAX_MOBILE_IMAGES_PER_REQUEST,
-    MOBILE_IMAGE_UPLOAD_TTL_MS, ServerFrame, UploadImageDecl,
+    MOBILE_IMAGE_UPLOAD_TTL_MS, ServerFrame, UploadImageDecl, detect_image_mime,
+    is_allowed_mobile_upload_mime, normalize_image_mime,
 };
-use an0_storage::detect_image_mime;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use tokio_util::sync::CancellationToken;
@@ -17,7 +17,6 @@ use crate::state::{
 };
 
 const MAX_MOBILE_FRAME_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
-const ALLOWED_IMAGE_MIMES: &[&str] = &["image/jpeg", "image/png", "image/webp", "image/gif"];
 
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
@@ -104,7 +103,13 @@ pub fn handle_upload_start(
     let mut total_bytes: usize = 0;
     let mut slots = Vec::with_capacity(images.len());
     for decl in images {
-        if !ALLOWED_IMAGE_MIMES.contains(&decl.mime_type.as_str()) || decl.size_bytes == 0 {
+        let Some(canonical_mime) =
+            normalize_image_mime(&decl.mime_type).filter(|m| is_allowed_mobile_upload_mime(m))
+        else {
+            server.send_error(&conn.handle, true, Some(rid), ErrorCode::InvalidImageInput, None);
+            return;
+        };
+        if decl.size_bytes == 0 {
             server.send_error(&conn.handle, true, Some(rid), ErrorCode::InvalidImageInput, None);
             return;
         }
@@ -122,7 +127,7 @@ pub fn handle_upload_start(
         }
         total_bytes = next_total;
         slots.push(UploadedImageSlot {
-            mime_type: decl.mime_type,
+            mime_type: canonical_mime.to_string(),
             size_bytes: sz,
             chunks: Vec::new(),
             assembled: None,
@@ -292,7 +297,13 @@ pub fn decode_inline_images(
     let mut out = Vec::with_capacity(items.len());
     let mut total = 0usize;
     for item in items {
-        if !ALLOWED_IMAGE_MIMES.contains(&item.mime_type.as_str()) || item.data.len() < 4 {
+        let Some(canonical_mime) =
+            normalize_image_mime(&item.mime_type).filter(|m| is_allowed_mobile_upload_mime(m))
+        else {
+            server.send_error(&conn.handle, true, req_id, ErrorCode::InvalidImageInput, None);
+            return None;
+        };
+        if item.data.len() < 4 {
             server.send_error(&conn.handle, true, req_id, ErrorCode::InvalidImageInput, None);
             return None;
         }
@@ -300,7 +311,7 @@ pub fn decode_inline_images(
             server.send_error(&conn.handle, true, req_id, ErrorCode::InvalidImageInput, None);
             return None;
         };
-        if detect_image_mime(&bytes) != Some(item.mime_type.as_str()) {
+        if detect_image_mime(&bytes) != Some(canonical_mime) {
             server.send_error(&conn.handle, true, req_id, ErrorCode::InvalidImageInput, None);
             return None;
         }
@@ -309,7 +320,7 @@ pub fn decode_inline_images(
             server.send_error(&conn.handle, true, req_id, ErrorCode::ImageUploadTooLarge, None);
             return None;
         }
-        out.push(DecodedImage { mime_type: item.mime_type, bytes });
+        out.push(DecodedImage { mime_type: canonical_mime.to_string(), bytes });
     }
     Some(out)
 }

@@ -1,6 +1,7 @@
 pub mod channel;
 pub mod constants;
 pub mod frames;
+pub mod media_mime;
 pub mod process_trace;
 pub mod security;
 pub mod sync;
@@ -20,6 +21,10 @@ pub use frames::{
     PendingApprovalSnapshot, ProgressAction, RejectReason, ServerFeatures, ServerFrame,
     ServerHello, ServerLimits, SessionInfo, SessionKind, SyncDraftState, SystemEventItem,
     UploadImageDecl, WorkspaceFileEntry, parse_client_frame,
+};
+pub use media_mime::{
+    ALLOWED_MOBILE_UPLOAD_IMAGE_MIMES, detect_image_mime, is_allowed_mobile_upload_mime,
+    is_apng_bytes, normalize_image_mime,
 };
 pub use process_trace::{
     ApprovalRisk, ApprovalStatus, ProcessStep, ProcessStepEntry, ProcessStepKind,

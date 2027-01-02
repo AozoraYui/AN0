@@ -61,6 +61,7 @@ chrono-tz = "0.10"
 dashmap = "6"
 ed25519-dalek = "2"
 encoding_rs = "0.8"
+flate2 = "1"
 futures-util = "0.3"
 gif = "0.13"
 grep-regex = "0.1"
@@ -70,13 +71,14 @@ html-escape = "0.3"
 http = "1"
 httpdate = "1"
 ignore = "0.4"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "ico", "bmp", "tiff"] }
 ipnet = "2"
 moka = { version = "0.12", features = ["future", "sync"] }
 nix = { version = "0.32", default-features = false, features = ["process", "signal", "user"] }
 rand = "0.9"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "stream", "gzip", "brotli", "deflate"] }
+resvg = { version = "0.51", default-features = false, features = ["svgz", "text", "system-fonts", "raster-images"] }
 rusqlite = { version = "0.35", features = ["bundled", "modern_sqlite"] }
 scraper = "0.29"
 scrypt = { version = "0.11", default-features = false }
