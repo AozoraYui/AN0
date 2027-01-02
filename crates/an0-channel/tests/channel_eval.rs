@@ -553,7 +553,7 @@ async fn fast_chat_triggers_alias_capture_official_identity_and_gateway_rpc() {
     }
     assert!(router.plugins().get("remote-napcat", "999001").is_some());
 
-    // Push `#ai帮助` event from plugin -> core processes -> calls back `channel.send_message` over WS RPC!
+    // Push `#an0帮助` event from plugin -> core processes -> calls back `channel.send_message` over WS RPC!
     ev_tx
         .send(ChannelEvent::Message {
             plugin_id: "remote-napcat".into(),
@@ -567,7 +567,7 @@ async fn fast_chat_triggers_alias_capture_official_identity_and_gateway_rpc() {
             sender_role: None,
             timestamp_ms: now_ms,
             segments: vec![MessageSegment::Text {
-                text: "#ai帮助".into(),
+                text: "#an0帮助".into(),
             }],
             reply_context_token: None,
         })
@@ -677,7 +677,7 @@ async fn self_bind_gating_unified_memory_cmd_group_ban_and_uds_gateway() {
         .await;
     assert!(account_store.has_bound_mobile_account("55512345").await.unwrap());
 
-    // 2. Bind Official Bot OpenID to QQ 55512345 -> `#ai记忆状态` reads bound QQ's profile (fixing legacy JS bug!)
+    // 2. Bind Official Bot OpenID to QQ 55512345 -> `#an0记忆状态` reads bound QQ's profile (fixing legacy JS bug!)
     let (off_tok, _) = account_store
         .create_official_identity_token("55512345", now_ms)
         .await
@@ -741,7 +741,7 @@ async fn self_bind_gating_unified_memory_cmd_group_ban_and_uds_gateway() {
             sender_role: None,
             timestamp_ms: now_ms,
             segments: vec![MessageSegment::Text {
-                text: "#ai帮助".into(),
+                text: "#an0帮助".into(),
             }],
             reply_context_token: None,
         })
@@ -801,7 +801,7 @@ async fn self_bind_gating_unified_memory_cmd_group_ban_and_uds_gateway() {
                 sender_role: None,
                 timestamp_ms: now_ms,
                 segments: vec![MessageSegment::Text {
-                    text: "#ai帮助".into(),
+                    text: "#an0帮助".into(),
                 }],
                 reply_context_token: None,
             })
@@ -1477,4 +1477,125 @@ async fn cjk_no_space_chat_trigger_and_openid_memory_sync_defense_in_depth() {
         ),
         "qq_official_private"
     );
+}
+
+#[tokio::test]
+async fn removed_commands_and_an0_prefix_regression() {
+    let tmp = TempDir::new().unwrap();
+    let (router, db, _account_store, _state) = make_router(&tmp);
+    let now_ms = Utc::now().timestamp_millis();
+
+    let uid = "777888";
+    db.upsert_user_profile(uid, "保留个人档案内容").await.unwrap();
+    db.append_conversation_turns(
+        uid,
+        vec![an0_storage::HistoryTurnInput {
+            role: "user".into(),
+            parts: json!([{"text": "保留历史消息"}]),
+            meta: json!({"source": "direct_chat", "scope": "private"}),
+            date_str: Some("2026-12-30".into()),
+            created_at: Some("2026-12-30 10:00:00".into()),
+        }],
+    )
+    .await
+    .unwrap();
+
+    let plugin = Arc::new(MockPlugin::new(
+        "nap-clean",
+        "10009",
+        PlatformSource::QqOneBot,
+        full_channel_caps(),
+    ));
+    router.register_plugin(plugin.clone()).await;
+
+    // 1. Removed commands (`#ai重置记忆`/`#sc*`) and legacy `#ai*` commands MUST NOT trigger or wipe memory!
+    for retired in [
+        "#ai重置记忆",
+        "#ai清除记忆",
+        "#an0重置记忆",
+        "#an0清除记忆",
+        "#sc 你好",
+        "#fsc 你好",
+        "#psc 你好",
+        "#usc 你好",
+        "#ai帮助",
+        "#ai状态",
+        "#ai记忆状态",
+        "#ai重载",
+        "#ai官方绑定码",
+        "#ai信任群添加 998877",
+    ] {
+        router
+            .handle_event(ChannelEvent::Message {
+                plugin_id: "nap-clean".into(),
+                bot_id: "10009".into(),
+                platform: PlatformSource::QqOneBot,
+                message_id: format!("m-retired-{retired}"),
+                group_id: None,
+                user_id: uid.into(),
+                nickname: "Master".into(),
+                is_master: true,
+                sender_role: None,
+                timestamp_ms: now_ms,
+                segments: vec![MessageSegment::Text {
+                    text: retired.into(),
+                }],
+                reply_context_token: None,
+            })
+            .await;
+    }
+    assert_eq!(
+        plugin.send_calls.load(Ordering::Acquire),
+        0,
+        "retired commands must not reply or trigger chat"
+    );
+    assert_eq!(db.get_user_message_count(uid).await.unwrap(), 1);
+    assert_eq!(
+        db.get_user_profile(uid).await.unwrap().as_deref(),
+        Some("保留个人档案内容")
+    );
+
+    // 2. Unified `#an0*` commands MUST work cleanly and never advertise retired commands.
+    for cmd in [
+        "#an0帮助",
+        "#an0状态",
+        "#an0记忆状态",
+        "#an0重载",
+        "#an0官方绑定码",
+        "#an0信任群添加 998877",
+    ] {
+        router
+            .handle_event(ChannelEvent::Message {
+                plugin_id: "nap-clean".into(),
+                bot_id: "10009".into(),
+                platform: PlatformSource::QqOneBot,
+                message_id: format!("m-an0-{cmd}"),
+                group_id: None,
+                user_id: uid.into(),
+                nickname: "Master".into(),
+                is_master: true,
+                sender_role: None,
+                timestamp_ms: now_ms + 10,
+                segments: vec![MessageSegment::Text { text: cmd.into() }],
+                reply_context_token: None,
+            })
+            .await;
+    }
+
+    let msgs = plugin.sent_messages.lock().unwrap().clone();
+    assert_eq!(msgs.len(), 6);
+    let reply_text = |idx: usize| -> &str {
+        match &msgs[idx].segments[0] {
+            MessageSegment::Text { text } => text.as_str(),
+            _ => panic!("expected text reply at index {idx}"),
+        }
+    };
+    let help = reply_text(0);
+    assert!(help.contains("#an0记忆状态") && help.contains("#an0绑定") && help.contains("#an0官方"));
+    assert!(!help.contains("#sc") && !help.contains("重置记忆") && !help.contains("#ai"));
+    assert!(reply_text(1).contains("运行状态") && reply_text(1).contains("权限模式"));
+    assert!(reply_text(2).contains(uid) && reply_text(2).contains("有效对话条数：1"));
+    assert!(reply_text(3).contains("已重新加载全部 AN0 配置文件"));
+    assert!(reply_text(4).contains("#an0官方绑定") && !reply_text(4).contains("#ai官方绑定"));
+    assert!(reply_text(5).contains("已添加信任群") && reply_text(5).contains("998877"));
 }

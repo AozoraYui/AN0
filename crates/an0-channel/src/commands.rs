@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use an0_config::{ConfigStore, DrawPreset, ModelGroup};
 use an0_protocol::{ChannelCapabilities, PlatformSource};
 use an0_storage::{AccountRecord, AccountStore, An0Db, StateStore};
-use an0_vector::{VectorDeleteFilter, VectorMemoryEngine};
+use an0_vector::VectorMemoryEngine;
 use chrono::Utc;
 use chrono_tz::Asia::Shanghai;
 use dashmap::DashMap;
@@ -23,47 +23,48 @@ fn re(pat: &str) -> Regex {
 }
 
 static MOBILE_SELF_BIND_PREFIX_RE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)^#(?:an0绑定|ai移动端绑定)(?:\s|$)"));
+    LazyLock::new(|| re(r"(?i)^#(?:an0绑定|an0移动端绑定)(?:\s|$)"));
 static MOBILE_SELF_BIND_CMD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)^#(?:an0绑定|ai移动端绑定)\s+([a-z0-9_.-]{3,32})\s+([A-Za-z0-9]{4}-?[A-Za-z0-9]{4})\s*$")
+    re(r"(?i)^#(?:an0绑定|an0移动端绑定)\s+([a-z0-9_.-]{3,32})\s+([A-Za-z0-9]{4}-?[A-Za-z0-9]{4})\s*$")
 });
 static OFFICIAL_CONTROL_RE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)^#ai官方(?:申请绑定|绑定申请|批准绑定|拒绝绑定|绑定码|绑定|解绑)"));
-static OFFICIAL_ISSUE_RE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^#ai官方绑定码$"));
+    LazyLock::new(|| re(r"(?i)^#an0官方(?:申请绑定|绑定申请|批准绑定|拒绝绑定|绑定码|绑定|解绑)"));
+static OFFICIAL_ISSUE_RE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^#an0官方绑定码$"));
 static OFFICIAL_APPLY_RE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)^#ai官方申请绑定\s*(\d{5,12})$"));
+    LazyLock::new(|| re(r"(?i)^#an0官方申请绑定\s*(\d{5,12})$"));
 static OFFICIAL_LIST_RE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)^#ai官方绑定申请列表(?:\s+([1-9]\d{0,2}))?$"));
+    LazyLock::new(|| re(r"(?i)^#an0官方绑定申请列表(?:\s+([1-9]\d{0,2}))?$"));
 static OFFICIAL_APPROVE_RE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)^#ai官方批准绑定\s+([a-f0-9]{12})\s+(\d{5,12})$"));
+    LazyLock::new(|| re(r"(?i)^#an0官方批准绑定\s+([a-f0-9]{12})\s+(\d{5,12})$"));
 static OFFICIAL_REJECT_RE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)^#ai官方拒绝绑定\s+([a-f0-9]{12})$"));
+    LazyLock::new(|| re(r"(?i)^#an0官方拒绝绑定\s+([a-f0-9]{12})$"));
 static OFFICIAL_BIND_RE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)^#ai官方绑定\s+([A-Za-z0-9_-]{32})$"));
-static OFFICIAL_UNBIND_RE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^#ai官方解绑$"));
+    LazyLock::new(|| re(r"(?i)^#an0官方绑定\s+([A-Za-z0-9_-]{32})$"));
+static OFFICIAL_UNBIND_RE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^#an0官方解绑$"));
 static OFFICIAL_ADMIN_UNBIND_RE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)^#ai官方解绑QQ\s+(\d{5,12})$"));
+    LazyLock::new(|| re(r"(?i)^#an0官方解绑QQ\s+(\d{5,12})$"));
 
 static ACCESS_MODIFY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)^#ai权限(添加|删除)\s*(白名单|黑名单)\s*(群聊?|用户)(?:\s+([\s\S]+?))?\s*$")
+    re(r"(?i)^#an0权限(添加|删除)\s*(白名单|黑名单)\s*(群聊?|用户)(?:\s+([\s\S]+?))?\s*$")
 });
 static TRUSTED_GROUP_MODIFY_RE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)^#ai信任群(添加|删除)(?:\s+([\s\S]+?))?\s*$"));
+    LazyLock::new(|| re(r"(?i)^#an0信任群(添加|删除)(?:\s+([\s\S]+?))?\s*$"));
+static MOBILE_ADMIN_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^#an0移动端"));
 static MOBILE_ADMIN_RESET_RE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)^#ai移动端找回码\s+([a-z0-9_.-]{3,32})$"));
+    LazyLock::new(|| re(r"(?i)^#an0移动端找回码\s+([a-z0-9_.-]{3,32})$"));
 static MOBILE_ADMIN_ROTATE_ALL_RE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?i)^#ai移动端重置接入码\s+(?:全部|all)$"));
+    LazyLock::new(|| re(r"(?i)^#an0移动端重置接入码\s+(?:全部|all)$"));
 static MOBILE_ADMIN_MAIN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)^#ai移动端(?:(绑定码|绑定状态|解绑)\s+(\d{5,12})|(重置接入码|状态|管理员列表)|(管理员移除)\s+([0-9a-f-]{36}))$")
+    re(r"(?i)^#an0移动端(?:(绑定码|绑定状态|解绑)\s+(\d{5,12})|(重置接入码|状态|管理员列表)|(管理员移除)\s+([0-9a-f-]{36}))$")
 });
 static CHAT_CMD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?is)^#(c|sc|d|pro|ultra|flash)(?:(?:\s+([\s\S]*))|([^\x00-\x7F][\s\S]*))?$")
+    re(r"(?is)^#(c|d|pro|ultra|flash)(?:(?:\s+([\s\S]*))|([^\x00-\x7F][\s\S]*))?$")
 });
 
 const SELF_BIND_RATE_WINDOW: Duration = Duration::from_secs(5 * 60);
 const SELF_BIND_RATE_LIMIT: usize = 5;
 
-/// Optional bridge to `MobileWsServer` so `#an0绑定` / `#ai移动端*` notify active mobile clients live!
+/// Optional bridge to `MobileWsServer` so `#an0绑定` / `#an0移动端*` notify active mobile clients live!
 pub trait MobileControlBridge: Send + Sync {
     fn notify_account_bound(&self, account: &AccountRecord);
     fn invalidate_account_sessions(&self, account_id: &str);
@@ -78,7 +79,7 @@ pub fn is_sensitive_identity_command(raw_text: &str) -> bool {
     MOBILE_SELF_BIND_PREFIX_RE.is_match(t) || OFFICIAL_CONTROL_RE.is_match(t)
 }
 
-/// Unified identity resolver across ALL commands (`#ai记忆*`, `#导出记忆`, chat, tools).
+/// Unified identity resolver across ALL commands (`#an0记忆*`, `#导出记忆`, chat, tools).
 /// Fixes the legacy JS bug where `apps/memory.js` used raw `user_id` instead of bound QQ!
 /// Redline #15: Binding master QQ shares personal memory ONLY, NEVER grants `is_master`!
 pub async fn resolve_memory_user_id(
@@ -133,7 +134,7 @@ pub enum CommandOutcome {
     NotMatched,
     /// Built-in command fully handled; reply with `text` (`sensitive` suppresses history/outbound log capture).
     Replied { text: String, sensitive: bool },
-    /// Chat command (`#c`, `#sc`, `#d`, `#<preset>`).
+    /// Chat command (`#c`, `#d`, `#flash`, `#pro`, `#ultra`, `#<preset>`).
     ChatTrigger {
         mode: ChatCommandMode,
         prompt: String,
@@ -152,7 +153,6 @@ pub enum CommandOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatCommandMode {
     Direct,
-    SingleNoHistory,
     DrawOnly,
 }
 
@@ -173,7 +173,7 @@ pub struct CommandHandler {
     db: Arc<An0Db>,
     state: Arc<StateStore>,
     account_store: Arc<AccountStore>,
-    vector: Option<Arc<VectorMemoryEngine>>,
+    _vector: Option<Arc<VectorMemoryEngine>>,
     mobile_bridge: Option<Arc<dyn MobileControlBridge>>,
     rate_buckets: DashMap<String, (usize, Instant)>,
 }
@@ -192,7 +192,7 @@ impl CommandHandler {
             db,
             state,
             account_store,
-            vector,
+            _vector: vector,
             mobile_bridge,
             rate_buckets: DashMap::new(),
         }
@@ -273,25 +273,25 @@ impl CommandHandler {
             }
         }
 
-        // 2. `#an0绑定` / `#ai移动端绑定` (allows normal QQ group & private; rejects QQ Official Bot!)
+        // 2. `#an0绑定` / `#an0移动端绑定` (allows normal QQ group & private; rejects QQ Official Bot!)
         if MOBILE_SELF_BIND_PREFIX_RE.is_match(raw) {
             return self.handle_mobile_self_bind(ctx, raw).await;
         }
 
-        // 3. `#ai官方*` (private-only identity commands; always sensitive!)
+        // 3. `#an0官方*` (private-only identity commands; always sensitive!)
         if OFFICIAL_CONTROL_RE.is_match(raw) {
             return self.handle_qq_official_identity(ctx, raw).await;
         }
 
-        // 4. `#ai移动端*` (master-only)
-        if raw.starts_with("#ai移动端")
+        // 4. `#an0移动端*` (master-only)
+        if MOBILE_ADMIN_PREFIX_RE.is_match(raw)
             && ctx.is_master
             && let Some(outcome) = self.handle_mobile_admin_command(raw).await
         {
             return outcome;
         }
 
-        // 5. `#ai权限添加/删除` & `#ai信任群添加/删除` (master-only)
+        // 5. `#an0权限添加/删除` & `#an0信任群添加/删除` (master-only)
         if let Some(caps) = ACCESS_MODIFY_RE.captures(raw) {
             if !ctx.is_master {
                 return CommandOutcome::Replied {
@@ -312,7 +312,7 @@ impl CommandHandler {
         }
 
         // 6. Memory commands — ALL go through unified `resolve_memory_user_id`!
-        if raw.eq_ignore_ascii_case("#ai记忆状态")
+        if raw.eq_ignore_ascii_case("#an0记忆状态")
             || raw.eq_ignore_ascii_case("#记忆状态")
             || raw.eq_ignore_ascii_case("#导出记忆")
         {
@@ -362,31 +362,52 @@ impl CommandHandler {
             };
         }
 
-        if raw.eq_ignore_ascii_case("#ai重置记忆") || raw.eq_ignore_ascii_case("#ai清除记忆") {
-            let mem_uid = resolve_memory_user_id(
-                &self.account_store,
-                ctx.platform,
-                ctx.bot_id,
-                ctx.user_id,
-            )
-            .await;
-            let deleted = self.db.clear_user_memory(&mem_uid).await.unwrap_or(0);
-            if let Some(ref vec_eng) = self.vector {
-                let _ = vec_eng
-                    .delete_where(VectorDeleteFilter {
-                        user_id: Some(mem_uid.clone()),
-                        ..Default::default()
-                    })
-                    .await;
-            }
+        // 7. System/help commands
+        if raw.eq_ignore_ascii_case("#an0状态") && ctx.is_master {
+            let cfg = self.config_store.get();
+            let acl_mode = match cfg.access_control.mode {
+                an0_config::AccessControlMode::Whitelist => "白名单模式",
+                an0_config::AccessControlMode::Blacklist => "黑名单模式",
+            };
+            let mobile_status = self
+                .mobile_bridge
+                .as_ref()
+                .and_then(|b| b.status_summary())
+                .unwrap_or_else(|| "未启动".to_string());
             return CommandOutcome::Replied {
-                text: format!("已清空你的个人记忆（共删除 {deleted} 条历史对话、档案与摘要）。"),
+                text: format!(
+                    "{}（AN0 Rust 独立后端）运行状态：\n\
+                     • 权限模式：{acl_mode}（白名单群 {} / 用户 {}，黑名单群 {} / 用户 {}）\n\
+                     • 信任群数：{}\n\
+                     • 默认模型组：{} · 已配置模型 {} 个（禁用 {} 个）\n\
+                     • 作图预设：{} 个 · 畅聊：{} · 内容审核：{}\n\
+                     • 移动端服务：{mobile_status}",
+                    cfg.ai_name,
+                    cfg.access_control.whitelist_groups.len(),
+                    cfg.access_control.whitelist_users.len(),
+                    cfg.access_control.blacklist_groups.len(),
+                    cfg.access_control.blacklist_users.len(),
+                    cfg.trusted_groups.groups.len(),
+                    cfg.models.features.default_model_group.as_str(),
+                    cfg.models.models.len(),
+                    cfg.disabled_models.len(),
+                    cfg.draw_presets.len(),
+                    if cfg.models.features.enable_fast_chat {
+                        "开"
+                    } else {
+                        "关"
+                    },
+                    if cfg.models.features.enable_content_safety {
+                        "开"
+                    } else {
+                        "关"
+                    },
+                ),
                 sensitive: false,
             };
         }
 
-        // 7. System/help commands
-        if raw.eq_ignore_ascii_case("#ai重载") && ctx.is_master {
+        if raw.eq_ignore_ascii_case("#an0重载") && ctx.is_master {
             return match self.config_store.reload() {
                 Ok(_) => CommandOutcome::Replied {
                     text: "已重新加载全部 AN0 配置文件。".into(),
@@ -399,24 +420,23 @@ impl CommandHandler {
             };
         }
 
-        if raw.eq_ignore_ascii_case("#ai帮助") || raw.eq_ignore_ascii_case("#an0帮助") {
+        if raw.eq_ignore_ascii_case("#an0帮助") {
             let cfg = self.config_store.get();
             return CommandOutcome::Replied {
                 text: format!(
                     "{}（AN0 Rust 独立后端）常用指令：\n\
-                     • #c <内容>：普通对话（继承个人记忆）\n\
-                     • #sc <内容>：单次无历史对话\n\
+                     • #c <内容>：普通对话（继承个人记忆；也可用 #flash / #pro / #ultra 指定模型组）\n\
                      • #d <描述>：直通绘图（也可直接用 #<预设名>）\n\
-                     • #ai记忆状态 / #导出记忆 / #ai重置记忆\n\
+                     • #an0记忆状态 / #导出记忆\n\
                      • #an0绑定 <用户名> <验证码>：绑定移动端共享记忆（仅普通 QQ）\n\
-                     • #ai官方申请绑定 <QQ号> / #ai官方绑定 <码>：QQ 官 Bot 记忆绑定（私聊）",
+                     • #an0官方申请绑定 <QQ号> / #an0官方绑定 <码>：QQ 官 Bot 记忆绑定（私聊）",
                     cfg.ai_name
                 ),
                 sensitive: false,
             };
         }
 
-        // 8. Chat triggers: `#c`, `#sc`, `#d`, `#flash`, `#pro`, `#ultra`, and draw presets (`#<preset>`)
+        // 8. Chat triggers: `#c`, `#d`, `#flash`, `#pro`, `#ultra`, and draw presets (`#<preset>`)
         if let Some(caps) = CHAT_CMD_RE.captures(raw) {
             let cmd = caps
                 .get(1)
@@ -431,12 +451,6 @@ impl CommandHandler {
             return match cmd.as_str() {
                 "c" => CommandOutcome::ChatTrigger {
                     mode: ChatCommandMode::Direct,
-                    prompt,
-                    model_group: None,
-                    preset: None,
-                },
-                "sc" => CommandOutcome::ChatTrigger {
-                    mode: ChatCommandMode::SingleNoHistory,
                     prompt,
                     model_group: None,
                     preset: None,
@@ -624,13 +638,13 @@ impl CommandHandler {
                         })
                         .collect();
                     let more = if has_more {
-                        format!("\n下一页：#ai官方绑定申请列表 {}", page + 1)
+                        format!("\n下一页：#an0官方绑定申请列表 {}", page + 1)
                     } else {
                         String::new()
                     };
                     CommandOutcome::Replied {
                         text: format!(
-                            "待审核申请（第 {page} 页；QQ 号为用户自报，非平台验证）：\n{}\n批准需发送：#ai官方批准绑定 <申请编号> <QQ号>\n拒绝需发送：#ai官方拒绝绑定 <申请编号>{more}",
+                            "待审核申请（第 {page} 页；QQ 号为用户自报，非平台验证）：\n{}\n批准需发送：#an0官方批准绑定 <申请编号> <QQ号>\n拒绝需发送：#an0官方拒绝绑定 <申请编号>{more}",
                             lines.join("\n")
                         ),
                         sensitive: true,
@@ -760,7 +774,7 @@ impl CommandHandler {
                     .contains(ChannelCapabilities::NUMERIC_QQ_VERIFIED)
             {
                 return CommandOutcome::Replied {
-                    text: "请从已有普通 QQ/OneBot 私聊发送 #ai官方绑定码，再将返回的绑定码提交给官方机器人。".into(),
+                    text: "请从已有普通 QQ/OneBot 私聊发送 #an0官方绑定码，再将返回的绑定码提交给官方机器人。".into(),
                     sensitive: true,
                 };
             }
@@ -774,7 +788,7 @@ impl CommandHandler {
             return match self.account_store.create_official_identity_token(qq, now_ms).await {
                 Ok((tok, _)) => CommandOutcome::Replied {
                     text: format!(
-                        "QQ {qq} 的官方机器人绑定码（5 分钟内有效、仅可使用一次）：\n{tok}\n请在你本人控制的 QQ 官方机器人私聊中发送：#ai官方绑定 {tok}"
+                        "QQ {qq} 的官方机器人绑定码（5 分钟内有效、仅可使用一次）：\n{tok}\n请在你本人控制的 QQ 官方机器人私聊中发送：#an0官方绑定 {tok}"
                     ),
                     sensitive: true,
                 },
@@ -788,7 +802,7 @@ impl CommandHandler {
         if let Some(caps) = OFFICIAL_APPLY_RE.captures(raw) {
             if !is_official {
                 return CommandOutcome::Replied {
-                    text: "请在 QQ 官方机器人私聊中发送：#ai官方申请绑定 <你的QQ号>".into(),
+                    text: "请在 QQ 官方机器人私聊中发送：#an0官方申请绑定 <你的QQ号>".into(),
                     sensitive: true,
                 };
             }
@@ -1028,7 +1042,7 @@ impl CommandHandler {
                             tok,
                         );
                     }
-                    "新的服务器主接入码已输出到控制台。如需全员清场请发送「#ai移动端重置接入码 全部」。".into()
+                    "新的服务器主接入码已输出到控制台。如需全员清场请发送「#an0移动端重置接入码 全部」。".into()
                 }
                 Err(err) => err.to_string(),
             },

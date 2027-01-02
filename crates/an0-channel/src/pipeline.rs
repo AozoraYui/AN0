@@ -1451,7 +1451,6 @@ impl ChannelRouter {
         let mode_tag = match p.mode {
             ChatCommandMode::Direct if p.ambient_fast_chat => "fast_chat",
             ChatCommandMode::Direct => "chat",
-            ChatCommandMode::SingleNoHistory => "single",
             ChatCommandMode::DrawOnly => "draw",
         };
         let model_group_req = p.model_group.unwrap_or(ModelGroup::Flash);
@@ -1675,9 +1674,8 @@ impl ChannelRouter {
             return Ok(());
         }
 
-        // Load history / memory (skipped in SingleNoHistory mode)
-        let load_memory = p.mode != ChatCommandMode::SingleNoHistory;
-        let history_rows = if load_memory {
+        // Load history / memory
+        let history_rows = {
             let mut rows = self
                 .db
                 .get_conversation_history(&memory_uid)
@@ -1687,30 +1685,22 @@ impl ChannelRouter {
                 rows.drain(..rows.len() - 24);
             }
             rows
-        } else {
-            Vec::new()
         };
-        let checkpoint = if load_memory {
-            self.db
-                .get_latest_checkpoint(&memory_uid, None)
-                .await
-                .ok()
-                .flatten()
-                .map(|(_, c)| c)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let profile = if load_memory {
-            self.db
-                .get_user_profile(&memory_uid)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let checkpoint = self
+            .db
+            .get_latest_checkpoint(&memory_uid, None)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, c)| c)
+            .unwrap_or_default();
+        let profile = self
+            .db
+            .get_user_profile(&memory_uid)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
 
         // Run vector semantic recall & AgentEngine
         let tool_generated_images: ChannelGeneratedImages =
@@ -1818,15 +1808,11 @@ impl ChannelRouter {
             String,
             Option<TokenUsage>,
         ) = if use_native_engine {
-            let sem_opt = if load_memory {
-                if let Some(ref vec_eng) = self.vector {
-                    vec_eng
-                        .build_semantic_memory_context(&prompt_text, vec_filter, None)
-                        .await
-                        .ok()
-                } else {
-                    None
-                }
+            let sem_opt = if let Some(ref vec_eng) = self.vector {
+                vec_eng
+                    .build_semantic_memory_context(&prompt_text, vec_filter, None)
+                    .await
+                    .ok()
             } else {
                 None
             };
@@ -2011,11 +1997,7 @@ impl ChannelRouter {
                 timeout_budget: None,
             };
             let (sem_opt, agent_res) = an0_agent::run_vector_and_tools_in_parallel(
-                if load_memory {
-                    self.vector.as_deref()
-                } else {
-                    None
-                },
+                self.vector.as_deref(),
                 &prompt_text,
                 vec_filter,
                 &engine,
@@ -2266,8 +2248,8 @@ impl ChannelRouter {
             );
         }
 
-        // Persist history if delivered cleanly & not SingleNoHistory
-        if load_memory && delivery_out.should_save_history {
+        // Persist history if delivered cleanly
+        if delivery_out.should_save_history {
             let today = beijing_today_str();
             let created_str = db_utc_timestamp();
             let now_ms = Utc::now().timestamp_millis();

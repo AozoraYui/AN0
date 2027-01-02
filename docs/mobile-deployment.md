@@ -288,7 +288,7 @@ sudo certbot renew --dry-run
    xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
    ```
    - 请立即复制妥善保管（数据库中仅存 SHA-256 哈希，后续重启不会再次打印明文）。
-   - 若日后遗忘或怀疑泄露，使用机器人主人 QQ 私聊机器人发送 `#ai移动端重置接入码`，即可在服务器控制台重新生成新码（旧码与所有旧连接立即作废）。
+   - 若日后遗忘或怀疑泄露，使用机器人主人 QQ 私聊机器人发送 `#an0移动端重置接入码`，即可在服务器控制台重新生成新码（旧码与所有旧连接立即作废）。
 
 ---
 
@@ -570,7 +570,7 @@ curl -i --resolve an0.example.com:8700:203.0.113.10 \
 如果你或朋友希望在手机 AN0 上无缝延续以前在 QQ 里和 AI 聊过的历史对话、摘要与个人档案，提供三种方式（无需查看服务器控制台）：
 - **方式一：签发邀请码时预绑定 QQ（新朋友零操作，最省心）**：管理员在「邀请码管理」生成邀请码时填入朋友的 QQ 号，朋友注册成功瞬间即自动完成绑定并同步显示历史记录。
 - **方式二：本人 QQ 发一句话自助验证（已注册账号推荐）**：在手机 AN0「设置 → 绑定 QQ 记忆」输入自己的 QQ 号点「生成 QQ 验证指令」，复制生成的 `#an0绑定 <用户名> <验证码>`，用本人 QQ 在机器人私聊或所在群聊发送出去，手机端即通过 WebSocket 实时自动完成绑定。
-- **方式三：控制台一次性绑定码（备用）**：主人发送 `#ai移动端绑定码 <QQ号>`，从服务器控制台复制 5 分钟一次性绑定码填入客户端备用入口。
+- **方式三：控制台一次性绑定码（备用）**：主人发送 `#an0移动端绑定码 <QQ号>`，从服务器控制台复制 5 分钟一次性绑定码填入客户端备用入口。
 
 ### 9.4 邀请好友注册（无需暴露主接入码 +「从剪贴板获取」一键填表）
 
@@ -598,6 +598,6 @@ curl -i --resolve an0.example.com:8700:203.0.113.10 \
 | **「服务器证书与地址中的域名不匹配」** | TLS 主机名校验失败（`SSLPeerUnverifiedException`） | 在 `wss://` 服务器地址里直接写了公网 IP，或访问的域名不在证书包含的域名（SAN）列表内。 | `服务器地址` 栏必须填写证书对应的域名（如 `wss://an0.example.com:8700/an0/mobile-client`），把 IP 填在下方 `直连 IP` 栏。 |
 | **HTTP 502 Bad Gateway**（连接失败） | `502` | 1. 云崽未启动或 `mobile_ws.yaml` 中 `enabled: false`；<br>2. `proxy_pass` 端口与 `mobile_ws.yaml` 的 `port` 不一致；<br>3. Fedora/RHEL 开启了 SELinux 阻止 Nginx 连本机端口；<br>4. Nginx 写了 `proxy_protocol` 但 `frpc` 没开 `proxyProtocolVersion = "v2"`（错误日志见 `broken header while reading PROXY protocol`）。 | 1. 确认云崽控制台打印了 `移动端账户服务已启动`；<br>2. 执行 `sudo setsebool -P httpd_can_network_connect 1`；<br>3. 查看 `/var/log/nginx/an0_error.log` 定位具体报错行。 |
 | **「服务器拒绝了连接，请检查代理和访问配置」** | `403`（`invalid_endpoint` 或 `invalid_proxy`） | 1. `invalid_endpoint`：客户端 URL 路径、Nginx `location`、`mobile_ws.yaml` 的 `path` 三者不一致（如末尾多了 `/`）；<br>2. `invalid_proxy`：开启了 `trust_proxy: true`，但 Nginx 漏设 `X-Forwarded-Proto https` 或误用了 `$proxy_add_x_forwarded_for` 传了多 IP 链。 | 1. 核对三处路径完全一致且末尾不带 `/`；<br>2. 确保 Nginx 固定写 `proxy_set_header X-Forwarded-For $remote_addr;` 与 `proxy_set_header X-Forwarded-Proto https;`。 |
-| **「服务器接入码无效，请填写控制台中的新码」** | `401`（`server_access_denied`） | 1. 接入码填错，或临时接入码已超过生效窗口期 / 用满可用次数 / 被管理员撤销；<br>2. 服务端处于 `closed` 关闭注册状态时尝试用临时接入码握手；<br>3. 主人执行过 `#ai移动端重置接入码` 使旧码与旧个人凭据失效。 | 1. 管理员重新签发一张有效窗口期更长（如 30 分钟或 24 小时）的邀请码，朋友点「从剪贴板获取」重连；<br>2. 若重置过全局接入码，需使用新码重新连接。 |
+| **「服务器接入码无效，请填写控制台中的新码」** | `401`（`server_access_denied`） | 1. 接入码填错，或临时接入码已超过生效窗口期 / 用满可用次数 / 被管理员撤销；<br>2. 服务端处于 `closed` 关闭注册状态时尝试用临时接入码握手；<br>3. 主人执行过 `#an0移动端重置接入码` 使旧码与旧个人凭据失效。 | 1. 管理员重新签发一张有效窗口期更长（如 30 分钟或 24 小时）的邀请码，朋友点「从剪贴板获取」重连；<br>2. 若重置过全局接入码，需使用新码重新连接。 |
 | **「操作太频繁，请稍后再连接」** 或 **「服务器繁忙 / 当前服务器连接数已达上限」** | `429` / `503` / `rate_limited` / `connection_limit` | 走 FRP 或多层反代时未打通真实客户端 IP，导致所有人共用 `127.0.0.1` 挤占同一 IP 的连接数上限（`max_connections_per_ip`）或限流桶。 | 按第 6.2 节打通 `frpc` `PROXY Protocol v2` + Nginx `real_ip` + `trust_proxy: true`，并适当调大 `max_connections`、`max_unauthenticated_connections`、`max_connections_per_ip`。 |
 | 思考复杂问题或 AI 绘图约 60 秒时连接突然断开 | WebSocket 异常关闭 | Nginx 未配置长超时，触发了默认的 `proxy_read_timeout 60s` 自动掐断空闲连接。 | 在 Nginx 对应 `location` 中显式配置 `proxy_read_timeout 660s;` 与 `proxy_send_timeout 660s;` 并重载 Nginx。 |

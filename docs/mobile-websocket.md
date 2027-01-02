@@ -7,7 +7,7 @@
 ## 启用与访问地址
 
 1. 编辑云崽下的 `plugins/AN0/config/mobile_ws.yaml`，设置 `enabled: true`，并按需设置 `path` 与 `registration_mode`（推荐 `invite_only`）。首次加载插件会从 `config_template/mobile_ws.yaml` 复制默认配置。
-2. 确认 `model_group` 对应的对话模型可用，然后重启云崽。首次成功启动时，控制台显示一条 43 位全局服务器接入码，请妥善保存；后续重启不会再次显示明文。遗失或泄露时由机器人主人发送 `#ai移动端重置接入码`，从控制台取得新码。
+2. 确认 `model_group` 对应的对话模型可用，然后重启云崽。首次成功启动时，控制台显示一条 43 位全局服务器接入码，请妥善保存；后续重启不会再次显示明文。遗失或泄露时由机器人主人发送 `#an0移动端重置接入码`，从控制台取得新码。
 3. 同机测试可使用 `ws://127.0.0.1:8700<path>`。Android 远程访问需要同机反向代理提供 WSS；客户端必须填写包含完整路径的 `wss://` 地址（AN0 客户端 `v0.5.7+` 不再隐式追加 `/ai-plugin/mobile` 默认路径）。插件的 `8700` 是回环端口，直接从手机连接明文 `ws://服务器IP:8700` 不会连通。客户端可选配置「直连 IP」绕过 DNS 解析，但仍会严格校验域名对应的 TLS 证书。
 4. Android 服务器设置将接入凭据保存在本机加密存储，在握手中设置 `Authorization: Bearer <接入凭据>`，并在 `User-Agent` 中携带客户端版本（如 `AN0/0.5.8 (Build 41; Android)`）。不要把接入码放入 URL、聊天消息或硬编码进 APK。
 5. 注册策略由 `registration_mode` 控制（向后兼容旧字段 `registration_enabled`）：
@@ -55,7 +55,7 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
 
 | 凭据 | 用途与权限边界 | 来源、有效期与失效规则 |
 | --- | --- | --- |
-| 全局服务器接入码 | 允许建立完整权限的 WebSocket 握手（可登录、续期、重置密码，以及在开放/邀请模式下注册） | 首次启动自动生成；`#ai移动端重置接入码` 默认仅轮换全局主接入码（不影响个人专属凭据），`#ai移动端重置接入码 全部` 全员清场 |
+| 全局服务器接入码 | 允许建立完整权限的 WebSocket 握手（可登录、续期、重置密码，以及在开放/邀请模式下注册） | 首次启动自动生成；`#an0移动端重置接入码` 默认仅轮换全局主接入码（不影响个人专属凭据），`#an0移动端重置接入码 全部` 全员清场 |
 | 限时临时接入码 | 仅允许受邀新用户在窗口期内握手并执行 `account.register`（禁止登录已有账号或重置密码） | 管理员在客户端签发邀请码时配套生成；**默认 5 分钟、支持 1 分钟–7 天自定义窗口期**，用满次数、管理员撤销或切为 `closed` 时立即 401 |
 | 限时注册邀请码 | 证明有权在 `invite_only` 或临时接入连接上创建普通用户账号 | 格式 `AN0-XXXX-XXXX-XXXX`，**与临时接入码同步窗口期（1 分钟–7 天）**、可设 1–10 次；用户名冲突或密码不合规等失败不会扣减次数 |
 | 账号专属接入凭据 (`client_access_code`) | 受邀注册成功后自动签发并替换客户端本地临时接入码；**仅允许该账号自身登录、续期与找回密码**，禁止注册新账号或登录其他账号 | 注册成功时单次返回客户端加密保存；随全局服务器接入码轮换或账号停用同步作废 |
@@ -180,7 +180,7 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
 
 **每次成功续期都会轮换会话 token，并延长 30 天。客户端必须保存返回的新 token；旧 token 立即失效。** 会话 ID 保持不变，旧连接若正使用该会话会被关闭。多个设备应分别使用密码登录或独立备份迁移会话。
 
-账号忘记密码时，由服务器主人在 QQ 发送 `#ai移动端找回码 用户名`，10 分钟有效的一次性恢复码仅输出到服务器控制台。客户端连接服务器后在登录页点击「忘记密码」提交：
+账号忘记密码时，由服务器主人在 QQ 发送 `#an0移动端找回码 用户名`，10 分钟有效的一次性恢复码仅输出到服务器控制台。客户端连接服务器后在登录页点击「忘记密码」提交：
 
 ```json
 {"type":"account.password_reset","username":"alice","token":"43-character-recovery-token","new_password":"your-new-long-password","request_id":"reset-1"}
@@ -212,7 +212,7 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
 {"type":"admin.enrollment.confirm","code":"粘贴控制台授权码","request_id":"admin-enroll-2"}
 ```
 
-成功后服务端将账户 UUID 原子写入 `config/mobile_ws.yaml` 的 `admin_account_ids`，返回 `admin.enrollment.completed`，并向该账户其他在线连接推送 `account.role_changed`。主人可在 QQ 发送 `#ai移动端管理员列表` 查看、发送 `#ai移动端管理员移除 账户UUID` 撤销管理员权限并强制下线其现有会话。
+成功后服务端将账户 UUID 原子写入 `config/mobile_ws.yaml` 的 `admin_account_ids`，返回 `admin.enrollment.completed`，并向该账户其他在线连接推送 `account.role_changed`。主人可在 QQ 发送 `#an0移动端管理员列表` 查看、发送 `#an0移动端管理员移除 账户UUID` 撤销管理员权限并强制下线其现有会话。
 
 ### 2. 管理员邀请码管理（`features.invite_codes: true`）
 
@@ -272,9 +272,9 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
      服务端返回 `{"type":"account.qq_bind_challenge","qq":"123456789","username":"alice","code":"7H3K-9P2M","command":"#an0绑定 alice 7H3K-9P2M","expires_at":...,"ttl_seconds":300}`。
    - 用户使用普通 QQ `123456789` 在机器人私聊或群聊发送 `#an0绑定 alice 7H3K-9P2M`，服务端核验真实发送者 `user_id === 123456789` 且账号名与短码匹配后原子完成绑定，并通过 WebSocket 向该账号在线连接实时推送 `account.changed`。
 3. **管理员在移动端直接代为绑定 / 更换（适用于 QQ 官方机器人 OpenID 场景）**：管理员在客户端调用 `admin.account.bind_qq` 为指定账号绑定或更换数字 QQ 号，目标账号在线时实时收到 `account.changed` 并自动同步 QQ 记忆。
-4. **服务器控制台一次性绑定码（备用）**：主人在 QQ 发送 `#ai移动端绑定码 123456789`，从服务器控制台复制 43 位绑定码后在客户端提交 `{"type":"account.bind_qq","qq":"123456789","token":"console-pairing-token","request_id":"bind-1"}`，成功返回 `account.bound`。
+4. **服务器控制台一次性绑定码（备用）**：主人在 QQ 发送 `#an0移动端绑定码 123456789`，从服务器控制台复制 43 位绑定码后在客户端提交 `{"type":"account.bind_qq","qq":"123456789","token":"console-pairing-token","request_id":"bind-1"}`，成功返回 `account.bound`。
 
-绑定后，移动端与该 QQ（以及绑定到同一 QQ 的官方机器人 OpenID，详见 [跨渠道身份映射](identity-roster.md)）共享个人对话历史、摘要、个人档案与语义记忆检索范围；多端并发写入均以追加方式提交，互不覆盖。绑定前的移动独立记忆保留在原 `mobile_<UUID>` 下，不自动合并；主人执行 `#ai移动端解绑 QQ号` 后会解除绑定并撤销该移动账号所有会话，QQ 记忆原样保留。
+绑定后，移动端与该 QQ（以及绑定到同一 QQ 的官方机器人 OpenID，详见 [跨渠道身份映射](identity-roster.md)）共享个人对话历史、摘要、个人档案与语义记忆检索范围；多端并发写入均以追加方式提交，互不覆盖。绑定前的移动独立记忆保留在原 `mobile_<UUID>` 下，不自动合并；主人执行 `#an0移动端解绑 QQ号` 后会解除绑定并撤销该移动账号所有会话，QQ 记忆原样保留。
 
 ## 对话、绘图模式、权限审批与取消
 
@@ -377,7 +377,7 @@ User-Agent: AN0/0.6.0 (Build 43; Android)
   未传 `ttl_days` / `never_expires` 时默认 7 天；`ttl_days` 允许 `1–365` 天且与 `never_expires: true` 互斥。迁移令牌保存在独立隔离池（每账号最多 5 条，不被日常设备登录挤掉，也不会挤掉在线设备）；新设备导入消费一次后立即单次轮换并转为常规 30 天设备会话，原令牌作废；修改密码、重置密码或删号时所有迁移令牌自动同步作废。
 - **退出当前设备**：`{"type":"account.logout","request_id":"logout-1"}` → 撤销当前会话并关闭连接。
 - **自助修改用户名**：`{"type":"account.rename","username":"new_name","request_id":"rn-1"}` → 校验格式（3–32 位字母/数字/`._-`）与唯一性（大小写不敏感），返回 `account.renamed` 并向同账号其他在线设备静默推送 `account.changed`（不中断会话或历史记忆，不需密码，每 10 分钟最多 3 次）。
-- **已登录修改密码**：`{"type":"account.change_password","current_password":"...","new_password":"...","request_id":"pwd-1"}` → 校验当前密码（错误返回 `invalid_current_password` 且不断开当前会话）及新旧密码不同（相同返回 `password_unchanged`），成功后撤销其他设备旧会话并向当前设备签发新 `account.authenticated`；忘记密码时可通过 `#ai移动端找回码 用户名` + `account.password_reset` 重置。
+- **已登录修改密码**：`{"type":"account.change_password","current_password":"...","new_password":"...","request_id":"pwd-1"}` → 校验当前密码（错误返回 `invalid_current_password` 且不断开当前会话）及新旧密码不同（相同返回 `password_unchanged`），成功后撤销其他设备旧会话并向当前设备签发新 `account.authenticated`；忘记密码时可通过 `#an0移动端找回码 用户名` + `account.password_reset` 重置。
 - **管理员模型连通性直测**（`features.admin_model_test: true`，仅管理员可用）：
   - 发起单模型或当前分组全量直测：`{"type":"admin.models.test","category":"chat|draw","group":"flash|pro|ultra","provider_id":"可选","model_key":"可选","request_id":"mt-1"}`（同时传 `provider_id` 与 `model_key` 为单测，都不传则仅测试当前 `(category, group)` 下所有未禁用模型；不走模型池兜底）；
   - 服务端流式推送 `admin.models.test.started` → `admin.models.test.progress` → `admin.models.test.result` → `admin.models.test.done`（对话最多 2 并发，绘图固定串行），每次测完立即将成功率与平均延迟落盘写入 `data/model_status.json`；

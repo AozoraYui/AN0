@@ -9,7 +9,7 @@
 # ----------------------------------------------------------------
 # 供应商字段说明：
 #   id          供应商唯一标识（被模型、intent_model / vision_model 引用）
-#   name        显示名称（用于 #ai模型列表 等展示）
+#   name        显示名称（用于 #an0模型列表 等展示）
 #   base_url    API 基础地址（仅到 /v1，结尾不要带斜杠或多余空格）
 #   api_key     API 密钥
 #
@@ -90,7 +90,7 @@ model_groups:
 #   例: DEFAULT_MODEL_GROUP: pro 后，#chat / #draw 默认走 Pro；
 #       #fchat / #fdraw 强制 Flash，#pchat / #pdraw 强制 Pro，#uchat / #udraw 强制 Ultra
 # CHAT_COMMAND: 对话指令关键词（默认 chat）
-#   例: 设为 "c" 后 → #c 默认 / #fc Flash / #pc Pro / #uc Ultra / #sc 单次默认
+#   例: 设为 "c" 后 → #c 默认 / #fc Flash / #pc Pro / #uc Ultra
 # DRAW_COMMAND: 绘图指令关键词（默认 draw）
 #   例: 设为 "d" 后 → #d 默认 / #fd Flash / #pd Pro / #ud Ultra
 # 临时 flag 可叠加在前缀后：n 联网 / w 网页抓取 / v 图文转述
@@ -297,7 +297,7 @@ web_fetch_allowed_private_origins: []
 #   USER_PROFILE_MAX_CHARS: 维护/更新个人档案时旧档案保留字符上限，默认 24000（2000-200000；设为 0 表示不截断）
 #   USER_PROFILE_OUTPUT_MAX_TOKENS: 维护/更新个人档案时的单次模型最大输出 Token 预算，默认 16384（1024-32768）
 #   开启后会索引普通对话历史、全量/增量总结、个人档案和畅聊群流水，并提供 memory_search 工具。
-#   SQLite 是原始记忆库；支持断点续传（#ai向量继续 / #ai向量暂停 / 重启自动续传）与损坏自愈，必要时可用 #ai向量重建 或 #ai向量强制重建 全量重建。
+#   SQLite 是原始记忆库；支持断点续传（#an0向量继续 / #an0向量暂停 / 重启自动续传）与损坏自愈，必要时可用 #an0向量重建 或 #an0向量强制重建 全量重建。
 #
 # show_thinking: 已弃用并忽略；模型内部推理不会发送给用户
 # show_thinking_notice: 是否在普通对话请求模型前发送“xx思考中”占位提示（默认 false）
