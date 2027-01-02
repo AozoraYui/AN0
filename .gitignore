@@ -14,4 +14,6 @@ logs/*
 ano/
 /target/
 .an0_mobile_io/
+docs/AGENT_*_PLAN.md
+docs/ROADMAP.md
 

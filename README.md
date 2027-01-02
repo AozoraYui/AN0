@@ -5,7 +5,7 @@
 
 ## 定位与架构
 
-- **算力与状态中心（`an0-server`）**：单二进制统一承载账号与会话、跨平台身份映射、SQLite 持久化记忆（`an0.db` / `account.db` / `vectors.db` / `events.db`）、FTS5 + 向量混合检索、多模型组容灾、Native ReAct Agent 引擎与 28 个内置核心工具。
+- **算力与状态中心（`an0-server`）**：单二进制统一承载账号与会话、跨平台身份映射、SQLite 持久化记忆（`an0.db` / `account.db` / `vectors.db` / `events.db`）、中文 FTS5 + 向量 RRF 混合检索、多模型组容灾、Native ReAct Agent 引擎与 40 个内置核心工具。
 - **原生移动端终端（[AN0-APP](https://github.com/AozoraYui/AN0-APP)）**：Android 客户端作为首要交互入口，通过 Mobile WebSocket v3/v4 协议直连，支持实时流式回复、处理流程可视化、`TaskHub` 多终端任务订阅、跨设备管理员审批、输入草稿同步、受限工作区无固定体积上限流式分块文件 I/O 与渐进式结构化交互协商。
 - **即插即用渠道插件网关（`ChannelPlugin` Gateway）**：AN0 本体不内置任何 QQ / IM 协议栈，通过全双工 `0o600` Unix Domain Socket / 回环 WS JSON-RPC 2.0 网关动态挂载外部渠道插件、工具与 Skill：
   - **本地插件目录 `<AN0_ROOT>/plugins/`**：附带 `plugins/qq-napcat`（OneBot 11 + 20 群管/文件/查询工具）与 `plugins/qq-official`（QQ 官方 Bot WS/Webhook），默认全部 `enabled: false`，只需将对应插件 `config.yaml` 的 `enabled` 改为 `true` 即可由 `an0-server` 自动托管拉起，与移动端完全故障隔离；
@@ -13,7 +13,7 @@
 
 ## 核心能力
 
-### 1. Native ReAct Agent 引擎与工具体系（Agent V2）
+### 1. Native ReAct Agent 引擎与工具体系
 - **原生 Function Calling 与并发执行**：支持 `auto` / `native` / `legacy` 引擎模式切换；同轮只读工具并发执行（`Semaphore` 限流），写操作严格走独占屏障并按模型输出顺序回传；支持超大工具输出首尾保留 + 落盘 `SpillStore` 查阅。
 - **文件编辑安全与原子性**：读后写门控 + CAS 版本校验（`ObservedStateGate`）防止覆盖外部改动；支持多文件原子补丁 `apply_patch` 与改后自动验证（`workspace_verify`）；内置 Git Worktree 隔离池（`enter_worktree` / `exit_worktree`）在不污染主工作区的前提下进行复杂改造。
 - **长程上下文与缓存友好**：冻结静态 System Prompt 前缀以最大化 Prompt Cache 命中，动态时间/环境状态走 `<system-reminder>`；支持确定性旧工具结果剪枝（`ToolResultPruner`）、原子步平衡压缩（`BalancedStepCompactor`）及上游 `context_length_exceeded` 自动自愈重试。
@@ -28,7 +28,7 @@
 
 ### 2. 多模型容灾与混合记忆
 - **多模型组网关（`an0-llm`）**：支持 `flash` / `pro` / `ultra` 分组顺序容灾、模型/供应商分级熔断冷却、SSE 流式输出与思维链标签剥离、图片/GIF 多帧处理、内容安全审查与输出防幻觉守卫。
-- **混合检索记忆（`an0-storage` + `an0-vector`）**：SQLite FTS5 词法检索 + 纯 Rust 双模向量检索（本地 ONNX / 远程 Embedding API + 内存 int8 量化并行加速）RRF 融合，严格执行 SQL 层权限隔离；内置北京时间每日增量总结与月度全量检查点调度。
+- **混合检索记忆（`an0-storage` + `an0-vector`）**：SQLite 中文 FTS5（`trigram` 分词 + 全文摘要/检查点覆盖）+ 纯 Rust 双模向量检索（本地 ONNX / 远程 Embedding API + 内存 int8 量化并行加速）RRF 融合，严格执行 SQL 层权限隔离；内置北京时间每日增量总结与月度全量检查点调度。
 
 ## 工作区结构
 
@@ -42,7 +42,7 @@ crates/
   an0-llm/                 # 多模型组容灾、熔断冷却、SSE、原生工具调用、图片/GIF 处理、内容安全
   an0-vector/              # vectors.db、SQL 权限预过滤余弦检索、双模 Embedder（ONNX / API）
   an0-net/                 # SSRF/DNS Pinning、三级 web_fetch（HTTP/CDP/Reader）、多引擎搜索、天气
-  an0-tools/               # ToolRegistry + 28 核心工具（工作区/沙箱/后台作业/MCP/Worktree/Todo/Spill）
+  an0-tools/               # ToolRegistry + 核心工具（工作区/沙箱/后台作业/MCP/Worktree/日程/目标/经验/Spill）
   an0-agent/               # Native ReAct / Legacy 引擎、并发池、上下文自愈、Goal/Triage/Subagent/Schedule/PlanMode
   an0-mobile-ws/           # Mobile WS v3/v4 服务端（鉴权、限流、心跳、TaskHub、跨设备审批、工作区文件 I/O）
   an0-channel/             # 平台无关的 ChannelPlugin SPI、全双工 UDS/WS 网关、plugins/ 子进程托管器、入站管道与幂等出站投递
@@ -52,8 +52,8 @@ plugins/                   # 外部渠道插件目录（默认全部 enabled: fa
   qq-official/             # 可选 QQ 官方机器人插件（OpenAPI v2 WS/Webhook Ed25519 验签与富媒体上传）
 config_template/           # 默认核心配置模板（首次启动自动复制到 config/）
 deploy/                    # 跨发行版安装与运维工具（bin/an0 快捷命令、install.sh、systemd/Nginx/FRP 模板）
-skills/                    # 核心 Skill 引导文件（覆盖全部 28 个内置核心工具）
-docs/                      # 架构规划、部署指南与协议文档
+skills/                    # 核心 Skill 引导文件（覆盖全部内置核心工具）
+docs/                      # 完整部署指南、协议规范、渠道插件与指令手册
 ```
 
 ## 构建与运行
@@ -85,11 +85,11 @@ cargo build --release --bin an0-server
 ./target/release/an0-server
 ```
 
-首次启动会自动将 `config_template/` 复制到 `config/`。启用移动端服务需要：
+首次启动会自动将 `config_template/` 复制到 `config/`。公网部署与移动端对接（含 Cloudflare DNS、TLS 证书、Nginx 反向代理、FRP 穿透与 SELinux 放行）请直接参阅 **[AN0 完整部署与运维指南](docs/deployment.md)**。核心步骤概览：
 
-1. 在 `config/models_config.yaml` 填写模型供应商与模型组；
+1. 在 `config/models_config.yaml` 填写模型供应商与模型组（按需开启纯 Rust 本地 ONNX 或远程 API 向量记忆）；
 2. 在 `config/mobile_ws.yaml` 设置 `enabled: true`（默认监听 `127.0.0.1:8700`）；
-3. 公网访问通过同机 Nginx HTTPS/WSS 反向代理至该端口。
+3. 配置域名、Let's Encrypt 完整证书链（`fullchain.pem`）与同机 Nginx HTTPS/WSS 反向代理。
 
 服务内置 `/healthz` 与 `/readyz` 健康检查端点，收到 `SIGTERM` / `SIGINT` 时自动清理后台作业并优雅停机。
 
@@ -151,13 +151,11 @@ NODE_BINARY=/path/to/AN0/target/debug/an0-test-fixture \
 
 ## 文档索引
 
-- [Agent V3 现状审计与分阶段演进规划（当前权威蓝图）](docs/AGENT_V3_PLAN.md)
-- [Agent V2 架构设计与分阶段落地规划](docs/AGENT_V2_PLAN.md)
-- [长期演进路线图](docs/ROADMAP.md)
-- [移动客户端与服务端部署指南](docs/mobile-deployment.md)
-- [移动客户端 WebSocket / 账户协议 v3](docs/mobile-websocket.md)
-- [指令与功能说明](docs/commands.md)
-- [QQ 官方 Bot 接入说明](docs/qq-official-bot.md)
+- [AN0 完整部署与运维指南](docs/deployment.md)（源码编译安装、配置、Cloudflare DNS、TLS 证书、Nginx 反代、FRP 穿透与排障）
+- [移动客户端 WebSocket / 账户协议（v3 / v4 渐进扩展）](docs/mobile-websocket.md)
+- [外部渠道插件与 QQ / 云崽接入指南](docs/channel-plugins.md)
+- [指令与运维命令手册](docs/commands.md)
+- [跨渠道身份映射说明](docs/identity-roster.md)
 
 ## 开源协议
 

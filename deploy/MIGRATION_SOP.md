@@ -97,11 +97,11 @@ curl -fsS http://127.0.0.1:8702/readyz
    chmod 600 /opt/an0/config/*.yaml
    chmod 700 /opt/an0/logs /opt/an0/data/mobile_client_db
    ```
-4. **按需配置 `channels.yaml` 与 `models_config.yaml` 向量双模**：
+4. **按需配置 `channels.yaml` / `plugins/` 与 `models_config.yaml` 向量双模**（全新安装与 Nginx/Cloudflare 详解请参阅 [docs/deployment.md](../docs/deployment.md)）：
    - `config/models_config.yaml` 中确认 `vector_memory.embedding.provider` 为 `local_onnx` 或 `remote_api`；
-   - `config/channels.yaml` 中选择：
-     - **同进程直连**：将对应 `napcat` / `qq_official` 实例 `enabled: true`；
-     - **独立守护进程（推荐）**：启用 `gateway.unix_socket: /run/an0/plugins.sock`，再启用 `an0-plugin-napcat.service` / `an0-plugin-qq-official.service`。
+   - 按需启用外部渠道插件（详见 [docs/channel-plugins.md](../docs/channel-plugins.md)）：
+     - **托管本地插件（推荐）**：将 `plugins/qq-napcat/config.yaml` 或 `plugins/qq-official/config.yaml` 中的 `enabled` 设为 `true`，`an0-server` 会自动启动内部网关并托管插件子进程；
+     - **外部双向适配器（如 `AN0-Yunzai-Adapter`）**：在 `config/channels.yaml` 中将 `gateway.enabled` 设为 `true` 并配置 `auth_token`。
 5. **安装并启动 systemd 单元**：
    ```bash
    sudo cp deploy/systemd/an0-server.service /etc/systemd/system/

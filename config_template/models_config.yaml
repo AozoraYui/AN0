@@ -285,19 +285,36 @@ web_fetch_allowed_private_origins: []
 #   普通“刚才聊了什么/前情总结”优先复用已保存的图片视觉摘要；尚无摘要时才按配置临时预读历史图片
 #   畅聊保存图片元信息和可选视觉摘要，不会把图片本体或 base64 写入数据库
 #
-# enable_vector_memory: 是否启用本地向量记忆（默认 false）
-#   开启后会在本机 127.0.0.1 启动一个 Python 向量服务，用 sentence-transformers 将文本转成向量，
-#   并用 ChromaDB 存储到插件本地 data/chroma_db；不会上传到云端。
-#   依赖需手动安装：pip3 install -r plugins/AN0/scripts/requirements.txt
-#   如需使用 venv/conda，可设置环境变量 AI_PLUGIN_VECTOR_PYTHON=/path/to/python
-#   如需临时覆盖模型名，可设置环境变量 AI_PLUGIN_VECTOR_MODEL
-#   VECTOR_MODEL: 本地向量模型名，默认 shibing624/text2vec-base-chinese
-#   VECTOR_SERVER_PORT: 本地向量服务端口，默认 9901
-#   VECTOR_AUTO_CONTEXT_MAX_CHARS: 每轮自动注入的语义相关记忆字符上限，默认 6000
+# enable_vector_memory: 是否启用纯 Rust 混合向量记忆（默认 false，零 Python / 零 ChromaDB 依赖）
+#   开启后与内置中文 SQLite FTS5（trigram）执行 RRF 混合检索，向量索引持久化在 data/database/vectors.db，
+#   启动时后台自动构建内存 int8 量化索引并增量追平新增记忆，不阻塞服务启动。
+#   通过下方 `vector_memory.embedding.provider` 选择双模 Embedding 后端：
+#     - local_onnx（本地 ONNX 模型推理，零外部费用，需配置 model_path 与 tokenizer_path）
+#     - remote_api（远程 OpenAI 兼容 /embeddings 接口，需配置 base_url、model 与 api_key 或环境变量 AN0_EMBEDDING_API_KEY）
+#   VECTOR_AUTO_CONTEXT_MAX_CHARS / vector_memory.auto_context_max_chars: 每轮自动注入的语义相关记忆字符上限，默认 6000
 #   USER_PROFILE_MAX_CHARS: 维护/更新个人档案时旧档案保留字符上限，默认 24000（2000-200000；设为 0 表示不截断）
 #   USER_PROFILE_OUTPUT_MAX_TOKENS: 维护/更新个人档案时的单次模型最大输出 Token 预算，默认 16384（1024-32768）
-#   开启后会索引普通对话历史、全量/增量总结、个人档案和畅聊群流水，并提供 memory_search 工具。
-#   SQLite 是原始记忆库；支持断点续传（#an0向量继续 / #an0向量暂停 / 重启自动续传）与损坏自愈，必要时可用 #an0向量重建 或 #an0向量强制重建 全量重建。
+#   示例（与 enable_web_search 平级）：
+#   vector_memory:
+#     enabled: true
+#     auto_context_max_chars: 6000
+#     embedding:
+#       provider: local_onnx          # local_onnx | remote_api
+#       batch_size: 32
+#       local_onnx:
+#         model_name: "shibing624/text2vec-base-chinese"
+#         model_path: "/opt/an0/models/text2vec/model.onnx"
+#         tokenizer_path: "/opt/an0/models/text2vec/tokenizer.json"
+#         pooling: "mean"
+#         normalize: true
+#         intra_threads: 4
+#         max_seq_len: 128
+#       remote_api:
+#         base_url: "https://api.example.com/v1"
+#         api_key: ""                 # 留空自动读取 AN0_EMBEDDING_API_KEY
+#         model: "text-embedding-3-small"
+#         timeout_ms: 30000
+#         use_proxy: false
 #
 # show_thinking: 已弃用并忽略；模型内部推理不会发送给用户
 # show_thinking_notice: 是否在普通对话请求模型前发送“xx思考中”占位提示（默认 false）
@@ -326,9 +343,7 @@ web_fetch_allowed_private_origins: []
 # FAST_CHAT_IMAGE_BATCH_SIZE: 3        # 待读图片超过 3 张时，每批 3 张先生成读图摘要再回复
 # FAST_CHAT_CONTEXT_IMAGE_MAX_AGE_SECONDS: 300 # 历史 QQ 临时图片链接最多读取 5 分钟内的；0 表示不限制（可能遇到过期 rkey 400）
 # 普通群聊前情总结不会自动读历史图片；只有明确问图/要求读图才会按以上配置临时读取图片
-# enable_vector_memory: false         # 本地向量记忆；开启前先安装 scripts/requirements.txt 里的 Python 依赖
-# VECTOR_MODEL: shibing624/text2vec-base-chinese
-# VECTOR_SERVER_PORT: 9901
+# enable_vector_memory: false         # 纯 Rust 混合向量记忆（配合上方 vector_memory.embedding 配置 local_onnx 或 remote_api）
 # VECTOR_AUTO_CONTEXT_MAX_CHARS: 6000
 # USER_PROFILE_MAX_CHARS: 24000          # 个人档案维护时的旧档案保留上限（0=不截断）
 # USER_PROFILE_OUTPUT_MAX_TOKENS: 16384  # 个人档案维护时的单次输出 Token 上限
