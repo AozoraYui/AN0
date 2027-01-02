@@ -96,59 +96,9 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "exit_worktree",
 ];
 
-/// Complete tool catalog (core tools + 20 M3 QQ plugin tools) for skill catalog integrity checks.
-pub const ALL_KNOWN_SKILL_TOOLS: &[&str] = &[
-    // core tools
-    "web_search",
-    "web_fetch",
-    "weather",
-    "system_info",
-    "system_events_query",
-    "config_manage",
-    "workspace_list",
-    "workspace_survey",
-    "workspace_search",
-    "workspace_read",
-    "workspace_patch",
-    "workspace_write",
-    "apply_patch",
-    "workspace_verify",
-    "shell_exec",
-    "shell_session",
-    "job_list",
-    "job_output",
-    "job_kill",
-    "present_file",
-    "memory_search",
-    "user_profile_update",
-    "draw_image",
-    "vision_relay",
-    "skill_read",
-    "todo_write",
-    "enter_worktree",
-    "exit_worktree",
-    // 20 M3 QQ / channel-plugin tools
-    "file_send",
-    "file_download",
-    "group_file_list",
-    "group_file_download",
-    "group_chat_context",
-    "group_chat_digest",
-    "group_member_aliases",
-    "qq_user_lookup",
-    "group_send_message",
-    "group_leave",
-    "group_mute",
-    "group_whole_mute",
-    "group_kick",
-    "group_set_card",
-    "group_set_title",
-    "group_essence",
-    "group_member_list",
-    "group_member_resolve",
-    "group_request_list",
-    "group_request_handle",
-];
+/// Complete built-in core tool catalog for skill catalog integrity checks.
+/// External channel plugin tools & skills are registered dynamically at runtime via `ChannelPluginGateway`.
+pub const ALL_KNOWN_SKILL_TOOLS: &[&str] = CORE_TOOL_NAMES;
 
 pub fn is_delegated_mobile_admin_tool(tool_name: &str, ctx: &ToolContext) -> bool {
     let name = tool_name.trim();

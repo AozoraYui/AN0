@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use an0_agent::{EventTriageWorker, GoalManager, ScheduleService, SummaryScheduler};
 use an0_channel::{
-    ChannelPlugin, ChannelPluginGateway, ChannelRouter, ChannelRouterDeps, MobileControlBridge,
-    RemoteToolBinder,
+    ChannelPluginGateway, ChannelRouter, ChannelRouterDeps, MobileControlBridge, PluginSupervisor,
+    PluginSupervisorOptions, discover_plugins,
 };
 use an0_config::{ConfigStore, RuntimePaths};
 use an0_llm::{AiClient, ErrorScope, LlmBackend, LlmTelemetryEvent};
@@ -20,11 +20,6 @@ use an0_observability::{
     LogLevel, LogQuery, PluginFileLogger, PluginFileLoggerOptions, beijing_date_str,
     install_plugin_tracing, parse_log_date, parse_log_records, read_log_file,
 };
-use an0_plugin_napcat::{
-    ChannelPluginOneBotBridge, NapCatPlugin, OneBotTransport, QqFaceMap, register_napcat_qq_tools,
-};
-use an0_plugin_qq_official::QqOfficialPlugin;
-use an0_protocol::{ChannelCapabilities, PlatformSource};
 use an0_storage::{
     AccountRecord, AccountStore, An0Db, EventCategory, EventSeverity, HistoryMediaStore,
     NewSystemEvent, StateStore, SystemEventBus, migrate_legacy_database,
@@ -35,8 +30,8 @@ use an0_tools::{
 };
 use an0_vector::{VectorMemoryEngine, VectorStore};
 use chrono::Utc;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 struct ServerMobileBridge {
     inner: Option<Arc<ServerInner>>,
@@ -106,6 +101,9 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("log") {
         return run_log_cli(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("plugins") {
+        return run_plugins_cli();
+    }
     if matches!(args.first().map(String::as_str), Some("--help" | "-h" | "help")) {
         print_usage();
         return ExitCode::SUCCESS;
@@ -133,6 +131,7 @@ fn print_usage() {
         "AN0 Standalone Rust Backend (`an0-server`)\n\n\
          USAGE:\n\
            an0-server                Start the standalone AN0 backend server\n\
+           an0-server plugins        List channel plugins discovered under plugins/\n\
            an0-server log [OPTIONS]  Query and inspect AN0 daily/zstd logs\n\n\
          LOG OPTIONS:\n\
            --date YYYY-MM-DD         Inspect a specific Beijing date (default: today)\n\
@@ -436,7 +435,7 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // Plug-and-play ChannelPlugin Gateway & in-process QQ adapters (isolated from Mobile WS)
+    // Plug-and-play ChannelPlugin Gateway & external plugins under `<AN0_ROOT>/plugins/` (isolated from Mobile WS)
     let channel_shutdown = CancellationToken::new();
     let browser_pool = Arc::new(LocalBrowserPool::new(LocalBrowserConfig {
         idle_close_ms: cfg.models.features.local_browser_idle_close_ms,
@@ -444,18 +443,6 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     }));
     let mobile_bridge: Arc<dyn MobileControlBridge> = Arc::new(ServerMobileBridge {
         inner: mobile_server.as_ref().map(|s| Arc::clone(s.inner())),
-    });
-    let remote_tool_binder: RemoteToolBinder = Arc::new(|plugin, registry| {
-        if plugin.platform() == PlatformSource::QqOneBot
-            && plugin
-                .capabilities()
-                .contains(ChannelCapabilities::NUMERIC_QQ_VERIFIED)
-            && !registry.has("group_mute")
-        {
-            let bridge: Arc<dyn OneBotTransport> =
-                Arc::new(ChannelPluginOneBotBridge(Arc::clone(plugin)));
-            register_napcat_qq_tools(registry, bridge);
-        }
     });
     // Share discovered MCP tools with ChannelRouter as well (strict channel policy still guards access).
     let mut channel_tool_registry = build_core_tool_registry();
@@ -481,18 +468,34 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         web_search: Arc::new(WebSearchClient::new()),
         tool_registry: channel_tool_registry,
         mobile_bridge: Some(mobile_bridge),
-        remote_tool_binder: Some(remote_tool_binder),
         shutdown_token: channel_shutdown.clone(),
     }));
 
-    let channel_gateway = if cfg.channels.gateway.enabled {
-        match ChannelPluginGateway::start(&cfg.channels.gateway, Arc::clone(&channel_router)).await
-        {
+    // Discover external plugins under `<AN0_ROOT>/plugins/` (each controlled by its own config.yaml `enabled` switch).
+    let discovered_plugins = if cfg.channels.plugins.auto_start_enabled {
+        discover_plugins(&paths.root_dir, &paths.plugins_dir)
+    } else {
+        Vec::new()
+    };
+    let enabled_plugin_count = discovered_plugins.iter().filter(|p| p.enabled).count();
+    let should_start_gateway = cfg.channels.gateway.enabled || enabled_plugin_count > 0;
+
+    let mut effective_gw_cfg = cfg.channels.gateway.clone();
+    if should_start_gateway && effective_gw_cfg.effective_auth_token().is_empty() {
+        // Auto-generate an ephemeral Bearer token for supervised local plugins so loopback WS is never unauthenticated.
+        effective_gw_cfg.auth_token = format!("an0p-{}", Uuid::new_v4().simple());
+    }
+    let effective_gw_token = effective_gw_cfg.effective_auth_token();
+
+    let channel_gateway = if should_start_gateway {
+        match ChannelPluginGateway::start(&effective_gw_cfg, Arc::clone(&channel_router)).await {
             Ok(gw) => {
                 let msg = format!(
-                    "[AN0] 渠道插件网关已启动: ws={:?}, uds={:?}",
+                    "[AN0] 渠道插件网关已启动: ws={:?}, uds={:?} (discovered_plugins={}, enabled={})",
                     gw.ws_addr(),
-                    gw.uds_path()
+                    gw.uds_path(),
+                    discovered_plugins.len(),
+                    enabled_plugin_count,
                 );
                 let _ = logger.log(LogLevel::Info, &msg);
                 Some(gw)
@@ -520,105 +523,43 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // Start configured in-process NapCat & QQ Official Bot adapters
-    let (ch_ev_tx, mut ch_ev_rx) = mpsc::unbounded_channel();
-    let router_for_ev = Arc::clone(&channel_router);
-    let ev_stop = channel_shutdown.clone();
-    let ev_dispatch_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = ev_stop.cancelled() => break,
-                maybe = ch_ev_rx.recv() => {
-                    let Some(ev) = maybe else { break; };
-                    let r = Arc::clone(&router_for_ev);
-                    tokio::spawn(async move {
-                        r.handle_event(ev).await;
-                    });
-                }
-            }
+    let plugin_supervisor = if enabled_plugin_count > 0 && channel_gateway.is_some() {
+        let gw_ws_url = channel_gateway.as_ref().and_then(|gw| {
+            let addr = gw.ws_addr()?;
+            let ws_path = if effective_gw_cfg.ws_path.starts_with('/') {
+                effective_gw_cfg.ws_path.clone()
+            } else {
+                format!("/{}", effective_gw_cfg.ws_path)
+            };
+            Some(format!("ws://{addr}{ws_path}"))
+        });
+        let gw_uds = channel_gateway
+            .as_ref()
+            .and_then(|gw| gw.uds_path().map(PathBuf::from));
+        let sup = PluginSupervisor::start(
+            discovered_plugins,
+            PluginSupervisorOptions {
+                paths: paths.clone(),
+                gateway_ws_url: gw_ws_url,
+                gateway_uds: gw_uds,
+                auth_token: effective_gw_token,
+                event_bus: event_bus.clone(),
+            },
+            channel_shutdown.clone(),
+        );
+        if !sup.launched_ids().is_empty() {
+            let _ = logger.log(
+                LogLevel::Info,
+                &format!(
+                    "[AN0] 已托管外部渠道插件: {}",
+                    sup.launched_ids().join(", ")
+                ),
+            );
         }
-    });
-
-    let face_map = Arc::new(QqFaceMap::load_from_file(
-        &paths.data_dir.join("qq_face_map.json"),
-    ));
-    for inst in cfg.channels.napcat.iter().filter(|i| i.enabled) {
-        match NapCatPlugin::start_from_config(
-            inst.clone(),
-            Arc::clone(&face_map),
-            ch_ev_tx.clone(),
-            channel_shutdown.child_token(),
-        )
-        .await
-        {
-            Ok(plugin) => {
-                let p: Arc<dyn ChannelPlugin> = Arc::new(plugin);
-                channel_router.register_plugin(p).await;
-                let _ = logger.log(
-                    LogLevel::Info,
-                    &format!(
-                        "[AN0] NapCat 插件已挂载: plugin_id={} bot_id={} mode={}",
-                        inst.plugin_id, inst.bot_id, inst.mode
-                    ),
-                );
-            }
-            Err(err) => {
-                let _ = logger.log(
-                    LogLevel::Warn,
-                    &format!("[AN0] NapCat 插件 {} 启动失败: {err}", inst.plugin_id),
-                );
-                if let Some(ref bus) = event_bus {
-                    bus.emit(
-                        NewSystemEvent::new(
-                            EventCategory::Channel,
-                            EventSeverity::Error,
-                            "an0-plugin-napcat",
-                            format!("NapCat 插件 {} 启动失败: {err}", inst.plugin_id),
-                        )
-                        .with_dedup_key(format!("channel:napcat:start_fail:{}", inst.plugin_id)),
-                    );
-                }
-            }
-        }
-    }
-    for inst in cfg.channels.qq_official.iter().filter(|i| i.enabled) {
-        match QqOfficialPlugin::start_from_config(
-            inst.clone(),
-            ch_ev_tx.clone(),
-            channel_shutdown.child_token(),
-        )
-        .await
-        {
-            Ok(plugin) => {
-                let p: Arc<dyn ChannelPlugin> = Arc::new(plugin);
-                channel_router.register_plugin(p).await;
-                let _ = logger.log(
-                    LogLevel::Info,
-                    &format!(
-                        "[AN0] QQ 官方 Bot 插件已挂载: plugin_id={} bot_id={} mode={}",
-                        inst.plugin_id, inst.bot_id, inst.mode
-                    ),
-                );
-            }
-            Err(err) => {
-                let _ = logger.log(
-                    LogLevel::Warn,
-                    &format!("[AN0] QQ 官方 Bot 插件 {} 启动失败: {err}", inst.plugin_id),
-                );
-                if let Some(ref bus) = event_bus {
-                    bus.emit(
-                        NewSystemEvent::new(
-                            EventCategory::Channel,
-                            EventSeverity::Error,
-                            "an0-plugin-qq-official",
-                            format!("QQ 官方 Bot 插件 {} 启动失败: {err}", inst.plugin_id),
-                        )
-                        .with_dedup_key(format!("channel:qq_official:start_fail:{}", inst.plugin_id)),
-                    );
-                }
-            }
-        }
-    }
+        Some(sup)
+    } else {
+        None
+    };
 
     // Stage D.1: Event-driven read-only auto-triage worker (checks agent_auto_triage_enabled live)
     let _triage_worker = event_bus.as_ref().map(|bus| {
@@ -676,8 +617,9 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(h) = host_monitor_task {
         let _ = h.await;
     }
-    drop(ch_ev_tx);
-    let _ = ev_dispatch_task.await;
+    if let Some(sup) = plugin_supervisor {
+        sup.shutdown().await;
+    }
     channel_router.shutdown().await;
     if let Some(gw) = channel_gateway {
         gw.shutdown().await;
@@ -748,6 +690,32 @@ async fn wait_for_shutdown_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+fn run_plugins_cli() -> ExitCode {
+    let paths = resolve_paths();
+    let plugins = discover_plugins(&paths.root_dir, &paths.plugins_dir);
+    if plugins.is_empty() {
+        println!("未在 {} 中发现渠道插件。", paths.plugins_dir.display());
+        return ExitCode::SUCCESS;
+    }
+    println!("AN0 插件目录: {}\n", paths.plugins_dir.display());
+    for p in plugins {
+        let state = if p.enabled { "ENABLED " } else { "DISABLED" };
+        let bin = p
+            .resolved_command
+            .as_ref()
+            .map(|b| b.display().to_string())
+            .unwrap_or_else(|| format!("未找到({})", p.manifest.entry.command));
+        println!(
+            "[{state}] {:<16} v{:<8}  config={}  entry={}",
+            p.manifest.id,
+            if p.manifest.version.is_empty() { "0.1.0" } else { &p.manifest.version },
+            p.config_path.display(),
+            bin
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn run_log_cli(args: &[String]) -> ExitCode {

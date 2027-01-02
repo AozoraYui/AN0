@@ -20,11 +20,13 @@ use an0_protocol::{
 };
 use an0_storage::{
     AccountStore, An0Db, EventCategory, EventSeverity, GroupJoinRequestRow, GroupMemberJoinRow,
-    HistoryMediaStore, HistoryTurnInput, HistoryTurnRow, MediaCategory, NewSystemEvent, StateStore,
-    SystemEventBus, beijing_today_str, db_utc_timestamp,
+    HistoryMediaStore, HistoryTurnInput, HistoryTurnRow, MediaCategory, NewSystemEvent,
+    PendingActionRow, StateStore, SystemEventBus, beijing_today_str, db_utc_timestamp,
 };
 use an0_tools::{
-    ChannelMask, ImageDeliverer, SkillCatalog, ToolContext, ToolRegistry, relay_images_to_vision,
+    CORE_TOOL_NAMES, ChannelMask, ImageDeliverer, PathCheckOptions, SkillCatalog, ToolContext,
+    ToolRegistry, check_path_allowed, check_path_allowed_for_write, get_allowed_workspace_roots,
+    relay_images_to_vision,
 };
 use an0_vector::{SearchPermissionFilter, VectorMemoryEngine, build_history_row_vector_docs};
 use async_trait::async_trait;
@@ -47,21 +49,19 @@ use crate::commands::{
     is_sensitive_identity_command, resolve_memory_user_id,
 };
 use crate::compat::{
-    QQ_OFFICIAL_NO_URL_PROMPT, normalize_platform_id_for_storage, strip_qq_official_attachment_tags,
+    CHANNEL_NO_URL_PROMPT, normalize_platform_id_for_storage, strip_qq_official_attachment_tags,
 };
 use crate::delivery::{ChannelDeliveryService, SendReplyRequest};
 use crate::fast_chat::{
     GroupCooldownTracker, PURE_IMAGE_REPLY_POLICY, capture_and_persist_group_aliases,
-    extract_mentioned_non_bot_ids, resolve_fast_chat_trigger,
+    extract_mentioned_non_bot_ids, format_group_alias_records, resolve_fast_chat_trigger,
 };
-use crate::plugin::{ChannelPlugin, ChannelPluginRegistry};
+use crate::plugin::{ChannelError, ChannelPlugin, ChannelPluginRegistry};
+use crate::remote_tool::RemotePluginToolAdapter;
 
 const JOIN_REQUEST_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const MEMBER_JOIN_TTL_MS: i64 = 180 * 24 * 60 * 60 * 1000;
-
-/// Optional host-provided binder that mounts channel-scoped tools onto out-of-process RPC plugins.
-pub type RemoteToolBinder =
-    Arc<dyn Fn(&Arc<dyn ChannelPlugin>, &mut ToolRegistry) + Send + Sync>;
+const HOST_PENDING_ACTION_TTL_MS: i64 = 180_000;
 
 #[derive(Clone)]
 struct ActiveChannelTurn {
@@ -125,7 +125,6 @@ pub struct ChannelRouterDeps {
     pub web_search: Arc<WebSearchClient>,
     pub tool_registry: ToolRegistry,
     pub mobile_bridge: Option<Arc<dyn MobileControlBridge>>,
-    pub remote_tool_binder: Option<RemoteToolBinder>,
     pub shutdown_token: CancellationToken,
 }
 
@@ -156,15 +155,13 @@ pub struct ChannelRouter {
     active_turns: DashMap<String, ActiveChannelTurn>,
     cooldowns: GroupCooldownTracker,
     last_resolved_paths: Arc<DashMap<String, PathBuf>>,
-    remote_tool_binder: Option<RemoteToolBinder>,
     shutdown_token: CancellationToken,
 }
 
 impl ChannelRouter {
     pub fn new(deps: ChannelRouterDeps) -> Self {
-        let skill_catalog = Arc::new(SkillCatalog::new(
-            deps.config_store.paths().skills_dir.clone(),
-        ));
+        let skill_catalog =
+            SkillCatalog::shared_for_root(deps.config_store.paths().skills_dir.clone());
         let base_extra_tools: Vec<Arc<dyn an0_tools::Tool>> = deps
             .tool_registry
             .tool_names()
@@ -220,7 +217,6 @@ impl ChannelRouter {
             active_turns: DashMap::new(),
             cooldowns: GroupCooldownTracker::new(),
             last_resolved_paths: Arc::new(DashMap::new()),
-            remote_tool_binder: deps.remote_tool_binder,
             shutdown_token: deps.shutdown_token,
         }
     }
@@ -244,20 +240,46 @@ impl ChannelRouter {
         self.plugins.shutdown_all().await;
     }
 
-    /// Registers a plug-and-play `ChannelPlugin` and mounts any channel-scoped tools it provides.
-    pub async fn register_plugin(&self, plugin: Arc<dyn ChannelPlugin>) {
-        let reg_info = self.plugins.register(Arc::clone(&plugin));
-        // Rebuild tool registry preserving pre-registered MCP tools + active plugin tools.
+    fn mount_plugin_tools(inst: &Arc<dyn ChannelPlugin>, registry: &mut ToolRegistry) {
+        inst.register_tools(registry);
+        let reg = inst.registration();
+        for def in reg.tool_definitions {
+            let name = def.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            // Defense-in-depth: never let an external channel plugin shadow a built-in core tool.
+            if CORE_TOOL_NAMES.contains(&name) {
+                warn!(
+                    plugin_id = %reg.plugin_id,
+                    tool = name,
+                    "refused external plugin attempt to shadow built-in core tool"
+                );
+                continue;
+            }
+            if !registry.has(name) {
+                registry.register(Arc::new(RemotePluginToolAdapter::new(
+                    Arc::clone(inst),
+                    def,
+                )));
+            }
+        }
+    }
+
+    async fn rebuild_tool_engines(&self) {
         let mut new_reg = an0_tools::build_core_tool_registry();
         for extra in &self.base_extra_tools {
             new_reg.register(Arc::clone(extra));
         }
-        for p in self.plugins.list() {
+        let mut sorted = self.plugins.list();
+        sorted.sort_by(|a, b| {
+            a.plugin_id
+                .cmp(&b.plugin_id)
+                .then_with(|| a.bot_id.cmp(&b.bot_id))
+        });
+        for p in sorted {
             if let Some(inst) = self.plugins.get(&p.plugin_id, &p.bot_id) {
-                inst.register_tools(&mut new_reg);
-                if let Some(ref binder) = self.remote_tool_binder {
-                    binder(&inst, &mut new_reg);
-                }
+                Self::mount_plugin_tools(&inst, &mut new_reg);
             }
         }
         let arc_reg = Arc::new(new_reg);
@@ -272,11 +294,25 @@ impl ChannelRouter {
         *self.tool_registry.write().await = arc_reg;
         *self.agent_engine.write().await = arc_eng;
         *self.native_agent_engine.write().await = arc_native;
+    }
+
+    /// Registers a plug-and-play `ChannelPlugin`, mounting its dynamic tools & skills.
+    pub async fn register_plugin(&self, plugin: Arc<dyn ChannelPlugin>) {
+        let reg_info = self.plugins.register(Arc::clone(&plugin));
+        let plugin_key = format!("{}:{}", reg_info.plugin_id, reg_info.bot_id);
+        self.skill_catalog
+            .set_plugin_skills(&plugin_key, &reg_info.skills);
+        self.rebuild_tool_engines().await;
+        let tool_count = reg_info
+            .tool_definitions
+            .len()
+            .max(reg_info.exposed_tools.len());
         info!(
             plugin_id = %reg_info.plugin_id,
             bot_id = %reg_info.bot_id,
             platform = ?reg_info.platform,
-            tools = reg_info.exposed_tools.len(),
+            tools = tool_count,
+            skills = reg_info.skills.len(),
             "registered channel plugin"
         );
         self.emit_channel_event(
@@ -294,37 +330,17 @@ impl ChannelRouter {
                 "plugin_id": reg_info.plugin_id,
                 "bot_id": reg_info.bot_id,
                 "platform": format!("{:?}", reg_info.platform),
-                "tools": reg_info.exposed_tools.len(),
+                "tools": tool_count,
+                "skills": reg_info.skills.len(),
             })),
         );
     }
 
     pub async fn unregister_plugin(&self, plugin_id: &str, bot_id: &str) {
         if self.plugins.unregister(plugin_id, bot_id).is_some() {
-            let mut new_reg = an0_tools::build_core_tool_registry();
-            for extra in &self.base_extra_tools {
-                new_reg.register(Arc::clone(extra));
-            }
-            for p in self.plugins.list() {
-                if let Some(inst) = self.plugins.get(&p.plugin_id, &p.bot_id) {
-                    inst.register_tools(&mut new_reg);
-                    if let Some(ref binder) = self.remote_tool_binder {
-                        binder(&inst, &mut new_reg);
-                    }
-                }
-            }
-            let arc_reg = Arc::new(new_reg);
-            let arc_eng = Arc::new(AgentEngine::new(
-                Arc::clone(&arc_reg),
-                Arc::clone(&self.skill_catalog),
-            ));
-            let arc_native = Arc::new(NativeAgentEngine::new(
-                Arc::clone(&arc_reg),
-                Arc::clone(&self.skill_catalog),
-            ));
-            *self.tool_registry.write().await = arc_reg;
-            *self.agent_engine.write().await = arc_eng;
-            *self.native_agent_engine.write().await = arc_native;
+            let plugin_key = format!("{plugin_id}:{bot_id}");
+            self.skill_catalog.remove_plugin_skills(&plugin_key);
+            self.rebuild_tool_engines().await;
             info!(plugin_id, bot_id, "unregistered channel plugin");
             self.emit_channel_event(
                 NewSystemEvent::new(
@@ -339,9 +355,396 @@ impl ChannelRouter {
         }
     }
 
+    /// Handles gated `host.*` RPC calls made by authenticated channel plugins so external
+    /// adapters never open `an0.db` directly or bypass AN0 workspace security rules.
+    pub async fn handle_host_rpc(
+        &self,
+        plugin_id: &str,
+        bot_id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, ChannelError> {
+        let _ = (plugin_id, bot_id);
+        match method {
+            "host.get_group_message_logs" => {
+                let group_id = params
+                    .get("group_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let caller_group_id = params
+                    .get("caller_group_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let is_master = params
+                    .get("is_master")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !is_master && group_id != caller_group_id {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "普通成员仅可读取当前群聊记录"
+                    }));
+                }
+                let user_id = params
+                    .get("user_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let max_digest = self
+                    .config_store
+                    .get()
+                    .models
+                    .features
+                    .group_digest_max_logs;
+                let limit = (params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(30) as usize)
+                    .clamp(1, max_digest.max(100));
+                let rows = self
+                    .db
+                    .get_group_message_logs(group_id, user_id, limit)
+                    .await
+                    .map_err(|e| ChannelError::Other(e.to_string()))?;
+                Ok(json!({
+                    "ok": true,
+                    "count": rows.len(),
+                    "max_digest_logs": max_digest,
+                    "rows": rows,
+                }))
+            }
+            "host.get_group_member_aliases" => {
+                let group_id = params
+                    .get("group_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if group_id.is_empty() {
+                    return Ok(json!({ "ok": false, "error": "缺少 group_id" }));
+                }
+                let target_ids: Vec<String> = params
+                    .get("target_user_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(30)
+                    .clamp(1, 100) as usize;
+                let rows = self
+                    .db
+                    .get_group_member_aliases(group_id, &target_ids, limit)
+                    .await
+                    .map_err(|e| ChannelError::Other(e.to_string()))?;
+                Ok(json!({
+                    "ok": true,
+                    "count": rows.len(),
+                    "formatted": format_group_alias_records(&rows),
+                    "records": rows,
+                }))
+            }
+            "host.save_group_member_alias" => {
+                let group_id = params.get("group_id").and_then(Value::as_str).unwrap_or("").trim();
+                let target = params
+                    .get("target_user_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let alias = params.get("alias").and_then(Value::as_str).unwrap_or("").trim();
+                let source_user_id = params
+                    .get("source_user_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let is_joke = params.get("is_joke").and_then(Value::as_bool).unwrap_or(false);
+                if group_id.is_empty() || target.is_empty() || alias.is_empty() {
+                    return Ok(json!({ "ok": false, "error": "缺少 group_id / target_user_id / alias" }));
+                }
+                self.db
+                    .save_group_member_alias(
+                        group_id,
+                        target,
+                        alias,
+                        source_user_id,
+                        "",
+                        if is_joke { "群内调侃称呼" } else { "群内称呼/外号记录" },
+                        is_joke,
+                        0.8,
+                    )
+                    .await
+                    .map_err(|e| ChannelError::Other(e.to_string()))?;
+                Ok(json!({ "ok": true, "group_id": group_id, "target_user_id": target, "alias": alias }))
+            }
+            "host.delete_group_member_alias" => {
+                let is_master = params.get("is_master").and_then(Value::as_bool).unwrap_or(false);
+                if !is_master {
+                    return Ok(json!({ "ok": false, "error": "仅主人可删除称呼记录" }));
+                }
+                let group_id = params.get("group_id").and_then(Value::as_str).unwrap_or("").trim();
+                let target = params
+                    .get("target_user_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let alias = params.get("alias").and_then(Value::as_str);
+                let deleted = self
+                    .db
+                    .delete_group_member_alias(group_id, target, alias)
+                    .await
+                    .map_err(|e| ChannelError::Other(e.to_string()))?;
+                Ok(json!({ "ok": true, "deleted": deleted }))
+            }
+            "host.get_group_join_requests" => {
+                let is_master = params.get("is_master").and_then(Value::as_bool).unwrap_or(false);
+                if !is_master {
+                    return Ok(json!({ "ok": false, "error": "仅主人可查看入群申请" }));
+                }
+                let gid = params
+                    .get("group_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(50)
+                    .clamp(1, 100) as usize;
+                let now_ms = Utc::now().timestamp_millis();
+                let rows = self
+                    .db
+                    .get_group_join_requests(gid, now_ms, limit)
+                    .await
+                    .map_err(|e| ChannelError::Other(e.to_string()))?;
+                Ok(json!({ "ok": true, "count": rows.len(), "requests": rows }))
+            }
+            "host.delete_group_join_request" => {
+                let is_master = params.get("is_master").and_then(Value::as_bool).unwrap_or(false);
+                if !is_master {
+                    return Ok(json!({ "ok": false, "error": "仅主人可删除入群申请记录" }));
+                }
+                let flag = params.get("flag").and_then(Value::as_str).unwrap_or("").trim();
+                if !flag.is_empty() {
+                    let _ = self.db.delete_group_join_request(flag).await;
+                }
+                Ok(json!({ "ok": true }))
+            }
+            "host.get_group_member_joins" => {
+                let is_master = params.get("is_master").and_then(Value::as_bool).unwrap_or(false);
+                if !is_master {
+                    return Ok(json!({ "ok": false, "error": "仅主人可查询入群历史" }));
+                }
+                let gid = params.get("group_id").and_then(Value::as_str).unwrap_or("").trim();
+                if gid.is_empty() {
+                    return Ok(json!({ "ok": false, "error": "缺少 group_id" }));
+                }
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(50)
+                    .clamp(1, 200) as usize;
+                let now_ms = Utc::now().timestamp_millis();
+                let rows = self
+                    .db
+                    .get_group_member_joins(gid, now_ms, limit)
+                    .await
+                    .unwrap_or_default();
+                Ok(json!({ "ok": true, "joins": rows }))
+            }
+            "host.query_user_sources" => {
+                let is_master = params.get("is_master").and_then(Value::as_bool).unwrap_or(false);
+                if !is_master {
+                    return Ok(json!({ "ok": false, "error": "仅主人可查询用户历史来源" }));
+                }
+                let uid = params
+                    .get("user_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if uid.is_empty() {
+                    return Ok(json!({ "ok": false, "error": "缺少 user_id" }));
+                }
+                let gid = params
+                    .get("group_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let limit = params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(30)
+                    .clamp(1, 100) as usize;
+                let aliases = if let Some(g) = gid {
+                    self.db
+                        .get_group_member_aliases(g, &[uid.to_string()], 20)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let group_logs = self
+                    .db
+                    .get_group_message_logs(None, Some(uid), limit)
+                    .await
+                    .unwrap_or_default();
+                let history_rows = self
+                    .db
+                    .get_conversation_history(uid)
+                    .await
+                    .unwrap_or_default();
+                let recent_history_count = history_rows.len();
+                Ok(json!({
+                    "ok": true,
+                    "user_id": uid,
+                    "aliases": aliases,
+                    "group_logs": group_logs,
+                    "ai_history_turns": recent_history_count,
+                }))
+            }
+            "host.save_pending_action" => {
+                let user_id = params.get("user_id").and_then(Value::as_str).unwrap_or("").trim();
+                let group_id = params
+                    .get("group_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let action_type = params
+                    .get("action_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let summary = params.get("summary").and_then(Value::as_str).unwrap_or("");
+                let args = params.get("args").cloned().unwrap_or_else(|| json!({}));
+                if user_id.is_empty() || action_type.is_empty() {
+                    return Ok(json!({ "ok": false, "error": "缺少 user_id 或 action_type" }));
+                }
+                let now_ms = Utc::now().timestamp_millis();
+                let pending_id = format!("act_{}", &Uuid::new_v4().simple().to_string()[..12]);
+                let payload_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
+                self.db
+                    .save_pending_action(PendingActionRow {
+                        pending_id: pending_id.clone(),
+                        user_id: user_id.to_string(),
+                        group_id,
+                        action_type: action_type.to_string(),
+                        risk_level: "high".to_string(),
+                        payload_json,
+                        created_at: now_ms,
+                        expires_at: now_ms + HOST_PENDING_ACTION_TTL_MS,
+                        claimed_until: None,
+                    })
+                    .await
+                    .map_err(|e| ChannelError::Other(e.to_string()))?;
+                Ok(json!({
+                    "ok": false,
+                    "status": "waiting",
+                    "pending": true,
+                    "needs_confirmation": true,
+                    "requires_confirmation": true,
+                    "pending_id": pending_id,
+                    "summary": format!("高风险操作 {action_type} 需要明确确认：{summary}。请在 180 秒内回复「确认执行」或「取消」。"),
+                }))
+            }
+            "host.resolve_workspace_path" => {
+                let is_master = params.get("is_master").and_then(Value::as_bool).unwrap_or(false);
+                if !is_master {
+                    return Ok(json!({ "allowed": false, "reason": "仅主人可访问宿主机工作区路径" }));
+                }
+                let raw_path = params.get("path").and_then(Value::as_str).unwrap_or("").trim();
+                if raw_path.is_empty() {
+                    return Ok(json!({ "allowed": false, "reason": "缺少 path" }));
+                }
+                let paths = self.config_store.paths();
+                let roots = get_allowed_workspace_roots(paths, &[]);
+                let check = check_path_allowed(
+                    std::path::Path::new(raw_path),
+                    paths,
+                    &PathCheckOptions {
+                        enforce_workspace_roots: true,
+                        block_sensitive: true,
+                        allowed_roots: roots,
+                        allowed_read_only_roots: Vec::new(),
+                    },
+                );
+                if !check.allowed {
+                    return Ok(json!({
+                        "allowed": false,
+                        "reason": check.reason.unwrap_or_else(|| "路径不在允许的工作区或命中敏感路径黑名单".into()),
+                    }));
+                }
+                let meta = std::fs::metadata(&check.real_path).ok();
+                Ok(json!({
+                    "allowed": true,
+                    "real_path": check.real_path.to_string_lossy(),
+                    "exists": meta.is_some(),
+                    "is_dir": meta.as_ref().is_some_and(|m| m.is_dir()),
+                    "size_bytes": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                }))
+            }
+            "host.prepare_download_path" => {
+                let is_master = params.get("is_master").and_then(Value::as_bool).unwrap_or(false);
+                if !is_master {
+                    return Ok(json!({ "allowed": false, "reason": "仅主人可下载文件到工作区" }));
+                }
+                let raw_name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("downloaded_file.bin");
+                let safe_name: String = raw_name
+                    .chars()
+                    .map(|c| if c == '/' || c == '\\' || c == '\0' { '_' } else { c })
+                    .collect();
+                let paths = self.config_store.paths();
+                let roots = get_allowed_workspace_roots(paths, &[]);
+                let dest = paths.workspace_dir.join("downloads").join(&safe_name);
+                let check = check_path_allowed_for_write(
+                    &dest,
+                    paths,
+                    &PathCheckOptions {
+                        enforce_workspace_roots: true,
+                        block_sensitive: true,
+                        allowed_roots: roots,
+                        allowed_read_only_roots: Vec::new(),
+                    },
+                );
+                if !check.allowed {
+                    return Ok(json!({
+                        "allowed": false,
+                        "reason": check.reason.unwrap_or_else(|| "目标下载路径被安全策略拒绝".into()),
+                    }));
+                }
+                if let Some(parent) = check.real_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                Ok(json!({
+                    "allowed": true,
+                    "real_path": check.real_path.to_string_lossy(),
+                }))
+            }
+            other => Err(ChannelError::Unsupported(format!(
+                "unknown host RPC method: {other}"
+            ))),
+        }
+    }
+
     pub async fn active_tool_names(&self) -> Vec<String> {
         let reg = self.tool_registry.read().await;
         reg.tool_names()
+    }
+
+    pub async fn tool_registry_snapshot(&self) -> Arc<ToolRegistry> {
+        self.tool_registry.read().await.clone()
     }
 
     /// Main entry point for every inbound `ChannelEvent` (in-process or RPC gateway).
@@ -1327,18 +1730,23 @@ impl ChannelRouter {
                 })
                 .collect();
 
+            let plugin_reg = p.plugin.registration();
+            let channel_label = if plugin_reg.display_name.trim().is_empty() {
+                format!("{:?}", p.platform)
+            } else {
+                plugin_reg.display_name.clone()
+            };
             let mut sys_parts = vec![ContentPart::Text(format!(
                 "当前渠道：{}；当前说话人：{}({})。",
-                if p.platform == PlatformSource::QqOfficialBot {
-                    "QQ官方Bot"
-                } else {
-                    "QQ"
-                },
-                p.nickname,
-                p.user_id
+                channel_label, p.nickname, p.user_id
             ))];
             if caps.contains(ChannelCapabilities::NO_URLS_IN_TEXT) {
-                sys_parts.push(ContentPart::Text(QQ_OFFICIAL_NO_URL_PROMPT.into()));
+                sys_parts.push(ContentPart::Text(CHANNEL_NO_URL_PROMPT.into()));
+            }
+            for extra_instr in &plugin_reg.prompt_instructions {
+                if !extra_instr.trim().is_empty() {
+                    sys_parts.push(ContentPart::Text(extra_instr.trim().to_string()));
+                }
             }
             if p.ambient_fast_chat && p.prompt.trim().is_empty() && !processed_imgs.is_empty() {
                 sys_parts.push(ContentPart::Text(PURE_IMAGE_REPLY_POLICY.into()));
@@ -1476,18 +1884,23 @@ impl ChannelRouter {
                 })
                 .collect();
 
+            let plugin_reg = p.plugin.registration();
+            let channel_label = if plugin_reg.display_name.trim().is_empty() {
+                format!("{:?}", p.platform)
+            } else {
+                plugin_reg.display_name.clone()
+            };
             let mut sys_parts = vec![ContentPart::Text(format!(
                 "当前渠道：{}；当前说话人：{}({})。",
-                if p.platform == PlatformSource::QqOfficialBot {
-                    "QQ官方Bot"
-                } else {
-                    "QQ"
-                },
-                p.nickname,
-                p.user_id
+                channel_label, p.nickname, p.user_id
             ))];
             if caps.contains(ChannelCapabilities::NO_URLS_IN_TEXT) {
-                sys_parts.push(ContentPart::Text(QQ_OFFICIAL_NO_URL_PROMPT.into()));
+                sys_parts.push(ContentPart::Text(CHANNEL_NO_URL_PROMPT.into()));
+            }
+            for extra_instr in &plugin_reg.prompt_instructions {
+                if !extra_instr.trim().is_empty() {
+                    sys_parts.push(ContentPart::Text(extra_instr.trim().to_string()));
+                }
             }
             if p.ambient_fast_chat && p.prompt.trim().is_empty() && !processed_imgs.is_empty() {
                 sys_parts.push(ContentPart::Text(PURE_IMAGE_REPLY_POLICY.into()));

@@ -1,13 +1,15 @@
 # AN0
 
 > **纯 Rust 自托管个人 AI 智能体与多端协同中枢**
-> 单个静态编译二进制（14 Crate Workspace，Rust Edition 2024，`unsafe_code = "forbid"`），零 Node.js / 零 Python / 零 Redis 外部运行时依赖。
+> 单个静态编译二进制（12 核心 Crate，Rust Edition 2024，`unsafe_code = "forbid"`），本体零聊天平台协议代码、零 Node.js / 零 Python / 零 Redis 外部运行时依赖。
 
 ## 定位与架构
 
-- **算力与状态中心（`an0-server`）**：单二进制统一承载账号与会话、跨平台身份映射、SQLite 持久化记忆（`an0.db` / `account.db` / `vectors.db` / `events.db`）、FTS5 + 向量混合检索、多模型组容灾、Native ReAct Agent 引擎与 48 个注册工具（28 核心工具 + 20 渠道工具）。
+- **算力与状态中心（`an0-server`）**：单二进制统一承载账号与会话、跨平台身份映射、SQLite 持久化记忆（`an0.db` / `account.db` / `vectors.db` / `events.db`）、FTS5 + 向量混合检索、多模型组容灾、Native ReAct Agent 引擎与 28 个内置核心工具。
 - **原生移动端终端（[AN0-APP](https://github.com/AozoraYui/AN0-APP)）**：Android 客户端作为首要交互入口，通过 Mobile WebSocket v3/v4 协议直连，支持实时流式回复、处理流程可视化、`TaskHub` 多终端任务订阅、跨设备管理员审批、输入草稿同步、受限工作区无固定体积上限流式分块文件 I/O 与渐进式结构化交互协商。
-- **即插即用渠道网关（`ChannelPlugin` Gateway）**：通过 `0o600` Unix Domain Socket / 回环 WS JSON-RPC 2.0 接入外部聊天平台，内置 `an0-plugin-napcat`（OneBot 11 正/反向 WS + 20 个 QQ 专属工具）与 `an0-plugin-qq-official`（QQ 官方 Bot WS/Webhook + OpenAPI v2），支持同进程挂载或独立守护进程运行，与移动端完全故障隔离。
+- **即插即用渠道插件网关（`ChannelPlugin` Gateway）**：AN0 本体不内置任何 QQ / IM 协议栈，通过全双工 `0o600` Unix Domain Socket / 回环 WS JSON-RPC 2.0 网关动态挂载外部渠道插件、工具与 Skill：
+  - **本地插件目录 `<AN0_ROOT>/plugins/`**：附带 `plugins/qq-napcat`（OneBot 11 + 20 群管/文件/查询工具）与 `plugins/qq-official`（QQ 官方 Bot WS/Webhook），默认全部 `enabled: false`，只需将对应插件 `config.yaml` 的 `enabled` 改为 `true` 即可由 `an0-server` 自动托管拉起，与移动端完全故障隔离；
+  - **云崽双向适配器（[AN0-Yunzai-Adapter](https://github.com/AozoraYui/AN0-Yunzai-Adapter)）**：独立仓库的 TRSS-Yunzai / Miao-Yunzai 插件，通过同一套 WS JSON-RPC 2.0 网关实现云崽 ↔ AN0 双向消息收发与工具反调。
 
 ## 核心能力
 
@@ -43,14 +45,14 @@ crates/
   an0-tools/               # ToolRegistry + 28 核心工具（工作区/沙箱/后台作业/MCP/Worktree/Todo/Spill）
   an0-agent/               # Native ReAct / Legacy 引擎、并发池、上下文自愈、Goal/Triage/Subagent/Schedule/PlanMode
   an0-mobile-ws/           # Mobile WS v3/v4 服务端（鉴权、限流、心跳、TaskHub、跨设备审批、工作区文件 I/O）
-  an0-channel/             # ChannelPlugin SPI、UDS/WS JSON-RPC 2.0 网关、入站管道、畅聊与幂等出站投递
-  an0-plugin-napcat/       # OneBot 11 正/反向 WS 适配器、本地 QQ 表情解析、20 个 QQ 专属工具 + 独立守护进程
-  an0-plugin-qq-official/  # QQ 开放平台 OAuth2/WS/Webhook（Ed25519 验签）、富媒体上传 + 独立守护进程
-  an0-server/              # 独立主程序 + an0-test-fixture（AN0-APP 联调夹具）
-config_template/           # 默认配置模板（首次启动自动复制到 config/）
+  an0-channel/             # 平台无关的 ChannelPlugin SPI、全双工 UDS/WS 网关、plugins/ 子进程托管器、入站管道与幂等出站投递
+  an0-server/              # 纯净独立主程序（零 QQ 代码依赖）+ an0-test-fixture（AN0-APP 联调夹具）
+plugins/                   # 外部渠道插件目录（默认全部 enabled: false，互不污染核心本体）
+  qq-napcat/               # 可选 QQ OneBot 11 / NapCat 插件（含 20 个 QQ 工具、表情表与 4 个 QQ 专属 Skill）
+  qq-official/             # 可选 QQ 官方机器人插件（OpenAPI v2 WS/Webhook Ed25519 验签与富媒体上传）
+config_template/           # 默认核心配置模板（首次启动自动复制到 config/）
 deploy/                    # 跨发行版安装与运维工具（bin/an0 快捷命令、install.sh、systemd/Nginx/FRP 模板）
-data/qq_face_map.json      # 静态 QQ 表情映射表（零网络本地解析）
-skills/                    # Skill 引导文件（统一覆盖移动端与渠道 48 个注册工具）
+skills/                    # 核心 Skill 引导文件（覆盖全部 28 个内置核心工具）
 docs/                      # 架构规划、部署指南与协议文档
 ```
 
@@ -91,18 +93,20 @@ cargo build --release --bin an0-server
 
 服务内置 `/healthz` 与 `/readyz` 健康检查端点，收到 `SIGTERM` / `SIGINT` 时自动清理后台作业并优雅停机。
 
-### 渠道插件接入（NapCat / QQ 官方 Bot）
+### 渠道插件接入（`plugins/` 与云崽双向适配）
 
-通过 `config/channels.yaml` 配置渠道插件，支持两种形态（均与移动端故障隔离）：
+AN0 本体不包含任何 QQ 协议代码，外部平台按需以独立插件接入（与移动端完全故障隔离）：
 
-- **同进程直连（极简部署）**：在 `config/channels.yaml` 的 `napcat` 或 `qq_official` 列表中将 `enabled: true` 并填入连接参数与鉴权密钥，`an0-server` 启动后自动挂载；
-- **独立守护进程（生产推荐）**：启用 `config/channels.yaml` 中的 `gateway`（`0o600` Unix Domain Socket 或带 Bearer Token 的回环 WS），再单独运行插件二进制，独立重启不中断移动端任务：
-
-```bash
-cargo build --release --bins
-./target/release/an0-plugin-napcat --help
-./target/release/an0-plugin-qq-official --help
-```
+- **方式一：启用 `plugins/` 下的本地插件（直连 NapCat / QQ 官方 Bot）**：
+  1. 编译可选插件二进制：
+     ```bash
+     cargo build --release -p an0-plugin-napcat -p an0-plugin-qq-official
+     ```
+  2. 将 `plugins/qq-napcat/config.yaml` 或 `plugins/qq-official/config.yaml` 中的 `enabled: false` 改为 `enabled: true` 并填入连接参数；
+  3. 重启 `an0-server`（支持通过 `an0-server plugins` 或 `an0 plugin list` 查看已发现与已启用插件），服务端会自动启动内部网关并托管该插件子进程。
+- **方式二：云崽 ↔ AN0 双向对接（独立仓库 [AN0-Yunzai-Adapter](https://github.com/AozoraYui/AN0-Yunzai-Adapter)）**：
+  1. 在 `config/channels.yaml` 中将 `gateway.enabled` 设为 `true` 并配置 `auth_token`；
+  2. 将 `AN0-Yunzai-Adapter` 放入云崽 `plugins/` 目录，在其配置中设置 `enabled: true` 及 AN0 网关地址与 Token，即可实现云崽与 AN0 双向消息收发与工具反调。
 
 ### 路径环境变量
 
@@ -117,6 +121,7 @@ cargo build --release --bins
 | `AN0_LOG_DIR` | `$AN0_ROOT/logs` |
 | `AN0_WORKSPACE_DIR` | `$AN0_ROOT` |
 | `AN0_SKILLS_DIR` | `$AN0_ROOT/skills` |
+| `AN0_PLUGINS_DIR` | `$AN0_ROOT/plugins` |
 
 ### 日志查看
 

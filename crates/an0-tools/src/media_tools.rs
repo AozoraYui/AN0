@@ -189,7 +189,7 @@ pub struct DrawImageTool;
 
 #[async_trait]
 impl Tool for DrawImageTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "draw_image"
     }
 
@@ -197,7 +197,7 @@ impl Tool for DrawImageTool {
         ToolPermission::Everyone
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "调用 AI 绘图能力生成图片并发送到当前会话，支持文字生图、参考图重绘、预设风格、角色参考图库（data/characters）和 GIF 动图。"
     }
 
@@ -790,7 +790,7 @@ pub struct VisionRelayTool;
 
 #[async_trait]
 impl Tool for VisionRelayTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "vision_relay"
     }
 
@@ -798,7 +798,7 @@ impl Tool for VisionRelayTool {
         ToolPermission::All
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "内部图文转述工具：使用多模态视觉模型描述图片内容，再将描述交给纯文本模型。"
     }
 

@@ -288,7 +288,7 @@ pub struct MemorySearchTool;
 
 #[async_trait]
 impl Tool for MemorySearchTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "memory_search"
     }
 
@@ -300,7 +300,7 @@ impl Tool for MemorySearchTool {
         ToolPermission::Everyone
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "从本地向量记忆中语义检索相关历史片段、总结、个人档案和畅聊流水。普通用户仅限本人记忆与当前群公开消息；管理员可跨群检索。"
     }
 
@@ -682,7 +682,7 @@ pub struct UserProfileUpdateTool;
 
 #[async_trait]
 impl Tool for UserProfileUpdateTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "user_profile_update"
     }
 
@@ -690,7 +690,7 @@ impl Tool for UserProfileUpdateTool {
         ToolPermission::Everyone
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "按用户明确指令或高置信度自主同步候选，提炼本轮补充或最近历史上下文并合并写入 user_profiles；移动端严禁读取群流水。"
     }
 

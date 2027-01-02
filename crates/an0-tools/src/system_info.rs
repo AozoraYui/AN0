@@ -208,7 +208,7 @@ pub struct SystemInfoTool;
 
 #[async_trait]
 impl Tool for SystemInfoTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "system_info"
     }
 
@@ -220,7 +220,7 @@ impl Tool for SystemInfoTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "查询服务器实时系统状态（CPU、内存、温度、磁盘、负载、进程数），默认使用纯 Rust sysinfo 采集，零强制外部子进程。"
     }
 

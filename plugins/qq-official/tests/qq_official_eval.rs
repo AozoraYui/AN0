@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use an0_channel::ChannelPlugin;
 use an0_plugin_qq_official::{
-    QqOfficialApiClient, QqOfficialPlugin, sign_webhook_validation, verify_webhook_signature,
+    QqOfficialApiClient, QqOfficialPlugin, qq_official_bot_capabilities, sign_webhook_validation,
+    verify_webhook_signature,
 };
 use an0_protocol::{ChannelCapabilities, ChannelEvent, MessageSegment, OutboundMessage};
 use axum::extract::State;
@@ -68,8 +69,10 @@ async fn webhook_ed25519_validation_dispatch_passive_msg_seq_and_media_upload() 
         shutdown.clone(),
     );
 
-    // Verify capability pruning: ONLY NO_URLS_IN_TEXT is set!
-    assert_eq!(plugin.capabilities(), ChannelCapabilities::qq_official_bot());
+    // Verify capability pruning: NO_URLS_IN_TEXT + OPAQUE_USER_ID only!
+    assert_eq!(plugin.capabilities(), qq_official_bot_capabilities());
+    assert!(plugin.capabilities().contains(ChannelCapabilities::NO_URLS_IN_TEXT));
+    assert!(plugin.capabilities().contains(ChannelCapabilities::OPAQUE_USER_ID));
     assert!(!plugin.capabilities().contains(ChannelCapabilities::NUMERIC_QQ_VERIFIED));
     assert!(!plugin.capabilities().contains(ChannelCapabilities::QUOTE_IN_GROUP));
     assert!(!plugin.capabilities().contains(ChannelCapabilities::FORWARD_MSG_SEND));

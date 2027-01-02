@@ -177,7 +177,7 @@ pub struct PresentFileTool;
 
 #[async_trait]
 impl Tool for PresentFileTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "present_file"
     }
 
@@ -185,7 +185,7 @@ impl Tool for PresentFileTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "声明工作区内生成的交付物文件（报告、脚本、图表或导出数据），便于管理员在移动端工作区文件页一键定位下载。"
     }
 

@@ -319,13 +319,13 @@ mod tests {
 
     #[async_trait]
     impl Tool for SlowReadTool {
-        fn name(&self) -> &'static str {
+        fn name(&self) -> &str {
             "slow_read"
         }
         fn permission(&self) -> ToolPermission {
             ToolPermission::All
         }
-        fn description(&self) -> &'static str {
+        fn description(&self) -> &str {
             "test read"
         }
         fn function_schema(&self) -> Value {
@@ -351,13 +351,13 @@ mod tests {
 
     #[async_trait]
     impl Tool for BarrierWriteTool {
-        fn name(&self) -> &'static str {
+        fn name(&self) -> &str {
             "barrier_write"
         }
         fn permission(&self) -> ToolPermission {
             ToolPermission::All
         }
-        fn description(&self) -> &'static str {
+        fn description(&self) -> &str {
             "test write"
         }
         fn function_schema(&self) -> Value {

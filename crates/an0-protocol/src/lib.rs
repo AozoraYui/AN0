@@ -8,7 +8,8 @@ pub mod sync;
 pub use channel::{
     ChannelCapabilities, ChannelEvent, ChannelRegistration, DeliveryErrorKind, ForwardNode,
     MessageSegment, OutboundMessage, PlatformSource, PluginRpcError, PluginRpcNotification,
-    PluginRpcRequest, PluginRpcResponse,
+    PluginRpcRequest, PluginRpcResponse, PluginSkillDocument, PluginToolCallContext,
+    PluginToolDefinition,
 };
 pub use constants::*;
 pub use frames::{

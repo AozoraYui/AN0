@@ -1,45 +1,23 @@
-# AN0 渠道插件网关与内置 QQ 适配器配置（默认全部关闭，按需配置并启用）
-# 支持双形态：
-#   1. 内嵌形态：直接在下面开启 napcat / qq_official 实例，由 an0-server 同进程运行；
-#   2. 外挂插件形态：开启 gateway，独立启动 an0-plugin-napcat / an0-plugin-qq-official 守护进程连入。
+# AN0 通用渠道插件网关配置（AN0 本体不包含任何聊天平台协议代码）
+#
+# 两种接入外部聊天平台的标准方式：
+#   1. 本地插件目录 `<AN0_ROOT>/plugins/<插件名>/`：
+#      把目标插件目录下的 `config.yaml` 中 `enabled: false` 改为 `enabled: true` 即可自动拉起并连入本机网关
+#      （即使下面 `gateway.enabled` 为 `false`，检测到已启用的本地插件时 `an0-server` 也会自动启动内部网关）。
+#   2. 独立进程 / 第三方双向适配器（例如独立仓库 `AN0-Yunzai-Adapter` 云崽适配器）：
+#      将下方 `gateway.enabled` 设为 `true`，并设置 `auth_token`（或通过环境变量 `AN0_CHANNEL_PLUGIN_TOKEN` 注入），
+#      外部适配器即可通过本机回环 WS 或 `0o600` Unix Domain Socket 双向接入 AN0。
 
 gateway:
   enabled: false
-  # 本机回环 WS 网关（仅供同机渠道插件接入）
+  # 本机回环 WS 网关（仅供同机渠道插件或云崽适配器接入，默认拒绝非回环地址）
   ws_bind: "127.0.0.1:8702"
   ws_path: "/an0/channel-plugin"
-  # 可选 Unix Domain Socket 路径（Linux 推荐，留空则不监听 UDS）
+  # 可选 Unix Domain Socket 路径（Linux 推荐，留空则仅监听回环 WS）
   unix_socket: ""
-  # 鉴权 Token（也可通过环境变量 AN0_CHANNEL_PLUGIN_TOKEN 覆盖）
+  # 鉴权 Token（强烈建议配置；也可通过环境变量 AN0_CHANNEL_PLUGIN_TOKEN 覆盖）
   auth_token: ""
 
-# NapCat OneBot 11 适配器（支持多实例；优先推荐 reverse_ws，由 NapCat 主动连接 AN0）
-napcat: []
-# 示例：
-# napcat:
-#   - enabled: true
-#     plugin_id: "napcat-main"
-#     bot_id: "123456789"
-#     display_name: "主 QQ 机器人"
-#     mode: "reverse_ws"            # reverse_ws | forward_ws
-#     bind: "127.0.0.1:8705"        # reverse_ws 模式监听地址
-#     ws_path: "/onebot/v11/ws"     # reverse_ws 模式路径
-#     forward_url: ""               # forward_ws 模式填 ws://127.0.0.1:3001
-#     access_token: ""              # OneBot Authorization Bearer Token
-#     master_qq_ids: []             # 该 Bot 的主人 QQ 号列表
-
-# QQ 官方机器人适配器（OpenAPI v2，支持 WS Gateway 与 Webhook）
-qq_official: []
-# 示例：
-# qq_official:
-#   - enabled: true
-#     plugin_id: "qq-official-main"
-#     bot_id: "102000000"           # 机器人 AppID
-#     display_name: "QQ 官方 Bot"
-#     app_id: "102000000"
-#     client_secret: ""             # 也可通过环境变量 AN0_QQ_OFFICIAL_SECRET 覆盖
-#     sandbox: false
-#     mode: "ws"                    # ws | webhook
-#     webhook_bind: "127.0.0.1:8706"
-#     webhook_path: "/qq-official/webhook"
-#     master_open_ids: []           # 允许以主人权限操作该官 Bot 的 OpenID 列表
+plugins:
+  # 是否自动扫描 `<AN0_ROOT>/plugins/` 并托管其中 `enabled: true` 的插件子进程
+  auto_start_enabled: true

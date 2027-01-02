@@ -1,0 +1,10 @@
+id: qq-napcat
+name: QQ NapCat (OneBot 11)
+version: "0.1.0"
+description: QQ OneBot 11 / NapCat 协议端适配器插件（含 20 个 QQ 专属群管/文件/查询工具与配套 Skill）
+entry:
+  command: an0-plugin-napcat
+  args: []
+config_file: config.yaml
+config_template: config.template.yaml
+skills_dir: skills

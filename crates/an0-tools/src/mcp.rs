@@ -274,8 +274,8 @@ pub async fn discover_mcp_tools(
 }
 
 pub struct McpToolAdapter {
-    qualified_name: &'static str,
-    description: &'static str,
+    qualified_name: String,
+    description: String,
     schema: Value,
     remote_tool_name: String,
     server: Arc<McpServerConfig>,
@@ -295,8 +295,8 @@ impl McpToolAdapter {
             .iter()
             .any(|r| r.eq_ignore_ascii_case(&tool.name));
         Self {
-            qualified_name: Box::leak(qname.into_boxed_str()),
-            description: Box::leak(desc.into_boxed_str()),
+            qualified_name: qname,
+            description: desc,
             schema: tool.input_schema,
             remote_tool_name: tool.name,
             server,
@@ -307,12 +307,12 @@ impl McpToolAdapter {
 
 #[async_trait]
 impl Tool for McpToolAdapter {
-    fn name(&self) -> &'static str {
-        self.qualified_name
+    fn name(&self) -> &str {
+        &self.qualified_name
     }
 
-    fn description(&self) -> &'static str {
-        self.description
+    fn description(&self) -> &str {
+        &self.description
     }
 
     fn function_schema(&self) -> Value {
@@ -364,7 +364,7 @@ impl Tool for McpToolAdapter {
                     let outcome = store.spill_if_oversized(
                         &ctx.user_id,
                         &scope_id,
-                        self.qualified_name,
+                        &self.qualified_name,
                         &raw_text,
                         inline_limit,
                     );

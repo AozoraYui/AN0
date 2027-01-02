@@ -700,12 +700,12 @@ pub struct ToolExecutionOutput {
 
 #[async_trait]
 pub trait Tool: Send + Sync {
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
     fn permission(&self) -> ToolPermission;
     fn channels(&self) -> ChannelMask {
         ChannelMask::ALL
     }
-    fn description(&self) -> &'static str;
+    fn description(&self) -> &str;
     fn function_schema(&self) -> Value;
 
     fn validate_args(&self, _args: &Value) -> bool {

@@ -1,9 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use an0_protocol::PluginSkillDocument;
+use dashmap::DashMap;
 use serde::Deserialize;
 
 const MAX_SKILL_BODY_CHARS: usize = 6000;
@@ -77,6 +79,38 @@ struct CachedCatalog {
 pub struct SkillCatalog {
     root: PathBuf,
     cache: Mutex<Option<CachedCatalog>>,
+    plugin_skills: RwLock<HashMap<String, Vec<SkillDefinition>>>,
+}
+
+static SHARED_SKILL_CATALOGS: LazyLock<DashMap<PathBuf, Arc<SkillCatalog>>> =
+    LazyLock::new(DashMap::new);
+
+pub fn skill_definition_from_plugin(plugin_key: &str, doc: &PluginSkillDocument) -> Option<SkillDefinition> {
+    let name = normalize_str(&doc.name, 80).to_ascii_lowercase();
+    let description = normalize_str(&doc.description, 500);
+    let body: String = doc.body.trim().chars().take(MAX_SKILL_BODY_CHARS).collect();
+    if name.is_empty() || description.is_empty() || body.is_empty() {
+        return None;
+    }
+    let priority = if doc.priority.is_finite() {
+        doc.priority.clamp(0.0, 100.0)
+    } else {
+        50.0
+    };
+    let audience = {
+        let raw = normalize_str(&doc.audience, 80).to_ascii_lowercase();
+        if raw.is_empty() { "any".to_string() } else { raw }
+    };
+    Some(SkillDefinition {
+        name: name.clone(),
+        description,
+        triggers: normalize_list(doc.triggers.clone(), 24, 120),
+        tools: normalize_list(doc.tools.clone(), 24, 120),
+        priority,
+        audience,
+        body,
+        file_path: PathBuf::from(format!("plugin://{plugin_key}/{name}/SKILL.md")),
+    })
 }
 
 fn normalize_str(s: &str, max_chars: usize) -> String {
@@ -179,30 +213,77 @@ impl SkillCatalog {
         Self {
             root,
             cache: Mutex::new(None),
+            plugin_skills: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Returns a process-wide shared `SkillCatalog` for `root` so dynamic plugin skills
+    /// registered by `ChannelRouter` are immediately visible to both prompts and `skill_read`.
+    pub fn shared_for_root(root: PathBuf) -> Arc<Self> {
+        SHARED_SKILL_CATALOGS
+            .entry(root.clone())
+            .or_insert_with(|| Arc::new(Self::new(root)))
+            .clone()
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    pub fn set_plugin_skills(&self, plugin_key: &str, docs: &[PluginSkillDocument]) {
+        let parsed: Vec<SkillDefinition> = docs
+            .iter()
+            .filter_map(|d| skill_definition_from_plugin(plugin_key, d))
+            .collect();
+        if let Ok(mut guard) = self.plugin_skills.write() {
+            if parsed.is_empty() {
+                guard.remove(plugin_key);
+            } else {
+                guard.insert(plugin_key.to_string(), parsed);
+            }
+        }
+    }
+
+    pub fn remove_plugin_skills(&self, plugin_key: &str) {
+        if let Ok(mut guard) = self.plugin_skills.write() {
+            guard.remove(plugin_key);
+        }
+    }
+
     pub fn load(&self, force: bool) -> Vec<SkillDefinition> {
         let now = Instant::now();
-        if !force
+        let mut skills = if !force
             && let Ok(guard) = self.cache.lock()
             && let Some(ref cached) = *guard
             && cached.root == self.root
             && cached.expires_at > now
         {
-            return cached.skills.clone();
-        }
-        let skills = read_skill_catalog_from_disk(&self.root);
-        if let Ok(mut guard) = self.cache.lock() {
-            *guard = Some(CachedCatalog {
-                root: self.root.clone(),
-                expires_at: now + CACHE_TTL,
-                skills: skills.clone(),
-            });
+            cached.skills.clone()
+        } else {
+            let disk_skills = read_skill_catalog_from_disk(&self.root);
+            if let Ok(mut guard) = self.cache.lock() {
+                *guard = Some(CachedCatalog {
+                    root: self.root.clone(),
+                    expires_at: now + CACHE_TTL,
+                    skills: disk_skills.clone(),
+                });
+            }
+            disk_skills
+        };
+
+        if let Ok(guard) = self.plugin_skills.read() {
+            let mut seen: HashSet<String> = skills.iter().map(|s| s.name.clone()).collect();
+            let mut keys: Vec<&String> = guard.keys().collect();
+            keys.sort();
+            for key in keys {
+                if let Some(list) = guard.get(key) {
+                    for s in list {
+                        if seen.insert(s.name.clone()) {
+                            skills.push(s.clone());
+                        }
+                    }
+                }
+            }
         }
         skills
     }
@@ -324,7 +405,7 @@ pub struct SkillReadTool;
 
 #[async_trait::async_trait]
 impl crate::protocol::Tool for SkillReadTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "skill_read"
     }
 
@@ -336,7 +417,7 @@ impl crate::protocol::Tool for SkillReadTool {
         true
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "按名称按需读取指定 Skill 的完整操作指导与检查清单（带角色与启用工具可见性校验）。"
     }
 
@@ -375,13 +456,7 @@ impl crate::protocol::Tool for SkillReadTool {
                 "recoverable": true
             })));
         }
-        static SHARED_SKILL_CATALOGS: std::sync::LazyLock<
-            dashmap::DashMap<PathBuf, std::sync::Arc<SkillCatalog>>,
-        > = std::sync::LazyLock::new(dashmap::DashMap::new);
-        let catalog = SHARED_SKILL_CATALOGS
-            .entry(ctx.paths.skills_dir.clone())
-            .or_insert_with(|| std::sync::Arc::new(SkillCatalog::new(ctx.paths.skills_dir.clone())))
-            .clone();
+        let catalog = SkillCatalog::shared_for_root(ctx.paths.skills_dir.clone());
         let Some(skill) = catalog.find_by_name(name) else {
             return Ok(crate::protocol::ToolRawResult::Json(serde_json::json!({
                 "ok": false,

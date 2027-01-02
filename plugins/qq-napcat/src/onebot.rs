@@ -3,13 +3,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use an0_channel::{ChannelError, ChannelPlugin, ChannelSendResult};
-use an0_config::NapCatInstanceConfig;
+use an0_channel::{ChannelError, ChannelPlugin, ChannelSendResult, HostRpcSlot};
 use an0_protocol::{
     ChannelCapabilities, ChannelEvent, ChannelRegistration, ForwardNode, MessageSegment,
-    OutboundMessage, PlatformSource,
+    OutboundMessage, PlatformSource, PluginSkillDocument, PluginToolCallContext,
 };
-use an0_tools::ToolRegistry;
 use async_trait::async_trait;
 use axum::Router;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket};
@@ -30,10 +28,26 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::config::NapCatInstanceConfig;
 use crate::faces::QqFaceMap;
-use crate::qq_tools::{NAPCAT_QQ_TOOL_NAMES, register_napcat_qq_tools};
+use crate::qq_tools::{NAPCAT_QQ_TOOL_NAMES, execute_napcat_tool, napcat_tool_definitions};
 
 const ACTION_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Declarative capability matrix for NapCat OneBot 11 adapters.
+pub const fn napcat_onebot11_capabilities() -> ChannelCapabilities {
+    ChannelCapabilities::NUMERIC_QQ_VERIFIED
+        .union(ChannelCapabilities::QUOTE_IN_GROUP)
+        .union(ChannelCapabilities::FORWARD_MSG_SEND)
+        .union(ChannelCapabilities::EMOJI_REACTION)
+        .union(ChannelCapabilities::LIVE_GROUP_LIST)
+        .union(ChannelCapabilities::FULL_MEMBER_LIST)
+        .union(ChannelCapabilities::GROUP_REQUEST_HANDLE)
+        .union(ChannelCapabilities::GROUP_FILE_BROWSE)
+        .union(ChannelCapabilities::FILE_UPLOAD)
+        .union(ChannelCapabilities::PROACTIVE_GROUP_SEND)
+        .union(ChannelCapabilities::GROUP_LEAVE)
+}
 
 /// All 26+ supported OneBot 11 actions mapped by NapCat adapter.
 pub const SUPPORTED_ONEBOT_ACTIONS: &[&str] = &[
@@ -774,6 +788,8 @@ pub struct NapCatPlugin {
     reg: ChannelRegistration,
     transport: Arc<dyn OneBotTransport>,
     ws_transport: Option<Arc<OneBotWsTransport>>,
+    host_rpc: HostRpcSlot,
+    shutdown: CancellationToken,
 }
 
 impl NapCatPlugin {
@@ -783,38 +799,72 @@ impl NapCatPlugin {
         display_name: impl Into<String>,
         transport: Arc<dyn OneBotTransport>,
     ) -> Self {
+        Self::from_transport_with_extras(
+            plugin_id,
+            bot_id,
+            display_name,
+            transport,
+            HostRpcSlot::new(),
+            Vec::new(),
+            CancellationToken::new(),
+        )
+    }
+
+    pub fn from_transport_with_extras(
+        plugin_id: impl Into<String>,
+        bot_id: impl Into<String>,
+        display_name: impl Into<String>,
+        transport: Arc<dyn OneBotTransport>,
+        host_rpc: HostRpcSlot,
+        skills: Vec<PluginSkillDocument>,
+        shutdown: CancellationToken,
+    ) -> Self {
         Self {
             reg: ChannelRegistration {
                 plugin_id: plugin_id.into(),
                 bot_id: bot_id.into(),
                 display_name: display_name.into(),
                 platform: PlatformSource::QqOneBot,
-                capabilities: ChannelCapabilities::napcat_onebot11().bits(),
-                protocol_version: 1,
+                capabilities: napcat_onebot11_capabilities().bits(),
+                protocol_version: 2,
                 exposed_tools: NAPCAT_QQ_TOOL_NAMES
                     .iter()
                     .map(|s| (*s).to_string())
                     .collect(),
+                tool_definitions: napcat_tool_definitions(),
+                skills,
+                prompt_instructions: Vec::new(),
             },
             transport,
             ws_transport: None,
+            host_rpc,
+            shutdown,
         }
+    }
+
+    pub fn host_rpc_slot(&self) -> HostRpcSlot {
+        self.host_rpc.clone()
     }
 
     pub async fn start_from_config(
         cfg: NapCatInstanceConfig,
         faces: Arc<QqFaceMap>,
+        skills: Vec<PluginSkillDocument>,
         event_tx: mpsc::UnboundedSender<ChannelEvent>,
         shutdown: CancellationToken,
     ) -> Result<Self, ChannelError> {
-        let ws = OneBotWsTransport::new(cfg.bot_id.clone(), shutdown);
+        let ws = OneBotWsTransport::new(cfg.bot_id.clone(), shutdown.clone());
         if cfg.mode.eq_ignore_ascii_case("forward_ws") {
             ws.start_forward_ws(cfg.clone(), faces, event_tx).await?;
         } else {
             ws.start_reverse_ws(cfg.clone(), faces, event_tx).await?;
         }
-        let mut plugin = Self::from_transport(
-            cfg.plugin_id,
+        let mut plugin = Self::from_transport_with_extras(
+            if cfg.plugin_id.trim().is_empty() {
+                "qq-napcat".to_string()
+            } else {
+                cfg.plugin_id
+            },
             cfg.bot_id,
             if cfg.display_name.trim().is_empty() {
                 "NapCat OneBot 11".to_string()
@@ -822,6 +872,9 @@ impl NapCatPlugin {
                 cfg.display_name
             },
             Arc::clone(&ws) as Arc<dyn OneBotTransport>,
+            HostRpcSlot::new(),
+            skills,
+            shutdown,
         );
         plugin.ws_transport = Some(ws);
         Ok(plugin)
@@ -930,8 +983,21 @@ impl ChannelPlugin for NapCatPlugin {
         self.transport.call_action(action, params).await
     }
 
-    fn register_tools(&self, registry: &mut ToolRegistry) {
-        register_napcat_qq_tools(registry, Arc::clone(&self.transport));
+    async fn call_tool(
+        &self,
+        name: &str,
+        args: Value,
+        ctx: PluginToolCallContext,
+    ) -> Result<Value, ChannelError> {
+        execute_napcat_tool(
+            name,
+            args,
+            &ctx,
+            &self.transport,
+            &self.host_rpc,
+            self.shutdown.child_token(),
+        )
+        .await
     }
 
     async fn shutdown(&self) {

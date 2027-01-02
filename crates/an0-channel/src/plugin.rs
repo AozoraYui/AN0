@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use an0_protocol::{
     ChannelCapabilities, ChannelRegistration, ForwardNode, OutboundMessage, PlatformSource,
+    PluginToolCallContext,
 };
 use an0_tools::ToolRegistry;
 use async_trait::async_trait;
@@ -100,7 +101,21 @@ pub trait ChannelPlugin: Send + Sync {
 
     async fn call_action(&self, action: &str, params: Value) -> Result<Value, ChannelError>;
 
-    /// Optional hook allowing in-process adapters (e.g. `an0-plugin-napcat`) to register channel-scoped tools.
+    /// Executes a plugin-declared dynamic tool (`channel.call_tool` RPC for external plugins).
+    async fn call_tool(
+        &self,
+        name: &str,
+        args: Value,
+        ctx: PluginToolCallContext,
+    ) -> Result<Value, ChannelError> {
+        let _ = (args, ctx);
+        Err(ChannelError::Unsupported(format!(
+            "channel plugin `{}` does not implement tool `{name}`",
+            self.plugin_id()
+        )))
+    }
+
+    /// Optional hook allowing in-process adapters (mainly tests) to register channel-scoped tools.
     fn register_tools(&self, _registry: &mut ToolRegistry) {}
 
     async fn shutdown(&self) {}

@@ -645,7 +645,7 @@ pub struct JobListTool;
 
 #[async_trait]
 impl Tool for JobListTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "job_list"
     }
 
@@ -653,7 +653,7 @@ impl Tool for JobListTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "列出当前用户运行中与近期已结束的后台受管作业及其状态与输出字节数。"
     }
 
@@ -693,7 +693,7 @@ pub struct JobOutputTool;
 
 #[async_trait]
 impl Tool for JobOutputTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "job_output"
     }
 
@@ -701,7 +701,7 @@ impl Tool for JobOutputTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "按字节偏移增量读取指定后台作业的输出日志，支持短时阻塞等待新输出或完成（最长 15s）。"
     }
 
@@ -777,7 +777,7 @@ pub struct JobKillTool;
 
 #[async_trait]
 impl Tool for JobKillTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "job_kill"
     }
 
@@ -785,7 +785,7 @@ impl Tool for JobKillTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "终止指定后台作业及其整个进程组（先 SIGTERM，宽限后 SIGKILL 彻底清理）。"
     }
 

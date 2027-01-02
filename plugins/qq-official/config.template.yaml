@@ -1,0 +1,19 @@
+# AN0 QQ 官方机器人（OpenAPI v2）外部渠道插件配置
+# 默认关闭；如需启用直连 QQ 官方机器人，只需将下方 `enabled` 从 false 改为 true 并填写 instances 即可生效。
+
+enabled: false
+
+instances: []
+# 示例：
+# instances:
+#   - enabled: true
+#     plugin_id: "qq-official-main"
+#     bot_id: "102000000"           # 机器人 AppID
+#     display_name: "QQ 官方 Bot"
+#     app_id: "102000000"
+#     client_secret: ""             # 也可通过环境变量 AN0_QQ_OFFICIAL_SECRET 覆盖
+#     sandbox: false
+#     mode: "ws"                    # ws | webhook
+#     webhook_bind: "127.0.0.1:8706"
+#     webhook_path: "/qq-official/webhook"
+#     master_open_ids: []           # 允许以主人权限操作该官 Bot 的 OpenID 列表

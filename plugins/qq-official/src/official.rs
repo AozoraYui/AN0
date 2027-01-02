@@ -8,11 +8,11 @@ use an0_channel::{
     ChannelError, ChannelPlugin, ChannelSendResult, format_official_id_for_storage,
     normalize_platform_id_for_storage, strip_qq_official_attachment_tags,
 };
-use an0_config::QqOfficialInstanceConfig;
 use an0_protocol::{
     ChannelCapabilities, ChannelEvent, ChannelRegistration, MessageSegment, OutboundMessage,
     PlatformSource,
 };
+use crate::config::QqOfficialInstanceConfig;
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::Bytes;
@@ -477,7 +477,12 @@ impl QqOfficialApiClient {
     }
 }
 
-/// Complete QQ Official Bot `ChannelPlugin` implementation (`ChannelCapabilities::qq_official_bot()`).
+/// Declarative capability matrix for QQ Official Bot adapters.
+pub const fn qq_official_bot_capabilities() -> ChannelCapabilities {
+    ChannelCapabilities::NO_URLS_IN_TEXT.union(ChannelCapabilities::OPAQUE_USER_ID)
+}
+
+/// Complete QQ Official Bot `ChannelPlugin` implementation.
 pub struct QqOfficialPlugin {
     reg: ChannelRegistration,
     api: Arc<QqOfficialApiClient>,
@@ -500,9 +505,14 @@ impl QqOfficialPlugin {
                 bot_id: bot_id.into(),
                 display_name: display_name.into(),
                 platform: PlatformSource::QqOfficialBot,
-                capabilities: ChannelCapabilities::qq_official_bot().bits(),
-                protocol_version: 1,
+                capabilities: qq_official_bot_capabilities().bits(),
+                protocol_version: 2,
                 exposed_tools: Vec::new(),
+                tool_definitions: Vec::new(),
+                skills: Vec::new(),
+                prompt_instructions: vec![
+                    "QQ 官方机器人平台禁止在消息中发送网址链接；引用网页来源时只写网站/媒体名称和文章标题，绝对不要输出 http://、https:// 或任何裸域名链接。".to_string(),
+                ],
             },
             api,
             shutdown,

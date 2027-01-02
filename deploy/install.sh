@@ -249,7 +249,7 @@ if [ "$DO_BUILD" -eq 1 ]; then
     fi
     log_info "开始编译 release 版本 (mode=$BINS_MODE, root=$AN0_ROOT) ..."
     if [ "$BINS_MODE" = "all" ]; then
-        (cd "$AN0_ROOT" && cargo build --release --bin an0-server --bin an0-plugin-napcat --bin an0-plugin-qq-official)
+        (cd "$AN0_ROOT" && cargo build --release --workspace --bin an0-server --bin an0-plugin-napcat --bin an0-plugin-qq-official)
     else
         (cd "$AN0_ROOT" && cargo build --release --bin an0-server)
     fi

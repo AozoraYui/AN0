@@ -173,11 +173,11 @@ pub struct EnterWorktreeTool;
 
 #[async_trait]
 impl Tool for EnterWorktreeTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "enter_worktree"
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "在当前 Git 仓库的 .an0/worktrees/<name> 下创建隔离分支工作区，避免污染主工作区（仅管理员）。"
     }
 
@@ -243,11 +243,11 @@ pub struct ExitWorktreeTool;
 
 #[async_trait]
 impl Tool for ExitWorktreeTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "exit_worktree"
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "退出并清理 .an0/worktrees/<name> 隔离工作区，可选同时删除临时分支（仅管理员）。"
     }
 

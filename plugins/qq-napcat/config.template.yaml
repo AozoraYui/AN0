@@ -1,0 +1,19 @@
+# AN0 QQ NapCat (OneBot 11) 外部渠道插件配置
+# 默认关闭；如需启用直连 NapCat 对接 QQ，只需将下方 `enabled` 从 false 改为 true 并填写 instances 即可生效。
+
+enabled: false
+
+# 支持多 Bot 实例；优先推荐 reverse_ws（由 NapCat 主动连接本插件）
+instances: []
+# 示例：
+# instances:
+#   - enabled: true
+#     plugin_id: "napcat-main"
+#     bot_id: "123456789"
+#     display_name: "主 QQ 机器人"
+#     mode: "reverse_ws"            # reverse_ws | forward_ws
+#     bind: "127.0.0.1:8705"        # reverse_ws 模式监听地址
+#     ws_path: "/onebot/v11/ws"     # reverse_ws 模式路径
+#     forward_url: ""               # forward_ws 模式填 ws://127.0.0.1:3001
+#     access_token: ""              # OneBot Authorization Bearer Token
+#     master_qq_ids: []             # 该 Bot 的主人 QQ 号列表

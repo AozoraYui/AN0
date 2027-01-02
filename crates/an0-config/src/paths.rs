@@ -11,6 +11,7 @@ pub struct RuntimePaths {
     pub log_dir: PathBuf,
     pub workspace_dir: PathBuf,
     pub skills_dir: PathBuf,
+    pub plugins_dir: PathBuf,
 }
 
 impl RuntimePaths {
@@ -23,6 +24,7 @@ impl RuntimePaths {
             log_dir: root_dir.join("logs"),
             workspace_dir: root_dir.clone(),
             skills_dir: root_dir.join("skills"),
+            plugins_dir: root_dir.join("plugins"),
             root_dir,
         }
     }
@@ -45,6 +47,7 @@ impl RuntimePaths {
         let skills_dir = env_path("AI_PLUGIN_SKILLS_DIR")
             .or_else(|| env_path("AN0_SKILLS_DIR"))
             .unwrap_or_else(|| root_dir.join("skills"));
+        let plugins_dir = env_path("AN0_PLUGINS_DIR").unwrap_or_else(|| root_dir.join("plugins"));
 
         Self {
             root_dir,
@@ -54,6 +57,7 @@ impl RuntimePaths {
             log_dir,
             workspace_dir,
             skills_dir,
+            plugins_dir,
         }
     }
 

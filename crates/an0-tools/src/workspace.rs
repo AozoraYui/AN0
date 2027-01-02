@@ -153,7 +153,7 @@ pub struct WorkspaceListTool;
 
 #[async_trait]
 impl Tool for WorkspaceListTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "workspace_list"
     }
 
@@ -165,7 +165,7 @@ impl Tool for WorkspaceListTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "结构化列出工作区目录内容，返回路径、类型、大小和修改时间；自动跳过敏感文件与构建缓存目录。"
     }
 
@@ -378,7 +378,7 @@ pub struct WorkspaceSurveyTool;
 
 #[async_trait]
 impl Tool for WorkspaceSurveyTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "workspace_survey"
     }
 
@@ -390,7 +390,7 @@ impl Tool for WorkspaceSurveyTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "静态递归扫描工作区源码，汇总文件规模、导入、导出、工具名及覆盖度（complete/partial），不执行任何代码。"
     }
 
@@ -637,7 +637,7 @@ pub struct WorkspaceSearchTool;
 
 #[async_trait]
 impl Tool for WorkspaceSearchTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "workspace_search"
     }
 
@@ -649,7 +649,7 @@ impl Tool for WorkspaceSearchTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "按文本内容（纯 Rust 正则/字面量搜索）或文件名搜索工作区，自动排除敏感路径与构建目录。"
     }
 
@@ -987,7 +987,7 @@ pub struct WorkspaceReadTool;
 
 #[async_trait]
 impl Tool for WorkspaceReadTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "workspace_read"
     }
 
@@ -999,7 +999,7 @@ impl Tool for WorkspaceReadTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "按行范围读取工作区文本文件，附带稳定行号与分页提示；禁止读取二进制文件或敏感凭据。"
     }
 
@@ -1188,7 +1188,7 @@ pub struct WorkspacePatchTool;
 
 #[async_trait]
 impl Tool for WorkspacePatchTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "workspace_patch"
     }
 
@@ -1196,7 +1196,7 @@ impl Tool for WorkspacePatchTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "对工作区文本文件执行精确旧文本替换，保留权限原子写入并回读字节校验；修改后必须调用 workspace_verify。"
     }
 
@@ -1410,7 +1410,7 @@ pub struct WorkspaceWriteTool;
 
 #[async_trait]
 impl Tool for WorkspaceWriteTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "workspace_write"
     }
 
@@ -1418,7 +1418,7 @@ impl Tool for WorkspaceWriteTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "新建工作区文本文件，或在已读取（ObservedStateGate + CAS）且显式 overwrite=true 时原子覆写文件；写入后必须调用 workspace_verify。"
     }
 
@@ -1732,7 +1732,7 @@ fn apply_hunks_to_text(path: &str, original: &str, hunks: &[UpdateHunk]) -> Resu
 
 #[async_trait]
 impl Tool for ApplyPatchTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "apply_patch"
     }
 
@@ -1740,7 +1740,7 @@ impl Tool for ApplyPatchTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "以统一补丁格式在单次调用内原子修改多个工作区文件（支持 Add File / Update File / Delete File），全量预检（路径/软链/CAS/唯一匹配）通过后再提交，失败零落盘。"
     }
 
@@ -2245,7 +2245,7 @@ fn validate_toml_basic(content: &str) -> Result<(), String> {
 
 #[async_trait]
 impl Tool for WorkspaceVerifyTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "workspace_verify"
     }
 
@@ -2257,7 +2257,7 @@ impl Tool for WorkspaceVerifyTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "对工作区文件执行确定性静态校验（Rust/TOML/Kotlin/TypeScript/JSON/YAML/JS/Python/Shell 语法检查 + git diff --check），保留首尾报错信息。"
     }
 

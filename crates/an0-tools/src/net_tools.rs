@@ -19,7 +19,7 @@ pub struct WebSearchTool;
 
 #[async_trait]
 impl Tool for WebSearchTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "web_search"
     }
 
@@ -31,7 +31,7 @@ impl Tool for WebSearchTool {
         ToolPermission::All
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "联网检索实时或不确定信息，支持单查询与最多 6 个目标的并行分组查询，支持可选图片检索与多模态画面相关性复核。"
     }
 
@@ -189,7 +189,7 @@ pub struct WebFetchTool;
 
 #[async_trait]
 impl Tool for WebFetchTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "web_fetch"
     }
 
@@ -201,7 +201,7 @@ impl Tool for WebFetchTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "访问指定 URL 并提取可读正文，支持 SSRF 防护、GitHub/Gitea/Spark 结构化读取、本地浏览器与 Reader 降级及 3 分钟分页续读缓存。"
     }
 
@@ -341,7 +341,7 @@ pub struct WeatherTool;
 
 #[async_trait]
 impl Tool for WeatherTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "weather"
     }
 
@@ -353,7 +353,7 @@ impl Tool for WeatherTool {
         ToolPermission::All
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "查询指定城市的实时天气和未来几天预报；中文城市优先高德地图，英文/国际城市直连 OpenWeatherMap。"
     }
 

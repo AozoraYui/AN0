@@ -1,0 +1,10 @@
+id: qq-official
+name: QQ Official Bot (OpenAPI v2)
+version: "0.1.0"
+description: QQ 开放平台官方机器人适配器插件（支持 WS Gateway、Ed25519 Webhook 验签与富媒体上传）
+entry:
+  command: an0-plugin-qq-official
+  args: []
+config_file: config.yaml
+config_template: config.template.yaml
+skills_dir: skills

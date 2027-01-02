@@ -519,7 +519,7 @@ pub struct ConfigManageTool;
 
 #[async_trait]
 impl Tool for ConfigManageTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "config_manage"
     }
 
@@ -537,7 +537,7 @@ impl Tool for ConfigManageTool {
         )
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "结构化读取、查询、校验或原子更新服务器 YAML/JSON 配置文件。支持点路径与 RFC 6901 JSON Pointer，自动备份并写后重新解析校验。"
     }
 

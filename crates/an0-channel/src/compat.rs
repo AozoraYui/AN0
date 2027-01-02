@@ -10,7 +10,8 @@ fn re(pat: &str) -> Regex {
     Regex::new(pat).expect("valid static regex")
 }
 
-pub const QQ_OFFICIAL_NO_URL_PROMPT: &str = "QQ 官方机器人平台禁止在消息中发送网址链接；引用网页来源时只写网站/媒体名称和文章标题，绝对不要输出 http://、https:// 或任何裸域名链接。";
+pub const CHANNEL_NO_URL_PROMPT: &str = "当前聊天平台禁止在消息中发送网址链接；引用网页来源时只写网站/媒体名称和文章标题，绝对不要输出 http://、https:// 或任何裸域名链接。";
+pub const QQ_OFFICIAL_NO_URL_PROMPT: &str = CHANNEL_NO_URL_PROMPT;
 
 static NUMERIC_ID_RE: LazyLock<Regex> = LazyLock::new(|| re(r"^\d{5,20}$"));
 static RAW_OPENID_RE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^[a-f\d]{32}$"));

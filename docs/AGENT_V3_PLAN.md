@@ -18,7 +18,7 @@
 | **核心底座 (M0–M4)** | 单二进制 Rust 服务端、4 库 SQLite、75.9 万向量 int8 并行索引、多模型组容灾与冷却、`an0` CLI 一键部署 | ✅ **已跑通生产** | `Fedora-Yui` `systemd` + SELinux Enforcing 稳定运行；已修复 `get_all_user_ids` 表名缺陷 |
 | **运维可观测 (Phase 1)** | `events.db` 系统事件总线、`system_events_query`、移动端系统事件页与告警推送 | ✅ **已跑通生产** | 服务端采集 + `AN0-APP` `AdminSystemEventsScreen` 完整闭环 |
 | **移动工作区 (Phase 3)** | 受限工作区流式分块上传/下载、SHA-256 校验、聊天附件 | ⚠️ **基本跑通（含 64 MiB 限制与路径 Bug）** | 当前受限于 64 MiB 硬上限且客户端整文件读入内存；另删除文件返回 `.an0_mobile_io/<owner>/...` 与列表相对路径不一致，导致已选聊天附件未自动清理 |
-| **QQ 渠道 (Phase 2)** | `ChannelPlugin` 网关 + NapCat / QQ 官方 Bot 适配器 + 20 QQ 工具 | ⚠️ **工程就绪 / 引擎落后** | 仍 100% 绑定旧版 `AgentEngine`（未接入 `NativeAgentEngine`），每轮新建临时 `JobRegistry`，且未注入 MCP 工具 |
+| **QQ 渠道 (Phase 2)** | `ChannelPlugin` 网关 + 外置 QQ 插件 + 云崽双向适配器 | ✅ **Phase V3-0.5 已彻底剥离** | `an0-server` 本体零 QQ 代码；QQ 插件与技能迁入 `plugins/`（默认 `enabled: false`）；独立仓库 `AN0-Yunzai-Adapter` 已通过跨语言双向联调 |
 | **Agent v2 · Stage A** | 12K 失明修复、`ObservedStateGate`、`workspace_write`、`apply_patch`、`SpillStore`、`todo_write`、`skill_read`、`RepeatToolReminder` | ⚠️ **多数跑通（4 处缺陷）** | 详见 §1.2：`batch.rs` 下标越界 Panic、`<system-reminder>` 双重嵌套、`workspace_verify` 超时 fail-open、FTS5 中文分词与权限/去重漏洞 |
 | **Agent v2 · Stage B** | `an0-llm` 原生 Function Calling、`NativeAgentEngine` 单循环、`PolicyProfile`、Cache-Safe 前缀、Keyless Replay | ⚠️ **移动端默认跑通（3 处缺陷）** | 移动端默认 `auto` 已走 `NativeAgentEngine`；存在 `enabled_tools_for_mobile` 硬编码过滤黑洞、`PendingSubmissionGuard` 双倍计数跨审批持槽、QQ 渠道未切入 |
 | **Agent v2 · Stage C** | 上下文剪枝/压缩与溢出自愈、`JobRegistry`/`job_*`、OS 沙箱、`deliverables`/`present_file` | ⚠️ **部分跑通（5 处严重断层）** | ① 溢出自愈因 `suppress_error_details: true` 在移动端完全失效；② `job_*` 与 `present_file` 在移动端不可见；③ `Landlock` 为空壳仅 `bwrap` 生效且把 `data_dir` 设为可写；④ `shell_session`/`workspace_verify` 绕过沙箱；⑤ `chat.rs` 丢弃结构化 `workspace_changes` |
@@ -95,15 +95,17 @@
 
 ```mermaid
 flowchart LR
-  P0["Phase V3-0\n止血清债与全链路贯通\n(P0 · 必先执行)"]
+  P0["Phase V3-0\n止血清债与全链路贯通\n(P0 · 已完成)"]
+  P05["Phase V3-0.5\n通道插件化剥离 + 云崽双向适配器\n(P0 · 已完成)"]
   P1["Phase V3-1\nStage D 真落地与自治闭环\n(P0 · 子代理/日程/巡检/记忆)"]
   P2["Phase V3-2\n代码智能与可回滚编辑引擎\n(P1 · 容错Patch/Checkpoint/LSP)"]
   P3["Phase V3-3\n移动端协作升维 v0.10\n(P1 · 提问卡/Plan/Diff/TaskHub)"]
   P4["Phase V3-4\n真 MCP + Prompt Cache + 交互浏览器\n(P2 · 降本/生态/主动操控)"]
   P5["Phase V3-5\n量化评测基准与受控 RSI L1/L2\n(P3 · Eval/复盘/影子PR/多机)"]
 
-  P0 --> P1
-  P0 --> P2
+  P0 --> P05
+  P05 --> P1
+  P05 --> P2
   P1 --> P3
   P2 --> P3
   P1 --> P4
@@ -174,6 +176,55 @@ flowchart LR
 - [x] 工作区文件流式 I/O 测试验证：超过 64 MiB 的大文件可无上限分块上传/下载（服务端 + `AN0-APP` 全程流式零整文件内存缓冲，且保留磁盘剩余空间保护）；
 - [x] QQ 渠道回归测试验证：`NativeAgentEngine` + `StrictChannel` 下 5 层红线与反 OneBot `curl` 100% 保持通过；
 - [x] `cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 `AN0-APP` 联调单测全绿。
+
+---
+
+### Phase V3-0.5：通道插件化彻底剥离（`plugins/`）与 `AN0-Yunzai-Adapter` 双向对接（P0）
+
+> **阶段目标**：将全部 QQ 协议栈、QQ 专属工具、QQ 专属技能与 QQ 专属配置从 AN0 核心本体彻底剥离至 `<AN0_ROOT>/plugins/`，保持数据库 schema 与写入逻辑 100% 不变（零兼容风险），并新建独立仓库 `AN0-Yunzai-Adapter` 实现云崽 ↔ AN0 完整双向对接。
+
+#### 0.5.1 双向通用通道网关 v2 与无泄漏动态工具/技能注册
+- **扩展 [channel.rs](../crates/an0-protocol/src/channel.rs) 协议**：
+  - `ChannelRegistration` 支持插件自报 `tool_definitions: Vec<PluginToolDefinition>`（含权限、渠道范围、只读/风险分级、高危 `#确认` 标记）、`skills: Vec<PluginSkillDocument>` 及可选 `prompt_instructions: Vec<String>`；
+  - `ChannelCapabilities` 增加通用能力位 `OPAQUE_USER_ID`，消除核心硬编码平台分支。
+- **消除 `Tool` trait 动态命名泄漏与 QQ 工具硬编码**（[protocol.rs](../crates/an0-tools/src/protocol.rs)、[registry.rs](../crates/an0-tools/src/registry.rs)、[mcp.rs](../crates/an0-tools/src/mcp.rs)、[skills.rs](../crates/an0-tools/src/skills.rs)）：
+  - `Tool::name(&self) -> &str` / `Tool::description(&self) -> &str`，消除 `McpToolAdapter` 中的 `Box::leak`；
+  - 移除 `ALL_KNOWN_SKILL_TOOLS` 中硬编码的 20 个 QQ 工具名；
+  - `SkillCatalog` 支持动态挂载/卸载外部插件注册的 `PluginSkillDocument`。
+- **核心 ↔ 插件全双工 JSON-RPC 2.0 通道**（[gateway.rs](../crates/an0-channel/src/gateway.rs)、[remote_tool.rs](../crates/an0-channel/src/remote_tool.rs)、[pipeline.rs](../crates/an0-channel/src/pipeline.rs)）：
+  - **核心 → 插件**：新增 `channel.call_tool`（携带 `PluginToolCallContext`），核心统一执行权限与高危 `pending_actions` 二次确认门禁，彻底废除 `RemoteToolBinder` 硬编码；
+  - **插件 → 核心（受限 Host RPC）**：提供 `host.query_group_logs`、`host.query_group_aliases`、`host.query_group_requests`、`host.delete_group_request`、`host.query_user_sources`、`host.resolve_workspace_path`、`host.prepare_download_path`、`host.save_pending_action`——**数据库读写 100% 留守 AN0 核心，外部插件零直连 SQLite**；
+  - `ChannelGatewayClient` 改为并发派发入站 RPC 并支持同连接反向 `HostRpcClient` 调用，杜绝工具内回调宿主死锁。
+
+#### 0.5.2 `<AN0_ROOT>/plugins/` 目录发现、配置开关与子进程托管
+- **核心配置净化**（[paths.rs](../crates/an0-config/src/paths.rs)、[channels.rs](../crates/an0-config/src/channels.rs)、[config_template/channels.yaml](../config_template/channels.yaml)）：
+  - `RuntimePaths` 新增 `plugins_dir`（默认 `<AN0_ROOT>/plugins`，支持 `AN0_PLUGINS_DIR`）；
+  - 从 `an0-config` 与 `config_template/channels.yaml` 移除 `napcat` / `qq_official` 专属结构（反序列化保持向后忽略旧字段，零升级报错）。
+- **实现 `PluginSupervisor`**（[supervisor.rs](../crates/an0-channel/src/supervisor.rs)、[main.rs](../crates/an0-server/src/main.rs)）：
+  - 启动时扫描 `<AN0_ROOT>/plugins/*/plugin.yaml` 及对应 `config.yaml`；仅当 `enabled: true` 时拉起子进程（默认 `enabled: false`）；
+  - 检测到任意启用插件时自动启动本机回环/UDS `ChannelPluginGateway` 并注入连接环境变量与 Token；
+  - 支持崩溃指数退避自愈、结构化日志归集、优雅停机清理及 `an0-server plugins` / `an0 plugin` 运维子命令。
+
+#### 0.5.3 QQ 功能全量迁入 `<AN0_ROOT>/plugins/`
+- **彻底移出 `crates/` 与 `an0-server` 编译依赖**：
+  - `crates/an0-plugin-napcat` → `plugins/qq-napcat/`（自带 `plugin.yaml`、`config.yaml` 默认 `enabled: false`、`skills/` 迁入 `file-media`/`group-context`/`group-operations`/`user-lookup`、`data/qq_face_map.json`；20 个 QQ 工具全部在插件侧通过 `OneBotTransport` + `HostRpcClient` 执行，不再依赖 `an0-storage`/`an0-tools`）；
+  - `crates/an0-plugin-qq-official` → `plugins/qq-official/`（自带 `plugin.yaml`、`config.yaml` 默认 `enabled: false`）；
+  - `an0-server` 二进制零 QQ 代码链接，数据库 schema 与跨平台记忆写入逻辑（`an0.db` / `account.db`）100% 保持兼容不变。
+
+#### 0.5.4 独立仓库 `AN0-Yunzai-Adapter`（云崽 ↔ AN0 双向对接）
+- 新建独立仓库 `/home/yui/Documents/dev/AN0-Yunzai-Adapter`（AGPL-3.0，同步推送 Gitea & GitHub）：
+  - 完整 TRSS-Yunzai / Miao-Yunzai 插件结构（`index.js`、`apps/an0_bridge.js`、`lib/{config,protocol,bridge,tools}.js`、`config/default_config.yaml` 默认 `enabled: false`、`skills/`）；
+  - **云崽 → AN0**：多 Bot 隔离注册、消息段无损映射（文本/@/引用/图片/表情/文件/合并转发/卡片）、群事件上报（撤回/入群/加群申请/禁言）、防指令冲突过滤；
+  - **AN0 → 云崽**：回复/转发/表情回应下发、反向工具调用（群管/群成员/群文件/群聊流水与用户反查 via Host RPC/可选 `yunzai_call_api`）、心跳保活与断线指数退避重连；
+  - 配套 Node.js 自动化测试 + 真实 Rust `ChannelPluginGateway` ↔ Node.js `AN0-Yunzai-Adapter` 跨语言双向联调测试。
+
+#### Phase V3-0.5 验收清单（✅ 已于 2027-01-02 全量通过）
+- [x] `crates/an0-server/Cargo.toml` 与所有核心 `crates/` 零 `an0-plugin-*` 依赖、零硬编码 20 QQ 工具与 QQ 配置；
+- [x] 根目录 `skills/` 不再含 QQ 专属技能，全部迁移至 `plugins/qq-napcat/skills/` 并经 `channel.register` 动态挂载/卸载；
+- [x] 默认 `plugins/*/config.yaml` 均为 `enabled: false`；切换为 `enabled: true` 后 `PluginSupervisor` 自动拉起并连入网关；
+- [x] 跨进程 E2E 测试验证：外置 `qq-napcat` 插件通过 `channel.call_tool` + `host.*` RPC 完整跑通群聊查询、高危 `#确认` 与安全路径校验，且零直接 SQLite 打开；
+- [x] `AN0-Yunzai-Adapter` 独立仓库单元测试 + 与真实 Rust 网关跨语言双向联调测试全绿，已推送 Gitea & GitHub；
+- [x] `cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`git diff --check` 全绿。
 
 ---
 
@@ -374,8 +425,9 @@ flowchart LR
 
 | 阶段 | 核心交付 | 解决的关键痛点 | 预期综合分 | 建议执行顺序 |
 |---|---|---|---:|---|
-| **Phase V3-0** | 止血清债、沙箱真隔离、工具黑洞修复、QQ 升 Native | 消灭 Panic/溢出失灵/工具隐身/沙箱可写数据库 | **5.8 → 7.0** | **第 1 步（立即开工）** |
-| **Phase V3-1** | Stage D 真闭环（Subagent/Schedule/Triage/Goal/Lessons）+ 中文 FTS5 修复 | 把空转骨架变成 24/7 真实自治中枢与精准中文记忆 | **7.0 → 7.7** | **第 2 步** |
+| **Phase V3-0** | 止血清债、沙箱真隔离、工具黑洞修复、QQ 升 Native | 消灭 Panic/溢出失灵/工具隐身/沙箱可写数据库 | **5.8 → 7.0** | **第 1 步（已完成）** |
+| **Phase V3-0.5** | 通道插件化彻底剥离（`plugins/`）+ `AN0-Yunzai-Adapter` 双向适配器 | AN0 本体零 QQ 代码、配置开关即插即用、云崽双向互通、DB 零破坏 | **架构解耦** | **第 2 步（已完成）** |
+| **Phase V3-1** | Stage D 真闭环（Subagent/Schedule/Triage/Goal/Lessons）+ 中文 FTS5 修复 | 把空转骨架变成 24/7 真实自治中枢与精准中文记忆 | **7.0 → 7.7** | **第 3 步** |
 | **Phase V3-2** | 容错事务性 Patch + Turn Checkpoint 一键撤回 + 按需 LSP `code_intel` | 补齐代码理解与修改短板，真正胜任复杂工程改造 | **7.7 → 8.3** | **第 3 步** |
 | **Phase V3-3** | `AN0-APP v0.10`（提问卡/Plan 评审卡/Diff 撤回卡/TaskHub/Jobs/日程页） | 手机端交互升维，释放随身中枢差异化体验 | **8.3 → 8.7** | **第 4 步** |
 | **Phase V3-4** | 协议合规持久 MCP + 显式 Prompt Caching + 交互式 `browser_session` | 降本提速、接通外部生态、解锁主动网页操作 | **8.7 → 9.0** | **第 5 步** |

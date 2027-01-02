@@ -862,10 +862,24 @@ resolve_plugin_unit() {
 }
 
 cmd_plugin() {
-    _act="${1:-}"
+    _act="${1:-list}"
     _name="${2:-}"
-    if [ -z "$_act" ] || [ -z "$_name" ]; then
-        log_err "用法: an0 plugin <status|start|stop|restart|enable|disable|log> <napcat|qq-official>"
+    if [ "$_act" = "list" ] || [ "$_act" = "ls" ]; then
+        _root="$(resolve_root)"
+        _bin="$(resolve_bin "$_root")" || {
+            log_err "未找到可执行的 an0-server"
+            exit 1
+        }
+        AN0_ROOT="$_root" exec "$_bin" plugins
+    fi
+    if [ "$_act" = "build" ]; then
+        _root="$(resolve_root)"
+        log_info "正在编译 plugins/ 下的外部渠道插件..."
+        (cd "$_root" && cargo build --release --workspace --bin an0-plugin-napcat --bin an0-plugin-qq-official)
+        exit 0
+    fi
+    if [ -z "$_name" ]; then
+        log_err "用法: an0 plugin list | an0 plugin build | an0 plugin <status|start|stop|restart|enable|disable|log> <napcat|qq-official>"
         exit 1
     fi
     _unit="$(resolve_plugin_unit "$_name")" || {

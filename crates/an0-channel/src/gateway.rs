@@ -7,7 +7,7 @@ use std::time::Duration;
 use an0_config::ChannelGatewayConfig;
 use an0_protocol::{
     ChannelEvent, ChannelRegistration, ForwardNode, OutboundMessage, PluginRpcError,
-    PluginRpcNotification, PluginRpcRequest, PluginRpcResponse,
+    PluginRpcNotification, PluginRpcRequest, PluginRpcResponse, PluginToolCallContext,
 };
 use async_trait::async_trait;
 use axum::Router;
@@ -35,7 +35,88 @@ use crate::pipeline::ChannelRouter;
 use crate::plugin::{ChannelError, ChannelPlugin, ChannelSendResult};
 
 const RPC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const TOOL_RPC_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Bidirectional RPC client allowing an external channel plugin to invoke gated `host.*`
+/// methods on `an0-server` over the same UDS / WS JSON-RPC 2.0 connection.
+#[derive(Clone)]
+pub struct HostRpcClient {
+    out_tx: mpsc::UnboundedSender<String>,
+    pending: Arc<DashMap<u64, oneshot::Sender<Result<Value, ChannelError>>>>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl HostRpcClient {
+    fn new(
+        out_tx: mpsc::UnboundedSender<String>,
+        pending: Arc<DashMap<u64, oneshot::Sender<Result<Value, ChannelError>>>>,
+    ) -> Self {
+        Self {
+            out_tx,
+            pending,
+            next_id: Arc::new(AtomicU64::new(1_000_000)),
+        }
+    }
+
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value, ChannelError> {
+        let id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        let req = PluginRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: json!(id),
+            method: method.to_string(),
+            params,
+        };
+        let payload = serde_json::to_string(&req)
+            .map_err(|e| ChannelError::InvalidRequest(e.to_string()))?;
+        let (tx, rx) = oneshot::channel();
+        self.pending.insert(id, tx);
+        if self.out_tx.send(payload).is_err() {
+            self.pending.remove(&id);
+            return Err(ChannelError::Disconnected("host gateway disconnected".into()));
+        }
+        match tokio::time::timeout(RPC_CALL_TIMEOUT, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(ChannelError::Disconnected("host gateway disconnected".into())),
+            Err(_) => {
+                self.pending.remove(&id);
+                Err(ChannelError::Transport(format!(
+                    "Host RPC call `{method}` timed out after {}s",
+                    RPC_CALL_TIMEOUT.as_secs()
+                )))
+            }
+        }
+    }
+}
+
+/// Thread-safe holder swapped automatically by `ChannelGatewayClient` across connects/reconnects.
+#[derive(Clone, Default)]
+pub struct HostRpcSlot {
+    inner: Arc<std::sync::RwLock<Option<HostRpcClient>>>,
+}
+
+impl HostRpcSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, client: Option<HostRpcClient>) {
+        if let Ok(mut guard) = self.inner.write() {
+            *guard = client;
+        }
+    }
+
+    pub fn get(&self) -> Option<HostRpcClient> {
+        self.inner.read().ok().and_then(|g| g.clone())
+    }
+
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value, ChannelError> {
+        let client = self
+            .get()
+            .ok_or_else(|| ChannelError::Disconnected("host RPC client not connected".into()))?;
+        client.call(method, params).await
+    }
+}
 
 fn constant_time_token_eq(expected: &str, provided: &str) -> bool {
     let a = expected.as_bytes();
@@ -68,7 +149,12 @@ impl RemoteChannelPlugin {
         }
     }
 
-    async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, ChannelError> {
+    async fn rpc_call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, ChannelError> {
         let id = self.next_id.fetch_add(1, Ordering::AcqRel);
         let req = PluginRpcRequest {
             jsonrpc: "2.0".into(),
@@ -84,17 +170,22 @@ impl RemoteChannelPlugin {
             self.pending.remove(&id);
             return Err(ChannelError::Disconnected(self.reg.plugin_id.clone()));
         }
-        match tokio::time::timeout(RPC_CALL_TIMEOUT, rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(ChannelError::Disconnected(self.reg.plugin_id.clone())),
             Err(_) => {
                 self.pending.remove(&id);
                 Err(ChannelError::Transport(format!(
                     "RPC call `{method}` timed out after {}s",
-                    RPC_CALL_TIMEOUT.as_secs()
+                    timeout.as_secs()
                 )))
             }
         }
+    }
+
+    async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, ChannelError> {
+        self.rpc_call_with_timeout(method, params, RPC_CALL_TIMEOUT)
+            .await
     }
 }
 
@@ -144,6 +235,24 @@ impl ChannelPlugin for RemoteChannelPlugin {
         self.rpc_call(
             "channel.call_action",
             json!({ "action": action, "params": params }),
+        )
+        .await
+    }
+
+    async fn call_tool(
+        &self,
+        name: &str,
+        args: Value,
+        ctx: PluginToolCallContext,
+    ) -> Result<Value, ChannelError> {
+        self.rpc_call_with_timeout(
+            "channel.call_tool",
+            json!({
+                "name": name,
+                "args": args,
+                "context": ctx,
+            }),
+            TOOL_RPC_CALL_TIMEOUT,
         )
         .await
     }
@@ -512,13 +621,65 @@ async fn process_gateway_inbound_json(
                 });
             }
         }
+        m if m.starts_with("host.") => {
+            let Some((pid, bid)) = registered_key.clone() else {
+                if let Some(id) = id_opt {
+                    let resp = PluginRpcResponse {
+                        jsonrpc: "2.0".into(),
+                        id,
+                        result: None,
+                        error: Some(PluginRpcError {
+                            code: -32001,
+                            message: "plugin must complete channel.register before calling host.* RPCs".into(),
+                            data: None,
+                        }),
+                    };
+                    if let Ok(s) = serde_json::to_string(&resp) {
+                        let _ = out_tx.send(s);
+                    }
+                }
+                return;
+            };
+            let router = Arc::clone(&state.router);
+            let out = out_tx.clone();
+            let method_owned = m.to_string();
+            tokio::spawn(async move {
+                let res = router
+                    .handle_host_rpc(&pid, &bid, &method_owned, params)
+                    .await;
+                if let Some(id) = id_opt {
+                    let resp = match res {
+                        Ok(val) => PluginRpcResponse {
+                            jsonrpc: "2.0".into(),
+                            id,
+                            result: Some(val),
+                            error: None,
+                        },
+                        Err(err) => PluginRpcResponse {
+                            jsonrpc: "2.0".into(),
+                            id,
+                            result: None,
+                            error: Some(PluginRpcError {
+                                code: -32000,
+                                message: err.to_string(),
+                                data: None,
+                            }),
+                        },
+                    };
+                    if let Ok(s) = serde_json::to_string(&resp) {
+                        let _ = out.send(s);
+                    }
+                }
+            });
+        }
         _ => {}
     }
 }
 
-/// Reusable client for out-of-process plugins (`an0-plugin-napcat` / `an0-plugin-qq-official`)
-/// to connect to `an0-server`'s WS or UDS Channel Plugin Gateway, register, stream `ChannelEvent`s,
-/// and serve reverse RPC calls (`channel.send_message`, `channel.send_forward`, `channel.call_action`).
+/// Reusable client for out-of-process plugins to connect to `an0-server`'s WS or UDS
+/// Channel Plugin Gateway, register tools & skills, stream `ChannelEvent`s, serve reverse RPCs
+/// (`channel.send_message`, `channel.send_forward`, `channel.call_action`, `channel.call_tool`),
+/// and invoke gated `host.*` RPCs back over the same full-duplex connection.
 pub struct ChannelGatewayClient;
 
 impl ChannelGatewayClient {
@@ -526,7 +687,18 @@ impl ChannelGatewayClient {
         ws_url: &str,
         auth_token: &str,
         plugin: Arc<dyn ChannelPlugin>,
+        events_rx: mpsc::UnboundedReceiver<ChannelEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), ChannelError> {
+        Self::run_ws_bridge_with_host(ws_url, auth_token, plugin, events_rx, None, cancel).await
+    }
+
+    pub async fn run_ws_bridge_with_host(
+        ws_url: &str,
+        auth_token: &str,
+        plugin: Arc<dyn ChannelPlugin>,
         mut events_rx: mpsc::UnboundedReceiver<ChannelEvent>,
+        host_slot: Option<HostRpcSlot>,
         cancel: CancellationToken,
     ) -> Result<(), ChannelError> {
         let mut req = ws_url
@@ -546,6 +718,14 @@ impl ChannelGatewayClient {
             .map_err(|e| ChannelError::Transport(e.to_string()))?;
         let (mut sink, mut stream) = ws_stream.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let pending_host: Arc<DashMap<u64, oneshot::Sender<Result<Value, ChannelError>>>> =
+            Arc::new(DashMap::new());
+        if let Some(ref slot) = host_slot {
+            slot.set(Some(HostRpcClient::new(
+                out_tx.clone(),
+                Arc::clone(&pending_host),
+            )));
+        }
 
         let reg_req = PluginRpcRequest {
             jsonrpc: "2.0".into(),
@@ -600,7 +780,7 @@ impl ChannelGatewayClient {
                 inbound = stream.next() => {
                     let Some(Ok(msg)) = inbound else { break; };
                     if let TungMsg::Text(txt) = msg {
-                        handle_plugin_side_rpc(&plugin, &txt, &out_tx).await;
+                        dispatch_plugin_inbound_frame(&plugin, &txt, &out_tx, &pending_host);
                     } else if matches!(msg, TungMsg::Close(_)) {
                         break;
                     }
@@ -608,6 +788,10 @@ impl ChannelGatewayClient {
             }
         }
 
+        if let Some(ref slot) = host_slot {
+            slot.set(None);
+        }
+        fail_all_pending(&pending_host);
         drop(out_tx);
         let _ = writer.await;
         Ok(())
@@ -617,7 +801,18 @@ impl ChannelGatewayClient {
     pub async fn run_uds_bridge(
         socket_path: &Path,
         plugin: Arc<dyn ChannelPlugin>,
+        events_rx: mpsc::UnboundedReceiver<ChannelEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), ChannelError> {
+        Self::run_uds_bridge_with_host(socket_path, plugin, events_rx, None, cancel).await
+    }
+
+    #[cfg(unix)]
+    pub async fn run_uds_bridge_with_host(
+        socket_path: &Path,
+        plugin: Arc<dyn ChannelPlugin>,
         mut events_rx: mpsc::UnboundedReceiver<ChannelEvent>,
+        host_slot: Option<HostRpcSlot>,
         cancel: CancellationToken,
     ) -> Result<(), ChannelError> {
         let stream = UnixStream::connect(socket_path)
@@ -626,6 +821,14 @@ impl ChannelGatewayClient {
         let (read_half, mut write_half) = stream.into_split();
         let mut lines = BufReader::new(read_half).lines();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let pending_host: Arc<DashMap<u64, oneshot::Sender<Result<Value, ChannelError>>>> =
+            Arc::new(DashMap::new());
+        if let Some(ref slot) = host_slot {
+            slot.set(Some(HostRpcClient::new(
+                out_tx.clone(),
+                Arc::clone(&pending_host),
+            )));
+        }
 
         let reg_req = PluginRpcRequest {
             jsonrpc: "2.0".into(),
@@ -682,16 +885,58 @@ impl ChannelGatewayClient {
                 line_res = lines.next_line() => {
                     let Ok(Some(line)) = line_res else { break; };
                     if !line.trim().is_empty() {
-                        handle_plugin_side_rpc(&plugin, line.trim(), &out_tx).await;
+                        dispatch_plugin_inbound_frame(&plugin, line.trim(), &out_tx, &pending_host);
                     }
                 }
             }
         }
 
+        if let Some(ref slot) = host_slot {
+            slot.set(None);
+        }
+        fail_all_pending(&pending_host);
         drop(out_tx);
         let _ = writer.await;
         Ok(())
     }
+}
+
+fn dispatch_plugin_inbound_frame(
+    plugin: &Arc<dyn ChannelPlugin>,
+    raw: &str,
+    out_tx: &mpsc::UnboundedSender<String>,
+    pending_host: &Arc<DashMap<u64, oneshot::Sender<Result<Value, ChannelError>>>>,
+) {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    // Response to a plugin -> host RPC request (`host.*`, `channel.register`, `channel.heartbeat`).
+    if val.get("method").is_none()
+        && let Some(id_num) = val.get("id").and_then(Value::as_u64)
+    {
+        if let Some((_, tx)) = pending_host.remove(&id_num) {
+            if let Some(err_obj) = val.get("error") {
+                let msg = err_obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("host RPC error")
+                    .to_string();
+                let _ = tx.send(Err(ChannelError::Other(msg)));
+            } else {
+                let res = val.get("result").cloned().unwrap_or(Value::Null);
+                let _ = tx.send(Ok(res));
+            }
+        }
+        return;
+    }
+
+    // Inbound request from core -> plugin: spawn concurrently so tools calling `host.*` never deadlock.
+    let plugin_c = Arc::clone(plugin);
+    let raw_owned = raw.to_string();
+    let out_c = out_tx.clone();
+    tokio::spawn(async move {
+        handle_plugin_side_rpc(&plugin_c, &raw_owned, &out_c).await;
+    });
 }
 
 async fn handle_plugin_side_rpc(
@@ -704,10 +949,7 @@ async fn handle_plugin_side_rpc(
     };
     let result = match req.method.as_str() {
         "channel.send_message" => match serde_json::from_value::<OutboundMessage>(req.params) {
-            Ok(msg) => plugin
-                .send_message(msg)
-                .await
-                .map(|r| r.raw),
+            Ok(msg) => plugin.send_message(msg).await.map(|r| r.raw),
             Err(err) => Err(ChannelError::InvalidRequest(err.to_string())),
         },
         "channel.send_forward" => {
@@ -745,6 +987,26 @@ async fn handle_plugin_side_rpc(
                 .unwrap_or("");
             let params = req.params.get("params").cloned().unwrap_or(Value::Null);
             plugin.call_action(action, params).await
+        }
+        "channel.call_tool" => {
+            let name = req
+                .params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let args = req.params.get("args").cloned().unwrap_or_else(|| json!({}));
+            match req
+                .params
+                .get("context")
+                .cloned()
+                .ok_or_else(|| ChannelError::InvalidRequest("missing context in channel.call_tool".into()))
+                .and_then(|v| {
+                    serde_json::from_value::<PluginToolCallContext>(v)
+                        .map_err(|e| ChannelError::InvalidRequest(e.to_string()))
+                }) {
+                Ok(ctx) => plugin.call_tool(name, args, ctx).await,
+                Err(err) => Err(err),
+            }
         }
         other => Err(ChannelError::Unsupported(format!(
             "unknown plugin RPC method: {other}"

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 bitflags! {
-    /// Declarative capability matrix eliminating scattered `isQQOfficialBot` branches.
+    /// Declarative capability matrix eliminating scattered platform-specific branches.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
     pub struct ChannelCapabilities: u64 {
         const NUMERIC_QQ_VERIFIED  = 1 << 0;
@@ -18,26 +18,8 @@ bitflags! {
         const FILE_UPLOAD          = 1 << 9;
         const PROACTIVE_GROUP_SEND = 1 << 10;
         const GROUP_LEAVE          = 1 << 11;
-    }
-}
-
-impl ChannelCapabilities {
-    pub const fn napcat_onebot11() -> Self {
-        Self::NUMERIC_QQ_VERIFIED
-            .union(Self::QUOTE_IN_GROUP)
-            .union(Self::FORWARD_MSG_SEND)
-            .union(Self::EMOJI_REACTION)
-            .union(Self::LIVE_GROUP_LIST)
-            .union(Self::FULL_MEMBER_LIST)
-            .union(Self::GROUP_REQUEST_HANDLE)
-            .union(Self::GROUP_FILE_BROWSE)
-            .union(Self::FILE_UPLOAD)
-            .union(Self::PROACTIVE_GROUP_SEND)
-            .union(Self::GROUP_LEAVE)
-    }
-
-    pub const fn qq_official_bot() -> Self {
-        Self::NO_URLS_IN_TEXT
+        /// Platform issues bot-scoped opaque OpenIDs requiring identity linking to share memory.
+        const OPAQUE_USER_ID       = 1 << 12;
     }
 }
 
@@ -145,8 +127,87 @@ pub enum DeliveryErrorKind {
     Ambiguous,
 }
 
-/// Handshake payload sent by plug-and-play channel adapter plugins (MaiBot/NoneBot2/Yunzai style).
+fn default_plugin_tool_permission() -> String {
+    "master".to_string()
+}
+
+fn default_plugin_tool_channels() -> Vec<String> {
+    vec!["group".to_string(), "private".to_string()]
+}
+
+fn default_skill_priority() -> f64 {
+    50.0
+}
+
+fn default_skill_audience() -> String {
+    "any".to_string()
+}
+
+/// Declarative tool schema registered dynamically by an external channel plugin over JSON-RPC 2.0.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginToolDefinition {
+    pub name: String,
+    pub description: String,
+    /// OpenAI function-calling `parameters` JSON Schema object.
+    #[serde(default = "default_empty_object_schema")]
+    pub parameters: Value,
+    /// `"master"` (default fail-closed), `"everyone"`, or `"all"`.
+    #[serde(default = "default_plugin_tool_permission")]
+    pub permission: String,
+    /// Allowed channel scopes: `["group", "private"]` (optional `"mobile"` / `"cli"`).
+    #[serde(default = "default_plugin_tool_channels")]
+    pub channels: Vec<String>,
+    /// Whether this tool has no side effects and is safe for concurrent batch execution.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Explicit risk level override: `"low"` | `"medium"` | `"high"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_level: Option<String>,
+    /// When `true`, AN0 core enforces interactive `pending_actions` confirmation before invoking.
+    #[serde(default)]
+    pub requires_confirmation: bool,
+}
+
+fn default_empty_object_schema() -> Value {
+    serde_json::json!({ "type": "object", "properties": {} })
+}
+
+/// Execution context forwarded by AN0 core to a channel plugin during `channel.call_tool`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginToolCallContext {
+    pub plugin_id: String,
+    pub bot_id: String,
+    pub platform: PlatformSource,
+    pub user_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    pub is_master: bool,
+    #[serde(default)]
+    pub confirmed_pending_action: bool,
+    #[serde(default)]
+    pub user_message: String,
+    #[serde(default)]
+    pub request_id: String,
+}
+
+/// Skill document supplied by an external channel plugin during `channel.register`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginSkillDocument {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub triggers: Vec<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default = "default_skill_priority")]
+    pub priority: f64,
+    #[serde(default = "default_skill_audience")]
+    pub audience: String,
+    pub body: String,
+}
+
+/// Handshake payload sent by plug-and-play channel adapter plugins over UDS / loopback WS.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChannelRegistration {
     pub plugin_id: String,
     pub bot_id: String,
@@ -156,6 +217,12 @@ pub struct ChannelRegistration {
     pub protocol_version: u32,
     #[serde(default)]
     pub exposed_tools: Vec<String>,
+    #[serde(default)]
+    pub tool_definitions: Vec<PluginToolDefinition>,
+    #[serde(default)]
+    pub skills: Vec<PluginSkillDocument>,
+    #[serde(default)]
+    pub prompt_instructions: Vec<String>,
 }
 
 /// JSON-RPC 2.0 request envelope over local UDS / authenticated loopback WS plugin bus.

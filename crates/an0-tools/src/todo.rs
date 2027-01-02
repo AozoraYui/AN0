@@ -135,7 +135,7 @@ pub struct TodoWriteTool;
 
 #[async_trait]
 impl Tool for TodoWriteTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "todo_write"
     }
 
@@ -143,7 +143,7 @@ impl Tool for TodoWriteTool {
         ToolPermission::All
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "更新当前会话的轻量任务清单（全量替换，支持 pending / in_progress / completed），用于多步任务的进度追踪。"
     }
 

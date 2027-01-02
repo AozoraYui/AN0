@@ -18,7 +18,7 @@ fn format_beijing_ts(ts_ms: i64) -> String {
 
 #[async_trait]
 impl Tool for SystemEventsQueryTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "system_events_query"
     }
 
@@ -26,7 +26,7 @@ impl Tool for SystemEventsQueryTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "只读查询服务端结构化系统事件与运维审计记录（登录审计、模型容灾/冷却、子系统报错、定时总结与主机告警），并支持统计汇总。"
     }
 

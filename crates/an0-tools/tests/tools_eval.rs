@@ -497,7 +497,7 @@ async fn user_profile_update_and_real_skill_catalog_integrity() {
     let stored = ctx.db.get_user_profile("u_test").await.unwrap().unwrap();
     assert!(stored.contains("由依"));
 
-    // Verify all 10 real SKILL.md files in the repo!
+    // Verify all 6 core SKILL.md files in the repo (QQ-exclusive skills now live under plugins/qq-napcat/skills/)!
     let repo_skills_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -506,7 +506,7 @@ async fn user_profile_update_and_real_skill_catalog_integrity() {
         .join("skills");
     let catalog = SkillCatalog::new(repo_skills_dir);
     let loaded = catalog.load(true);
-    assert_eq!(loaded.len(), 10, "expected all 10 skills/*/SKILL.md to load");
+    assert_eq!(loaded.len(), 6, "expected all 6 core skills/*/SKILL.md to load");
 
     let known: HashSet<&str> = ALL_KNOWN_SKILL_TOOLS.iter().copied().collect();
     let report = verify_skill_catalog_integrity(&loaded, &known, CORE_TOOL_NAMES);

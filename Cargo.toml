@@ -12,8 +12,22 @@ members = [
     "crates/an0-agent",
     "crates/an0-mobile-ws",
     "crates/an0-channel",
-    "crates/an0-plugin-napcat",
-    "crates/an0-plugin-qq-official",
+    "crates/an0-server",
+    "plugins/qq-napcat",
+    "plugins/qq-official",
+]
+default-members = [
+    "crates/an0-observability",
+    "crates/an0-config",
+    "crates/an0-protocol",
+    "crates/an0-storage",
+    "crates/an0-vector",
+    "crates/an0-net",
+    "crates/an0-llm",
+    "crates/an0-tools",
+    "crates/an0-agent",
+    "crates/an0-mobile-ws",
+    "crates/an0-channel",
     "crates/an0-server",
 ]
 
@@ -35,8 +49,6 @@ an0-tools = { path = "crates/an0-tools" }
 an0-agent = { path = "crates/an0-agent" }
 an0-mobile-ws = { path = "crates/an0-mobile-ws" }
 an0-channel = { path = "crates/an0-channel" }
-an0-plugin-napcat = { path = "crates/an0-plugin-napcat" }
-an0-plugin-qq-official = { path = "crates/an0-plugin-qq-official" }
 
 arc-swap = "1"
 async-compression = { version = "0.4", features = ["tokio", "gzip", "brotli", "zlib", "deflate"] }

@@ -846,19 +846,18 @@ pub fn classify_tool_call_risk(tool_name: &str, args: &Value) -> ToolRisk {
         | "todo_write"
         | "job_list"
         | "job_output"
-        | "present_file" => ToolRisk::Low,
-        "group_leave" | "group_kick" | "group_whole_mute" | "group_mute" => ToolRisk::High,
-        "group_request_handle"
-        | "group_send_message"
-        | "group_set_card"
-        | "group_set_title"
-        | "group_essence"
-        | "file_send"
-        | "file_download"
-        | "group_file_download"
-        | "user_profile_update" => ToolRisk::Medium,
-        name if name.starts_with("mcp__") => ToolRisk::Medium,
-        _ => ToolRisk::Low,
+        | "present_file"
+        | "web_search"
+        | "web_fetch"
+        | "weather"
+        | "system_info"
+        | "system_events_query"
+        | "memory_search"
+        | "draw_image"
+        | "vision_relay" => ToolRisk::Low,
+        "user_profile_update" => ToolRisk::Medium,
+        // External MCP and channel plugin tools default to Medium fail-closed unless overridden via Tool::default_risk().
+        _ => ToolRisk::Medium,
     }
 }
 

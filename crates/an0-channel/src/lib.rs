@@ -6,6 +6,8 @@ pub mod fast_chat;
 pub mod gateway;
 pub mod pipeline;
 pub mod plugin;
+pub mod remote_tool;
+pub mod supervisor;
 
 pub use access::{
     AccessCheckInput, AccessDecision, apply_access_list_change, bot_mute_cache_key,
@@ -16,10 +18,11 @@ pub use commands::{
     is_sensitive_identity_command, resolve_memory_user_id,
 };
 pub use compat::{
-    QQ_OFFICIAL_NO_URL_PROMPT, build_platform_id_match_keys, format_official_id_for_storage,
-    is_supported_platform_id, matches_platform_id_list, normalize_platform_id,
-    normalize_platform_id_for_storage, normalize_reply_quote, remove_platform_id_entries,
-    sanitize_qq_official_urls, strip_official_bot_self_prefix, strip_qq_official_attachment_tags,
+    CHANNEL_NO_URL_PROMPT, QQ_OFFICIAL_NO_URL_PROMPT, build_platform_id_match_keys,
+    format_official_id_for_storage, is_supported_platform_id, matches_platform_id_list,
+    normalize_platform_id, normalize_platform_id_for_storage, normalize_reply_quote,
+    remove_platform_id_entries, sanitize_qq_official_urls, strip_official_bot_self_prefix,
+    strip_qq_official_attachment_tags,
 };
 pub use delivery::{
     ChannelDeliveryService, DEFAULT_REPLY_MAX_BYTES, DEFAULT_REPLY_MAX_CHARS, DeliveryKeyParams,
@@ -34,6 +37,13 @@ pub use fast_chat::{
     matches_fast_chat_keyword, normalize_segments_with_mentions, remember_group_alias_target,
     resolve_fast_chat_image_delivery, resolve_fast_chat_trigger, sanitize_fast_chat_trigger_text,
 };
-pub use gateway::{ChannelGatewayClient, ChannelPluginGateway, RemoteChannelPlugin};
-pub use pipeline::{ChannelRouter, ChannelRouterDeps, RemoteToolBinder};
+pub use gateway::{
+    ChannelGatewayClient, ChannelPluginGateway, HostRpcClient, HostRpcSlot, RemoteChannelPlugin,
+};
+pub use pipeline::{ChannelRouter, ChannelRouterDeps};
 pub use plugin::{ChannelError, ChannelPlugin, ChannelPluginRegistry, ChannelSendResult};
+pub use remote_tool::RemotePluginToolAdapter;
+pub use supervisor::{
+    DiscoveredPlugin, PluginManifest, PluginSupervisor, PluginSupervisorOptions, discover_plugins,
+    load_plugin_skills,
+};

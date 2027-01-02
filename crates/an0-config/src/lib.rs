@@ -5,9 +5,7 @@ pub mod models;
 pub mod paths;
 pub mod store;
 
-pub use channels::{
-    ChannelGatewayConfig, ChannelsConfig, NapCatInstanceConfig, QqOfficialInstanceConfig,
-};
+pub use channels::{ChannelGatewayConfig, ChannelPluginsConfig, ChannelsConfig};
 pub use files::{
     AccessControlConfig, AccessControlMode, AiNameConfig, AiPromptConfig, DrawPreset,
     ModelStatusEntry, ModelStatusFile, ModelStatusMeta, PersonaTurn, ProviderStatusEntry,

@@ -140,7 +140,7 @@ pub struct ShellExecTool;
 
 #[async_trait]
 impl Tool for ShellExecTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "shell_exec"
     }
 
@@ -148,7 +148,7 @@ impl Tool for ShellExecTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "在服务器执行 Shell 命令并返回 stdout/stderr，支持工作目录安全校验、进程组超时/取消强杀和字符分页。"
     }
 
@@ -839,7 +839,7 @@ fn meaningful_output_delta(before: &str, after: &str, input: &str) -> String {
 
 #[async_trait]
 impl Tool for ShellSessionTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "shell_session"
     }
 
@@ -857,7 +857,7 @@ impl Tool for ShellSessionTool {
         ToolPermission::Master
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "操作持久 tmux Shell 会话（默认 ai-shell），支持 status/read/send/interrupt/clear/restart/close 及 SSH 断连防幻觉检测。"
     }
 
